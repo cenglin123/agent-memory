@@ -1,53 +1,11 @@
 {
-  "schema": "agent-memory/dist-manifest@1",
   "component": "agent-memory",
-  "version": "0.1.1",
-  "target": "x86_64-pc-windows-msvc",
-  "profile": "release",
-  "binary": "agent-memory.exe",
-  "binarySha256": "84712fb8f219bb8c6c522a97d6a4f58dceeab8fbe8babf3303051603e1de8ea8",
-  "binaryBytes": 15236608,
-  "peHeader": "MZ",
-  "toolchain": {
-    "pinnedChannel": "1.99.0",
-    "rustcVersion": "rustc 1.99.0 (b940084d7 2026-09-28)",
-    "cargoVersion": "cargo 1.99.0 (5f94df478 2026-08-27)",
-    "lockfile": "Cargo.lock",
-    "locked": true,
-    "crtStatic": true
-  },
-  "build": {
-    "script": "agent-memory/build/build-release.ps1",
-    "builtAtUtc": "2026-11-25T17:05:59Z",
-    "rustflags": "-C target-feature=+crt-static -C link-arg=/Brepro",
-    "reproducibleDoubleBuild": true
-  },
-  "source": {
-    "commit": "f21bb9dd9ac11c9a814f6e18b8749abf28fa84e4",
-    "baseCommit": "f21bb9dd9ac11c9a814f6e18b8749abf28fa84e4",
-    "treeDirty": false,
-    "treeDirtyFiles": 0,
-    "treeSha256": "51f57960cf08157d37999e02055f2ca4806554a65246546c541137fd2b96b923",
-    "treeFiles": 116,
-    "scope": [
-      "agent-memory/Cargo.toml",
-      "agent-memory/Cargo.lock",
-      "agent-memory/rust-toolchain.toml",
-      "agent-memory/build/build-release.ps1",
-      "agent-memory/src/**"
-    ]
-  },
-  "runtime": {
-    "programRoot": "<user-home>/.agent-memory/bin",
-    "runtimeRoot": "<user-home>/.session-evidence",
-    "requiresRust": false,
-    "requiresPython": false,
-    "requiresNode": false,
-    "guiDependencies": []
-  },
-  "license": {
-    "license": "LICENSE",
-    "notice": "NOTICE",
-    "upstream": "cc-switch v4.0.20 session_manager (MIT); extraction source commit 85ad4969b3399500baaea9d46b1e08f87aba80e1"
-  }
+  "version": "0.2.0",
+  "binarySha256": "cc4fc4f43e5cfa54f7f7e2cd4102694b504a3fec581fe12f27b8e53f47848e0c",
+  "binaryBytes": 15540224,
+  "sourceCommit": "a5402eac6475b4ef9ef60ac0a8ff8a56196cc8bc",
+  "sourceTag": "v0.2.0",
+  "builtAtUtc": "2026-11-28T17:54:26Z",
+  "toolchain": {"rustc": "1.99.0", "target": "x86_64-pc-windows-msvc", "crtStatic": true},
+  "notes": "Built with cargo build --release --locked from the tagged source tree. Task observability is read-only and self-reported; bodies stay behind each source's own authorisation surface."
 }
