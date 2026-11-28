@@ -8,7 +8,7 @@
 
 ## tasks_list（MCP，只读）
 
-源必须显式给出，至少一项；不做任何发现。字段与 `tasks_show` 相同（`tasks_show` 另需 `task_id`）。
+源必须显式给出，至少一项；不做任何发现。字段与 `tasks_show` 相同（`tasks_show` 另需必填 `task_id`；精确 id 与别名优先，后缀仅恰一命中时生效，歧义按 `TASK_NOT_FOUND` 处理）。
 
 <!-- am-fields: tasks_list -->
 | 字段 | 类型 | 默认 | 取值 / 上限 |

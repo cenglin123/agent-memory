@@ -4603,7 +4603,7 @@ as a local source, and each host only ever sees a deployed copy.
   contain a write/maintenance command. All fixtures are synthetic and live
   under a per-test temporary root.
 
-## Device task observability (`src/tasks/`, read-only; candidate for 0.2.0)
+## Device task observability (`src/tasks/`, read-only)
 
 `agent-memory tasks` aggregates **self-reported, read-only** observation
 sources into one device-level task view. It answers "what is being worked on
@@ -4689,8 +4689,10 @@ four memory tools' request/response semantics are unchanged.
   `ocsr_log` + `ocsr_tail`, `opencode_active_json` +
   `opencode_bindings`); nothing is discovered, and at least one source is
   required. `now` / `heartbeat_window_seconds` optionally pin the
-  projection. `tasks_show` additionally takes `task_id` (aliases and unique
-  suffixes accepted).
+  projection. `tasks_show` additionally takes `task_id` (exact ids and
+  aliases are matched first; a suffix matches only when exactly one task
+  fits — an ambiguous suffix answers `TASK_NOT_FOUND` instead of a silent
+  guess).
 - Error codes: usage problems (unknown field, wrong type, empty path,
   missing `task_id`, **no sources at all** → `NO_SOURCES`) are protocol
   `-32602 INVALID_PARAMS` with a `data.code = "INVALID_PARAM"` block; an

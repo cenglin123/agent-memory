@@ -13,3 +13,7 @@ node_modules/
 # 临时文件
 *.partial
 *.log
+
+# local coordination scratch (never published)
+.hermes/
+handoff/

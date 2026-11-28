@@ -1415,22 +1415,43 @@ fn run_tasks(args: &[String]) -> CliResult<u8> {
     };
     let document =
         agent_memory::tasks::run_tasks_request(&request).map_err(|error| (2, error.message))?;
-    if let Some(wanted) = show_id {
-        let Some(task) = document
-            .tasks
-            .iter()
-            .find(|task| {
-                task.task_id == wanted
-                    || task.aliases.iter().any(|alias| *alias == wanted)
-                    || task.task_id.ends_with(&wanted)
-            })
-            .cloned()
-        else {
+    // `--task <id>` (or the `show <id>` positional) filters to a single task.
+    let wanted = show_id
+        .clone()
+        .or_else(|| opt_value(rest, "--task").ok().flatten());
+    if let Some(wanted) = wanted {
+        // Exact id, then alias; a suffix match is accepted only when exactly
+        // one task matches — ambiguous suffixes are "not found", never a
+        // silent guess.
+        let exact = document.tasks.iter().find(|task| {
+            task.task_id == wanted || task.aliases.iter().any(|alias| *alias == wanted)
+        });
+        let suffix_hits: Vec<&agent_memory::tasks::TaskView> = if exact.is_some() {
+            Vec::new()
+        } else {
+            document
+                .tasks
+                .iter()
+                .filter(|task| task.task_id.ends_with(&wanted))
+                .collect()
+        };
+        let Some(task) = exact.cloned().or_else(|| {
+            if suffix_hits.len() == 1 {
+                Some(suffix_hits[0].clone())
+            } else {
+                None
+            }
+        }) else {
+            let note = if suffix_hits.len() > 1 {
+                "ambiguous suffix; use the full task id"
+            } else {
+                "not found or unbound"
+            };
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "task": null,
-                    "note": "not found or unbound"
+                    "note": note
                 }))
                 .expect("static json")
             );

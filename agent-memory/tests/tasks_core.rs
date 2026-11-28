@@ -180,7 +180,7 @@ fn same_title_hint_never_merges_tasks() {
 #[test]
 fn redaction_drops_bodies_and_masks_paths() {
     let dirty = json!({
-        "prompt": "C:\\Users\\chenr\\secret\\plan.md do things",
+        "prompt": "C:\\Users\\demo_user\\secret\\plan.md do things",
         "body": "internal reasoning text",
         "artifact_ref": {"reference": "sha256:deadbeef", "kind": "log", "sha256": "deadbeef", "status": "verified"},
     });
@@ -374,7 +374,7 @@ fn ocsr_dispatch_rows_map_to_end_events() {
 #[test]
 fn registration_hints_are_redacted() {
     let registration =
-        Registration::new("kanban:t1").with_title("review C:\\Users\\chenr\\secret\\plan.md");
+        Registration::new("kanban:t1").with_title("review C:\\Users\\demo_user\\secret\\plan.md");
     assert!(!registration.title_hint.as_deref().unwrap_or("").contains("C:\\Users"));
     assert!(registration
         .title_hint

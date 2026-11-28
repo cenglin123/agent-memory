@@ -124,7 +124,7 @@ fn tasks_schema(show: bool) -> Value {
     });
     if show {
         properties["task_id"] = json!({"type": "string", "minLength": 1,
-            "description": "The task id (or one of its source aliases, or a unique suffix) to show."});
+            "description": "The task id (exact id or alias first; a suffix applies only when exactly one task matches — ambiguity answers TASK_NOT_FOUND) to show."});
     }
     let required: Vec<&str> = if show {
         vec!["task_id"]
@@ -290,7 +290,7 @@ fn tools_list() -> Value {
             },
             {
                 "name": TASKS_TOOL_SHOW,
-                "description": "Read-only single-task view from the same task-observability aggregation as tasks_list (same source arguments, plus task_id; aliases and unique suffixes are accepted). Returns task=null with code=TASK_NOT_FOUND when no task matches; body contents stay behind each source's own authorisation surface.",
+                "description": "Read-only single-task view from the same task-observability aggregation as tasks_list (same source arguments, plus task_id; exact ids and aliases match first, a suffix only when exactly one task fits — ambiguity answers TASK_NOT_FOUND). Returns task=null with code=TASK_NOT_FOUND when no task or an ambiguous suffix matches; body contents stay behind each source's own authorisation surface.",
                 "inputSchema": tasks_schema(true),
                 "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true}
             }
@@ -616,16 +616,33 @@ fn call_tasks(id: &Value, arguments: &Value, show: bool) -> Value {
             .and_then(Value::as_str)
             .expect("checked above")
             .to_string();
-        let matched = document
-            .tasks
-            .iter()
-            .find(|task| {
-                task.task_id == wanted
-                    || task.aliases.iter().any(|alias| *alias == wanted)
-                    || task.task_id.ends_with(&wanted)
-            })
-            .cloned();
-        let Some(task) = matched else {
+        // Exact id or alias wins; a suffix match is accepted only when exactly
+        // one task matches — ambiguous suffixes answer TASK_NOT_FOUND rather
+        // than silently guessing.
+        let exact = document.tasks.iter().find(|task| {
+            task.task_id == wanted || task.aliases.iter().any(|alias| *alias == wanted)
+        });
+        let suffix_hits: Vec<&tasks_module::TaskView> = if exact.is_some() {
+            Vec::new()
+        } else {
+            document
+                .tasks
+                .iter()
+                .filter(|task| task.task_id.ends_with(&wanted))
+                .collect()
+        };
+        let Some(task) = exact.cloned().or_else(|| {
+            if suffix_hits.len() == 1 {
+                Some(suffix_hits[0].clone())
+            } else {
+                None
+            }
+        }) else {
+            let note = if suffix_hits.len() > 1 {
+                "ambiguous suffix; use the full task id"
+            } else {
+                "not found or unbound"
+            };
             return success_response(
                 id,
                 json!({
@@ -634,6 +651,7 @@ fn call_tasks(id: &Value, arguments: &Value, show: bool) -> Value {
                         "observer": document.observer,
                         "task": null,
                         "code": "TASK_NOT_FOUND",
+                        "note": note,
                     },
                     "isError": false,
                 }),
