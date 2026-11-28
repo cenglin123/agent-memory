@@ -71,6 +71,7 @@ pub mod recall;
 pub mod replay;
 pub mod report;
 pub mod scrub;
+pub mod tasks;
 
 #[cfg(test)]
 mod test_support;

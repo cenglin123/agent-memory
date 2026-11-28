@@ -169,6 +169,11 @@ fn usage_text() -> String {
          agent-memory learning <gate-target|export> --root <absolute-learning-root> \
          --candidate-id <id> [--out <file>] \
          [--archive <absolute-archive-root> --domain <access-domain>]\n       \
+         agent-memory tasks [--json] [--task <id>] [--now <epoch>] \
+         [--heartbeat-window <seconds>] (--am-learning-root <dir> | \
+         --kanban-db <file> | --ocsr-log <file> [--ocsr-tail <n>] | \
+         --opencode-active-json <file> [--opencode-bindings-json <file>])\n       \
+         agent-memory tasks show <task_id> [source flags as above]\n       \
          agent-memory mcp --config <file> [--strict-snapshot]\n       \
          agent-memory audit-grounding [--kb-summaries <vault-root>] \
          [--learning-root <absolute-learning-root> [--archive <absolute-archive-root> \
@@ -1337,6 +1342,143 @@ fn positive_usize_opt(args: &[String], name: &str) -> CliResult<Option<usize>> {
     }
 }
 
+/// Device task observability: `agent-memory tasks` (read-only).
+///
+/// Aggregates self-reported, read-only sources into one three-column view
+/// (acceptance / run_state / freshness). Nothing here writes an observed
+/// store; task metadata only — bodies stay behind each source's own
+/// authorisation surface.
+fn run_tasks(args: &[String]) -> CliResult<u8> {
+    const EX_OK: u8 = 0;
+    const EX_NOT_FOUND: u8 = 1;
+    let show = args.first().is_some_and(|arg| arg == "show");
+    let rest: &[String] = if show { &args[1..] } else { args };
+    let show_id = if show {
+        let Some(id) = rest.first() else {
+            return Err((2, "tasks show requires a task id".to_string()));
+        };
+        Some(id.clone())
+    } else {
+        None
+    };
+
+    let now = match opt_value(rest, "--now")? {
+        Some(raw) => raw
+            .trim()
+            .parse::<i64>()
+            .map_err(|error| (2, format!("--now must be epoch seconds: {error}")))?,
+        None => chrono::Utc::now().timestamp(),
+    };
+    let window = match opt_value(rest, "--heartbeat-window")? {
+        Some(raw) => raw
+            .trim()
+            .parse::<u64>()
+            .map_err(|error| (2, format!("--heartbeat-window must be seconds: {error}")))?,
+        None => agent_memory::tasks::sources::HEARTBEAT_WINDOW as u64,
+    };
+
+    let mut collected: Vec<agent_memory::tasks::sources::Collected> = Vec::new();
+    if let Some(root) = opt_value(rest, "--am-learning-root")? {
+        let collected_source =
+            agent_memory::tasks::sources::am_workspace_from_root(Path::new(&root))
+                .map_err(|error| (2, error))?;
+        collected.push(collected_source);
+    }
+    if let Some(db) = opt_value(rest, "--kanban-db")? {
+        collected.push(agent_memory::tasks::sources::hermes_kanban(Path::new(&db)));
+    }
+    if let Some(log) = opt_value(rest, "--ocsr-log")? {
+        let tail = match opt_value(rest, "--ocsr-tail")? {
+            Some(raw) => raw
+                .trim()
+                .parse::<usize>()
+                .map_err(|error| (2, format!("--ocsr-tail must be a count: {error}")))?,
+            None => 200,
+        };
+        collected.push(agent_memory::tasks::sources::ocsr_dispatch(Path::new(&log), tail));
+    }
+    if let Some(active_path) = opt_value(rest, "--opencode-active-json")? {
+        let text = std::fs::read_to_string(Path::new(&active_path))
+            .map_err(|error| (2, format!("--opencode-active-json: {error}")))?;
+        let payload: serde_json::Value = serde_json::from_str(&strip_bom(text))
+            .map_err(|error| (2, format!("--opencode-active-json: {error}")))?;
+        let bindings = match opt_value(rest, "--opencode-bindings-json")? {
+            Some(path) => {
+                let text = std::fs::read_to_string(Path::new(&path))
+                    .map_err(|error| (2, format!("--opencode-bindings-json: {error}")))?;
+                serde_json::from_str(&strip_bom(text))
+                    .map_err(|error| (2, format!("--opencode-bindings-json: {error}")))?
+            }
+            None => std::collections::BTreeMap::new(),
+        };
+        collected.push(agent_memory::tasks::sources::opencode_direct(
+            &payload,
+            &bindings,
+        ));
+    }
+    if collected.is_empty() {
+        return Err((
+            2,
+            "tasks: at least one source is required (--am-learning-root / --kanban-db / \
+             --ocsr-log / --opencode-active-json)"
+                .to_string(),
+        ));
+    }
+
+    let document = agent_memory::tasks::assemble_document(collected, now, window);
+    if let Some(wanted) = show_id {
+        let Some(task) = document
+            .tasks
+            .iter()
+            .find(|task| {
+                task.task_id == wanted
+                    || task.aliases.iter().any(|alias| *alias == wanted)
+                    || task.task_id.ends_with(&wanted)
+            })
+            .cloned()
+        else {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "task": null,
+                    "note": "not found or unbound"
+                }))
+                .expect("static json")
+            );
+            return Ok(EX_NOT_FOUND);
+        };
+        let payload = serde_json::json!({
+            "observer": document.observer,
+            "task": task,
+        });
+        print_json(&payload);
+        return Ok(EX_OK);
+    }
+    let json = rest.iter().any(|arg| arg == "--json");
+    if json {
+        print_json(&document);
+    } else {
+        for status in &document.sources {
+            println!(
+                "source {}\tstatus={}\tauthority={}",
+                status.source, status.status, status.authority
+            );
+        }
+        println!(
+            "tasks={} unbound={} (use --json for the machine-readable view)",
+            document.tasks.len(),
+            document.unbound_activities.len()
+        );
+        for task in &document.tasks {
+            println!(
+                "{}\tacceptance={}\trun={}\tobserved={}",
+                task.task_id, task.acceptance, task.run_state, task.observation.freshness
+            );
+        }
+    }
+    Ok(EX_OK)
+}
+
 /// Stage 7 §B: `audit-grounding`. Read-only over explicit inputs; the only
 /// possible write is the atomic `--out` report. Exit 0 all grounded, 1 any
 /// ungrounded item, 2 any usage/runtime error.
@@ -1925,6 +2067,7 @@ fn run(args: &[String]) -> CliResult<u8> {
         }
         "events" => run_events(&args[1..]),
         "learning" => run_learning(&args[1..]),
+        "tasks" => run_tasks(&args[1..]),
         "audit-grounding" => run_audit_grounding(&args[1..]),
         "eval-recall" => run_eval_recall(&args[1..]),
         "coverage" => {

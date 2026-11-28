@@ -4603,6 +4603,81 @@ as a local source, and each host only ever sees a deployed copy.
   contain a write/maintenance command. All fixtures are synthetic and live
   under a per-test temporary root.
 
+## Device task observability (`src/tasks/`, read-only; candidate for 0.2.0)
+
+`agent-memory tasks` aggregates **self-reported, read-only** observation
+sources into one device-level task view. It answers "what is being worked on
+on this machine" — it is **not** a scheduler, not an indexer, and not a
+history reader for bodies.
+
+```
+agent-memory tasks [--json] [--task <id>] [--now <epoch>] [--heartbeat-window <seconds>]
+    (--am-learning-root <dir> | --kanban-db <file> | --ocsr-log <file> [--ocsr-tail <n>]
+     | --opencode-active-json <file> [--opencode-bindings-json <file>])
+agent-memory tasks show <task_id> [same source flags]
+```
+
+Sources (each independently optional; at least one required):
+
+- `--am-learning-root` — reuses the existing `learning workspace` projection
+  (read-only; `done` maps to the acceptance column).
+- `--kanban-db` — a Hermes kanban board database, opened `mode=ro` with
+  column probing (old and new schemas both read; `task_events` has no actor
+  column, its time column is `created_at`, and `tasks.current_run_id` is
+  cleared on completion, so acceptance never synthesizes a run).
+- `--ocsr-log` — tail of an OCSR `dispatch-log.jsonl` (rows carry `task_id`).
+- `--opencode-active-json` — a captured `GET /api/session/active` payload
+  plus an explicit session→task binding map. Sessions without a binding are
+  listed under `unbound_activities`; nothing is fabricated from a title, cwd,
+  or last-active timestamp.
+
+The projection keeps three columns strictly independent:
+
+- `acceptance` (unclaimed/claimed/accepted/abandoned) is driven only by
+  claim/accept/abandon events. An `exit 0`, a process exit, or a
+  chat-reported "done" never promotes acceptance; only an explicit
+  acceptance event does (for kanban, `done` with result evidence).
+- `run_state` (waiting/running/stopped/failed/unknown) is driven only by
+  identity-bearing start/end/heartbeat events. A blocked outcome reads as
+  `stopped`, not `failed`; a lost heartbeat reads as `unknown`.
+- `observation.freshness` (fresh/stale/source-unavailable) is derived from
+  event timestamps against `--heartbeat-window` (default 600 s).
+
+Guarantees (all pinned by `tests/tasks_core.rs`, 16 synthetic cases):
+
+- Duplicate delivery is a no-op (`event_id` idempotency), out-of-order events
+  rebuild by `(ts, seq, event_id)`, and a full replay is byte-identical.
+- Metadata only: body-like keys are dropped (`<redacted:body>`) and
+  absolute-path-looking strings are masked (`<redacted:path>`) — including in
+  registration title hints. Artifacts carry reference/type/sha256/status
+  only. The reader never selects body columns (kanban `preview`, FTS bodies,
+  payloads).
+- Sources that fail (missing file, locked or corrupt DB, refused connection)
+  degrade to `source-unavailable` and never poison the rest of the view.
+- Every source and every run row is labelled `authority: "self-reported"`:
+  the actor column is an honest-client convention, not authentication.
+
+Boundaries — what this is **not**:
+
+- Not a body reader: transcripts, prompts, tool I/O, attachments, and
+  artifacts' contents stay behind each source's own authorisation surface
+  (`memory_read`, Archive access domains, or the host itself). Seeing a task
+  in this view grants no read access to any of those.
+- Not a scheduler or dispatcher: nothing here spawns workers, claims tasks,
+  or mutates an observed store (the kanban DB is opened `SQLITE_OPEN_READ_ONLY`).
+- Not a history index: `tasks` reads live stores directly and performs no
+  capture, no indexing, and no archiving.
+- Antigravity (and other hosts without reliable task events) is deliberately
+  not wired: a host without start/end/heartbeat semantics stays out of the
+  task ledger and remains a history-only candidate.
+
+Real-board reconciliation: `tests/tasks_core.rs::real_board_reconciliation_am_pilot`
+is `#[ignore]`d (it reads a real board, metadata only). Run it explicitly:
+
+```
+cargo test --test tasks_core -- --ignored real_board
+```
+
 ## CLI
 
 ```
@@ -4626,6 +4701,8 @@ agent-memory audit-scan --root <runtime-root> --patterns <json|@file>
 agent-memory memory_search --config <recall.json> [--strict-snapshot] [--request <json|@file>]
 agent-memory memory_read   --config <recall.json> [--strict-snapshot] [--request <json|@file>]
 agent-memory memory_recent --config <recall.json> [--request <json|@file>] [--hook-session-start [--brief [--log <file>] [--host <claude_code|opencode|codex|dsh|workbuddy|kimi_code|pi|hermes>]] [--now <rfc3339>] [--utc-offset <±HH:MM>]]
+agent-memory tasks [--json] [--task <id>] [--now <epoch>] [--heartbeat-window <seconds>] (--am-learning-root <dir> | --kanban-db <file> | --ocsr-log <file> [--ocsr-tail <n>] | --opencode-active-json <file> [--opencode-bindings-json <file>])
+agent-memory tasks show <task_id> [same source flags]
 agent-memory events record|prune|stats|export --config <recall.json> [--event <json|@file>] [--hit-id <id>] [--include-query]
 agent-memory index         --config <recall.json> [--source <id>] [--rebuild] [--background]
 agent-memory learning init   --root <absolute-learning-root>
