@@ -570,3 +570,6 @@ impl EventExt for Event {
 
 /// Default staleness window re-exported for CLI defaults.
 pub const HEARTBEAT_WINDOW: u64 = DEFAULT_HEARTBEAT_WINDOW_SECONDS;
+
+/// Default `--ocsr-tail`.
+pub const OCSR_DEFAULT_TAIL: usize = 200;

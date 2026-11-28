@@ -95,6 +95,16 @@ stdout 是 JSON 信封（`results` / `sessions` / `source_status` / `errors` / `
 - 提出结论前先查已否决（`learning qualified` 或 `memory_qualified`）；发现结论错了，带依据与反例用 `learning qualify --state rejected` 否决它。
 - 不执行 Archive 采集、不建索引、不写学习库候选与沉淀；写入只限 `references/tasks.md` 列出的任务层命令与 `references/qualify.md` 的 `learning qualify`。
 
+## 设备任务观测（`tasks` / MCP `tasks_list`、`tasks_show`；只读）
+
+需要回答「这台机器上现在/最近在推进什么任务」时，用 `agent-memory tasks`（CLI）或 MCP `tasks_list` / `tasks_show`。它与 workspace 任务（协调账本）不同：观测的是各宿主/看板的运行态。
+
+- 源必须显式给出（CLI flag 或 MCP 参数：`--am-learning-root` / `--kanban-db` / `--ocsr-log` / `--opencode-active-json`），至少一个；不存在「自动发现」。
+- 三列互不混用：`acceptance` 只由认领/验收/放弃事件驱动（exit 0 或聊天里的「完成」不等于验收通过）；`run_state` 只由有身份的 start/end/heartbeat 驱动（心跳断开显示 unknown，不猜 running）；`freshness` 是观察时效。
+- 视图只有元数据：正文、prompt、工具 I/O、私有绝对路径一律被裁剪；产物只留引用/哈希/校验状态。要看正文走各源自带的授权入口（如 `memory_read`），本视图不授权任何正文。
+- 每个来源都标注 `authority: "self-reported"`（actor 是自报字符串，不是认证）；源不可用降级为 `source-unavailable`，不污染其余视图。
+- 已知未覆盖：Antigravity 无可靠任务事件（不接入）；OCSR 只读派发台账尾（组织树父子边未接）；心跳窗口全局固定（默认 600 秒）。
+
 ## 禁区
 
 不调用、不演示这些写入或维护命令：`capture`、`capture-all`、`index`、`compact`、`scrub`、`replay`，以及 `learning ingest|dedup|validate|gate|reuse|migrate|init`。它们属于治理流程与主会话；本技能除任务层命令（`references/tasks.md`）与资格写入（`references/qualify.md`）外只读。

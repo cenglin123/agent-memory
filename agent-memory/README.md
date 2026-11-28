@@ -4643,7 +4643,7 @@ The projection keeps three columns strictly independent:
 - `observation.freshness` (fresh/stale/source-unavailable) is derived from
   event timestamps against `--heartbeat-window` (default 600 s).
 
-Guarantees (all pinned by `tests/tasks_core.rs`, 16 synthetic cases):
+Guarantees (all pinned by `tests/tasks_core.rs`, 20 synthetic cases):
 
 - Duplicate delivery is a no-op (`event_id` idempotency), out-of-order events
   rebuild by `(ts, seq, event_id)`, and a full replay is byte-identical.
@@ -4677,6 +4677,37 @@ is `#[ignore]`d (it reads a real board, metadata only). Run it explicitly:
 ```
 cargo test --test tasks_core -- --ignored real_board
 ```
+
+### MCP tools (read-only): `tasks_list` / `tasks_show`
+
+The stdio MCP server exposes the same aggregation as two tools next to the
+four memory tools. They call the shared processing path
+(`agent_memory::tasks::run_tasks_request`) — no logic is duplicated, and the
+four memory tools' request/response semantics are unchanged.
+
+- Sources are **explicit arguments** (`am_learning_root`, `kanban_db`,
+  `ocsr_log` + `ocsr_tail`, `opencode_active_json` +
+  `opencode_bindings`); nothing is discovered, and at least one source is
+  required. `now` / `heartbeat_window_seconds` optionally pin the
+  projection. `tasks_show` additionally takes `task_id` (aliases and unique
+  suffixes accepted).
+- Error codes: usage problems (unknown field, wrong type, empty path,
+  missing `task_id`, **no sources at all** → `NO_SOURCES`) are protocol
+  `-32602 INVALID_PARAMS` with a `data.code = "INVALID_PARAM"` block; an
+  unknown task id in `tasks_show` is a successful response with
+  `task: null` and `code: "TASK_NOT_FOUND"`; a source that cannot be read
+  is **not** an error — it appears as `sources[].status =
+  "source-unavailable"` with a detail. There are no new write paths.
+- Annotations: `readOnlyHint: true`, `idempotentHint: true` on both tools.
+
+### Known non-coverage (final state)
+
+- **Antigravity task events**: no reliable start/end/heartbeat semantics →
+  not wired into the task ledger (history line only, separate adapter).
+- **OCSR org-tree parent edges** (`run_id`/`unit_id`/`parent_id`): the
+  dispatch-ledger tail is read; the organisation tree is not.
+- **Heartbeat window**: a single global `--heartbeat-window` (default
+  600 s); per-source windows do not exist.
 
 ## CLI
 

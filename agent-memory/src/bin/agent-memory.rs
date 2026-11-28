@@ -1363,69 +1363,58 @@ fn run_tasks(args: &[String]) -> CliResult<u8> {
     };
 
     let now = match opt_value(rest, "--now")? {
-        Some(raw) => raw
-            .trim()
-            .parse::<i64>()
-            .map_err(|error| (2, format!("--now must be epoch seconds: {error}")))?,
-        None => chrono::Utc::now().timestamp(),
+        Some(raw) => Some(
+            raw.trim()
+                .parse::<i64>()
+                .map_err(|error| (2, format!("--now must be epoch seconds: {error}")))?,
+        ),
+        None => None,
     };
     let window = match opt_value(rest, "--heartbeat-window")? {
-        Some(raw) => raw
-            .trim()
-            .parse::<u64>()
-            .map_err(|error| (2, format!("--heartbeat-window must be seconds: {error}")))?,
-        None => agent_memory::tasks::sources::HEARTBEAT_WINDOW as u64,
+        Some(raw) => Some(
+            raw.trim()
+                .parse::<u64>()
+                .map_err(|error| (2, format!("--heartbeat-window must be seconds: {error}")))?,
+        ),
+        None => None,
     };
-
-    let mut collected: Vec<agent_memory::tasks::sources::Collected> = Vec::new();
-    if let Some(root) = opt_value(rest, "--am-learning-root")? {
-        let collected_source =
-            agent_memory::tasks::sources::am_workspace_from_root(Path::new(&root))
-                .map_err(|error| (2, error))?;
-        collected.push(collected_source);
-    }
-    if let Some(db) = opt_value(rest, "--kanban-db")? {
-        collected.push(agent_memory::tasks::sources::hermes_kanban(Path::new(&db)));
-    }
-    if let Some(log) = opt_value(rest, "--ocsr-log")? {
-        let tail = match opt_value(rest, "--ocsr-tail")? {
-            Some(raw) => raw
-                .trim()
-                .parse::<usize>()
-                .map_err(|error| (2, format!("--ocsr-tail must be a count: {error}")))?,
-            None => 200,
-        };
-        collected.push(agent_memory::tasks::sources::ocsr_dispatch(Path::new(&log), tail));
-    }
-    if let Some(active_path) = opt_value(rest, "--opencode-active-json")? {
-        let text = std::fs::read_to_string(Path::new(&active_path))
-            .map_err(|error| (2, format!("--opencode-active-json: {error}")))?;
-        let payload: serde_json::Value = serde_json::from_str(&strip_bom(text))
-            .map_err(|error| (2, format!("--opencode-active-json: {error}")))?;
-        let bindings = match opt_value(rest, "--opencode-bindings-json")? {
+    let request = agent_memory::tasks::TasksRequest {
+        am_learning_root: opt_value(rest, "--am-learning-root")?.map(PathBuf::from),
+        kanban_db: opt_value(rest, "--kanban-db")?.map(PathBuf::from),
+        ocsr_log: opt_value(rest, "--ocsr-log")?.map(PathBuf::from),
+        ocsr_tail: match opt_value(rest, "--ocsr-tail")? {
+            Some(raw) => Some(
+                raw.trim()
+                    .parse::<usize>()
+                    .map_err(|error| (2, format!("--ocsr-tail must be a count: {error}")))?,
+            ),
+            None => None,
+        },
+        opencode_active_json: match opt_value(rest, "--opencode-active-json")? {
+            Some(path) => {
+                let text = std::fs::read_to_string(Path::new(&path))
+                    .map_err(|error| (2, format!("--opencode-active-json: {error}")))?;
+                Some(serde_json::from_str(&strip_bom(text)).map_err(|error| {
+                    (2, format!("--opencode-active-json: {error}"))
+                })?)
+            }
+            None => None,
+        },
+        opencode_bindings: match opt_value(rest, "--opencode-bindings-json")? {
             Some(path) => {
                 let text = std::fs::read_to_string(Path::new(&path))
                     .map_err(|error| (2, format!("--opencode-bindings-json: {error}")))?;
-                serde_json::from_str(&strip_bom(text))
-                    .map_err(|error| (2, format!("--opencode-bindings-json: {error}")))?
+                serde_json::from_str(&strip_bom(text)).map_err(|error| {
+                    (2, format!("--opencode-bindings-json: {error}"))
+                })?
             }
             None => std::collections::BTreeMap::new(),
-        };
-        collected.push(agent_memory::tasks::sources::opencode_direct(
-            &payload,
-            &bindings,
-        ));
-    }
-    if collected.is_empty() {
-        return Err((
-            2,
-            "tasks: at least one source is required (--am-learning-root / --kanban-db / \
-             --ocsr-log / --opencode-active-json)"
-                .to_string(),
-        ));
-    }
-
-    let document = agent_memory::tasks::assemble_document(collected, now, window);
+        },
+        now,
+        heartbeat_window_seconds: window,
+    };
+    let document =
+        agent_memory::tasks::run_tasks_request(&request).map_err(|error| (2, error.message))?;
     if let Some(wanted) = show_id {
         let Some(task) = document
             .tasks

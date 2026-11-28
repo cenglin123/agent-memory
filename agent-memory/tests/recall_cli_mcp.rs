@@ -346,23 +346,17 @@ fn strict_snapshot_flag_serves_an_opencode_source_through_the_cli() {
 }
 
 #[test]
-fn mcp_exposes_exactly_four_read_only_tools() {
+fn mcp_exposes_exactly_six_read_only_tools() {
     let env = support::TestEnv::new();
     let (_root, config) = kb_config(&env, "tools-kb");
     let mut mcp = McpSession::start(&config);
     let response = mcp.request("tools/list", json!({}));
     let tools = response["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 4);
+    assert_eq!(tools.len(), 6);
     let names: Vec<&str> = tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect();
-    assert_eq!(
-        names,
-        vec![
-            "memory_search",
-            "memory_read",
-            "memory_recent",
-            "memory_qualified"
-        ]
-    );
+    assert_eq!(&names[..4], &["memory_search", "memory_read", "memory_recent", "memory_qualified"]);
+    assert_eq!(names[4], "tasks_list");
+    assert_eq!(names[5], "tasks_show");
     let description = tools[0]["description"].as_str().unwrap();
     assert!(description.contains("Codex"));
     assert!(description.contains("session_id"));
@@ -400,7 +394,7 @@ fn a_running_mcp_server_does_not_block_the_cli() {
 
     // And the server still answers afterwards.
     let response = mcp.request("tools/list", json!({}));
-    assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 4);
+    assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 6);
 }
 
 #[test]

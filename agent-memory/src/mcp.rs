@@ -18,6 +18,7 @@ use crate::recall::contract::{
 };
 use crate::recall::{execute, load_config, ExecutionOptions, Op};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::path::Path;
 
@@ -92,6 +93,53 @@ fn handle_message(
             None,
         )),
     }
+}
+
+/// Task-observability tool names (local to the MCP transport; the recall
+/// contract's `MCP_TOOL_NAMES` stays frozen at the four memory tools).
+const TASKS_TOOL_LIST: &str = "tasks_list";
+const TASKS_TOOL_SHOW: &str = "tasks_show";
+use crate::tasks as tasks_module;
+
+/// Schema for the two task-observability tools: explicit source paths, no
+/// discovery, at least one source required.
+fn tasks_schema(show: bool) -> Value {
+    let mut properties = json!({
+        "am_learning_root": {"type": "string", "minLength": 1,
+            "description": "Absolute learning-store root; reuses the existing read-only `learning workspace` projection."},
+        "kanban_db": {"type": "string", "minLength": 1,
+            "description": "Absolute path to a Hermes kanban board database; opened read-only with column probing (old and new schemas)."},
+        "ocsr_log": {"type": "string", "minLength": 1,
+            "description": "Absolute path to an OCSR dispatch-log.jsonl; only the tail is read."},
+        "ocsr_tail": {"type": "integer", "minimum": 1, "maximum": 10000,
+            "description": "How many tail lines of the dispatch log to parse (default 200)."},
+        "opencode_active_json": {"type": "object",
+            "description": "A captured GET /api/session/active payload (data + observed_at). This tool performs no network I/O."},
+        "opencode_bindings": {"type": "object",
+            "description": "Explicit session-id → task-id bindings for the active payload; unbound sessions are listed as unbound activities."},
+        "now": {"type": "integer",
+            "description": "Projection reference time as epoch seconds (default: wall clock)."},
+        "heartbeat_window_seconds": {"type": "integer", "minimum": 1,
+            "description": "Heartbeat freshness window (default 600)."},
+    });
+    if show {
+        properties["task_id"] = json!({"type": "string", "minLength": 1,
+            "description": "The task id (or one of its source aliases, or a unique suffix) to show."});
+    }
+    let required: Vec<&str> = if show {
+        vec!["task_id"]
+    } else {
+        Vec::new()
+    };
+    let mut schema = json!({
+        "type": "object",
+        "properties": properties,
+        "additionalProperties": false
+    });
+    if !required.is_empty() {
+        schema["required"] = json!(required);
+    }
+    schema
 }
 
 fn tools_list() -> Value {
@@ -233,6 +281,18 @@ fn tools_list() -> Value {
                 "description": "Read-only list of knowledge candidates that currently carry a qualification: rejected (disproved; do not use as a premise), deferred (cannot be judged yet; owner and re-review trigger recorded) or cleared (previous qualification withdrawn). The learning root is the `learning` directory next to the configured recall.json; there is no root argument. Use it before presenting a conclusion to check whether that conclusion was already rejected.",
                 "inputSchema": qualified_schema,
                 "annotations": {"readOnlyHint": true}
+            },
+            {
+                "name": TASKS_TOOL_LIST,
+                "description": "Read-only device task observability: aggregate explicit self-reported sources (AM learning workspace, a Hermes kanban board database, an OCSR dispatch-log tail, a captured OpenCode active-sessions payload) into one view with three independent columns — acceptance (driven only by claim/accept/abandon; exit 0 or a chat-reported done never promotes it), run_state (driven only by identity-bearing start/end/heartbeat; a lost heartbeat reads as unknown) and observation freshness. Metadata only: bodies, prompts, tool I/O and absolute private paths are redacted; every source is labelled authority=self-reported; a source that fails degrades to source-unavailable without poisoning the view. At least one source argument is required; nothing is discovered or guessed.",
+                "inputSchema": tasks_schema(false),
+                "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true}
+            },
+            {
+                "name": TASKS_TOOL_SHOW,
+                "description": "Read-only single-task view from the same task-observability aggregation as tasks_list (same source arguments, plus task_id; aliases and unique suffixes are accepted). Returns task=null with code=TASK_NOT_FOUND when no task matches; body contents stay behind each source's own authorisation surface.",
+                "inputSchema": tasks_schema(true),
+                "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true}
             }
         ]
     })
@@ -253,6 +313,9 @@ fn call_tool(
         .unwrap_or_else(|| json!({}));
     if name == MCP_TOOL_NAMES[3] {
         return call_qualified(id, &arguments, config_path);
+    }
+    if name == TASKS_TOOL_LIST || name == TASKS_TOOL_SHOW {
+        return call_tasks(id, &arguments, name == TASKS_TOOL_SHOW);
     }
     let Some(op) = Op::parse(name) else {
         return error_response(
@@ -420,6 +483,187 @@ fn qualified_error(id: &Value, code: &str, message: &str) -> Value {
     )
 }
 
+/// `tasks_list` / `tasks_show`: the read-only task-observability tools. They
+/// call the same shared processing path as the `tasks` CLI
+/// (`tasks_module::run_tasks_request`) — no logic is duplicated.
+/// Sources are explicit arguments; nothing is discovered. Usage problems use
+/// the protocol `INVALID_PARAMS` with a stable `{code,isError,response}`
+/// data block; `tasks_show` on an unknown id is a successful call whose
+/// `structuredContent` carries `task: null` and `code: "TASK_NOT_FOUND"`.
+fn call_tasks(id: &Value, arguments: &Value, show: bool) -> Value {
+    const TASKS_ERROR_NO_SOURCES: &str = tasks_module::TASKS_ERROR_NO_SOURCES;
+    const TASKS_ERROR_INVALID_PARAM: &str = tasks_module::TASKS_ERROR_INVALID_PARAM;
+    let tasks_usage = |message: String| -> Value {
+        error_response(
+            id,
+            INVALID_PARAMS,
+            &format!("invalid params: {}", tasks_module::TASKS_ERROR_INVALID_PARAM),
+            Some(json!({
+                "code": TASKS_ERROR_INVALID_PARAM,
+                "isError": true,
+                "message": message,
+            })),
+        )
+    };
+    let Some(object) = arguments.as_object() else {
+        return tasks_usage("arguments must be a JSON object".to_string());
+    };
+    const KNOWN_FIELDS: [&str; 9] = [
+        "am_learning_root",
+        "kanban_db",
+        "ocsr_log",
+        "ocsr_tail",
+        "opencode_active_json",
+        "opencode_bindings",
+        "now",
+        "heartbeat_window_seconds",
+        "task_id",
+    ];
+    for key in object.keys() {
+        if !KNOWN_FIELDS.contains(&key.as_str()) {
+            return tasks_usage(format!("unknown field {key:?}"));
+        }
+    }
+    if show && !object.contains_key("task_id") {
+        return tasks_usage("tasks_show requires task_id".to_string());
+    }
+
+    let path_argument = |key: &str| -> Result<Option<std::path::PathBuf>, Value> {
+        match object.get(key) {
+            None => Ok(None),
+            Some(Value::String(value)) if !value.trim().is_empty() => {
+                Ok(Some(std::path::PathBuf::from(value)))
+            }
+            Some(Value::String(_)) => Err(tasks_usage(format!("{key} must not be empty"))),
+            Some(_) => Err(tasks_usage(format!("{key} must be a string path"))),
+        }
+    };
+    let integer_argument = |key: &str, max: Option<u64>| -> Result<Option<u64>, Value> {
+        match object.get(key) {
+            None => Ok(None),
+            Some(Value::Number(number)) => match number.as_u64() {
+                Some(value) if max.is_none_or(|limit| value <= limit) => Ok(Some(value)),
+                _ => Err(tasks_usage(format!("{key} is out of range"))),
+            },
+            Some(_) => Err(tasks_usage(format!("{key} must be an integer"))),
+        }
+    };
+
+    let am_learning_root = match path_argument("am_learning_root") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let kanban_db = match path_argument("kanban_db") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let ocsr_log = match path_argument("ocsr_log") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let ocsr_tail = match integer_argument("ocsr_tail", Some(10_000)) {
+        Ok(value) => value.map(|value| value as usize),
+        Err(response) => return response,
+    };
+    let now = match integer_argument("now", None) {
+        Ok(value) => value.map(|value| value as i64),
+        Err(response) => return response,
+    };
+    let heartbeat_window_seconds = match integer_argument("heartbeat_window_seconds", None) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let opencode_active_json = object.get("opencode_active_json").cloned();
+    let opencode_bindings = match object.get("opencode_bindings") {
+        None => BTreeMap::new(),
+        Some(Value::Object(map)) => {
+            let mut bindings = BTreeMap::new();
+            for (session, task_id) in map {
+                let Some(task_id) = task_id.as_str() else {
+                    return tasks_usage("opencode_bindings values must be strings".to_string());
+                };
+                bindings.insert(session.clone(), task_id.to_string());
+            }
+            bindings
+        }
+        Some(_) => {
+            return tasks_usage("opencode_bindings must be an object".to_string());
+        }
+    };
+
+    let request = tasks_module::TasksRequest {
+        am_learning_root,
+        kanban_db,
+        ocsr_log,
+        ocsr_tail,
+        opencode_active_json,
+        opencode_bindings,
+        now,
+        heartbeat_window_seconds,
+    };
+    let document = match tasks_module::run_tasks_request(&request) {
+        Ok(document) => document,
+        Err(error) => {
+            if error.code == TASKS_ERROR_NO_SOURCES {
+                return tasks_usage(error.message);
+            }
+            return tasks_usage(error.message);
+        }
+    };
+    if show {
+        let wanted = object
+            .get("task_id")
+            .and_then(Value::as_str)
+            .expect("checked above")
+            .to_string();
+        let matched = document
+            .tasks
+            .iter()
+            .find(|task| {
+                task.task_id == wanted
+                    || task.aliases.iter().any(|alias| *alias == wanted)
+                    || task.task_id.ends_with(&wanted)
+            })
+            .cloned();
+        let Some(task) = matched else {
+            return success_response(
+                id,
+                json!({
+                    "content": [{"type": "text", "text": "TASK_NOT_FOUND"}],
+                    "structuredContent": {
+                        "observer": document.observer,
+                        "task": null,
+                        "code": "TASK_NOT_FOUND",
+                    },
+                    "isError": false,
+                }),
+            );
+        };
+        let text = serde_json::to_string(&task).expect("task view serialises");
+        return success_response(
+            id,
+            json!({
+                "content": [{"type": "text", "text": text}],
+                "structuredContent": {
+                    "observer": document.observer,
+                    "task": task,
+                },
+                "isError": false,
+            }),
+        );
+    }
+    let value = serde_json::to_value(&document).expect("tasks document serialises");
+    let text = serde_json::to_string(&value).expect("tasks document serialises");
+    success_response(
+        id,
+        json!({
+            "content": [{"type": "text", "text": text}],
+            "structuredContent": value,
+            "isError": false,
+        }),
+    )
+}
+
 fn first_error_code(value: &Value) -> String {
     if let Some(code) = value
         .get("errors")
@@ -466,26 +710,124 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tool_list_has_four_tools_and_readback_is_not_pure_read_only() {
+    fn tool_list_has_six_tools_and_readback_is_not_pure_read_only() {
         let list = tools_list();
         let tools = list["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 4);
+        assert_eq!(tools.len(), 6);
         let names: Vec<&str> = tools
             .iter()
             .map(|tool| tool["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, MCP_TOOL_NAMES.to_vec());
+        assert_eq!(&names[..4], &MCP_TOOL_NAMES[..]);
+        assert_eq!(names[4], TASKS_TOOL_LIST);
+        assert_eq!(names[5], TASKS_TOOL_SHOW);
         let read_only = tools
             .iter()
             .filter(|tool| tool["annotations"]["readOnlyHint"] == json!(true))
             .count();
-        assert_eq!(read_only, 3);
+        assert_eq!(read_only, 5);
         let readback = tools
             .iter()
             .find(|tool| tool["name"] == MCP_TOOL_NAMES[1])
             .unwrap();
         assert_eq!(readback["annotations"]["readOnlyHint"], json!(false));
         assert_eq!(readback["annotations"]["destructiveHint"], json!(false));
+        for name in [TASKS_TOOL_LIST, TASKS_TOOL_SHOW] {
+            let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+            assert_eq!(tool["annotations"]["readOnlyHint"], json!(true));
+            assert_eq!(tool["annotations"]["destructiveHint"], json!(false));
+            assert_eq!(tool["annotations"]["idempotentHint"], json!(true));
+        }
+    }
+
+    #[test]
+    fn tasks_tools_reject_unknown_fields_and_missing_sources() {
+        let no_sources = call_tool(
+            &json!(1),
+            &json!({"name": TASKS_TOOL_LIST, "arguments": {}}),
+            Path::new("unused.json"),
+            &ExecutionOptions::default(),
+        );
+        assert_eq!(no_sources["error"]["code"], json!(INVALID_PARAMS));
+        assert_eq!(
+            no_sources["error"]["data"]["code"],
+            json!(tasks_module::TASKS_ERROR_INVALID_PARAM)
+        );
+        let unknown_field = call_tool(
+            &json!(1),
+            &json!({"name": TASKS_TOOL_LIST, "arguments": {"secret": true}}),
+            Path::new("unused.json"),
+            &ExecutionOptions::default(),
+        );
+        assert_eq!(unknown_field["error"]["code"], json!(INVALID_PARAMS));
+        assert!(unknown_field["error"]["data"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unknown field"));
+    }
+
+    #[test]
+    fn tasks_show_reports_not_found_without_an_error() {
+        let response = call_tool(
+            &json!(1),
+            &json!({
+                "name": TASKS_TOOL_SHOW,
+                "arguments": {
+                    "task_id": "t_absent",
+                    "kanban_db": "Z:/definitely/absent/kanban.db",
+                }
+            }),
+            Path::new("unused.json"),
+            &ExecutionOptions::default(),
+        );
+        assert_eq!(response["error"], Value::Null);
+        let result = &response["result"];
+        assert_eq!(result["isError"], json!(false));
+        assert_eq!(result["structuredContent"]["task"], Value::Null);
+        assert_eq!(result["structuredContent"]["code"], json!("TASK_NOT_FOUND"));
+    }
+
+    #[test]
+    fn tasks_list_reads_an_isolated_board_and_reports_sources() {
+        let tmp = std::env::temp_dir().join(format!("am-mcp-tasks-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).expect("tmp dir");
+        let db = tmp.join("kanban.db");
+        let conn = rusqlite::Connection::open(&db).expect("open");
+        conn.execute_batch(
+            "CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT, assignee TEXT, status TEXT, created_at INTEGER, completed_at INTEGER, last_heartbeat_at INTEGER, current_run_id INTEGER, session_id TEXT, parent_id TEXT); CREATE TABLE task_runs (id INTEGER PRIMARY KEY, task_id TEXT, status TEXT, started_at INTEGER, ended_at INTEGER, outcome TEXT, last_heartbeat_at INTEGER);",
+        )
+        .expect("schema");
+        conn.execute(
+            "INSERT INTO tasks VALUES ('kp','mcp pilot','hermes:one','done',?,?,?,1,'ses',NULL)",
+            [100, 200, 190],
+        )
+        .expect("row");
+        conn.execute(
+            "INSERT INTO task_runs VALUES (1,'kp','done',?,?,?,?)",
+            rusqlite::params![110, 200, "completed", 190],
+        )
+        .expect("run");
+        drop(conn);
+        let db_path = db.to_string_lossy().into_owned();
+        let response = call_tool(
+            &json!(1),
+            &json!({
+                "name": TASKS_TOOL_LIST,
+                "arguments": {"kanban_db": db_path, "now": 1_800_000_200i64},
+            }),
+            Path::new("unused.json"),
+            &ExecutionOptions::default(),
+        );
+        assert_eq!(response["error"], Value::Null);
+        let result = &response["result"];
+        assert_eq!(result["isError"], json!(false));
+        let view = &result["structuredContent"];
+        assert_eq!(view["tasks"].as_array().unwrap().len(), 1);
+        assert_eq!(view["tasks"][0]["task_id"], json!("kanban:kp"));
+        assert_eq!(view["tasks"][0]["acceptance"], json!("accepted"));
+        assert_eq!(view["tasks"][0]["observation"]["authority"], json!("self-reported"));
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

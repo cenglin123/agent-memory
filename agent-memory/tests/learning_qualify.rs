@@ -1648,7 +1648,7 @@ fn mcp_memory_qualified_lists_and_reports_a_missing_learning_root() {
     let mut mcp = McpSession::start(&config);
     let list = mcp.request("tools/list", json!({}));
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 4);
+    assert_eq!(tools.len(), 6);
     assert_eq!(tools[3]["name"], "memory_qualified");
     assert_eq!(tools[3]["annotations"]["readOnlyHint"], json!(true));
 
