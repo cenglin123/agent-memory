@@ -1557,26 +1557,20 @@ impl Drop for McpSession {
 }
 
 #[test]
-fn mcp_lists_four_tools_with_a_recent_and_qualified_tool_and_unchanged_neighbours() {
+fn mcp_lists_six_tools_with_a_recent_and_qualified_tool_and_unchanged_neighbours() {
     let env = support::TestEnv::new();
     let fixture = build(&env);
     let mut mcp = McpSession::start(&fixture.config);
     let response = mcp.request("tools/list", json!({}));
     let tools = response["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 4);
+    assert_eq!(tools.len(), 6);
     let names: Vec<&str> = tools
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(
-        names,
-        vec![
-            "memory_search",
-            "memory_read",
-            "memory_recent",
-            "memory_qualified"
-        ]
-    );
+    assert_eq!(&names[..4], &["memory_search", "memory_read", "memory_recent", "memory_qualified"]);
+    assert_eq!(names[4], "tasks_list");
+    assert_eq!(names[5], "tasks_show");
     for tool in tools {
         let name = tool["name"].as_str().unwrap();
         let expected = if name == "memory_read" {

@@ -6,6 +6,39 @@
 - 未知字段一律拒绝（`INVALID_REQUEST`，exit 2），不会静默忽略。
 - 每个 `<!-- am-fields: <op> -->` 标记之后的表格，首列就是该操作接受的顶层字段；一致性守卫逐操作比对，增删字段必须同步改这里。
 
+## tasks_list（MCP，只读）
+
+源必须显式给出，至少一项；不做任何发现。字段与 `tasks_show` 相同（`tasks_show` 另需 `task_id`）。
+
+<!-- am-fields: tasks_list -->
+| 字段 | 类型 | 默认 | 取值 / 上限 |
+|---|---|---|---|
+| `am_learning_root` | string | 缺省 | 绝对 learning 根；复用既有 `learning workspace` 投影 |
+| `kanban_db` | string | 缺省 | 绝对 Hermes kanban 板库路径；只读 + 列探测 |
+| `ocsr_log` | string | 缺省 | 绝对 dispatch-log.jsonl 路径；只读尾部 |
+| `ocsr_tail` | integer | 200 | 1–10000 |
+| `opencode_active_json` | object | 缺省 | 已捕获的 `/api/session/active` 载荷；本工具不做网络 I/O |
+| `opencode_bindings` | object | 缺省 | session-id → task-id 显式绑定 |
+| `now` | integer | 墙钟 | 投影参考时间（epoch 秒） |
+| `heartbeat_window_seconds` | integer | 600 | ≥1 |
+
+## tasks_show（MCP，只读）
+
+同 `tasks_list` 全部字段，另加必填 `task_id`（接受别名或唯一后缀）。
+
+<!-- am-fields: tasks_show -->
+| 字段 | 类型 | 默认 | 取值 / 上限 |
+|---|---|---|---|
+| `am_learning_root` | string | 缺省 | 同 `tasks_list` |
+| `kanban_db` | string | 缺省 | 同 `tasks_list` |
+| `ocsr_log` | string | 缺省 | 同 `tasks_list` |
+| `ocsr_tail` | integer | 200 | 1–10000 |
+| `opencode_active_json` | object | 缺省 | 同 `tasks_list` |
+| `opencode_bindings` | object | 缺省 | 同 `tasks_list` |
+| `now` | integer | 墙钟 | 同 `tasks_list` |
+| `heartbeat_window_seconds` | integer | 600 | ≥1 |
+| `task_id` | string | 必填 | 任务 id / 别名 / 唯一后缀 |
+
 ## memory_search
 
 ```json
