@@ -11,7 +11,7 @@
   （.gitignore 排除），fresh clone 只有 build-manifest.json、LICENSE、NOTICE。
   获取方式二选一：
   1. GitHub Release v0.2.0 资产下载 agent-memory.exe，SHA-256 必须为
-     `cc4fc4f43e5cfa54f7f7e2cd4102694b504a3fec581fe12f27b8e53f47848e0c`（15,540,224 字节）；
+     `50ad4f2edceba66f277d098fac027ca5add97b1b00a59b82d60caef269b1e54f`（15,662,592 字节）；
   2. 从完整套件 `assets/dist/agent-memory/` 复制（哈希须与 build-manifest.json 一致）。
 
 ## 安装与校验
