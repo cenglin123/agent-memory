@@ -4171,6 +4171,7 @@ fn build_hermes(
         oversize_rows: Vec::new(),
     })
     .unwrap_or(Value::Null);
+    meta.watermark["db_path_sha256"] = json!(sha256_hex(db_path.replace('\\', "/").as_bytes()));
     meta.store(&tx)
         .map_err(|error| BuildError::Failed(format!("index meta write failed: {error}")))?;
     super::record_narrow_fingerprint(&tx)

@@ -309,22 +309,55 @@ fn index_opt_out_preserves_cache_but_does_not_serve_a_different_db() {
         changed["source_status"][0]["detail"]["exact"]["mode"],
         "scan_fallback"
     );
-    for (file, expected) in artifacts.iter().zip(before) {
-        assert_eq!(std::fs::read(file).unwrap(), expected);
-    }
+    assert_eq!(changed["source_status"][0]["detail"]["exact"]["cause"], "source_db_mismatch");
 
     #[cfg(windows)]
-    {
+    for source_id in ["Hermes", "hermes."] {
+        let mut value = value.clone();
         let mut alias = value["sources"][0].clone();
-        alias["source_id"] = json!("Hermes");
+        alias["source_id"] = json!(source_id);
         alias["index"] = json!(true);
         value["sources"].as_array_mut().unwrap().push(alias);
-        value["source_order"].as_array_mut().unwrap().push(json!("Hermes"));
+        value["source_order"].as_array_mut().unwrap().push(json!(source_id));
         std::fs::write(&path, value.to_string()).unwrap();
-        let report = index_all(&load_config(&path).unwrap(), Some("Hermes"), false).unwrap();
+        let report = index_all(&load_config(&path).unwrap(), Some(source_id), false).unwrap();
         assert_eq!(report[0].status, "failed");
         assert_eq!(report[0].reason.as_deref(), Some("cache_path_aliases_index_opt_out"));
     }
+    for (file, expected) in artifacts.iter().zip(before) {
+        assert_eq!(std::fs::read(file).unwrap(), expected);
+    }
+}
+
+#[test]
+fn an_empty_hermes_cache_does_not_hide_a_different_db() {
+    let fixture = fixture();
+    let path = write_indexed_config(&fixture, "exact");
+    rusqlite::Connection::open(fixture.db())
+        .unwrap()
+        .execute("DELETE FROM messages", [])
+        .unwrap();
+    let config = load_config(&path).unwrap();
+    let reports = index_all(&config, Some("hermes"), false).unwrap();
+    assert_eq!(reports[0].status, "built");
+    assert_eq!(reports[0].rows, 0);
+    assert_eq!(
+        index_all(&config, Some("hermes"), false).unwrap()[0].status,
+        "unchanged"
+    );
+
+    let populated = fixture.root.join("populated.db");
+    hermes_db(&populated);
+    let mut value: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    value["sources"][0]["db"] = json!(populated.to_string_lossy().replace('\\', "/"));
+    value["sources"][0]["index"] = json!(false);
+    std::fs::write(&path, value.to_string()).unwrap();
+    let response = search(
+        json!({"query": "UNIQUE_PHRASE", "mode": "exact", "sources": ["hermes"], "session_id": "sess-a"}),
+        &path,
+    );
+    assert_eq!(response["results"].as_array().unwrap().len(), 1);
+    assert_eq!(response["source_status"][0]["detail"]["exact"]["cause"], "source_db_mismatch");
 }
 
 // ---------------------------------------------------------------------------

@@ -1255,12 +1255,14 @@ fn hermes_index_matches_db(conn: &Connection, source: &SourceConfig, meta: &Inde
     let Some(db) = &source.db else {
         return false;
     };
-    meta.rows == 0
-        || conn
-            .query_row("SELECT rel_path FROM doc_keys LIMIT 1", [], |row| {
-                row.get::<_, String>(0)
-            })
-            .is_ok_and(|path| path == db.replace('\\', "/"))
+    let db = db.replace('\\', "/");
+    if let Some(recorded) = meta.watermark["db_path_sha256"].as_str() {
+        return recorded == sha256_hex(db.as_bytes());
+    }
+    conn.query_row("SELECT rel_path FROM doc_keys LIMIT 1", [], |row| {
+        row.get::<_, String>(0)
+    })
+    .is_ok_and(|path| path == db)
 }
 
 /// `true` when this source has a readable index right now. `mode = "auto"`
