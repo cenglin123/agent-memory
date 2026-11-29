@@ -26,7 +26,7 @@ description: 查询历史会话与既往讨论（以前说过什么、历史会�
 - 先确认可执行文件存在（Windows `Test-Path`，其余 `test -x`）。不存在就报告「agent-memory 未安装」并停止：不猜路径，也不改用读原始会话文件之类的替代方式（见「结果使用纪律」）。
 - 宿主已提供 agent-memory MCP 工具（`memory_search` / `memory_read` / `memory_recent` / `memory_qualified`）时可直接调用，请求字段相同。
 
-Hermes 等来源可显式加入同一份 `recall.json`，通过默认 `agent-memory` MCP 查询。`sources[]` 的可选布尔字段 `index` 默认 `true`；`"index": false` 使定时及手动 `index` 跳过该源的全文与向量缓存更新（`skipped_index_opt_out`）。它不改变 `enabled`、来源路径约束、读取权限或 `memory_recent` / `memory_search` / `memory_read` / `tasks_*` 的行为；无可用索引时遵循原有回退与覆盖规则。Archive 采集和回放独立配置，不受此字段控制。
+Hermes 等来源可显式加入同一份 `recall.json`，通过默认 `agent-memory` MCP 查询，无需另建 MCP 条目。`sources[]` 的可选布尔字段 `index` 默认 `true`；`"index": false` 使定时及手动 `index` 跳过该源的全文与向量缓存更新（`skipped_index_opt_out`）。它不改变 `enabled`、来源路径约束、读取权限或 `memory_recent` / `memory_search` / `memory_read` / `tasks_*` 的行为；无可用索引时遵循原有回退与覆盖规则。Archive 采集和回放独立配置，不受此字段控制。
 
 ## 调用方式
 

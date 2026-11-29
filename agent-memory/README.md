@@ -1572,7 +1572,8 @@ no writes; existing caches are left in place. A non-boolean value is
 
 Configure Hermes in the same `recall.json` as other sources and set
 `"index": false` to keep its live queries available through the default MCP
-without maintaining its cache. `enabled`, source roots and access rules still
+without maintaining its cache. No separate MCP entry is required for one
+source; the single `agent-memory` server serves every configured source. `enabled`, source roots and access rules still
 apply. `memory_recent`, `memory_search`, `memory_read` and the independently
 configured `tasks_*` tools are unaffected; search retains its normal cache,
 scan fallback and coverage behavior. This setting does not control Archive

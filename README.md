@@ -40,7 +40,7 @@ powershell -ExecutionPolicy Bypass -File assets/scripts/61-install-agent-memory.
 
 安装目标：`%USERPROFILE%\.agent-memory\bin\agent-memory.exe`，运行时根 `%USERPROFILE%\.session-evidence`，配置 `%USERPROFILE%\.agent-memory\recall.json`。
 
-在同一份 `recall.json` 中可显式配置 Hermes 等来源，由默认 `agent-memory` MCP 提供访问。每个 `sources[]` 条目的 `index` 是可选布尔值，默认 `true`；设为 `false` 时，定时和手动 `index` 均跳过该源的全文及向量缓存更新（报告 `skipped_index_opt_out`）。这个开关不改变 `enabled`、读取权限或只读工具的行为，也不控制独立的 Archive 采集与回放。无可用索引时，查询按既有规则回退或报告覆盖限制。
+在同一份 `recall.json` 中可显式配置 Hermes 等来源，由默认 `agent-memory` MCP 提供访问，无需为单个来源另建 MCP 条目。每个 `sources[]` 条目的 `index` 是可选布尔值，默认 `true`；设为 `false` 时，定时和手动 `index` 均跳过该源的全文及向量缓存更新（报告 `skipped_index_opt_out`）。这个开关不改变 `enabled`、读取权限或只读工具的行为，也不控制独立的 Archive 采集与回放。无可用索引时，查询按既有规则回退或报告覆盖限制。
 
 替换正在被宿主进程占用的二进制时，安装器会拒绝；先保存并退出宿主，不要强杀。
 
