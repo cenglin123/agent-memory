@@ -206,6 +206,127 @@ fn db_outside_the_explicit_root_is_rejected() {
     assert_eq!(error.detail.unwrap()["reason"], "outside_root");
 }
 
+#[test]
+fn index_opt_out_skips_background_build_but_keeps_live_queries() {
+    let fixture = fixture();
+    let path = write_indexed_config(&fixture, "hybrid");
+    let mut value: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    value["sources"][0]["index"] = json!(false);
+    std::fs::write(&path, value.to_string()).unwrap();
+    let config = load_config(&path).unwrap();
+    assert!(!config.sources[0].index);
+    assert!(config.sources[1].index);
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_agent-memory"))
+        .args(["index", "--background", "--config"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["sources"][0]["status"], "skipped_index_opt_out");
+    assert_eq!(report["sources"][0]["rows"], 0);
+    assert_eq!(report["sources"][0]["rebuilt"], false);
+    assert!(report["sources"][0].get("path").is_none());
+    assert_eq!(report["sources"][1]["status"], "built");
+    let explicit = index_all(&config, Some("hermes"), true).unwrap();
+    assert_eq!(explicit[0].status, "skipped_index_opt_out");
+
+    let recent = recent(
+        json!({"sources": ["hermes"], "session_id": "sess-a", "tail_turns": 0}),
+        &path,
+    );
+    assert_eq!(recent["sessions"][0]["session_id"], "sess-a");
+    let request = json!({"query": "hits unique phrase", "mode": "exact", "sources": ["hermes"]});
+    let response = search(request.clone(), &path);
+    let hit = response["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|hit| hit["ref"]["locator"]["session_id"] == "sess-a")
+        .expect("live search must find the opted-out session");
+    assert_eq!(
+        read(json!({"ref": hit["ref"]}), &path)["text"],
+        "hits UNIQUE_PHRASE once"
+    );
+    assert!(!Path::new(config.cache_root.as_ref().unwrap())
+        .join("live/hermes")
+        .exists());
+
+    value["sources"][0]["enabled"] = json!(false);
+    value["source_order"] = json!(["device"]);
+    std::fs::write(&path, value.to_string()).unwrap();
+    assert_ne!(search(request, &path)["source_status"][0]["status"], "ok");
+    assert_eq!(read(json!({"ref": hit["ref"]}), &path)["ok"], false);
+
+    value["sources"][0]["index"] = json!("false");
+    std::fs::write(&path, value.to_string()).unwrap();
+    let error = load_config(&path).unwrap_err();
+    assert_eq!(error.code, "INVALID_REQUEST");
+    assert_eq!(
+        error.detail.unwrap(),
+        json!({"path": "sources[0].index", "reason": "invalid_type"})
+    );
+}
+
+#[test]
+fn index_opt_out_preserves_cache_but_does_not_serve_a_different_db() {
+    use agent_memory::recall::fulltext::{index_path, vectors_path};
+
+    let fixture = fixture();
+    let path = write_indexed_config(&fixture, "hybrid");
+    let config = load_config(&path).unwrap();
+    assert_eq!(index_all(&config, Some("hermes"), false).unwrap()[0].status, "built");
+    let cache = Path::new(config.cache_root.as_ref().unwrap());
+    let artifacts = [index_path(cache, "hermes"), vectors_path(cache, "hermes")];
+    let before: Vec<_> = artifacts.iter().map(|file| std::fs::read(file).unwrap()).collect();
+    let mut value: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    value["sources"][0]["index"] = json!(false);
+    std::fs::write(&path, value.to_string()).unwrap();
+    let config = load_config(&path).unwrap();
+    assert_eq!(
+        index_all(&config, Some("hermes"), true).unwrap()[0].status,
+        "skipped_index_opt_out"
+    );
+    let request = json!({
+        "query": "UNIQUE_PHRASE", "mode": "exact", "sources": ["hermes"], "session_id": "sess-a"
+    });
+    let same = search(request.clone(), &path);
+    assert_eq!(same["results"].as_array().unwrap().len(), 1);
+    assert_ne!(same["source_status"][0]["detail"]["exact"]["mode"], "scan_fallback");
+
+    let different = fixture.root.join("different.db");
+    hermes_db(&different);
+    rusqlite::Connection::open(&different)
+        .unwrap()
+        .execute("UPDATE messages SET content = 'only in new database'", [])
+        .unwrap();
+    value["sources"][0]["db"] = json!(different.to_string_lossy().replace('\\', "/"));
+    std::fs::write(&path, value.to_string()).unwrap();
+    let changed = search(request, &path);
+    assert!(changed["results"].as_array().unwrap().is_empty());
+    assert_eq!(
+        changed["source_status"][0]["detail"]["exact"]["mode"],
+        "scan_fallback"
+    );
+    for (file, expected) in artifacts.iter().zip(before) {
+        assert_eq!(std::fs::read(file).unwrap(), expected);
+    }
+
+    #[cfg(windows)]
+    {
+        let mut alias = value["sources"][0].clone();
+        alias["source_id"] = json!("Hermes");
+        alias["index"] = json!(true);
+        value["sources"].as_array_mut().unwrap().push(alias);
+        value["source_order"].as_array_mut().unwrap().push(json!("Hermes"));
+        std::fs::write(&path, value.to_string()).unwrap();
+        let report = index_all(&load_config(&path).unwrap(), Some("Hermes"), false).unwrap();
+        assert_eq!(report[0].status, "failed");
+        assert_eq!(report[0].reason.as_deref(), Some("cache_path_aliases_index_opt_out"));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Search: exact hit, exclusion of non-projected rows, budget detail
 // ---------------------------------------------------------------------------
@@ -249,6 +370,7 @@ fn exact_index_round_trips_without_writing_the_source() {
     let before = std::fs::read(fixture.db()).unwrap();
     let config_path = write_indexed_config(&fixture, "exact");
     let config = load_config(&config_path).unwrap();
+    assert!(config.sources[0].index, "legacy config defaults to indexing");
     let reports = index_all(&config, Some("hermes"), false).unwrap();
     assert_eq!(reports[0].status, "built", "{:?}", reports[0]);
     assert_eq!(reports[0].rows, 4, "{:?}", reports[0]);

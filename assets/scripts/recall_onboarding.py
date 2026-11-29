@@ -42,7 +42,7 @@ HOSTS = (('claude', '.claude/CLAUDE.md'),
          ('codex', '.codex/AGENTS.md'),
          ('opencode', '.config/opencode/AGENTS.md'),
          ('dsh', '.dsh/AGENTS.md'))
-KINDS = ('kb', 'device', 'docs', 'opencode', 'codex', 'claude_code', 'dsh', 'archive')
+KINDS = ('kb', 'device', 'docs', 'opencode', 'codex', 'claude_code', 'dsh', 'hermes', 'archive')
 CONFIG_VERSION = 2
 DOMAIN_PATTERN = re.compile(r'^[a-z0-9][a-z0-9._-]{0,63}$')
 MODEL_ID_PATTERN = re.compile(r'^[A-Za-z0-9._:/-]{1,128}$')
@@ -51,7 +51,8 @@ SOURCE_KEYS = {'kb': {'source_id', 'kind', 'root', 'enabled'},
                'opencode': {'source_id', 'kind', 'root', 'enabled', 'db', 'storage'},
                'codex': {'source_id', 'kind', 'root', 'enabled', 'db', 'storage'},
                'claude_code': {'source_id', 'kind', 'root', 'enabled'},
-               'dsh': {'source_id', 'kind', 'root', 'enabled'},
+                'dsh': {'source_id', 'kind', 'root', 'enabled'},
+                'hermes': {'source_id', 'kind', 'root', 'enabled', 'db'},
                'docs': {'source_id', 'kind', 'root', 'enabled', 'include', 'exclude'},
                'archive': {'source_id', 'kind', 'root', 'enabled'}}
 
@@ -234,7 +235,7 @@ def validate_config(obj, label='recall.json'):
             raise ValueError(where + '.kind must be one of ' + ', '.join(KINDS))
         if version == 1 and kind == 'archive':
             raise ValueError(where + '.kind archive is only allowed in configuration version 2')
-        unknown = set(source) - SOURCE_KEYS[kind]
+        unknown = set(source) - SOURCE_KEYS[kind] - {'index'}
         if unknown:
             raise ValueError(where + ' has unknown keys for kind %s: %s' % (kind, ', '.join(sorted(unknown))))
         sid = source.get('source_id')
@@ -246,6 +247,8 @@ def validate_config(obj, label='recall.json'):
         norm_path(source.get('root'), where + '.root')
         if type(source.get('enabled')) is not bool:
             raise ValueError(where + '.enabled must be a boolean')
+        if 'index' in source and type(source['index']) is not bool:
+            raise ValueError(where + '.index must be a boolean')
         if source['enabled']:
             enabled.add(sid)
         if kind == 'docs':

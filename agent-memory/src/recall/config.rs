@@ -87,6 +87,8 @@ pub struct SourceConfig {
     /// comparison use this exact value; `canonicalize()` is never applied.
     pub root: String,
     pub enabled: bool,
+    /// Whether `index` may refresh this source's live caches. Reads are independent.
+    pub index: bool,
     pub db: Option<String>,
     pub storage: Option<String>,
     /// `docs` only: file globs, relative to the source root. Empty means the
@@ -586,7 +588,7 @@ fn parse_source(value: &Value, index: usize, v2: bool) -> Result<SourceConfig, R
             "archive sources are only allowed in configuration version 2",
         ));
     }
-    let mut allowed = vec!["source_id", "kind", "root", "enabled"];
+    let mut allowed = vec!["source_id", "kind", "root", "enabled", "index"];
     if matches!(kind, SourceKind::Opencode | SourceKind::Codex) {
         allowed.push("db");
         allowed.push("storage");
@@ -622,6 +624,12 @@ fn parse_source(value: &Value, index: usize, v2: bool) -> Result<SourceConfig, R
     let enabled = enabled
         .as_bool()
         .ok_or_else(|| invalid_type(&format!("{path}.enabled"), "boolean"))?;
+    let index = match map.get("index") {
+        None => true,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| invalid_type(&format!("{path}.index"), "boolean"))?,
+    };
 
     let db = optional_path(map, "db", &path)?;
     let storage = optional_path(map, "storage", &path)?;
@@ -647,6 +655,7 @@ fn parse_source(value: &Value, index: usize, v2: bool) -> Result<SourceConfig, R
         kind,
         root: root.to_string(),
         enabled,
+        index,
         db: db.map(|s| s.to_string()),
         storage: storage.map(|s| s.to_string()),
         include,

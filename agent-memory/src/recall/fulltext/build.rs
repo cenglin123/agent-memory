@@ -85,7 +85,7 @@ pub struct BuildReport {
     pub source_kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-    /// `built|updated|unchanged|skipped_disabled|skipped_not_indexable|skipped_eval_in_progress|unsupported|unavailable|failed`
+    /// `built|updated|unchanged|skipped_disabled|skipped_not_indexable|skipped_index_opt_out|skipped_eval_in_progress|unsupported|unavailable|failed`
     pub status: String,
     pub rows: u64,
     pub added: u64,
@@ -159,7 +159,7 @@ impl BuildError {
     }
 }
 
-/// Build every enabled, indexable source (or just `only`).
+/// Build every enabled, indexable source that permits indexing (or just `only`).
 pub fn index_all(
     config: &RecallConfig,
     only: Option<&str>,
@@ -198,7 +198,7 @@ pub fn index_all(
             ));
             continue;
         }
-        if pause.is_active() {
+        if source.index && pause.is_active() {
             let mut report =
                 BuildReport::skipped(source, "skipped_eval_in_progress", "eval_in_progress");
             // The literal `skipped` marker names the reason in the same shape
@@ -225,6 +225,23 @@ pub fn index_source(
     cache_root: &Path,
     rebuild: bool,
 ) -> BuildReport {
+    if !source.index {
+        return BuildReport::skipped(source, "skipped_index_opt_out", "index_false");
+    }
+    let cache_component = |id: &str| {
+        let component = super::sanitize_source_id(id);
+        if cfg!(windows) {
+            component.trim_end_matches('.').to_ascii_lowercase()
+        } else {
+            component
+        }
+    };
+    let component = cache_component(&source.source_id);
+    if config.sources.iter().any(|other| {
+        !other.index && other.kind.is_indexable() && cache_component(&other.source_id) == component
+    }) {
+        return BuildReport::skipped(source, "failed", "cache_path_aliases_index_opt_out");
+    }
     let started = Instant::now();
     cost::begin_recording();
     let manifests_before = crate::archive::manifest_parse_count();
@@ -4046,7 +4063,12 @@ fn build_hermes(
         .map_err(|error| BuildError::Failed(format!("index transaction failed: {error}")))?;
     let previous = IndexMeta::load(&tx)
         .map_err(|error| BuildError::Failed(format!("index meta unreadable: {error}")))?;
-    let identity_reason = rebuild_reason(previous.as_ref(), source, None);
+    let identity_reason = rebuild_reason(previous.as_ref(), source, None).or_else(|| {
+        previous
+            .as_ref()
+            .filter(|meta| !super::hermes_index_matches_db(&tx, source, meta))
+            .map(|_| "source_db_mismatch")
+    });
     let identity_changed = previous.is_none() || identity_reason.is_some();
     let previous_watermark: Option<SqliteWatermark> = previous
         .as_ref()

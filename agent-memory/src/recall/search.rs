@@ -1023,7 +1023,11 @@ fn annotate_index_required(
     let mut block = serde_json::json!({
         "mode": "scan_fallback",
         "reason": crate::recall::contract::INDEX_REQUIRED,
-        "hint": "run agent-memory index",
+        "hint": if source.index {
+            "run agent-memory index"
+        } else {
+            "source has index=false; enable indexing before building its cache"
+        },
     });
     if mode != SearchMode::Exact {
         block["semantic"] = Value::String("degraded".to_string());

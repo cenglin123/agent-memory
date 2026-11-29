@@ -1243,7 +1243,24 @@ pub fn open_for_query(
         // identity mismatch keeps its more fundamental cause.
         return (conn, path, IndexState::Stale("projector_version_changed"));
     }
+    if source.kind == SourceKind::Hermes && !hermes_index_matches_db(&conn, source, &meta) {
+        return (conn, path, IndexState::Stale("source_db_mismatch"));
+    }
     (conn, path, IndexState::Ready)
+}
+
+/// Hermes indexes one database per source; every key records that database
+/// path. Use the stored path even for caches built before `index` existed.
+fn hermes_index_matches_db(conn: &Connection, source: &SourceConfig, meta: &IndexMeta) -> bool {
+    let Some(db) = &source.db else {
+        return false;
+    };
+    meta.rows == 0
+        || conn
+            .query_row("SELECT rel_path FROM doc_keys LIMIT 1", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .is_ok_and(|path| path == db.replace('\\', "/"))
 }
 
 /// `true` when this source has a readable index right now. `mode = "auto"`

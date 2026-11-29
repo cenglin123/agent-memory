@@ -1984,6 +1984,7 @@ fn run(args: &[String]) -> CliResult<u8> {
                                 | "unchanged"
                                 | "skipped_disabled"
                                 | "skipped_not_indexable"
+                                | "skipped_index_opt_out"
                                 | "skipped_eval_in_progress"
                         )
                     });

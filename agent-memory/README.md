@@ -1557,14 +1557,29 @@ Returns `{ok, cache_root, sources[], total_rows, duration_ms, eval_pause,
 warnings[]}`; each element is
 `{source_id, source_kind, path?, status, rows, added, removed, rebuilt,
 duration_ms, index_bytes, reason?, detail?, error?}` with status
-`built|updated|unchanged|skipped_disabled|skipped_not_indexable|skipped_eval_in_progress|unsupported|unavailable|failed`.
+`built|updated|unchanged|skipped_disabled|skipped_not_indexable|skipped_index_opt_out|skipped_eval_in_progress|unsupported|unavailable|failed`.
 Exit `0` when no source failed, `3` when one did, `2` when the configuration is
 unusable (including a missing `cache_root`). KB is not indexed (it keeps
 `ask.py`) and Archive keeps its replay generations; both are reported as
 `skipped_not_indexable`.
 
+Each `sources[]` entry accepts an optional boolean `index` (default `true`).
+`"index": false` skips all live full-text and vector builds for that source,
+including scheduled refresh and explicit `--source` or `--rebuild` runs.
+An opted-out live source reports `skipped_index_opt_out` with zero rows and
+no writes; existing caches are left in place. A non-boolean value is
+`INVALID_REQUEST` (`invalid_type` at `sources[n].index`).
+
+Configure Hermes in the same `recall.json` as other sources and set
+`"index": false` to keep its live queries available through the default MCP
+without maintaining its cache. `enabled`, source roots and access rules still
+apply. `memory_recent`, `memory_search`, `memory_read` and the independently
+configured `tasks_*` tools are unaffected; search retains its normal cache,
+scan fallback and coverage behavior. This setting does not control Archive
+capture or replay.
+
 While a `eval-recall` run holds `<cache_root>/locks/eval-pause.lock`, every
-indexable source is `skipped_eval_in_progress` (exit `0`, nothing written; the
+source eligible for refresh is `skipped_eval_in_progress` (exit `0`, nothing written; the
 next refresh cycle catches up) and `eval_pause.status` is `active`. A marker
 older than six hours (or unparseable) is residue: it is ignored — never
 deleted — and `eval_pause.status` is `stale` with `warnings` containing
