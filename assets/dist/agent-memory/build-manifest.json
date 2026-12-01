@@ -1,12 +1,12 @@
 {
   "schema": "agent-memory/dist-manifest@1",
   "component": "agent-memory",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "target": "x86_64-pc-windows-msvc",
   "profile": "release",
   "binary": "agent-memory.exe",
-  "binarySha256": "5c8ce93952b977babd8ac9dafafca73daff49699226a2a8f1332c8ff458a18a3",
-  "binaryBytes": 15734272,
+  "binarySha256": "67993995fefee5e59ddeac2b95037b0ca93dc60047a8438f04e431925183ba1f",
+  "binaryBytes": 15853568,
   "peHeader": "MZ",
   "toolchain": {
     "pinnedChannel": "1.99.0",
@@ -18,17 +18,17 @@
   },
   "build": {
     "script": "agent-memory/build/build-release.ps1",
-    "builtAtUtc": "2026-12-01T08:37:59Z",
+    "builtAtUtc": "2026-12-01T10:58:40Z",
     "rustflags": "-C target-feature=+crt-static -C link-arg=/Brepro",
     "reproducibleDoubleBuild": true
   },
   "source": {
-    "commit": "94084508e60ac9cb4ab045bb92dbcbedab37ed67",
-    "baseCommit": "94084508e60ac9cb4ab045bb92dbcbedab37ed67",
+    "commit": "ffe69d78e9feda4bb6981310089cd47760eb7030",
+    "baseCommit": "ffe69d78e9feda4bb6981310089cd47760eb7030",
     "treeDirty": false,
     "treeDirtyFiles": 0,
-    "treeSha256": "ce74d1ca48af415084125c1320886845ec170b81b378aa10dd613c9b5a799eac",
-    "treeFiles": 121,
+    "treeSha256": "8126326a28190cce3b5b44087d4040060e4837c03b1f7f7b26ebd1664637d972",
+    "treeFiles": 122,
     "scope": [
       "agent-memory/Cargo.toml",
       "agent-memory/Cargo.lock",

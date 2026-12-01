@@ -10,9 +10,9 @@
 - `assets/dist/agent-memory/agent-memory.exe` 必须本地就位。**exe 不入 Git**
   （.gitignore 排除），fresh clone 只有 build-manifest.json、LICENSE、NOTICE。
   获取方式二选一：
-  1. 从 [GitHub Release v0.2.3](https://github.com/cenglin123/agent-memory/releases/tag/v0.2.3)
+  1. 从 [GitHub Release v0.2.4](https://github.com/cenglin123/agent-memory/releases/tag/v0.2.4)
      下载 `agent-memory.exe`，SHA-256 必须为
-     `5c8ce93952b977babd8ac9dafafca73daff49699226a2a8f1332c8ff458a18a3`（15,734,272 字节）；
+     `67993995fefee5e59ddeac2b95037b0ca93dc60047a8438f04e431925183ba1f`（15,853,568 字节）；
   2. 从完整套件 `assets/dist/agent-memory/` 复制（哈希须与 build-manifest.json 一致）。
 
 ## 安装与校验
