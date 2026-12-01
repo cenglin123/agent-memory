@@ -73,8 +73,8 @@ pub mod report;
 pub mod scrub;
 pub mod tasks;
 
-#[cfg(test)]
-mod test_support;
+#[cfg(any(test, feature = "test-hooks"))]
+pub(crate) mod test_support;
 
 use serde::Serialize;
 use std::path::Path;

@@ -126,7 +126,7 @@ pub struct SourceConfig {
 }
 
 /// `sources[].diagnostics.carrier` (§3.6 / §7.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CarrierOptions {
     /// Fail closed when the platform cannot prove the carrier identity.
     pub identity_strict: bool,
@@ -140,6 +140,8 @@ pub struct CarrierOptions {
     pub test_statement_error_once: bool,
     /// Test-only row cap for readback budget acceptance.
     pub test_rows_cap: Option<u64>,
+    /// Test-only cross-process barrier directory (O1/O2 done -> wait for go).
+    pub test_barrier: Option<String>,
 }
 
 impl Default for CarrierOptions {
@@ -151,6 +153,7 @@ impl Default for CarrierOptions {
             test_long_sql: false,
             test_statement_error_once: false,
             test_rows_cap: None,
+            test_barrier: None,
         }
     }
 }
@@ -868,6 +871,7 @@ fn parse_carrier_options(
         allowed.push("test_long_sql");
         allowed.push("test_statement_error_once");
         allowed.push("test_rows_cap");
+        allowed.push("test_barrier");
     }
     reject_unknown(carrier, &allowed, &carrier_path)?;
     let mut options = CarrierOptions::default();
@@ -876,16 +880,15 @@ fn parse_carrier_options(
         ("observe_root", &mut options.observe_root),
     ] {
         if let Some(value) = carrier.get(key) {
-            *slot =
-                value
-                    .as_bool()
-                    .ok_or_else(|| invalid_type(&format!("{carrier_path}.{key}"), "boolean"))?;
+            *slot = value
+                .as_bool()
+                .ok_or_else(|| invalid_type(&format!("{carrier_path}.{key}"), "boolean"))?;
         }
     }
     if let Some(value) = carrier.get("busy_timeout_ms") {
-        let parsed = value.as_u64().ok_or_else(|| {
-            invalid_type(&format!("{carrier_path}.busy_timeout_ms"), "integer")
-        })?;
+        let parsed = value
+            .as_u64()
+            .ok_or_else(|| invalid_type(&format!("{carrier_path}.busy_timeout_ms"), "integer"))?;
         options.busy_timeout_ms = parsed.clamp(1, 5000);
     }
     #[cfg(feature = "test-hooks")]
@@ -898,9 +901,6 @@ fn parse_carrier_options(
             .get("test_statement_error_once")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        if options.test_long_sql {
-            crate::recall::test_hooks::set_long_sql(true);
-        }
         if options.test_statement_error_once {
             crate::recall::test_hooks::set_statement_error_once(
                 "messages",
@@ -911,6 +911,10 @@ fn parse_carrier_options(
         if let Some(cap) = options.test_rows_cap {
             crate::recall::test_hooks::set_rows_cap(Some(cap));
         }
+        options.test_barrier = carrier
+            .get("test_barrier")
+            .and_then(Value::as_str)
+            .map(str::to_string);
     }
     Ok(options)
 }

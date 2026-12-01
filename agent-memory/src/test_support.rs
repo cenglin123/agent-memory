@@ -13,3 +13,8 @@ pub(crate) fn write_file(
 ) -> std::io::Result<()> {
     std::fs::write(path, body)
 }
+
+/// Create a fixture directory (test code only).
+pub(crate) fn create_dir_all(path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)
+}

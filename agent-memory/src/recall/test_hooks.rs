@@ -53,7 +53,10 @@ struct State {
     statement_errors_once: HashMap<&'static str, ErrorCode>,
     next_statement_id: u64,
     row_capture: bool,
-    long_sql: bool,
+    disable_progress: bool,
+    aux_access_denied_once: bool,
+    fail_open_once: bool,
+    o3_access_denied_once: bool,
 }
 
 fn state() -> &'static Mutex<State> {
@@ -217,14 +220,51 @@ pub fn row_capture() -> bool {
     with_state(|state| state.row_capture)
 }
 
-/// Arm the controlled long SQL statement used by A14c-2/A17 (and the
-/// cross-process A21 identity barrier).
-pub fn set_long_sql(enabled: bool) {
-    with_state(|state| state.long_sql = enabled);
+/// Disable the progress handler so only the independent watchdog can interrupt
+/// the statement (A14c-2 fallback path).
+pub fn set_disable_progress(disabled: bool) {
+    with_state(|state| state.disable_progress = disabled);
 }
 
-pub fn long_sql() -> bool {
-    with_state(|state| state.long_sql)
+pub fn disable_progress() -> bool {
+    with_state(|state| state.disable_progress)
+}
+
+pub fn set_aux_access_denied_once(enabled: bool) {
+    with_state(|state| state.aux_access_denied_once = enabled);
+}
+
+/// Consume the one-shot aux access-denied injection.
+pub fn take_aux_access_denied() -> bool {
+    with_state(|state| {
+        let armed = state.aux_access_denied_once;
+        state.aux_access_denied_once = false;
+        armed
+    })
+}
+
+pub fn set_fail_open_once(enabled: bool) {
+    with_state(|state| state.fail_open_once = enabled);
+}
+
+pub fn take_fail_open() -> bool {
+    with_state(|state| {
+        let armed = state.fail_open_once;
+        state.fail_open_once = false;
+        armed
+    })
+}
+
+pub fn set_o3_access_denied_once(enabled: bool) {
+    with_state(|state| state.o3_access_denied_once = enabled);
+}
+
+pub fn take_o3_access_denied() -> bool {
+    with_state(|state| {
+        let armed = state.o3_access_denied_once;
+        state.o3_access_denied_once = false;
+        armed
+    })
 }
 
 // ---------------------------------------------------------------------------

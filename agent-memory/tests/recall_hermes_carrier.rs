@@ -580,6 +580,96 @@ fn a9c_auxiliary_directory_is_not_a_file_and_is_refused_before_open() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn a15a_diagnostics_are_failure_only_and_counted_by_class() {
+    let mut set = SignalSet::default();
+    set.push(Signal::identity(
+        codes::SIDE_EFFECT_VIOLATION,
+        "carrier_replaced",
+        "primary",
+        true,
+    ));
+    for reason in ["d0", "d1", "d2"] {
+        set.push(Signal::database(codes::DB_LOCKED, Some(reason), "db"));
+    }
+    for reason in ["h0", "h1", "h2", "h3", "h4", "h5", "h6", "h7", "h8", "h9"] {
+        set.push(Signal::ref_freshness(codes::REF_STALE, reason, "ref"));
+    }
+    set.push(Signal::identity(
+        "CARRIER_IDENTITY_UNAVAILABLE",
+        "identity_unsupported",
+        "note",
+        false,
+    ));
+    let diagnostics = set.diagnostics(8);
+    assert_eq!(diagnostics.len(), 8, "{diagnostics:?}");
+    assert!(
+        !diagnostics
+            .iter()
+            .any(|entry| entry.code == "CARRIER_IDENTITY_UNAVAILABLE"),
+        "non-blocking carrier notes must not enter diagnostics: {diagnostics:?}"
+    );
+    assert!(diagnostics
+        .iter()
+        .any(|entry| entry.code == codes::DB_LOCKED));
+    assert!(diagnostics
+        .iter()
+        .any(|entry| entry.code == codes::REF_STALE));
+    let suppressed: u32 = diagnostics.iter().map(|entry| entry.suppressed).sum();
+    assert_eq!(suppressed as usize + diagnostics.len(), 13);
+}
+
+#[test]
+fn a16d_o3_access_denied_is_an_independent_signal() {
+    let _serial = serial();
+    let _reset = ResetOnDrop;
+    let home = Home::new();
+    create_db(&home.db(), "alphamarker");
+    let config = home.config(&home.db());
+    hooks::set_o3_access_denied_once(true);
+    let response = search(
+        json!({"query": "alphamarker", "sources": ["hermes"]}),
+        &config,
+    );
+    assert_eq!(
+        response["source_status"][0]["code"], "DB_UNAVAILABLE",
+        "{response}"
+    );
+    assert_eq!(
+        response["source_status"][0]["detail"]["reason"], "carrier_access_denied",
+        "{response}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a16e_o3_access_denied_survives_a_confirmed_replacement() {
+    let _serial = serial();
+    let _reset = ResetOnDrop;
+    let fixture = junction_home("alphamarker", "betamarker");
+    {
+        let current = fixture.current.clone();
+        let payload_b = fixture.payload_b.clone();
+        arm_once("before_open_hook", move || repoint(&current, &payload_b));
+    }
+    hooks::set_o3_access_denied_once(true);
+    let response = search(
+        json!({"query": "alphamarker", "sources": ["hermes"]}),
+        &fixture.config,
+    );
+    assert_eq!(
+        response["source_status"][0]["code"], "SIDE_EFFECT_VIOLATION",
+        "{response}"
+    );
+    let reasons = signal_reasons(&response["source_status"][0]["detail"]["carrier"].clone());
+    assert!(
+        reasons
+            .iter()
+            .any(|reason| reason == "carrier_access_denied"),
+        "O3 refusal must stay in the ledger under a confirmed replacement: {response}"
+    );
+}
+
+#[test]
 fn a16_identity_unsupported_is_unknown_and_strict_blocks() {
     let _serial = serial();
     let _reset = ResetOnDrop;
@@ -1043,6 +1133,83 @@ fn a1u_relative_symlink_escape_is_outside_root_before_open() {
         "{response}"
     );
     assert_eq!(hooks::counter("hermes_sqlite_open"), 0, "{response}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a1u_absolute_dotdot_inside_root_still_passes() {
+    let _serial = serial();
+    let _reset = ResetOnDrop;
+    let home = Home::new();
+    create_db(&home.db(), "alphamarker");
+    let absolute = std::fs::canonicalize(home.db()).unwrap();
+    let relative = absolute.strip_prefix("/").unwrap();
+    let with_dotdot = std::path::PathBuf::from(format!("/../{}", relative.display()));
+    let link = home.root.join("link.db");
+    std::os::unix::fs::symlink(&with_dotdot, &link).unwrap();
+    let config = home.config(&link);
+    hooks::reset_all();
+    let response = search(
+        json!({"query": "alphamarker", "sources": ["hermes"]}),
+        &config,
+    );
+    assert_eq!(response["source_status"][0]["status"], "ok", "{response}");
+    assert_eq!(hooks::counter("hermes_sqlite_open"), 1, "{response}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a1u_absolute_dotdot_outside_root_is_refused() {
+    let _serial = serial();
+    let _reset = ResetOnDrop;
+    let home = Home::new();
+    let outside = home.dir.path().join("outside");
+    create_db(&outside.join("state.db"), "outsidemarker");
+    let absolute = std::fs::canonicalize(outside.join("state.db")).unwrap();
+    let relative = absolute.strip_prefix("/").unwrap();
+    let with_dotdot = std::path::PathBuf::from(format!("/../{}", relative.display()));
+    let link = home.root.join("link.db");
+    std::os::unix::fs::symlink(&with_dotdot, &link).unwrap();
+    let config = home.config(&link);
+    hooks::reset_all();
+    let response = search(
+        json!({"query": "outsidemarker", "sources": ["hermes"]}),
+        &config,
+    );
+    assert_eq!(
+        response["source_status"][0]["code"], "DB_UNAVAILABLE",
+        "{response}"
+    );
+    assert_eq!(
+        response["source_status"][0]["detail"]["reason"], "carrier_outside_root",
+        "{response}"
+    );
+    assert_eq!(hooks::counter("hermes_sqlite_open"), 0, "{response}");
+}
+
+#[test]
+fn a9c_aux_access_denied_is_recorded_not_treated_as_absent() {
+    let _serial = serial();
+    let _reset = ResetOnDrop;
+    let home = Home::new();
+    create_db(&home.db(), "alphamarker");
+    let config = home.config(&home.db());
+    hooks::set_aux_access_denied_once(true);
+    let response = search(
+        json!({"query": "alphamarker", "sources": ["hermes"]}),
+        &config,
+    );
+    assert_eq!(
+        response["source_status"][0]["code"], "DB_UNAVAILABLE",
+        "{response}"
+    );
+    let reasons = signal_reasons(&response["source_status"][0]["detail"]["carrier"].clone());
+    assert!(
+        reasons
+            .iter()
+            .any(|reason| reason == "carrier_access_denied"),
+        "aux access denial must enter the ledger: {response}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1650,8 +1817,16 @@ fn a17b_commit_failure_does_not_keep_a_pre_release_ref_primary() {
         .cloned()
         .unwrap_or_default();
     assert!(
-        diagnostics.iter().any(|entry| entry["code"] == "REF_STALE"),
-        "the ref decision runs after the transaction boundary: {response}"
+        !diagnostics.iter().any(|entry| entry["code"] == "REF_STALE"
+            || entry["code"] == "REF_OUT_OF_RANGE"
+            || entry["code"] == "REF_LOCATOR_MISSING"),
+        "COMMIT failure is C③: no REF_* signal may be produced: {response}"
+    );
+    assert!(
+        !response["detail"]["carrier"]["signals"]
+            .to_string()
+            .contains("REF_"),
+        "{response}"
     );
 }
 
@@ -1943,6 +2118,44 @@ fn a13d_unhealthy_live_carrier_hides_a_usable_cache() {
     assert_eq!(
         response["source_status"][0]["status"], "unavailable",
         "{response}"
+    );
+}
+
+#[test]
+fn a13d_health_open_failure_still_runs_the_terminal_check() {
+    use agent_memory::recall::providers::hermes::source_health;
+    let _serial = serial();
+    let _reset = ResetOnDrop;
+    let home = Home::new();
+    create_db(&home.db(), "alphamarker");
+    let config = home.config(&home.db());
+    let parsed = load_config(&config).unwrap();
+    let source = parsed.source("hermes").unwrap();
+    hooks::reset_all();
+    hooks::set_fail_open_once(true);
+    let outcome = source_health(source, Path::new(&source.root)).unwrap_err();
+    assert_eq!(hooks::counter("hermes_sqlite_open"), 1);
+    let detail = &outcome.detail.as_ref().expect("detail")["carrier"];
+    assert!(detail.get("observed").is_some(), "{outcome:?}");
+    assert_eq!(detail["after_sampling"], "released", "{outcome:?}");
+}
+
+#[test]
+fn a13d_health_resolve_failure_reports_the_path_state() {
+    use agent_memory::recall::providers::hermes::source_health;
+    let _serial = serial();
+    let _reset = ResetOnDrop;
+    let home = Home::new();
+    let missing = home.root.join("missing.db");
+    let config = home.config(&missing);
+    let parsed = load_config(&config).unwrap();
+    let source = parsed.source("hermes").unwrap();
+    let outcome = source_health(source, Path::new(&source.root)).unwrap_err();
+    let carrier = &outcome.detail.as_ref().expect("detail")["carrier"];
+    assert_eq!(carrier["identity"], "unknown", "{outcome:?}");
+    assert!(
+        carrier["current_state"]["main"].is_object(),
+        "E1 diagnostic must include the path state: {outcome:?}"
     );
 }
 
@@ -2247,10 +2460,12 @@ fn a14c2_natural_deadline_requests_cancel_at_the_first_expired_checkpoint() {
         .iter()
         .position(|checkpoint| checkpoint.elapsed_ms >= 4000)
         .expect("a progress checkpoint past the deadline");
+    assert!(
+        index > 0,
+        "there must be a progress checkpoint before expiry: {progress:?}"
+    );
+    assert!(!progress[index - 1].returned, "{progress:?}");
     assert!(progress[index].returned, "{progress:?}");
-    if index > 0 {
-        assert!(!progress[index - 1].returned, "{progress:?}");
-    }
     assert!(
         !long
             .iter()
@@ -2258,7 +2473,65 @@ fn a14c2_natural_deadline_requests_cancel_at_the_first_expired_checkpoint() {
         "the cancel must come from the progress handler, not a row check: {long:?}"
     );
     let releases = hooks::captures("tx_release_state");
+    assert!(!releases.is_empty());
     assert!(releases.iter().all(|state| state["autocommit"] == true));
+}
+
+#[test]
+fn a14c2b_watchdog_interrupts_when_the_progress_handler_is_disabled() {
+    let _serial = serial();
+    let _reset = ResetOnDrop;
+    let home = Home::new();
+    create_db_rows(&home.db(), "alphamarker", 1, 5);
+    let config = home.write_config(
+        &home.db(),
+        json!({"diagnostics": {"carrier": {"test_long_sql": true}}}),
+    );
+    hooks::reset_all();
+    hooks::set_disable_progress(true);
+    let started = std::time::Instant::now();
+    let (response, _exit, _) = run_with_status(
+        Op::Search,
+        &json!({
+            "query": "alphamarker", "sources": ["hermes"],
+            "budget": {"max_elapsed_ms_per_source": 4000}
+        }),
+        &config,
+        ExecutionOptions::default(),
+    );
+    let elapsed = started.elapsed();
+    assert_eq!(
+        response["source_status"][0]["code"], "BUDGET_TIME",
+        "{response}"
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_millis(4900),
+        "the watchdog must fire at soft budget + 1000 ms, got {elapsed:?}"
+    );
+    assert!(elapsed < std::time::Duration::from_secs(30), "{elapsed:?}");
+    let log = hooks::checkpoints();
+    assert!(
+        !log.iter().any(|checkpoint| checkpoint.statement == "long_sql"
+            && checkpoint.source == "progress"),
+        "the progress handler must be disabled: {log:?}"
+    );
+    let releases = hooks::captures("tx_release_state");
+    assert!(!releases.is_empty());
+    assert!(releases.iter().all(|state| state["autocommit"] == true));
+}
+
+fn assert_first_expiry(log: &[hooks::Checkpoint]) {
+    let progress: Vec<_> = log
+        .iter()
+        .filter(|checkpoint| checkpoint.statement == "long_sql" && checkpoint.source == "progress")
+        .collect();
+    let index = progress
+        .iter()
+        .position(|checkpoint| checkpoint.elapsed_ms >= 4000)
+        .expect("a progress checkpoint past the deadline");
+    assert!(index > 0, "no pre-expiry checkpoint: {progress:?}");
+    assert!(!progress[index - 1].returned, "{progress:?}");
+    assert!(progress[index].returned, "{progress:?}");
 }
 
 #[test]
@@ -2266,11 +2539,25 @@ fn a17_concurrency_pressure_never_lies_and_always_releases() {
     let _serial = serial();
     let _reset = ResetOnDrop;
     let home = Home::new();
-    create_db_rows(&home.db(), "alphamarker", 2, 20);
-    let config = home.write_config(
+    create_db_rows(&home.db(), "alphamarker", 2, 10_000);
+    {
+        let setup = Connection::open(home.db()).unwrap();
+        setup
+            .execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+            .unwrap();
+    }
+    let normal = home.config(&home.db());
+    let long_config = home.write_config(
         &home.db(),
         json!({"diagnostics": {"carrier": {"test_long_sql": true}}}),
     );
+    let reference = {
+        let initial = search(
+            json!({"query": "alphamarker", "sources": ["hermes"]}),
+            &normal,
+        );
+        first_ref(&initial)
+    };
     hooks::reset_all();
     let stop = Arc::new(AtomicBool::new(false));
     let writer = {
@@ -2278,45 +2565,96 @@ fn a17_concurrency_pressure_never_lies_and_always_releases() {
         let path = home.db();
         std::thread::spawn(move || {
             let conn = Connection::open(path).unwrap();
+            conn.busy_timeout(std::time::Duration::from_millis(2000))
+                .unwrap();
             let mut n = 0;
             while !stop.load(Ordering::Relaxed) {
-                let _ = conn.execute(
+                match conn.execute(
                     "INSERT INTO messages (session_id, role, content, timestamp) \
                      VALUES ('sess-0','user',?1,?2)",
                     rusqlite::params![format!("writer row {n} alphamarker"), 300.0 + n as f64],
-                );
+                ) {
+                    Ok(_) => {}
+                    Err(rusqlite::Error::SqliteFailure(inner, _))
+                        if matches!(
+                            inner.code,
+                            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                        ) =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        continue;
+                    }
+                    Err(error) => panic!("writer insert failed: {error}"),
+                }
                 n += 1;
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
         })
     };
+    let checkpoints_seen = Arc::new(std::sync::Mutex::new(Vec::<i64>::new()));
+    let checkpointer = {
+        let stop = stop.clone();
+        let path = home.db();
+        let seen = checkpoints_seen.clone();
+        std::thread::spawn(move || {
+            let conn = Connection::open(path).unwrap();
+            while !stop.load(Ordering::Relaxed) {
+                if let Ok(busy) = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                    row.get::<_, i64>(0)
+                }) {
+                    seen.lock().unwrap().push(busy);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        })
+    };
     let mut expiries = 0;
     for _ in 0..20 {
+        hooks::clear_checkpoints();
         let response = search(
             json!({
                 "query": "alphamarker", "sources": ["hermes"],
                 "budget": {"max_elapsed_ms_per_source": 4000}
             }),
-            &config,
+            &long_config,
         );
         assert_ne!(
             response["source_status"][0]["status"], "error",
             "no identity false positive: {response}"
         );
-        if response["source_status"][0]["code"] == "BUDGET_TIME" {
-            expiries += 1;
-        }
+        assert_eq!(
+            response["source_status"][0]["code"], "BUDGET_TIME",
+            "{response}"
+        );
+        assert_first_expiry(&hooks::checkpoints());
+        expiries += 1;
+    }
+    for _ in 0..40 {
+        let response = search(
+            json!({"query": "alphamarker", "sources": ["hermes"]}),
+            &normal,
+        );
+        assert_ne!(response["source_status"][0]["status"], "error");
+    }
+    for _ in 0..40 {
+        let response = read(json!({"ref": reference, "max_bytes": 4096}), &normal);
+        assert_ne!(response["code"], "SIDE_EFFECT_VIOLATION", "{response}");
     }
     stop.store(true, Ordering::Relaxed);
     writer.join().unwrap();
+    checkpointer.join().unwrap();
     assert_eq!(expiries, 20, "expiry_observed = {expiries}");
     let releases = hooks::captures("tx_release_state");
-    assert!(releases.len() >= 20);
+    assert!(releases.len() >= 100);
     assert!(releases.iter().all(|state| state["autocommit"] == true));
+    assert!(
+        checkpoints_seen.lock().unwrap().contains(&1),
+        "at least one concurrent checkpoint must observe the read snapshot"
+    );
     let checkpoint = Connection::open(home.db()).unwrap();
     let busy: i64 = checkpoint
         .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
-        .unwrap_or(0);
+        .expect("final checkpoint");
     assert_eq!(busy, 0);
 }
 
@@ -2448,18 +2786,31 @@ fn a21_identity_violation_over_mcp_wire() {
     let _serial = serial();
     let _reset = ResetOnDrop;
     let fixture = junction_home("alphamarker", "betamarker");
+    let barrier = fixture.home.dir.path().join("mcp-barrier");
     let config = fixture.home.write_config(
         &fixture.current.join("state.db"),
-        json!({"diagnostics": {"carrier": {"test_long_sql": true}}}),
+        json!({"diagnostics": {"carrier": {
+            "test_barrier": barrier.to_string_lossy().replace('\\', "/")
+        }}}),
     );
     let mut mcp = Mcp::start(&config, false);
-    // The long statement keeps the request alive while the entry is repointed.
     let id = mcp.start_call(
         "memory_search",
         json!({"query": "alphamarker", "sources": ["hermes"]}),
     );
-    std::thread::sleep(std::time::Duration::from_millis(400));
+    // Real cross-process barrier: wait until the child has sampled O1/O2,
+    // then repoint and release it. No timing-based sleep.
+    let ready = barrier.join("ready");
+    let started = std::time::Instant::now();
+    while !ready.is_file() {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "the server did not reach the O1/O2 barrier"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     repoint(&fixture.current, &fixture.payload_b);
+    std::fs::write(barrier.join("go"), b"1").unwrap();
     let response = mcp.read_id(id);
     let result = mcp_result(&response).clone();
     assert_wire(&result);
@@ -2471,6 +2822,12 @@ fn a21_identity_violation_over_mcp_wire() {
     );
     assert_eq!(structured["source_status"][0]["status"], "error");
     assert_eq!(structured["errors"].as_array().unwrap().len(), 1);
+    assert_eq!(structured["errors"][0]["code"], "SIDE_EFFECT_VIOLATION");
+    assert_eq!(
+        structured["results"].as_array().unwrap().len(),
+        0,
+        "{response}"
+    );
     assert!(structured["pagination"]["sources_incomplete"]
         .as_array()
         .unwrap()
@@ -2538,6 +2895,17 @@ fn a21_mcp_is_error_matrix() {
             .len(),
         1
     );
+    assert_eq!(
+        result["structuredContent"]["errors"][0]["code"], "DB_CORRUPT",
+        "{response}"
+    );
+    assert!(
+        result["structuredContent"]["pagination"]["sources_incomplete"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|source| source == "hermes")
+    );
     let response = mcp.call(
         "memory_recent",
         json!({"sources": ["hermes"], "limit": 5, "tail_turns": 1}),
@@ -2550,8 +2918,19 @@ fn a21_mcp_is_error_matrix() {
         "DB_CORRUPT"
     );
     assert_eq!(
+        result["structuredContent"]["source_status"][0]["status"],
+        "unavailable"
+    );
+    assert_eq!(
         result["structuredContent"]["errors"][0]["code"],
         "DB_CORRUPT"
+    );
+    assert_eq!(
+        result["structuredContent"]["errors"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
     );
     drop(mcp);
 
@@ -2574,6 +2953,28 @@ fn a21_mcp_is_error_matrix() {
     assert_eq!(
         result["structuredContent"]["source_status"][0]["detail"]["reason"],
         "strict_snapshot_unsupported_for_hermes_db"
+    );
+    assert_eq!(
+        result["structuredContent"]["source_status"][0]["status"],
+        "unavailable"
+    );
+    assert_eq!(
+        result["structuredContent"]["errors"][0]["code"], "DB_UNAVAILABLE",
+        "{response}"
+    );
+    assert_eq!(
+        result["structuredContent"]["errors"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        result["structuredContent"]["pagination"]["sources_incomplete"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|source| source == "hermes")
     );
     drop(mcp);
 
@@ -2599,6 +3000,13 @@ fn a21_mcp_is_error_matrix() {
     assert_eq!(
         result["structuredContent"]["errors"][0]["code"], "RECORD_SKIPPED",
         "{response}"
+    );
+    assert_eq!(
+        result["structuredContent"]["errors"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
     );
     drop(mcp);
 

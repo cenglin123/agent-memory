@@ -1640,6 +1640,7 @@ fn read_hermes_live(source: &SourceConfig, request: &ReadRequest) -> ReadRespons
     let mut carrier: Option<Carrier> = None;
     let mut query: Option<HermesQueryOutcome> = None;
     let mut carrier_block: Option<Value> = None;
+    let mut commit_failed = false;
 
     match carrier::resolve_carrier(source, Path::new(&source.root)) {
         Err(error) => {
@@ -1668,6 +1669,8 @@ fn read_hermes_live(source: &SourceConfig, request: &ReadRequest) -> ReadRespons
             let resolved = carrier.as_ref().expect("just assigned");
             #[cfg(feature = "test-hooks")]
             crate::recall::test_hooks::run_hook("before_open_hook");
+            #[cfg(feature = "test-hooks")]
+            crate::recall::test_hooks::increment("hermes_sqlite_open");
             match carrier::open_carrier(resolved) {
                 Err(error) => {
                     signals.push(hermes::db_error_signal(&error));
@@ -1680,20 +1683,14 @@ fn read_hermes_live(source: &SourceConfig, request: &ReadRequest) -> ReadRespons
                 }
                 Ok(conn) => {
                     #[cfg(feature = "test-hooks")]
-                    crate::recall::test_hooks::increment("hermes_sqlite_open");
-                    #[cfg(feature = "test-hooks")]
                     crate::recall::test_hooks::run_hook("after_open_hook");
                     hermes::schema_probe(&conn, &mut signals);
                     let observation = carrier::observe_before(&conn, resolved);
+                    hermes::barrier_wait(resolved);
                     let mut tracker = hermes::BudgetTracker::new(&Default::default());
-                    #[cfg(feature = "test-hooks")]
-                    let long_sql = resolved.long_sql || crate::recall::test_hooks::long_sql();
-                    #[cfg(not(feature = "test-hooks"))]
-                    let long_sql = resolved.long_sql;
-                    tracker.enable_long_sql(long_sql);
+                    tracker.enable_long_sql(resolved.long_sql);
                     hermes::install_progress(&conn, &tracker);
-                    let watchdog =
-                        hermes::InterruptWatchdog::arm(&conn, tracker.watchdog_after());
+                    let watchdog = hermes::InterruptWatchdog::arm(&conn, tracker.watchdog_after());
                     #[cfg(feature = "test-hooks")]
                     crate::recall::test_hooks::run_hook("mid_query_hook");
                     query = Some(run_hermes_read_query(&conn, request, &mut tracker));
@@ -1701,7 +1698,8 @@ fn read_hermes_live(source: &SourceConfig, request: &ReadRequest) -> ReadRespons
                     // interrupt thread, remove the cancel source, end the tx.
                     drop(watchdog);
                     hermes::remove_progress(&conn);
-                    hermes::end_read_tx(&conn, &mut signals);
+                    let tx_end = hermes::end_read_tx(&conn, &mut signals);
+                    commit_failed = tx_end.commit_failed;
                     #[cfg(feature = "test-hooks")]
                     crate::recall::test_hooks::capture(
                         "tx_release_state",
@@ -1814,13 +1812,19 @@ fn read_hermes_live(source: &SourceConfig, request: &ReadRequest) -> ReadRespons
     }
 
     // Content judgement C①–C④ now runs, after release and the terminal check.
-    let mut read_outcome: Result<ReadOutcome, crate::recall::contract::RecallError> = Err(
-        crate::recall::contract::RecallError::new(
+    let mut read_outcome: Result<ReadOutcome, crate::recall::contract::RecallError> =
+        Err(crate::recall::contract::RecallError::new(
             codes::DB_UNAVAILABLE,
             "hermes readback did not evaluate content",
-        ),
-    );
-    if let Some(outcome) = query {
+        ));
+    if commit_failed {
+        // C③: a COMMIT error means the query outcome is a DB failure. Ref
+        // freshness is not evaluated and no `REF_*` signal may be produced.
+        read_outcome = Err(crate::recall::contract::RecallError::new(
+            codes::DB_UNAVAILABLE,
+            "hermes read transaction could not commit",
+        ));
+    } else if let Some(outcome) = query {
         let (result, ref_signals) = judge_hermes_query(outcome, request);
         for signal in ref_signals {
             signals.push(signal);
@@ -2005,7 +2009,11 @@ fn judge_hermes_query(
             let signal = if is_budget_code(error.code) {
                 carrier::Signal::budget(error.code, budget_reason(error.code))
             } else {
-                carrier::Signal::database(error.code, Some(db_reason(error.code)), error.message.clone())
+                carrier::Signal::database(
+                    error.code,
+                    Some(db_reason(error.code)),
+                    error.message.clone(),
+                )
             };
             (Err(error), vec![signal])
         }
@@ -2086,7 +2094,6 @@ fn run_hermes_read_query(
         Err(hermes::ReaderStop::Budget(value)) => HermesQueryOutcome::Budget(value),
     }
 }
-
 
 /// The [`read_dsh`] scan over a decoded logical log.
 pub(crate) fn scan_dsh_log(

@@ -405,8 +405,9 @@ fn push_piece(resolved: &mut PathBuf, piece: &Piece) {
         Piece::Root => resolved.push(std::path::MAIN_SEPARATOR_STR),
         Piece::Cur => {}
         Piece::Parent => {
-            // Pop the resolved prefix; at the root a `..` stays at the root.
-            if !resolved.pop() {
+            // POSIX: `..` at the root stays at the root. For a relative path
+            // that already climbed out, keep the parent component.
+            if !resolved.pop() && !resolved.has_root() {
                 resolved.push("..");
             }
         }
@@ -588,6 +589,8 @@ pub struct Carrier {
     pub busy_timeout_ms: u64,
     /// Test-only controlled long SQL (never set by a release configuration).
     pub long_sql: bool,
+    /// Test-only cross-process barrier directory.
+    pub test_barrier: Option<PathBuf>,
     pub baseline: CarrierProbe,
 }
 
@@ -601,6 +604,7 @@ pub enum CarrierError {
     RootUnverifiable,
     AuxOutsideRoot(String),
     AuxNotAFile(String),
+    AuxUnreadable(String),
 }
 
 impl CarrierError {
@@ -618,6 +622,7 @@ impl CarrierError {
             CarrierError::RootUnverifiable => "carrier_root_unverifiable",
             CarrierError::AuxOutsideRoot(_) => "aux_outside_root",
             CarrierError::AuxNotAFile(_) => "aux_not_a_file",
+            CarrierError::AuxUnreadable(_) => "aux_unreadable",
         }
     }
 
@@ -636,6 +641,9 @@ impl CarrierError {
             }
             CarrierError::AuxNotAFile(rel) => {
                 format!("hermes auxiliary path is not a regular file: {rel}")
+            }
+            CarrierError::AuxUnreadable(rel) => {
+                format!("hermes auxiliary path cannot be inspected: {rel}")
             }
         }
     }
@@ -770,6 +778,7 @@ pub fn resolve_carrier(source: &SourceConfig, read_root: &Path) -> Result<Carrie
         root_final_dos,
         busy_timeout_ms: source.carrier.busy_timeout_ms,
         long_sql: source.carrier.test_long_sql,
+        test_barrier: source.carrier.test_barrier.as_ref().map(PathBuf::from),
         baseline,
     })
 }
@@ -781,6 +790,13 @@ pub fn resolve_carrier(source: &SourceConfig, read_root: &Path) -> Result<Carrie
 /// Open the carrier read-only. No `NO_MUTEX`: the budget watchdog needs to
 /// interrupt from another thread.
 pub fn open_carrier(carrier: &Carrier) -> Result<Connection, rusqlite::Error> {
+    #[cfg(feature = "test-hooks")]
+    if crate::recall::test_hooks::take_fail_open() {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
+            Some("injected open failure".into()),
+        ));
+    }
     let conn = Connection::open_with_flags(
         &carrier.resolved_db,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -840,6 +856,8 @@ pub enum AuxState {
     Present,
     OutsideRoot,
     NotAFile,
+    AccessDenied,
+    Unreadable,
 }
 
 impl AuxState {
@@ -849,6 +867,8 @@ impl AuxState {
             AuxState::Present => "present",
             AuxState::OutsideRoot => "outside_root",
             AuxState::NotAFile => "not_a_file",
+            AuxState::AccessDenied => "access_denied",
+            AuxState::Unreadable => "unreadable",
         }
     }
 }
@@ -903,12 +923,43 @@ fn aux_snapshot(carrier: &Carrier) -> (Vec<AuxSnapshot>, Vec<CarrierError>) {
     for suffix in AUX_SUFFIXES {
         let path = path_with_suffix(&carrier.resolved_db, suffix);
         let rel = format!("{}{suffix}", carrier.rel);
+        #[cfg(feature = "test-hooks")]
+        if crate::recall::test_hooks::take_aux_access_denied() {
+            violations.push(CarrierError::AccessDenied);
+            snapshots.push(AuxSnapshot {
+                rel,
+                state: AuxState::AccessDenied,
+                len: 0,
+                mtime_nanos: 0,
+            });
+            continue;
+        }
         let metadata = match std::fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
-            Err(_) => {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 snapshots.push(AuxSnapshot {
                     rel,
                     state: AuxState::Absent,
+                    len: 0,
+                    mtime_nanos: 0,
+                });
+                continue;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                violations.push(CarrierError::AccessDenied);
+                snapshots.push(AuxSnapshot {
+                    rel,
+                    state: AuxState::AccessDenied,
+                    len: 0,
+                    mtime_nanos: 0,
+                });
+                continue;
+            }
+            Err(_) => {
+                violations.push(CarrierError::AuxUnreadable(rel.clone()));
+                snapshots.push(AuxSnapshot {
+                    rel,
+                    state: AuxState::Unreadable,
                     len: 0,
                     mtime_nanos: 0,
                 });
@@ -938,6 +989,15 @@ fn aux_snapshot(carrier: &Carrier) -> (Vec<AuxSnapshot>, Vec<CarrierError>) {
                 len: target.len(),
                 mtime_nanos: FileStat::of(&target).mtime_nanos,
             }),
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                violations.push(CarrierError::AccessDenied);
+                snapshots.push(AuxSnapshot {
+                    rel,
+                    state: AuxState::AccessDenied,
+                    len: 0,
+                    mtime_nanos: 0,
+                });
+            }
             _ => {
                 violations.push(CarrierError::AuxNotAFile(rel.clone()));
                 snapshots.push(AuxSnapshot {
@@ -950,6 +1010,64 @@ fn aux_snapshot(carrier: &Carrier) -> (Vec<AuxSnapshot>, Vec<CarrierError>) {
         }
     }
     (snapshots, violations)
+}
+
+/// Diagnostic-only path state for E① (no O1 baseline). It runs the same
+/// single-file probe and the same auxiliary metadata checks, but never yields a
+/// verdict and never changes the primary.
+pub fn diagnostic_path_state(source: &SourceConfig) -> Value {
+    let mut map = Map::new();
+    let Some(db) = source.db.as_deref() else {
+        map.insert("state".into(), Value::String("unconfigured".into()));
+        return Value::Object(map);
+    };
+    let db_path = PathBuf::from(db);
+    match probe_carrier(&db_path) {
+        Ok(probe) => {
+            map.insert("main".into(), probe.to_json());
+        }
+        Err(error) => {
+            map.insert(
+                "main".into(),
+                json!({"state": "unavailable", "reason": error.reason()}),
+            );
+        }
+    }
+    let root = PathBuf::from(&source.root);
+    let root_dos = resolve_links(&root).unwrap_or_else(|_| root.clone());
+    let rel = crate::recall::port::reader::rel_from_root(&source.root, &db_path)
+        .unwrap_or_else(|| db.to_string());
+    let synthetic = Carrier {
+        configured_root: root,
+        configured_db: db_path.clone(),
+        resolved_db: db_path.clone(),
+        rel,
+        root_final: root_dos.clone(),
+        root_final_dos: root_dos,
+        busy_timeout_ms: 1000,
+        long_sql: false,
+        test_barrier: None,
+        baseline: CarrierProbe::absent(db_path),
+    };
+    let (aux, violations) = aux_snapshot(&synthetic);
+    map.insert(
+        "aux".into(),
+        Value::Array(
+            aux.iter()
+                .map(|entry| json!({"rel": entry.rel, "state": entry.state.as_str()}))
+                .collect(),
+        ),
+    );
+    map.insert(
+        "aux_violations".into(),
+        Value::Array(
+            violations
+                .iter()
+                .map(|error| json!({"reason": error.reason(), "message": error.message()}))
+                .collect(),
+        ),
+    );
+    Value::Object(map)
 }
 
 pub fn observe_before(conn: &Connection, carrier: &Carrier) -> BeforeObservation {
@@ -1015,6 +1133,12 @@ pub fn observe_after(
 ) -> AfterObservation {
     let o3 = probe_carrier(&carrier.configured_db)
         .unwrap_or_else(|error| failed_probe(&carrier.configured_db, error));
+    #[cfg(feature = "test-hooks")]
+    let o3 = if crate::recall::test_hooks::take_o3_access_denied() {
+        failed_probe(&carrier.configured_db, ProbeError::AccessDenied)
+    } else {
+        o3
+    };
     let main = std::fs::metadata(&carrier.resolved_db)
         .map(|metadata| FileStat::of(&metadata))
         .ok();
@@ -1069,6 +1193,12 @@ pub struct PathOnlyAfter {
 pub fn observe_after_path_only(carrier: &Carrier) -> PathOnlyAfter {
     let o3 = probe_carrier(&carrier.configured_db)
         .unwrap_or_else(|error| failed_probe(&carrier.configured_db, error));
+    #[cfg(feature = "test-hooks")]
+    let o3 = if crate::recall::test_hooks::take_o3_access_denied() {
+        failed_probe(&carrier.configured_db, ProbeError::AccessDenied)
+    } else {
+        o3
+    };
     let (aux, aux_violations) = aux_snapshot(carrier);
     PathOnlyAfter {
         o3,
@@ -1207,6 +1337,9 @@ pub fn adjudicate(
     if o3.absent || o1.absent {
         return IdentityVerdict::Missing;
     }
+    if o3.identity_reason == Some("carrier_access_denied") {
+        return IdentityVerdict::Unknown("carrier_access_denied");
+    }
     if identity_differs(o1, o3) {
         return IdentityVerdict::Replaced;
     }
@@ -1264,6 +1397,16 @@ pub fn classify(input: ClassifyInput<'_>) -> Classification {
             "carrier_unexplained_change",
             "main database changed without an observed commit or auxiliary change",
             false,
+        ));
+    }
+    // O3's own refusal is independent evidence even when O1/O2 already proved
+    // a replacement or an outside-root path; never drop it from the ledger.
+    if input.o3.identity_reason == Some("carrier_access_denied") {
+        signals.push(Signal::identity(
+            codes::DB_UNAVAILABLE,
+            "carrier_access_denied",
+            "the ending probe could not query the carrier identity",
+            true,
         ));
     }
     let verdict = adjudicate(
@@ -1589,6 +1732,10 @@ impl SignalSet {
             .iter()
             .enumerate()
             .filter(|(index, _)| Some(*index) != primary)
+            // `diagnostics[]` carries failed secondary signals only. Carrier
+            // internal notes (identity unknown, unexplained change) and budget
+            // stops stay in `detail.carrier.signals[]`.
+            .filter(|(_, signal)| signal.blocking)
             .map(|(_, signal)| signal.clone())
             .collect();
         if secondaries.is_empty() {
@@ -1643,9 +1790,22 @@ impl SignalSet {
                 kept_keys.push(signal.key());
             }
         }
-        let dropped = total.saturating_sub(kept.len());
-        if let Some(last) = kept.last_mut() {
-            last.suppressed += dropped as u32;
+        let mut dropped_by_class = [0u32; 6];
+        for signal in &deduped {
+            if !kept_keys.contains(&signal.key()) {
+                dropped_by_class[signal.class as usize] += 1;
+            }
+        }
+        for (class, dropped) in dropped_by_class.iter().enumerate() {
+            if *dropped == 0 {
+                continue;
+            }
+            if let Some(entry) = kept
+                .iter_mut()
+                .find(|signal| signal.class as usize == class)
+            {
+                entry.suppressed += *dropped;
+            }
         }
         kept.into_iter()
             .map(|signal| DiagnosticEntry {

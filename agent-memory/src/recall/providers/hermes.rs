@@ -202,8 +202,8 @@ impl BudgetTracker {
         self.long_sql = enabled;
     }
 
-    pub(crate) fn watchdog_after(&self) -> std::time::Duration {
-        std::time::Duration::from_millis(self.max_elapsed_ms.saturating_add(1000))
+    pub(crate) fn watchdog_after(&self) -> std::time::Instant {
+        self.started + std::time::Duration::from_millis(self.max_elapsed_ms.saturating_add(1000))
     }
 
     fn take_long_sql(&mut self) -> bool {
@@ -267,6 +267,10 @@ impl BudgetTracker {
 }
 
 pub(crate) fn install_progress(conn: &Connection, tracker: &BudgetTracker) {
+    #[cfg(feature = "test-hooks")]
+    if crate::recall::test_hooks::disable_progress() {
+        return;
+    }
     let started = tracker.started;
     let max_elapsed_ms = tracker.max_elapsed_ms;
     let statement_id = tracker.statement_id.clone();
@@ -299,6 +303,27 @@ pub(crate) fn remove_progress(conn: &Connection) {
     conn.progress_handler(0, None::<fn() -> bool>);
 }
 
+/// Test-only cross-process barrier: after O1/O2 are sampled, create `ready`
+/// and wait for the parent to write `go` (which happens after it repoints the
+/// configured entry). Release builds compile this to a no-op.
+pub(crate) fn barrier_wait(carrier: &Carrier) {
+    #[cfg(feature = "test-hooks")]
+    {
+        let Some(dir) = &carrier.test_barrier else {
+            return;
+        };
+        let _ = crate::test_support::create_dir_all(dir);
+        let _ = crate::test_support::write_file(dir.join("ready"), b"1");
+        let go = dir.join("go");
+        let started = Instant::now();
+        while !go.is_file() && started.elapsed() < std::time::Duration::from_secs(15) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    let _ = carrier;
+}
+
 /// Independent hard fallback: request `sqlite3_interrupt` at soft budget +
 /// 1000 ms if the progress handler has not already stopped the statement.
 /// The thread only holds the raw pointer while the connection is alive; `Drop`
@@ -309,12 +334,15 @@ pub(crate) struct InterruptWatchdog {
 }
 
 impl InterruptWatchdog {
-    pub(crate) fn arm(conn: &Connection, after: std::time::Duration) -> Self {
+    pub(crate) fn arm(conn: &Connection, deadline: std::time::Instant) -> Self {
         let db = unsafe { conn.handle() } as usize;
         let (stop, wait) = std::sync::mpsc::channel();
         let handle = std::thread::spawn(move || {
+            // Same absolute deadline as the soft budget: never restart the
+            // clock inside the thread.
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if matches!(
-                wait.recv_timeout(after),
+                wait.recv_timeout(remaining),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout)
             ) {
                 // SAFETY: the connection outlives this thread; `Drop` joins
@@ -576,38 +604,62 @@ pub(crate) fn schema_probe(conn: &Connection, signals: &mut SignalSet) {
 
 /// `COMMIT` -> `ROLLBACK` -> confirm autocommit. Failure to release is the one
 /// contract-level failure that must not be silently swallowed.
-pub(crate) fn end_read_tx(conn: &Connection, signals: &mut SignalSet) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TxEnd {
+    pub commit_failed: bool,
+    pub released: bool,
+}
+
+/// `COMMIT` -> `ROLLBACK` -> confirm autocommit. Failure to release is the one
+/// contract-level failure that must not be silently swallowed. A COMMIT error
+/// is reported to the caller so the readback can route the query outcome to
+/// C③ (freshness not evaluated) instead of C①/C②.
+pub(crate) fn end_read_tx(conn: &Connection, signals: &mut SignalSet) -> TxEnd {
     if conn.is_autocommit() {
         signals.mark_after_sampling(carrier::AfterSampling::Released);
-        return;
+        return TxEnd {
+            commit_failed: false,
+            released: true,
+        };
     }
     #[cfg(feature = "test-hooks")]
     if crate::recall::test_hooks::tx_release_fail() {
         signals.push(carrier::tx_not_released_signal());
         signals.mark_after_sampling(carrier::AfterSampling::InTransaction);
-        return;
+        return TxEnd {
+            commit_failed: false,
+            released: false,
+        };
     }
     #[cfg(feature = "test-hooks")]
     let injected_commit_failure = crate::recall::test_hooks::tx_commit_fail();
     #[cfg(not(feature = "test-hooks"))]
     let injected_commit_failure = false;
+    let mut commit_failed = false;
     if injected_commit_failure {
+        commit_failed = true;
         signals.push(Signal::database(
             codes::DB_LOCKED,
             Some("db_locked"),
             "hermes db query failed: database is locked (injected commit failure)".to_string(),
         ));
     } else if let Err(error) = conn.execute_batch("COMMIT") {
+        commit_failed = true;
         signals.push(db_error_signal(&error));
     }
     if !conn.is_autocommit() {
         let _ = conn.execute_batch("ROLLBACK");
     }
-    if conn.is_autocommit() {
+    let released = conn.is_autocommit();
+    if released {
         signals.mark_after_sampling(carrier::AfterSampling::Released);
     } else {
         signals.push(carrier::tx_not_released_signal());
         signals.mark_after_sampling(carrier::AfterSampling::InTransaction);
+    }
+    TxEnd {
+        commit_failed,
+        released,
     }
 }
 
@@ -615,6 +667,7 @@ pub(crate) fn end_read_tx(conn: &Connection, signals: &mut SignalSet) {
 // Source health (cache-hit evidence, §7.2)
 // ---------------------------------------------------------------------------
 
+#[derive(Debug)]
 pub struct CarrierHealth {
     pub detail: Value,
 }
@@ -632,18 +685,20 @@ pub fn source_health(
         Ok(carrier) => carrier,
         Err(error) => {
             signals.push(carrier::carrier_error_signal(&error));
-            return Err(failure_outcome(source, signals, None));
+            return Err(health_resolve_failed(source, signals));
         }
     };
-    let conn = match carrier::open_carrier(&carrier) {
-        Ok(conn) => conn,
-        Err(error) => {
-            signals.push(db_error_signal(&error));
-            return Err(failure_outcome(source, signals, Some(&carrier)));
+    let conn = {
+        #[cfg(feature = "test-hooks")]
+        crate::recall::test_hooks::increment("hermes_sqlite_open");
+        match carrier::open_carrier(&carrier) {
+            Ok(conn) => conn,
+            Err(error) => {
+                signals.push(db_error_signal(&error));
+                return Err(health_open_failed(source, signals, &carrier));
+            }
         }
     };
-    #[cfg(feature = "test-hooks")]
-    crate::recall::test_hooks::increment("hermes_sqlite_open");
     let mut schema_failed = false;
     schema_probe(&conn, &mut signals);
     for sql in [
@@ -712,6 +767,83 @@ pub fn source_health(
     Ok(CarrierHealth {
         detail: Value::Object(detail),
     })
+}
+
+/// E① for the cache health check: no O1 baseline, so the ending probe, the
+/// auxiliary metadata checks and the reason are diagnostic only.
+fn health_resolve_failed(source: &SourceConfig, signals: SignalSet) -> SourceOutcome {
+    let mut carrier_block = Map::new();
+    carrier_block.insert("identity".into(), Value::String("unknown".into()));
+    carrier_block.insert(
+        "current_state".into(),
+        carrier::diagnostic_path_state(source),
+    );
+    carrier_block.insert("signals".into(), Value::Array(signals.detail_signals()));
+    let mut detail = Map::new();
+    if let Some(primary) = signals.primary() {
+        detail.insert(
+            "reason".into(),
+            Value::String(primary.reason.unwrap_or(primary.code).into()),
+        );
+    }
+    detail.insert("carrier".into(), Value::Object(carrier_block));
+    failure_outcome_detail(source, signals, detail)
+}
+
+/// O1 exists but the connection failed: still re-resolve the configured entry
+/// and run the path-level auxiliary check before reporting the DB error.
+fn health_open_failed(
+    source: &SourceConfig,
+    mut signals: SignalSet,
+    carrier: &Carrier,
+) -> SourceOutcome {
+    let path_only = carrier::observe_after_path_only(carrier);
+    let classification = carrier::classify(carrier::ClassifyInput {
+        carrier,
+        o2: None,
+        o2_error: None,
+        o3: &path_only.o3,
+        aux_violations: &path_only.aux_violations,
+        unexplained_main_change: false,
+    });
+    for signal in classification.signals {
+        signals.push(signal);
+    }
+    let verdict = classification.verdict;
+    if source.carrier.identity_strict {
+        if let Some(signal) = carrier::strict_identity_signal(&verdict) {
+            signals.push(signal);
+        }
+    }
+    let detail = carrier::carrier_detail(
+        &signals,
+        &carrier::CarrierEvidence {
+            carrier: Some(carrier),
+            verdict: Some(&verdict),
+            o2: None,
+            observed: Some(&path_only.o3),
+            writer: None,
+            after: None,
+            aux: Some(&path_only.aux),
+        },
+    );
+    let carrier_map = match detail {
+        Value::Object(map) => map,
+        other => {
+            let mut map = Map::new();
+            map.insert("carrier".into(), other);
+            return failure_outcome_detail(source, signals, map);
+        }
+    };
+    let mut detail = Map::new();
+    detail.insert("carrier".into(), Value::Object(carrier_map));
+    if let Some(primary) = signals.primary() {
+        detail.insert(
+            "reason".into(),
+            Value::String(primary.reason.unwrap_or(primary.code).into()),
+        );
+    }
+    failure_outcome_detail(source, signals, detail)
 }
 
 // ---------------------------------------------------------------------------
@@ -933,52 +1065,6 @@ pub fn search_at(
     outcome
 }
 
-fn failure_outcome(
-    source: &SourceConfig,
-    signals: SignalSet,
-    carrier: Option<&Carrier>,
-) -> SourceOutcome {
-    let primary = signals.primary().cloned();
-    let mut detail = Map::new();
-    if let Some(primary) = &primary {
-        detail.insert(
-            "reason".into(),
-            Value::String(primary.reason.unwrap_or(primary.code).into()),
-        );
-    }
-    if let Some(carrier) = carrier {
-        detail.insert(
-            "carrier".into(),
-            carrier::carrier_detail(
-                &signals,
-                &carrier::CarrierEvidence {
-                    carrier: Some(carrier),
-                    verdict: None,
-                    o2: None,
-                    observed: None,
-                    writer: None,
-                    after: None,
-                    aux: None,
-                },
-            ),
-        );
-    }
-    SourceOutcome {
-        source_id: source.source_id.clone(),
-        status: primary
-            .as_ref()
-            .map(status_for_primary)
-            .unwrap_or(status::UNAVAILABLE),
-        code: primary.as_ref().map(|signal| signal.code),
-        detail: Some(Value::Object(detail)),
-        hits: Vec::new(),
-        warnings: Vec::new(),
-        error_message: primary.map(|signal| signal.message),
-        side_effects: Vec::new(),
-        violations: Vec::new(),
-    }
-}
-
 fn failure_outcome_detail(
     source: &SourceConfig,
     signals: SignalSet,
@@ -1094,10 +1180,12 @@ fn search_carrier(
     if let Some(carrier) = &carrier {
         #[cfg(feature = "test-hooks")]
         crate::recall::test_hooks::run_hook("before_open_hook");
+        // Count the *attempt*, not the success: a zero counter must prove that
+        // SQLite was never asked to open the carrier.
+        #[cfg(feature = "test-hooks")]
+        crate::recall::test_hooks::increment("hermes_sqlite_open");
         match carrier::open_carrier(carrier) {
             Ok(opened) => {
-                #[cfg(feature = "test-hooks")]
-                crate::recall::test_hooks::increment("hermes_sqlite_open");
                 conn = Some(opened);
                 #[cfg(feature = "test-hooks")]
                 crate::recall::test_hooks::run_hook("after_open_hook");
@@ -1110,12 +1198,9 @@ fn search_carrier(
         if let Some(conn) = conn.as_ref() {
             schema_probe(conn, &mut signals);
             let observation = carrier::observe_before(conn, carrier);
+            barrier_wait(carrier);
             let mut tracker = BudgetTracker::new(budget);
-            #[cfg(feature = "test-hooks")]
-            let long_sql = carrier.long_sql || crate::recall::test_hooks::long_sql();
-            #[cfg(not(feature = "test-hooks"))]
-            let long_sql = carrier.long_sql;
-            tracker.enable_long_sql(long_sql);
+            tracker.enable_long_sql(carrier.long_sql);
             install_progress(conn, &tracker);
             let watchdog = InterruptWatchdog::arm(conn, tracker.watchdog_after());
             if let Err(error) = conn.execute_batch("BEGIN DEFERRED") {
@@ -1169,7 +1254,7 @@ fn search_carrier(
             // stop the watchdog, remove the cancel source, end the transaction.
             drop(watchdog);
             remove_progress(conn);
-            end_read_tx(conn, &mut signals);
+            let _ = end_read_tx(conn, &mut signals);
             #[cfg(feature = "test-hooks")]
             crate::recall::test_hooks::capture(
                 "tx_release_state",
