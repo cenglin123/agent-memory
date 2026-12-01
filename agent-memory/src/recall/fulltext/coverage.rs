@@ -49,6 +49,8 @@ fn open_index(path: &Path) -> Option<Connection> {
     }
     let flags =
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    #[cfg(feature = "test-hooks")]
+    crate::recall::test_hooks::increment("cache_open");
     Connection::open_with_flags(path, flags).ok()
 }
 

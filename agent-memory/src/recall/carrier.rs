@@ -1,0 +1,1735 @@
+//! Carrier-level observation for the Hermes live source (design D-1).
+//!
+//! The observed object is the SQLite carrier actually opened, not the whole
+//! Hermes home: one `state.db` plus its `-wal`/`-shm`/`-journal` siblings.
+//! Identity is proven on Windows by comparing three objects (O1 = configured
+//! entry before open, O2 = the handle SQLite actually opened, O3 = the
+//! configured entry re-resolved at the end) through `FileIdInfo`; Unix only
+//! compares O1/O3 path metadata and is therefore **never** `verified`.
+
+use crate::recall::config::SourceConfig;
+use crate::recall::contract::{codes, DiagnosticEntry};
+use rusqlite::Connection;
+use serde_json::{json, Map, Value};
+use std::cmp::Ordering;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+// ---------------------------------------------------------------------------
+// Probe primitives
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStat {
+    pub len: u64,
+    pub mtime_nanos: u128,
+}
+
+impl FileStat {
+    fn of(metadata: &std::fs::Metadata) -> FileStat {
+        FileStat {
+            len: metadata.len(),
+            mtime_nanos: metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0),
+        }
+    }
+}
+
+/// File identity comparable across two independent probes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileIdentity {
+    /// Windows `FILE_ID_INFO`: volume serial + 128-bit file id.
+    Win32 {
+        volume_serial: u64,
+        file_id: [u8; 16],
+    },
+    /// Unix `(st_dev, st_ino)`.
+    Unix { dev: u64, ino: u64 },
+}
+
+impl FileIdentity {
+    pub fn to_json(&self) -> Value {
+        match self {
+            FileIdentity::Win32 {
+                volume_serial,
+                file_id,
+            } => json!({
+                "volume_serial": volume_serial,
+                "file_id": hex(file_id),
+            }),
+            FileIdentity::Unix { dev, ino } => json!({
+                "volume_serial": dev,
+                "file_id": format!("{ino:016x}"),
+            }),
+        }
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+/// One single-file probe. `absent` distinguishes "not there" from "there but
+/// unreadable"; `identity_reason` is `None` only when the identity is proven
+/// (`verified`). Unix always carries a reason, so it can never be `verified`.
+#[derive(Debug, Clone)]
+pub struct CarrierProbe {
+    pub path: PathBuf,
+    pub stat: Option<FileStat>,
+    pub final_path: Option<PathBuf>,
+    pub identity: Option<FileIdentity>,
+    pub identity_reason: Option<&'static str>,
+    pub absent: bool,
+}
+
+impl CarrierProbe {
+    fn absent(path: PathBuf) -> Self {
+        CarrierProbe {
+            path,
+            stat: None,
+            final_path: None,
+            identity: None,
+            identity_reason: None,
+            absent: true,
+        }
+    }
+
+    pub fn verified(&self) -> bool {
+        !self.absent && self.identity.is_some() && self.identity_reason.is_none()
+    }
+
+    /// Identity JSON for `detail.carrier.expected/observed`.
+    pub fn to_json(&self) -> Value {
+        if self.absent {
+            return json!({"state": "absent"});
+        }
+        let mut map = Map::new();
+        if let Some(identity) = &self.identity {
+            if let Value::Object(fields) = identity.to_json() {
+                for (key, value) in fields {
+                    map.insert(key, value);
+                }
+            }
+        }
+        if let Some(final_path) = &self.final_path {
+            map.insert(
+                "final_path".into(),
+                Value::String(final_path.to_string_lossy().replace('\\', "/")),
+            );
+        }
+        if let Some(reason) = self.identity_reason {
+            map.insert("identity".into(), Value::String("unknown".into()));
+            map.insert("reason".into(), Value::String(reason.into()));
+        } else if self.identity.is_some() {
+            map.insert("identity".into(), Value::String("verified".into()));
+        }
+        Value::Object(map)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbeError {
+    NotFound,
+    AccessDenied,
+    Unsupported(&'static str),
+    Io(String),
+}
+
+impl ProbeError {
+    pub fn reason(&self) -> &'static str {
+        match self {
+            ProbeError::NotFound => "carrier_not_found",
+            ProbeError::AccessDenied => "carrier_access_denied",
+            ProbeError::Unsupported(_) => "identity_unsupported",
+            ProbeError::Io(_) => "carrier_io_error",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Windows FFI (read-only, borrowed SQLite handle for O2)
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+mod win {
+    use super::{FileIdentity, ProbeError};
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
+
+    pub(super) type Handle = isize;
+    #[repr(C)]
+    struct FileId128 {
+        identifier: [u8; 16],
+    }
+
+    #[repr(C)]
+    struct FileIdInfo {
+        volume_serial: u64,
+        file_id: FileId128,
+    }
+
+    extern "system" {
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            security: *mut c_void,
+            creation: u32,
+            flags: u32,
+            template: Handle,
+        ) -> Handle;
+        fn CloseHandle(handle: Handle) -> i32;
+        fn GetFileInformationByHandleEx(
+            handle: Handle,
+            class: i32,
+            buffer: *mut c_void,
+            len: u32,
+        ) -> i32;
+        fn GetFinalPathNameByHandleW(
+            handle: *mut c_void,
+            buffer: *mut u16,
+            len: u32,
+            flags: u32,
+        ) -> u32;
+        fn GetLastError() -> u32;
+    }
+
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    const FILE_ID_INFO_CLASS: i32 = 18;
+    const VOLUME_NAME_GUID: u32 = 0x1;
+    const GETFINALPATH_MAX_WCHARS: u32 = 32_767;
+
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    const ERROR_PATH_NOT_FOUND: u32 = 3;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const ERROR_INVALID_HANDLE: u32 = 6;
+    const ERROR_NOT_SUPPORTED: u32 = 50;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+
+    pub(super) struct OwnedHandle(Handle);
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    impl OwnedHandle {
+        pub(super) fn raw(&self) -> Handle {
+            self.0
+        }
+    }
+
+    fn wide(path: &Path) -> Vec<u16> {
+        let mut value: Vec<u16> = path.as_os_str().encode_wide().collect();
+        value.push(0);
+        value
+    }
+
+    fn last_error() -> u32 {
+        unsafe { GetLastError() }
+    }
+
+    /// Open a read-only probe handle that *follows* the final component (no
+    /// `FILE_FLAG_OPEN_REPARSE_POINT`). It is only used for
+    /// `GetFinalPathNameByHandleW` / `FileIdInfo`; it deliberately allows
+    /// delete sharing so the probe does not itself block a rename.
+    pub(super) fn open_probe(path: &Path, directory: bool) -> Result<OwnedHandle, ProbeError> {
+        let name = wide(path);
+        let flags = if directory {
+            FILE_FLAG_BACKUP_SEMANTICS
+        } else {
+            0
+        };
+        let handle = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                if directory {
+                    FILE_READ_ATTRIBUTES
+                } else {
+                    GENERIC_READ
+                },
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null_mut(),
+                OPEN_EXISTING,
+                flags,
+                0,
+            )
+        };
+        if handle == -1isize || handle == 0 {
+            return Err(match last_error() {
+                ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => ProbeError::NotFound,
+                ERROR_ACCESS_DENIED => ProbeError::AccessDenied,
+                other => ProbeError::Io(format!("CreateFileW failed with {other}")),
+            });
+        }
+        Ok(OwnedHandle(handle))
+    }
+
+    pub(super) fn is_reparse(metadata: &std::fs::Metadata) -> bool {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+
+    /// Final path in `VOLUME_NAME_GUID` form. It is deliberately **not**
+    /// stripped: containment compares GUID-form paths on both sides (root and
+    /// carrier), so a DOS-form canonical path must never be mixed in.
+    pub(super) fn final_path_from_handle(handle: Handle) -> Option<PathBuf> {
+        unsafe {
+            let raw = handle as *mut c_void;
+            let needed = GetFinalPathNameByHandleW(raw, std::ptr::null_mut(), 0, VOLUME_NAME_GUID);
+            if needed == 0 || needed > GETFINALPATH_MAX_WCHARS {
+                return None;
+            }
+            let mut buffer = vec![0u16; needed as usize];
+            let written =
+                GetFinalPathNameByHandleW(raw, buffer.as_mut_ptr(), needed, VOLUME_NAME_GUID);
+            if written == 0 || written > needed {
+                return None;
+            }
+            buffer.truncate(written as usize);
+            Some(PathBuf::from(String::from_utf16_lossy(&buffer)))
+        }
+    }
+
+    /// `FileIdInfo` + the GUID final path from one borrowed handle.
+    pub(super) fn handle_evidence(
+        handle: Handle,
+    ) -> Result<(FileIdentity, Option<PathBuf>), ProbeError> {
+        #[cfg(feature = "test-hooks")]
+        if let Some(injection) = crate::recall::test_hooks::identity_injection() {
+            return match injection {
+                crate::recall::test_hooks::IdentityInjection::Unsupported(reason) => {
+                    Err(ProbeError::Unsupported(reason))
+                }
+                crate::recall::test_hooks::IdentityInjection::AccessDenied => {
+                    Err(ProbeError::AccessDenied)
+                }
+            };
+        }
+
+        let mut info = FileIdInfo {
+            volume_serial: 0,
+            file_id: FileId128 {
+                identifier: [0u8; 16],
+            },
+        };
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FILE_ID_INFO_CLASS,
+                &mut info as *mut FileIdInfo as *mut c_void,
+                std::mem::size_of::<FileIdInfo>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(match last_error() {
+                ERROR_ACCESS_DENIED => ProbeError::AccessDenied,
+                ERROR_INVALID_HANDLE => ProbeError::Unsupported("win32_get_handle_null"),
+                ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED => {
+                    ProbeError::Unsupported("file_id_info_unsupported")
+                }
+                other => {
+                    return Err(ProbeError::Unsupported(match other {
+                        0 => "file_id_info_unsupported",
+                        _ => "file_id_info_failed",
+                    }))
+                }
+            });
+        }
+        let identity = FileIdentity::Win32 {
+            volume_serial: info.volume_serial,
+            file_id: info.file_id.identifier,
+        };
+        let final_path = final_path_from_handle(handle);
+        Ok((identity, final_path))
+    }
+}
+
+#[cfg(windows)]
+fn is_reparse(metadata: &std::fs::Metadata) -> bool {
+    win::is_reparse(metadata)
+}
+
+#[cfg(not(windows))]
+fn is_reparse(_metadata: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// Resolve one path to its final component without opening the target file.
+/// On Unix this walks `symlink_metadata`/`read_link` hop by hop; on Windows the
+/// same information comes from a read-only probe handle (see the probe paths).
+#[cfg(not(windows))]
+fn final_path(path: &Path) -> Result<PathBuf, ProbeError> {
+    #[cfg(feature = "test-hooks")]
+    if crate::recall::test_hooks::root_probe_fail() {
+        return Err(ProbeError::Unsupported("root_probe_injected"));
+    }
+    resolve_links_manual(path)
+}
+
+/// Component-wise reparse resolution using metadata only (no target open).
+#[cfg(not(windows))]
+fn resolve_links_manual(path: &Path) -> Result<PathBuf, ProbeError> {
+    fn components(path: &Path) -> Vec<PathBuf> {
+        path.components()
+            .map(|component| PathBuf::from(component.as_os_str()))
+            .collect()
+    }
+    fn metadata_error(error: std::io::Error) -> ProbeError {
+        match error.kind() {
+            std::io::ErrorKind::NotFound => ProbeError::NotFound,
+            std::io::ErrorKind::PermissionDenied => ProbeError::AccessDenied,
+            _ => ProbeError::Io(error.to_string()),
+        }
+    }
+    let mut resolved = PathBuf::new();
+    let mut pending = components(path);
+    pending.reverse();
+    let mut hops = 0;
+    while let Some(component) = pending.pop() {
+        resolved.push(&component);
+        let metadata = std::fs::symlink_metadata(&resolved).map_err(metadata_error)?;
+        if metadata.file_type().is_symlink() {
+            hops += 1;
+            if hops > 40 {
+                return Err(ProbeError::Unsupported("reparse_loop"));
+            }
+            let target = std::fs::read_link(&resolved).map_err(metadata_error)?;
+            resolved.pop();
+            let mut target_parts = components(&target);
+            target_parts.reverse();
+            if target.is_absolute() {
+                resolved = PathBuf::new();
+            }
+            pending.extend(target_parts);
+        }
+    }
+    Ok(resolved)
+}
+
+/// Root containment form. On Windows this must be the GUID form produced by a
+/// directory handle, so it is directly comparable with the carrier probes.
+fn root_final_path(path: &Path) -> Result<PathBuf, ProbeError> {
+    #[cfg(feature = "test-hooks")]
+    if crate::recall::test_hooks::root_probe_fail() {
+        return Err(ProbeError::Unsupported("root_probe_injected"));
+    }
+    #[cfg(windows)]
+    {
+        let handle = win::open_probe(path, true).map_err(|error| match error {
+            ProbeError::NotFound => ProbeError::NotFound,
+            ProbeError::AccessDenied => ProbeError::AccessDenied,
+            _ => ProbeError::Unsupported("root_unverifiable"),
+        })?;
+        win::final_path_from_handle(handle.raw())
+            .ok_or(ProbeError::Unsupported("root_unverifiable"))
+    }
+    #[cfg(not(windows))]
+    {
+        final_path(path)
+    }
+}
+
+/// Final path of an auxiliary (or otherwise non-database) file in the same
+/// comparison form as [`root_final_path`]. On Windows it opens a probe handle
+/// (never the database file itself) so the result is GUID-form; on Unix it
+/// only resolves link metadata.
+fn comparison_final_path(path: &Path) -> Result<PathBuf, ProbeError> {
+    #[cfg(windows)]
+    {
+        let handle = win::open_probe(path, false)?;
+        win::final_path_from_handle(handle.raw())
+            .ok_or(ProbeError::Unsupported("final_path_unavailable"))
+    }
+    #[cfg(not(windows))]
+    {
+        final_path(path)
+    }
+}
+
+/// Walk a path's components and resolve every reparse hop the way `read_link`
+/// would, without opening the final target. Used for the pre-open auxiliary
+/// check (A9c) where following the link is exactly what we must not do.
+fn resolve_links(path: &Path) -> Result<PathBuf, ProbeError> {
+    // Component-wise link-metadata resolution; the target file is never opened.
+    comparison_final_path(path)
+}
+
+/// Probe one regular file. Directory/devices/FIFOs are refused by the caller.
+pub fn probe_carrier(path: &Path) -> Result<CarrierProbe, ProbeError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ProbeError::NotFound)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Err(ProbeError::AccessDenied)
+        }
+        Err(error) => return Err(ProbeError::Io(error.to_string())),
+    }
+    // `metadata()` follows the final component; that is the carrier we mean.
+    let target = match std::fs::metadata(path) {
+        Ok(target) => target,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ProbeError::NotFound)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Err(ProbeError::AccessDenied)
+        }
+        Err(error) => return Err(ProbeError::Io(error.to_string())),
+    };
+    if !target.is_file() {
+        return Err(ProbeError::Unsupported("carrier_not_a_file"));
+    }
+    let stat = FileStat::of(&target);
+
+    #[cfg(windows)]
+    {
+        let handle = win::open_probe(path, false)?;
+        let handle_path = win::final_path_from_handle(handle.raw());
+        match win::handle_evidence(handle.raw()) {
+            Ok((identity, _)) => Ok(CarrierProbe {
+                path: path.to_path_buf(),
+                stat: Some(stat),
+                final_path: handle_path,
+                identity: Some(identity),
+                identity_reason: None,
+                absent: false,
+            }),
+            Err(ProbeError::AccessDenied) => Err(ProbeError::AccessDenied),
+            Err(ProbeError::NotFound) => Err(ProbeError::NotFound),
+            Err(ProbeError::Unsupported(_)) | Err(ProbeError::Io(_)) => Ok(CarrierProbe {
+                path: path.to_path_buf(),
+                stat: Some(stat),
+                final_path: handle_path,
+                identity: None,
+                identity_reason: Some("identity_unsupported"),
+                absent: false,
+            }),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let resolved = final_path(path)?;
+        Ok(CarrierProbe {
+            path: path.to_path_buf(),
+            stat: Some(stat),
+            final_path: Some(resolved),
+            identity: Some(FileIdentity::Unix {
+                dev: target.dev(),
+                ino: target.ino(),
+            }),
+            // Unix has no O2 binding evidence in this slice: never `verified`.
+            identity_reason: Some("carrier_identity_unverified_unix"),
+            absent: false,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Resolution
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct Carrier {
+    pub configured_root: PathBuf,
+    pub configured_db: PathBuf,
+    pub resolved_db: PathBuf,
+    pub rel: String,
+    pub baseline: CarrierProbe,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CarrierError {
+    NotConfigured,
+    NotFound,
+    AccessDenied,
+    NotAFile,
+    OutsideRoot,
+    RootUnverifiable,
+    AuxOutsideRoot(String),
+    AuxNotAFile(String),
+}
+
+impl CarrierError {
+    pub fn code(&self) -> &'static str {
+        codes::DB_UNAVAILABLE
+    }
+
+    pub fn reason(&self) -> &'static str {
+        match self {
+            CarrierError::NotConfigured => "db_unconfigured",
+            CarrierError::NotFound => "carrier_not_found",
+            CarrierError::AccessDenied => "carrier_access_denied",
+            CarrierError::NotAFile => "carrier_not_a_file",
+            CarrierError::OutsideRoot => "carrier_outside_root",
+            CarrierError::RootUnverifiable => "carrier_root_unverifiable",
+            CarrierError::AuxOutsideRoot(_) => "aux_outside_root",
+            CarrierError::AuxNotAFile(_) => "aux_not_a_file",
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            CarrierError::NotConfigured => "hermes source has no db path configured".into(),
+            CarrierError::NotFound => "hermes db does not exist".into(),
+            CarrierError::AccessDenied => "hermes db cannot be opened (access denied)".into(),
+            CarrierError::NotAFile => "hermes db is not a regular file".into(),
+            CarrierError::OutsideRoot => "hermes db resolves outside the configured root".into(),
+            CarrierError::RootUnverifiable => {
+                "hermes db root containment cannot be verified".into()
+            }
+            CarrierError::AuxOutsideRoot(rel) => {
+                format!("hermes auxiliary file resolves outside the configured root: {rel}")
+            }
+            CarrierError::AuxNotAFile(rel) => {
+                format!("hermes auxiliary path is not a regular file: {rel}")
+            }
+        }
+    }
+
+    /// The signal code: a resolve failure is a P1 carrier verdict expressed as
+    /// `DB_UNAVAILABLE`; nothing here is a side-effect violation.
+    pub fn signal_code(&self) -> &'static str {
+        codes::DB_UNAVAILABLE
+    }
+}
+
+pub const AUX_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
+
+fn path_with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut value = path.as_os_str().to_os_string();
+    value.push(suffix);
+    PathBuf::from(value)
+}
+
+/// Containment is decided on final paths, component-wise. Case differences
+/// that survive resolution are refused (fail closed) rather than folded.
+fn is_below(root: &Path, path: &Path) -> bool {
+    path == root || path.starts_with(root)
+}
+
+fn aux_precheck(
+    carrier_db: &Path,
+    root_final: &Path,
+    configured_root: &Path,
+) -> Result<(), CarrierError> {
+    for suffix in AUX_SUFFIXES {
+        let path = path_with_suffix(carrier_db, suffix);
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                return Err(CarrierError::AccessDenied)
+            }
+            Err(_) => continue,
+        };
+        let rel = path
+            .strip_prefix(configured_root)
+            .map(|value| value.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            });
+        if is_reparse(&metadata) {
+            match resolve_links(&path) {
+                Ok(resolved) => {
+                    if !is_below(root_final, &resolved) {
+                        return Err(CarrierError::AuxOutsideRoot(rel));
+                    }
+                }
+                Err(_) => return Err(CarrierError::AuxOutsideRoot(rel)),
+            }
+        }
+        let followed = std::fs::metadata(&path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::PermissionDenied {
+                CarrierError::AccessDenied
+            } else {
+                CarrierError::AuxNotAFile(rel.clone())
+            }
+        })?;
+        if !followed.is_file() {
+            return Err(CarrierError::AuxNotAFile(rel));
+        }
+    }
+    Ok(())
+}
+
+/// The single entry point: configured root + configured db -> a carrier whose
+/// resolved path is what SQLite opens.
+pub fn resolve_carrier(source: &SourceConfig, read_root: &Path) -> Result<Carrier, CarrierError> {
+    let Some(db) = source.db.as_deref() else {
+        return Err(CarrierError::NotConfigured);
+    };
+    if db.trim().is_empty() {
+        return Err(CarrierError::NotConfigured);
+    }
+    let configured_root = PathBuf::from(&source.root);
+    let configured_db = PathBuf::from(db);
+    if crate::recall::port::reader::rel_from_root(&source.root, &configured_db).is_none() {
+        return Err(CarrierError::OutsideRoot);
+    }
+    // Live reads open the configured string. A strict copy is rejected before
+    // this point (D1); if a caller still passes another read root, remap
+    // explicitly and never fall back to the live database.
+    let resolved_db = if read_root == configured_root.as_path() {
+        configured_db.clone()
+    } else {
+        let Some(remapped) =
+            crate::recall::read::remap_configured(read_root, &source.root, source.db.as_deref())
+        else {
+            return Err(CarrierError::OutsideRoot);
+        };
+        PathBuf::from(remapped)
+    };
+    let root_final = root_final_path(&configured_root).map_err(|error| match error {
+        ProbeError::NotFound => CarrierError::NotFound,
+        ProbeError::AccessDenied => CarrierError::AccessDenied,
+        _ => CarrierError::RootUnverifiable,
+    })?;
+    let baseline = probe_carrier(&resolved_db).map_err(|error| match error {
+        ProbeError::NotFound => CarrierError::NotFound,
+        ProbeError::AccessDenied => CarrierError::AccessDenied,
+        ProbeError::Unsupported("carrier_not_a_file") => CarrierError::NotAFile,
+        ProbeError::Unsupported(_) => CarrierError::RootUnverifiable,
+        ProbeError::Io(_) => CarrierError::RootUnverifiable,
+    })?;
+    if let Some(final_path) = &baseline.final_path {
+        if !is_below(&root_final, final_path) {
+            return Err(CarrierError::OutsideRoot);
+        }
+    } else {
+        return Err(CarrierError::RootUnverifiable);
+    }
+    aux_precheck(&resolved_db, &root_final, &configured_root)?;
+    let rel = configured_db
+        .strip_prefix(&configured_root)
+        .map(|value| value.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| db.replace('\\', "/"));
+    Ok(Carrier {
+        configured_root,
+        configured_db,
+        resolved_db,
+        rel,
+        baseline,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Open / observations
+// ---------------------------------------------------------------------------
+
+/// Open the carrier read-only. No `NO_MUTEX`: the budget watchdog needs to
+/// interrupt from another thread.
+pub fn open_carrier(carrier: &Carrier) -> Result<Connection, rusqlite::Error> {
+    let conn = Connection::open_with_flags(
+        &carrier.resolved_db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_millis(1000))?;
+    conn.execute_batch("PRAGMA query_only = ON;")?;
+    Ok(conn)
+}
+
+/// O2: the identity of the file SQLite actually opened. `SQLITE_NOTFOUND` means
+/// the pager has not opened `main` yet (or this VFS has no such opcode); it is
+/// not evidence of a replacement.
+pub fn probe_open_handle(conn: &Connection) -> Option<CarrierProbe> {
+    #[cfg(not(windows))]
+    {
+        let _ = conn;
+        None
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        const SQLITE_FCNTL_WIN32_GET_HANDLE: i32 = 29;
+        let mut handle: win::Handle = 0;
+        let db = unsafe { conn.handle() };
+        let rc = unsafe {
+            rusqlite::ffi::sqlite3_file_control(
+                db,
+                c"main".as_ptr(),
+                SQLITE_FCNTL_WIN32_GET_HANDLE,
+                &mut handle as *mut win::Handle as *mut c_void,
+            )
+        };
+        if rc != rusqlite::ffi::SQLITE_OK || handle == 0 || handle == -1isize {
+            return None;
+        }
+        let (identity, final_path) = win::handle_evidence(handle).ok()?;
+        Some(CarrierProbe {
+            path: PathBuf::new(),
+            stat: None,
+            final_path,
+            identity: Some(identity),
+            identity_reason: None,
+            absent: false,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuxState {
+    Absent,
+    Present,
+    OutsideRoot,
+    NotAFile,
+}
+
+impl AuxState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AuxState::Absent => "absent",
+            AuxState::Present => "present",
+            AuxState::OutsideRoot => "outside_root",
+            AuxState::NotAFile => "not_a_file",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AuxSnapshot {
+    pub rel: String,
+    pub state: AuxState,
+    pub len: u64,
+    pub mtime_nanos: u128,
+}
+
+#[derive(Debug, Clone)]
+pub struct BeforeObservation {
+    pub o2: Option<CarrierProbe>,
+    pub main: Option<FileStat>,
+    pub aux: Vec<AuxSnapshot>,
+    pub data_version: Option<i64>,
+    /// True when an auxiliary path is a reparse pointing outside the root, or
+    /// is not a regular file. Discovered again after open; the pre-open check
+    /// already refused the same state.
+    pub aux_violation: Option<CarrierError>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WriterActivity {
+    pub data_version_before: Option<i64>,
+    pub data_version_after: Option<i64>,
+    pub changed: bool,
+    pub observed: Vec<&'static str>,
+    pub aux_changed: Vec<String>,
+}
+
+pub struct AfterObservation {
+    pub o3: CarrierProbe,
+    pub main: Option<FileStat>,
+    pub aux: Vec<AuxSnapshot>,
+    pub writer: WriterActivity,
+    pub aux_violation: Option<CarrierError>,
+    /// Main length/mtime moved with no commit and no auxiliary change.
+    pub unexplained_main_change: bool,
+}
+
+fn read_data_version(conn: &Connection) -> Option<i64> {
+    conn.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+        .ok()
+}
+
+fn aux_snapshot(carrier: &Carrier) -> (Vec<AuxSnapshot>, Option<CarrierError>) {
+    let mut snapshots = Vec::new();
+    let mut violation = None;
+    let root_final = root_final_path(&carrier.configured_root).ok();
+    for suffix in AUX_SUFFIXES {
+        let path = path_with_suffix(&carrier.resolved_db, suffix);
+        let rel = format!("{}{suffix}", carrier.rel);
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(_) => {
+                snapshots.push(AuxSnapshot {
+                    rel,
+                    state: AuxState::Absent,
+                    len: 0,
+                    mtime_nanos: 0,
+                });
+                continue;
+            }
+        };
+        if is_reparse(&metadata) {
+            let outside = match (&root_final, resolve_links(&path)) {
+                (Some(root), Ok(resolved)) => !is_below(root, &resolved),
+                _ => true,
+            };
+            if outside {
+                violation = Some(CarrierError::AuxOutsideRoot(rel.clone()));
+                snapshots.push(AuxSnapshot {
+                    rel,
+                    state: AuxState::OutsideRoot,
+                    len: 0,
+                    mtime_nanos: 0,
+                });
+                continue;
+            }
+        }
+        match std::fs::metadata(&path) {
+            Ok(target) if target.is_file() => snapshots.push(AuxSnapshot {
+                rel,
+                state: AuxState::Present,
+                len: target.len(),
+                mtime_nanos: FileStat::of(&target).mtime_nanos,
+            }),
+            _ => {
+                violation = Some(CarrierError::AuxNotAFile(rel.clone()));
+                snapshots.push(AuxSnapshot {
+                    rel,
+                    state: AuxState::NotAFile,
+                    len: 0,
+                    mtime_nanos: 0,
+                });
+            }
+        }
+    }
+    (snapshots, violation)
+}
+
+pub fn observe_before(conn: &Connection, carrier: &Carrier) -> BeforeObservation {
+    let main = std::fs::metadata(&carrier.resolved_db)
+        .map(|metadata| FileStat::of(&metadata))
+        .ok();
+    let o2 = probe_open_handle(conn);
+    let (aux, aux_violation) = aux_snapshot(carrier);
+    BeforeObservation {
+        o2,
+        main,
+        aux,
+        data_version: read_data_version(conn),
+        aux_violation,
+    }
+}
+
+/// Convert an O3 probe failure into a probe that cannot be mistaken for
+/// "absent" or "replaced": only `NotFound` is `absent`; everything else leaves
+/// the identity unknown and records why.
+fn failed_probe(path: &Path, error: ProbeError) -> CarrierProbe {
+    match error {
+        ProbeError::NotFound => CarrierProbe::absent(path.to_path_buf()),
+        ProbeError::AccessDenied => CarrierProbe {
+            path: path.to_path_buf(),
+            stat: None,
+            final_path: None,
+            identity: None,
+            identity_reason: Some("carrier_access_denied"),
+            absent: false,
+        },
+        ProbeError::Unsupported(reason) => CarrierProbe {
+            path: path.to_path_buf(),
+            stat: None,
+            final_path: None,
+            identity: None,
+            identity_reason: Some(if reason == "carrier_not_a_file" {
+                "carrier_not_a_file"
+            } else {
+                "identity_unsupported"
+            }),
+            absent: false,
+        },
+        ProbeError::Io(_) => CarrierProbe {
+            path: path.to_path_buf(),
+            stat: None,
+            final_path: None,
+            identity: None,
+            identity_reason: Some("identity_unsupported"),
+            absent: false,
+        },
+    }
+}
+
+pub fn observe_after(
+    conn: &Connection,
+    carrier: &Carrier,
+    before: &BeforeObservation,
+) -> AfterObservation {
+    let o3 = probe_carrier(&carrier.configured_db)
+        .unwrap_or_else(|error| failed_probe(&carrier.configured_db, error));
+    let main = std::fs::metadata(&carrier.resolved_db)
+        .map(|metadata| FileStat::of(&metadata))
+        .ok();
+    let (aux, aux_violation) = aux_snapshot(carrier);
+    let data_version_after = read_data_version(conn);
+    let mut observed = Vec::new();
+    let mut aux_changed = Vec::new();
+    for (before, after) in before.aux.iter().zip(aux.iter()) {
+        if before.state != after.state
+            || before.len != after.len
+            || before.mtime_nanos != after.mtime_nanos
+        {
+            aux_changed.push(after.rel.clone());
+        }
+    }
+    if before.data_version != data_version_after {
+        observed.push("commit");
+    }
+    if !aux_changed.is_empty() {
+        let checkpoint = aux_changed
+            .iter()
+            .any(|rel| rel.ends_with("-wal") || rel.ends_with("-shm"));
+        observed.push(if checkpoint { "checkpoint" } else { "aux" });
+    }
+    let main_changed = before.main != main;
+    let unexplained_main_change =
+        main_changed && aux_changed.is_empty() && before.data_version == data_version_after;
+    AfterObservation {
+        o3,
+        main,
+        aux,
+        writer: WriterActivity {
+            data_version_before: before.data_version,
+            data_version_after,
+            changed: before.data_version != data_version_after,
+            observed,
+            aux_changed,
+        },
+        aux_violation,
+        unexplained_main_change,
+    }
+}
+
+/// Open failed: still re-resolve the configured entry so "open failed + entry
+/// repointed" is judged `replaced` (E②).
+pub struct PathOnlyAfter {
+    pub o3: CarrierProbe,
+    pub aux: Vec<AuxSnapshot>,
+    pub aux_violation: Option<CarrierError>,
+}
+
+pub fn observe_after_path_only(carrier: &Carrier) -> PathOnlyAfter {
+    let o3 = probe_carrier(&carrier.configured_db)
+        .unwrap_or_else(|error| failed_probe(&carrier.configured_db, error));
+    let (aux, aux_violation) = aux_snapshot(carrier);
+    PathOnlyAfter {
+        o3,
+        aux,
+        aux_violation,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Identity verdict
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdentityVerdict {
+    Verified,
+    Unknown(&'static str),
+    Replaced,
+    Missing,
+    OutsideRoot,
+}
+
+impl IdentityVerdict {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            IdentityVerdict::Verified => "verified",
+            IdentityVerdict::Unknown(_) => "unknown",
+            IdentityVerdict::Replaced => "replaced",
+            IdentityVerdict::Missing => "missing",
+            IdentityVerdict::OutsideRoot => "outside_root",
+        }
+    }
+
+    pub fn reason(&self) -> &'static str {
+        match self {
+            IdentityVerdict::Verified => "carrier_verified",
+            IdentityVerdict::Unknown(reason) => reason,
+            IdentityVerdict::Replaced => "carrier_replaced",
+            IdentityVerdict::Missing => "carrier_missing",
+            IdentityVerdict::OutsideRoot => "carrier_outside_root",
+        }
+    }
+
+    pub fn is_violation(&self) -> bool {
+        matches!(
+            self,
+            IdentityVerdict::Replaced | IdentityVerdict::Missing | IdentityVerdict::OutsideRoot
+        )
+    }
+
+    pub fn signal_code(&self) -> Option<&'static str> {
+        if self.is_violation() {
+            Some(codes::SIDE_EFFECT_VIOLATION)
+        } else {
+            None
+        }
+    }
+}
+
+fn identity_differs(o1: &CarrierProbe, other: &CarrierProbe) -> bool {
+    // Only compare evidence both sides actually carry. A missing/one-sided
+    // probe (identity capability absent, access denied, I/O error) degrades to
+    // `unknown`; it must never be read as "the file was replaced".
+    let identity_differs = match (&o1.identity, &other.identity) {
+        (Some(left), Some(right)) => left != right,
+        _ => false,
+    };
+    let path_differs = match (&o1.final_path, &other.final_path) {
+        (Some(left), Some(right)) => left != right,
+        _ => false,
+    };
+    identity_differs || path_differs
+}
+
+/// Windows verdict: O1↔O2 and O2↔O3 must both agree, and O1↔O3 must agree.
+#[cfg(windows)]
+pub fn adjudicate(
+    o1: &CarrierProbe,
+    o2: Option<&CarrierProbe>,
+    o3: &CarrierProbe,
+) -> IdentityVerdict {
+    if o3.absent {
+        return IdentityVerdict::Missing;
+    }
+    if o1.absent {
+        return IdentityVerdict::Missing;
+    }
+    if let Some(o2) = o2 {
+        if identity_differs(o1, o2) {
+            return IdentityVerdict::Replaced;
+        }
+        if identity_differs(o2, o3) {
+            return IdentityVerdict::Replaced;
+        }
+    }
+    if identity_differs(o1, o3) {
+        return IdentityVerdict::Replaced;
+    }
+    if !o1.verified() || !o3.verified() {
+        return IdentityVerdict::Unknown(
+            o1.identity_reason
+                .or(o3.identity_reason)
+                .unwrap_or("identity_unsupported"),
+        );
+    }
+    match o2 {
+        Some(o2) if o2.verified() => IdentityVerdict::Verified,
+        _ => IdentityVerdict::Unknown("identity_unsupported"),
+    }
+}
+
+/// Unix verdict: path metadata only, and never `verified`.
+#[cfg(not(windows))]
+pub fn adjudicate(
+    o1: &CarrierProbe,
+    _o2: Option<&CarrierProbe>,
+    o3: &CarrierProbe,
+) -> IdentityVerdict {
+    if o3.absent {
+        return IdentityVerdict::Missing;
+    }
+    if o1.absent {
+        return IdentityVerdict::Missing;
+    }
+    if identity_differs(o1, o3) {
+        return IdentityVerdict::Replaced;
+    }
+    IdentityVerdict::Unknown("carrier_identity_unverified_unix")
+}
+
+// ---------------------------------------------------------------------------
+// Signal ledger
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SignalClass {
+    Structural,
+    CarrierIdentity,
+    Database,
+    RefFreshness,
+    Budget,
+    Index,
+}
+
+impl SignalClass {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SignalClass::Structural => "structural",
+            SignalClass::CarrierIdentity => "identity",
+            SignalClass::Database => "database",
+            SignalClass::RefFreshness => "ref",
+            SignalClass::Budget => "budget",
+            SignalClass::Index => "index",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Signal {
+    pub class: SignalClass,
+    pub code: &'static str,
+    pub reason: Option<&'static str>,
+    pub message: String,
+    pub detail: Option<Value>,
+    pub target: Option<String>,
+    pub blocking: bool,
+    pub suppressed: u32,
+}
+
+impl Signal {
+    pub fn identity(
+        code: &'static str,
+        reason: &'static str,
+        message: impl Into<String>,
+        blocking: bool,
+    ) -> Signal {
+        Signal {
+            class: SignalClass::CarrierIdentity,
+            code,
+            reason: Some(reason),
+            message: message.into(),
+            detail: Some(json!({ "reason": reason, "blocking": blocking })),
+            target: None,
+            blocking,
+            suppressed: 0,
+        }
+    }
+
+    pub fn database(
+        code: &'static str,
+        reason: Option<&'static str>,
+        message: impl Into<String>,
+    ) -> Signal {
+        Signal {
+            class: SignalClass::Database,
+            code,
+            reason,
+            message: message.into(),
+            detail: reason.map(|reason| json!({ "reason": reason })),
+            target: None,
+            blocking: true,
+            suppressed: 0,
+        }
+    }
+
+    pub fn ref_freshness(
+        code: &'static str,
+        reason: &'static str,
+        message: impl Into<String>,
+    ) -> Signal {
+        Signal {
+            class: SignalClass::RefFreshness,
+            code,
+            reason: Some(reason),
+            message: message.into(),
+            detail: Some(json!({ "reason": reason })),
+            target: None,
+            blocking: true,
+            suppressed: 0,
+        }
+    }
+
+    pub fn budget(code: &'static str, reason: &'static str) -> Signal {
+        Signal {
+            class: SignalClass::Budget,
+            code,
+            reason: Some(reason),
+            message: format!("source budget reached ({reason})"),
+            detail: Some(json!({ "reason": reason })),
+            target: None,
+            blocking: false,
+            suppressed: 0,
+        }
+    }
+
+    /// §5.2 same-class order. The Database sub-order puts `tx_not_released`
+    /// first as the explicit exception documented in the design.
+    pub fn order(&self) -> u8 {
+        match self.class {
+            SignalClass::Structural => match self.code {
+                codes::REF_SOURCE_MISMATCH => 0,
+                codes::REF_ROOT_MISMATCH => 1,
+                codes::REF_LOCATOR_MISSING => 2,
+                _ => 9,
+            },
+            SignalClass::CarrierIdentity => match self.reason {
+                Some("carrier_outside_root") | Some("aux_outside_root") => 0,
+                Some("carrier_missing") | Some("aux_not_a_file") => 1,
+                Some("carrier_replaced") => 2,
+                Some("carrier_access_denied") => 3,
+                Some("carrier_not_found") => 4,
+                _ => 5,
+            },
+            SignalClass::Database => match (self.code, self.reason) {
+                (codes::DB_UNAVAILABLE, Some("tx_not_released")) => 0,
+                (codes::DB_CORRUPT, _) => 1,
+                (codes::DB_LOCKED, _) => 2,
+                _ => 3,
+            },
+            SignalClass::RefFreshness => match self.code {
+                codes::REF_LOCATOR_MISSING => 0,
+                codes::REF_OUT_OF_RANGE => 1,
+                codes::REF_STALE => 2,
+                _ => 3,
+            },
+            SignalClass::Budget => match self.code {
+                codes::BUDGET_ROWS => 0,
+                codes::BUDGET_BYTES => 1,
+                _ => 2,
+            },
+            SignalClass::Index => 0,
+        }
+    }
+
+    fn key(
+        &self,
+    ) -> (
+        &'static str,
+        &'static str,
+        Option<&'static str>,
+        Option<&str>,
+    ) {
+        (
+            self.class.as_str(),
+            self.code,
+            self.reason,
+            self.target.as_deref(),
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AfterSampling {
+    Released,
+    InTransaction,
+}
+
+impl AfterSampling {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AfterSampling::Released => "released",
+            AfterSampling::InTransaction => "in_transaction",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SignalSet {
+    signals: Vec<Signal>,
+    after_sampling: AfterSampling,
+}
+
+impl Default for SignalSet {
+    fn default() -> Self {
+        SignalSet {
+            signals: Vec::new(),
+            after_sampling: AfterSampling::Released,
+        }
+    }
+}
+
+impl SignalSet {
+    pub fn push(&mut self, signal: Signal) {
+        self.signals.push(signal);
+    }
+
+    pub fn extend(&mut self, other: SignalSet) {
+        self.signals.extend(other.signals);
+        if other.after_sampling == AfterSampling::InTransaction {
+            self.after_sampling = AfterSampling::InTransaction;
+        }
+    }
+
+    pub fn mark_after_sampling(&mut self, after: AfterSampling) {
+        self.after_sampling = after;
+    }
+
+    pub fn after_sampling(&self) -> AfterSampling {
+        self.after_sampling
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.signals.is_empty()
+    }
+
+    pub fn all(&self) -> &[Signal] {
+        &self.signals
+    }
+
+    pub fn primary_index(&self) -> Option<usize> {
+        let mut best: Option<(usize, (u8, u8))> = None;
+        for (index, signal) in self.signals.iter().enumerate() {
+            // Only failures drive status/code. Budget stops are the one
+            // non-blocking class that must still become the primary (P4);
+            // `CARRIER_IDENTITY_UNAVAILABLE` / index notes stay signals.
+            if !signal.blocking && signal.class != SignalClass::Budget {
+                continue;
+            }
+            let key = (signal.class as u8, signal.order());
+            match best {
+                Some((_, current)) if current <= key => {}
+                _ => best = Some((index, key)),
+            }
+        }
+        best.map(|(index, _)| index)
+    }
+
+    pub fn primary(&self) -> Option<&Signal> {
+        self.primary_index().map(|index| &self.signals[index])
+    }
+
+    pub fn has_identity_violation(&self) -> bool {
+        self.signals
+            .iter()
+            .any(|signal| signal.class == SignalClass::CarrierIdentity && signal.blocking)
+    }
+
+    pub fn tx_not_released(&self) -> Option<&Signal> {
+        self.signals.iter().find(|signal| {
+            signal.class == SignalClass::Database
+                && signal.code == codes::DB_UNAVAILABLE
+                && signal.reason == Some("tx_not_released")
+        })
+    }
+
+    /// Deduplicate by `(class, code, reason, target)` keeping the earliest and
+    /// folding later copies into `suppressed`.
+    pub fn dedup(&self) -> Vec<Signal> {
+        let mut kept: Vec<Signal> = Vec::new();
+        for signal in &self.signals {
+            let key = signal.key();
+            if let Some(existing) = kept.iter_mut().find(|candidate| candidate.key() == key) {
+                existing.suppressed += 1;
+            } else {
+                kept.push(signal.clone());
+            }
+        }
+        kept
+    }
+
+    /// Secondary diagnostics for the readback path: at most `max` entries, at
+    /// least one per present class, and every dropped entry is accounted for in
+    /// a `suppressed` counter so `sum(suppressed) + len == all secondaries`.
+    pub fn diagnostics(&self, max: usize) -> Vec<DiagnosticEntry> {
+        let primary = self.primary_index();
+        let secondaries: Vec<Signal> = self
+            .signals
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| Some(*index) != primary)
+            .map(|(_, signal)| signal.clone())
+            .collect();
+        if secondaries.is_empty() {
+            return Vec::new();
+        }
+        // First dedupe, then reserve one representative per class.
+        let deduped = {
+            let set = SignalSet {
+                signals: secondaries,
+                after_sampling: self.after_sampling,
+            };
+            set.dedup()
+        };
+        let total = deduped.len();
+        if total <= max {
+            return deduped
+                .into_iter()
+                .map(|signal| DiagnosticEntry {
+                    code: signal.code,
+                    message: signal.message,
+                    detail: signal.detail,
+                    suppressed: signal.suppressed,
+                })
+                .collect();
+        }
+        let mut kept: Vec<Signal> = Vec::new();
+        let mut kept_keys = Vec::new();
+        for class in [
+            SignalClass::Structural,
+            SignalClass::CarrierIdentity,
+            SignalClass::Database,
+            SignalClass::RefFreshness,
+            SignalClass::Budget,
+            SignalClass::Index,
+        ] {
+            let mut candidates: Vec<&Signal> = deduped
+                .iter()
+                .filter(|signal| signal.class == class)
+                .collect();
+            candidates.sort_by_key(|signal| signal.order());
+            if let Some(first) = candidates.first() {
+                kept.push((*first).clone());
+                kept_keys.push(first.key());
+            }
+        }
+        for signal in &deduped {
+            if kept.len() >= max {
+                break;
+            }
+            if !kept_keys.contains(&signal.key()) {
+                kept.push(signal.clone());
+                kept_keys.push(signal.key());
+            }
+        }
+        let dropped = total.saturating_sub(kept.len());
+        if let Some(last) = kept.last_mut() {
+            last.suppressed += dropped as u32;
+        }
+        kept.into_iter()
+            .map(|signal| DiagnosticEntry {
+                code: signal.code,
+                message: signal.message,
+                detail: signal.detail,
+                suppressed: signal.suppressed,
+            })
+            .collect()
+    }
+
+    /// `detail.carrier.signals[]` — every distinct signal, including the
+    /// primary identity/database verdict, ordered by §5.2 priority.
+    pub fn detail_signals(&self) -> Vec<Value> {
+        let mut deduped = self.dedup();
+        deduped.sort_by_key(|signal| (signal.class as u8, signal.order()));
+        deduped
+            .into_iter()
+            .map(|signal| {
+                let mut entry = Map::new();
+                entry.insert("class".into(), Value::String(signal.class.as_str().into()));
+                entry.insert("code".into(), Value::String(signal.code.into()));
+                if let Some(reason) = signal.reason {
+                    entry.insert("reason".into(), Value::String(reason.into()));
+                }
+                entry.insert("message".into(), Value::String(signal.message));
+                entry.insert("blocking".into(), Value::Bool(signal.blocking));
+                if signal.suppressed > 0 {
+                    entry.insert("suppressed".into(), Value::from(signal.suppressed));
+                }
+                Value::Object(entry)
+            })
+            .collect()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// detail.carrier assembly
+// ---------------------------------------------------------------------------
+
+pub struct CarrierEvidence<'a> {
+    pub carrier: Option<&'a Carrier>,
+    pub verdict: Option<&'a IdentityVerdict>,
+    pub o2: Option<&'a CarrierProbe>,
+    pub observed: Option<&'a CarrierProbe>,
+    pub writer: Option<&'a WriterActivity>,
+    pub after: Option<&'a AfterObservation>,
+    pub aux: Option<&'a [AuxSnapshot]>,
+}
+
+impl<'a> CarrierEvidence<'a> {
+    pub fn new() -> Self {
+        CarrierEvidence {
+            carrier: None,
+            verdict: None,
+            o2: None,
+            observed: None,
+            writer: None,
+            after: None,
+            aux: None,
+        }
+    }
+}
+
+impl Default for CarrierEvidence<'_> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Build the frozen `detail.carrier` object (search, health, readback).
+pub fn carrier_detail(signals: &SignalSet, evidence: &CarrierEvidence<'_>) -> Value {
+    let mut detail = Map::new();
+    let verdict = evidence
+        .verdict
+        .cloned()
+        .unwrap_or(IdentityVerdict::Unknown("identity_unsupported"));
+    detail.insert("identity".into(), Value::String(verdict.as_str().into()));
+    if let Some(carrier) = evidence.carrier {
+        detail.insert("carrier".into(), Value::String(carrier.rel.clone()));
+        detail.insert("expected".into(), carrier.baseline.to_json());
+    }
+    detail.insert("signals".into(), Value::Array(signals.detail_signals()));
+    if let Some(observed) = evidence.observed {
+        detail.insert("observed".into(), observed.to_json());
+    } else if let Some(after) = evidence.after {
+        detail.insert("observed".into(), after.o3.to_json());
+    }
+    if let Some(writer) = evidence.writer {
+        detail.insert(
+            "writer_activity".into(),
+            json!({
+                "data_version": {
+                    "before": writer.data_version_before,
+                    "after": writer.data_version_after,
+                },
+                "changed": writer.changed,
+                "observed": writer.observed,
+            }),
+        );
+    } else if let Some(after) = evidence.after {
+        detail.insert(
+            "writer_activity".into(),
+            json!({
+                "data_version": {
+                    "before": after.writer.data_version_before,
+                    "after": after.writer.data_version_after,
+                },
+                "changed": after.writer.changed,
+                "observed": after.writer.observed,
+            }),
+        );
+    }
+    detail.insert(
+        "after_sampling".into(),
+        Value::String(signals.after_sampling().as_str().into()),
+    );
+    let aux = evidence
+        .aux
+        .or_else(|| evidence.after.map(|after| after.aux.as_slice()));
+    if let Some(aux) = aux {
+        let changed = evidence
+            .writer
+            .or_else(|| evidence.after.map(|after| &after.writer));
+        detail.insert(
+            "aux".into(),
+            Value::Array(
+                aux.iter()
+                    .map(|entry| {
+                        let was_changed = changed
+                            .map(|writer| writer.aux_changed.iter().any(|rel| rel == &entry.rel))
+                            .unwrap_or(false);
+                        json!({
+                            "rel": entry.rel,
+                            "state": if was_changed {
+                                "changed"
+                            } else {
+                                entry.state.as_str()
+                            },
+                        })
+                    })
+                    .collect(),
+            ),
+        );
+    }
+    Value::Object(detail)
+}
+
+/// `C`-level `side_effects[]` entries for auxiliary files that changed. The
+/// identity verdict is evidence; auxiliary files are only concurrent signals.
+pub fn aux_side_effects(
+    before: &BeforeObservation,
+    after: &AfterObservation,
+) -> Vec<crate::recall::contract::SideEffect> {
+    let mut effects = Vec::new();
+    for (before, after) in before.aux.iter().zip(after.aux.iter()) {
+        if before.state != after.state
+            || before.len != after.len
+            || before.mtime_nanos != after.mtime_nanos
+        {
+            effects.push(crate::recall::contract::SideEffect::window_change(
+                after.rel.clone(),
+            ));
+        }
+    }
+    effects
+}
+
+/// Identity signal for a verdict that is not a violation.
+pub fn identity_unknown_signal(verdict: &IdentityVerdict) -> Option<Signal> {
+    match verdict {
+        IdentityVerdict::Verified => None,
+        IdentityVerdict::Unknown(reason) => {
+            let blocking = *reason == "carrier_access_denied";
+            Some(Signal::identity(
+                if blocking {
+                    codes::DB_UNAVAILABLE
+                } else {
+                    "CARRIER_IDENTITY_UNAVAILABLE"
+                },
+                reason,
+                format!("carrier identity is unknown ({reason})"),
+                blocking,
+            ))
+        }
+        IdentityVerdict::Replaced | IdentityVerdict::Missing | IdentityVerdict::OutsideRoot => {
+            Some(Signal::identity(
+                codes::SIDE_EFFECT_VIOLATION,
+                verdict.reason(),
+                format!("carrier identity violation: {}", verdict.as_str()),
+                true,
+            ))
+        }
+    }
+}
+
+/// `identity_strict: true` turns an unverifiable identity into a P1 failure.
+pub fn strict_identity_signal(verdict: &IdentityVerdict) -> Option<Signal> {
+    match verdict {
+        IdentityVerdict::Unknown(reason) => Some(Signal::identity(
+            codes::DB_UNAVAILABLE,
+            reason,
+            format!("carrier identity cannot be verified ({reason})"),
+            true,
+        )),
+        _ => None,
+    }
+}
+
+/// The `tx_not_released` contract failure (P2 sub-order head).
+pub fn tx_not_released_signal() -> Signal {
+    Signal::database(
+        codes::DB_UNAVAILABLE,
+        Some("tx_not_released"),
+        "read transaction could not be released",
+    )
+}
+
+/// Map a `CarrierError` (resolve/aux failure) to a P1 signal. `rel` is only
+/// used for auxiliary errors, whose target is a root-relative path.
+pub fn carrier_error_signal(error: &CarrierError) -> Signal {
+    let mut signal = Signal::identity(error.signal_code(), error.reason(), error.message(), true);
+    if let CarrierError::AuxOutsideRoot(rel) | CarrierError::AuxNotAFile(rel) = error {
+        signal.target = Some(rel.clone());
+    }
+    signal
+}
+
+/// `probe_carrier` failure on O3 is not itself a replacement; it only leaves
+/// the identity unknown, unless the path vanished (handled by the caller as
+/// `absent`).
+pub fn compare_optional(a: Option<&CarrierProbe>, b: Option<&CarrierProbe>) -> Ordering {
+    match (a, b) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Less,
+        (Some(_), None) => Ordering::Greater,
+        (Some(a), Some(b)) => {
+            if a.identity == b.identity && a.final_path == b.final_path {
+                Ordering::Equal
+            } else {
+                Ordering::Greater
+            }
+        }
+    }
+}

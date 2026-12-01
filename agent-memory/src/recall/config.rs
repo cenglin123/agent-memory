@@ -120,6 +120,18 @@ pub struct SourceConfig {
     /// host configuration names. Relative patterns resolve against the
     /// configuration file's directory, and `~` is expanded.
     pub extra_files: Vec<String>,
+    /// Hermes `diagnostics.carrier` switches. Default: carrier observation on,
+    /// identity failures non-blocking, no whole-tree window.
+    pub carrier: CarrierOptions,
+}
+
+/// `sources[].diagnostics.carrier` (§3.6 / §7.1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CarrierOptions {
+    /// Fail closed when the platform cannot prove the carrier identity.
+    pub identity_strict: bool,
+    /// Diagnostic-only whole-tree window. Never changes error priority.
+    pub observe_root: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -617,6 +629,7 @@ fn parse_source(value: &Value, index: usize, v2: bool) -> Result<SourceConfig, R
         allowed.push("storage");
     } else if kind == SourceKind::Hermes {
         allowed.push("db");
+        allowed.push("diagnostics");
     }
     if kind == SourceKind::Docs {
         allowed.push("include");
@@ -786,6 +799,11 @@ fn parse_source(value: &Value, index: usize, v2: bool) -> Result<SourceConfig, R
 
     let include = parse_glob_list(map, "include", &path)?;
     let exclude = parse_glob_list(map, "exclude", &path)?;
+    let carrier = if kind == SourceKind::Hermes {
+        parse_carrier_options(map, &path)?
+    } else {
+        CarrierOptions::default()
+    };
 
     Ok(SourceConfig {
         source_id,
@@ -802,7 +820,41 @@ fn parse_source(value: &Value, index: usize, v2: bool) -> Result<SourceConfig, R
         config_path,
         key,
         extra_files,
+        carrier,
     })
+}
+
+/// `sources[].diagnostics.carrier`: two booleans, unknown keys rejected so a
+/// typo cannot silently disable the strict mode.
+fn parse_carrier_options(
+    map: &Map<String, Value>,
+    path: &str,
+) -> Result<CarrierOptions, RecallError> {
+    let Some(value) = map.get("diagnostics") else {
+        return Ok(CarrierOptions::default());
+    };
+    let diagnostics_path = format!("{path}.diagnostics");
+    let diagnostics = as_object(value, &diagnostics_path)?;
+    reject_unknown(diagnostics, &["carrier"], &diagnostics_path)?;
+    let Some(value) = diagnostics.get("carrier") else {
+        return Ok(CarrierOptions::default());
+    };
+    let carrier_path = format!("{diagnostics_path}.carrier");
+    let carrier = as_object(value, &carrier_path)?;
+    reject_unknown(carrier, &["identity_strict", "observe_root"], &carrier_path)?;
+    let mut options = CarrierOptions::default();
+    for (key, slot) in [
+        ("identity_strict", &mut options.identity_strict),
+        ("observe_root", &mut options.observe_root),
+    ] {
+        if let Some(value) = carrier.get(key) {
+            *slot =
+                value
+                    .as_bool()
+                    .ok_or_else(|| invalid_type(&format!("{carrier_path}.{key}"), "boolean"))?;
+        }
+    }
+    Ok(options)
 }
 
 /// `memfiles` file allow-list: a non-empty array of drive-absolute patterns.

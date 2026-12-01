@@ -1201,6 +1201,8 @@ pub fn open_for_query(
         return (unreachable_connection(), path, IndexState::Missing);
     }
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    #[cfg(feature = "test-hooks")]
+    crate::recall::test_hooks::increment("cache_open");
     let conn = match Connection::open_with_flags(&path, flags) {
         Ok(conn) => conn,
         Err(err) => {

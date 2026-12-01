@@ -233,6 +233,7 @@ impl SearchRequest {
                     max_bytes_per_source: max_bytes,
                     max_elapsed_ms_per_source: max_elapsed,
                     kb_top_k,
+                    rows_cap: crate::recall::budget::DEFAULT_ROWS_CAP,
                 }
             }
             Some(_) => {
@@ -932,6 +933,14 @@ fn run_source_inner(
             violations: Vec::new(),
         };
     }
+    if options.strict_snapshot && source.kind == SourceKind::Hermes {
+        // D1: refuse *before* `effective_mode`. Resolving the mode would open
+        // the index cache (`index_ready`) and the exact/hybrid branches would
+        // open the live database for their health check.
+        #[cfg(feature = "test-hooks")]
+        crate::recall::test_hooks::run_hook("strict_d1_hook");
+        return hermes::strict_d1_outcome(source);
+    }
     if source.kind == SourceKind::Memfiles {
         // A missing/unreadable allow-list must not be answered from a stale
         // index. Expanding here also keeps the build report and the search
@@ -965,9 +974,13 @@ fn run_source_inner(
     };
     let resolution = effective_mode(config, source, request);
     let mode = resolution.mode;
+    let mut hermes_health: Option<Value> = None;
     if source.kind == SourceKind::Hermes && matches!(mode, SearchMode::Exact | SearchMode::Hybrid) {
-        if let Some(outcome) = hermes::source_health(source, Path::new(&source.root)) {
-            return outcome;
+        // A cache hit only promises "the live carrier looked healthy when this
+        // answer was served" (§7.2). Refuse the hit when it does not.
+        match hermes::source_health(source, Path::new(&source.root)) {
+            Ok(health) => hermes_health = Some(health.detail),
+            Err(outcome) => return outcome,
         }
     }
     // A `host_instr` index is a snapshot of the file list derived from the
@@ -1013,9 +1026,11 @@ fn run_source_inner(
             request.snippet_bytes,
         ) {
             fulltext::query::ExactSearch::Hits(outcome) => {
+                let mut outcome = *outcome;
+                attach_carrier_health(&mut outcome, hermes_health.as_ref());
                 return match &host_instr_live {
-                    Some(resolution) => attach_host_instr_detail(*outcome, resolution),
-                    None => *outcome,
+                    Some(resolution) => attach_host_instr_detail(outcome, resolution),
+                    None => outcome,
                 }
             }
             fulltext::query::ExactSearch::Fallback(reason) => fallback = Some(reason),
@@ -1048,9 +1063,11 @@ fn run_source_inner(
             semantic_query,
         ) {
             fulltext::hybrid::HybridSearch::Hits(outcome) => {
+                let mut outcome = *outcome;
+                attach_carrier_health(&mut outcome, hermes_health.as_ref());
                 return match &host_instr_live {
-                    Some(resolution) => attach_host_instr_detail(*outcome, resolution),
-                    None => *outcome,
+                    Some(resolution) => attach_host_instr_detail(outcome, resolution),
+                    None => outcome,
                 }
             }
             fulltext::hybrid::HybridSearch::Fallback(reason) => hybrid_fallback = Some(reason),
@@ -1092,6 +1109,20 @@ fn run_source_inner(
         Some(resolution) => attach_host_instr_detail(outcome, resolution),
         None => outcome,
     }
+}
+
+/// Attach a cache hit's live-carrier evidence (`detail.carrier` with
+/// `cache:"unverified"` + `health:"ok"`). Never overwrites the index block.
+fn attach_carrier_health(outcome: &mut SourceOutcome, health: Option<&Value>) {
+    let Some(health) = health else {
+        return;
+    };
+    let mut detail = match outcome.detail.take() {
+        Some(Value::Object(map)) => map,
+        _ => Map::new(),
+    };
+    detail.insert("carrier".into(), health.clone());
+    outcome.detail = Some(Value::Object(detail));
 }
 
 /// Merge the live host-instruction resolution into an indexed outcome so
@@ -1160,13 +1191,18 @@ fn annotate_index_required(
         block["cause"] = Value::String(cause.to_string());
     }
     detail.insert(key.into(), block);
-    detail.insert(
-        "reason".into(),
-        Value::String(crate::recall::contract::INDEX_REQUIRED.to_string()),
-    );
+    // Do not overwrite a carrier/database primary reason (design §5.5).
+    if !detail.contains_key("reason") {
+        detail.insert(
+            "reason".into(),
+            Value::String(crate::recall::contract::INDEX_REQUIRED.to_string()),
+        );
+    }
     attach_coverage(&mut detail, config, source);
     outcome.detail = Some(Value::Object(detail));
-    outcome.code = Some(crate::recall::contract::INDEX_REQUIRED);
+    if outcome.code.is_none() {
+        outcome.code = Some(crate::recall::contract::INDEX_REQUIRED);
+    }
     outcome.status = fulltext::fallback_status(outcome.status, false);
 }
 
@@ -1257,7 +1293,7 @@ fn annotate_exact_fallback(
     }
     attach_coverage(&mut detail, config, source);
     outcome.detail = Some(Value::Object(detail));
-    if reason.code == crate::recall::contract::INDEX_REASON_STALE {
+    if reason.code == crate::recall::contract::INDEX_REASON_STALE && outcome.code.is_none() {
         outcome.code = Some(crate::recall::contract::INDEX_REASON_STALE);
     }
     outcome.status = fulltext::fallback_status(outcome.status, short_terms);
@@ -1289,7 +1325,7 @@ fn annotate_hybrid_fallback(
     }
     attach_coverage(&mut detail, config, source);
     outcome.detail = Some(Value::Object(detail));
-    if reason.code == crate::recall::contract::INDEX_REASON_STALE {
+    if reason.code == crate::recall::contract::INDEX_REASON_STALE && outcome.code.is_none() {
         outcome.code = Some(crate::recall::contract::INDEX_REASON_STALE);
     }
     outcome.status = fulltext::fallback_status(outcome.status, false);
@@ -1417,7 +1453,9 @@ fn scan_source(
             terms,
             request,
             Path::new(&source.root),
-            true,
+            // D observes the Hermes carrier only; the whole home is never
+            // walked (KB/Device/Docs keep their tree window).
+            source.kind != SourceKind::Hermes,
             domain,
             embedding,
             options,

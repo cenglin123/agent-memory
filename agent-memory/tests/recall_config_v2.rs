@@ -447,7 +447,7 @@ fn onboarding_generates_v2_and_the_binary_loads_and_searches_it() {
     assert_eq!(config.version, 2);
     let request = SearchRequest::parse(&json!({"query": "stub"})).unwrap();
     let response = memory_search(&config, &request);
-    assert_eq!(response.contract_version, 2);
+    assert_eq!(response.contract_version, 3);
     assert_eq!(response.exit_code, 0, "{:?}", response.errors);
     assert_eq!(response.results.len(), 1);
     assert_eq!(response.results[0].source_id, "kb");

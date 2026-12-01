@@ -1002,7 +1002,7 @@ fn read_context_uses_projected_neighbours_and_range_is_fail_closed() {
         json!(bad_range["text_range"]["byte_end"].as_u64().unwrap() + 1);
     let read_response = read(json!({"ref": bad_range, "max_bytes": 4096}), &config);
     assert_eq!(read_response["ok"], false, "{read_response}");
-    assert_eq!(read_response["code"], "REF_STALE", "{read_response}");
+    assert_eq!(read_response["code"], "REF_OUT_OF_RANGE", "{read_response}");
 }
 
 #[test]
@@ -1094,7 +1094,7 @@ fn missing_db_also_fails_read_and_recent() {
 }
 
 #[test]
-fn corrupt_db_is_db_unavailable() {
+fn corrupt_db_is_db_corrupt() {
     let fixture = fixture();
     std::fs::write(fixture.db(), b"this is not a sqlite database").unwrap();
     let config = write_config(&fixture, true, Some(&fixture.db()));
@@ -1103,7 +1103,7 @@ fn corrupt_db_is_db_unavailable() {
         &config,
     );
     assert_eq!(response["source_status"][0]["status"], "unavailable");
-    assert_eq!(response["source_status"][0]["code"], "DB_UNAVAILABLE");
+    assert_eq!(response["source_status"][0]["code"], "DB_CORRUPT");
 }
 
 #[test]
@@ -1127,7 +1127,8 @@ fn existing_index_does_not_hide_a_missing_or_corrupt_source() {
             "{response}"
         );
         assert_eq!(
-            response["source_status"][0]["code"], "DB_UNAVAILABLE",
+            response["source_status"][0]["code"],
+            if corrupt { "DB_CORRUPT" } else { "DB_UNAVAILABLE" },
             "{response}"
         );
         assert!(

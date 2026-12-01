@@ -171,7 +171,7 @@ fn cli_and_mcp_return_the_same_search_envelope() {
 
     let cli = run_cli("memory_search", &config, &request);
     assert_eq!(cli.code, 0);
-    assert_eq!(cli.value["contract_version"], json!(2));
+    assert_eq!(cli.value["contract_version"], json!(3));
     assert_eq!(cli.value["results"].as_array().unwrap().len(), 1);
 
     let mut mcp = McpSession::start(&config);

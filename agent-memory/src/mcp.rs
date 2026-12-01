@@ -331,10 +331,18 @@ fn call_tool(
         Err(error) => crate::recall::ops::config_failure(op, &error),
     };
 
-    if executed.exit_code == 2 {
+    // Protocol-level invalid params only: a `memory_read` failure that exits 2
+    // because the database is unavailable is still an `isError` result with the
+    // frozen envelope, not a JSON-RPC error (design A21 item 7).
+    let code = first_error_code(&executed.value);
+    if executed.exit_code == 2
+        && matches!(
+            code.as_str(),
+            codes::INVALID_REQUEST | codes::INVALID_OFFSET
+        )
+    {
         // `INVALID_REQUEST` / `INVALID_OFFSET`: protocol-level invalid params
         // *and* `isError:true`, with the frozen envelope in `data`.
-        let code = first_error_code(&executed.value);
         return error_response(
             id,
             INVALID_PARAMS,
@@ -861,6 +869,6 @@ mod tests {
         assert_eq!(PARSE_ERROR, -32700);
         assert_eq!(INVALID_PARAMS, -32602);
         assert_eq!(UNKNOWN_METHOD, -32601);
-        assert_eq!(contract_version(), 2);
+        assert_eq!(contract_version(), 3);
     }
 }

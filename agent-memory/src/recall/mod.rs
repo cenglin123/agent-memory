@@ -19,6 +19,7 @@
 
 pub mod budget;
 pub mod brief;
+pub mod carrier;
 pub mod config;
 pub mod device_meta;
 pub mod docs;
@@ -43,6 +44,8 @@ pub mod semantic;
 pub mod snapshot;
 pub mod telemetry;
 pub mod text;
+#[cfg(feature = "test-hooks")]
+pub mod test_hooks;
 
 pub use budget::Budget;
 pub use config::{

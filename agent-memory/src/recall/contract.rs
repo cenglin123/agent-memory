@@ -7,7 +7,7 @@
 use serde::Serialize;
 
 /// Version of this crate's own response contract (not the KB child contract).
-pub const CONTRACT_VERSION: u32 = 2;
+pub const CONTRACT_VERSION: u32 = 3;
 
 /// Stage 7 §C: the frozen `ask.py` time-decay triple. It is appended **only**
 /// by `eval-recall` (through the KB provider's internal option) so a
@@ -33,6 +33,7 @@ pub mod codes {
     pub const KB_ROOT_MISMATCH: &str = "KB_ROOT_MISMATCH";
     pub const BUDGET_BYTES: &str = "BUDGET_BYTES";
     pub const BUDGET_TIME: &str = "BUDGET_TIME";
+    pub const BUDGET_ROWS: &str = "BUDGET_ROWS";
     pub const REF_SOURCE_MISMATCH: &str = "REF_SOURCE_MISMATCH";
     pub const REF_ROOT_MISMATCH: &str = "REF_ROOT_MISMATCH";
     pub const REF_STALE: &str = "REF_STALE";
@@ -56,7 +57,7 @@ pub mod codes {
 }
 
 /// All error codes, in documentation order. Tests assert uniqueness + length.
-pub const ALL_ERROR_CODES: [&str; 35] = [
+pub const ALL_ERROR_CODES: [&str; 36] = [
     codes::INVALID_REQUEST,
     codes::INVALID_OFFSET,
     codes::SOURCE_NOT_CONFIGURED,
@@ -74,6 +75,7 @@ pub const ALL_ERROR_CODES: [&str; 35] = [
     codes::KB_ROOT_MISMATCH,
     codes::BUDGET_BYTES,
     codes::BUDGET_TIME,
+    codes::BUDGET_ROWS,
     codes::REF_SOURCE_MISMATCH,
     codes::REF_ROOT_MISMATCH,
     codes::REF_STALE,
@@ -188,7 +190,7 @@ pub const READ_WARNING_CODES: [&str; 1] = [WARN_FILE_STALE];
 /// `archive` is the P1 Archive provider block: record/denial/session-mapping
 /// counters and the derived-generation state. It never carries object bytes,
 /// capture ids or fields that would enter `hit_id`.
-pub const DETAIL_KEYS: [&str; 14] = [
+pub const DETAIL_KEYS: [&str; 15] = [
     "kb_contract_version",
     "coverage",
     "budget",
@@ -208,6 +210,9 @@ pub const DETAIL_KEYS: [&str; 14] = [
     // Which retrieval path the request actually resolved to for this source
     // (`hybrid` / `exact` / `legacy`).
     "resolved_mode",
+    // Hermes carrier observation (D): identity, signals, writer activity and
+    // auxiliary-file state. Only the Hermes source ever writes this key.
+    "carrier",
 ];
 
 /// P4 request keys. `memory_search.related_hops` asks for bounded `next`-edge
@@ -313,7 +318,7 @@ pub const REF_KEYS: [&str; 8] = [    "source_id",
 ];
 
 /// Frozen `memory_read` response key set.
-pub const READ_RESPONSE_KEYS: [&str; 9] = [
+pub const READ_RESPONSE_KEYS: [&str; 11] = [
     "ok",
     "code",
     "segments",
@@ -323,6 +328,11 @@ pub const READ_RESPONSE_KEYS: [&str; 9] = [
     "truncated",
     "warnings",
     "side_effects",
+    // Hermes D-3: non-primary secondary failures (≤8, deduplicated with
+    // `suppressed` counters). Omitted when empty.
+    "diagnostics",
+    // Hermes D-3: `detail.carrier` on the readback path.
+    "detail",
 ];
 
 pub const SCHEMA_MD_V1: &str = "md-v1";
@@ -603,6 +613,34 @@ impl WarningEntry {
     }
 }
 
+/// One secondary diagnostic on the readback path (`diagnostics[]`). The primary
+/// failure is the top-level `code`.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct DiagnosticEntry {
+    pub code: &'static str,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<serde_json::Value>,
+    /// Number of same-key secondary signals folded into this representative.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub suppressed: u32,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
+impl DiagnosticEntry {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        DiagnosticEntry {
+            code,
+            message: message.into(),
+            detail: None,
+            suppressed: 0,
+        }
+    }
+}
+
 /// Error value shared by configuration, request and readback validation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecallError {
@@ -692,7 +730,9 @@ pub fn status_for_code(code: &str) -> &'static str {
         | codes::KB_CONTRACT_UNSUPPORTED
         | codes::ARCHIVE_PROVIDER_UNAVAILABLE => status::UNSUPPORTED,
         codes::RECORD_SKIPPED | codes::CONTENT_UNRESOLVED => status::PARTIAL,
-        codes::BUDGET_BYTES | codes::BUDGET_TIME | codes::KB_TIMEOUT => status::TRUNCATED,
+        codes::BUDGET_BYTES | codes::BUDGET_TIME | codes::BUDGET_ROWS | codes::KB_TIMEOUT => {
+            status::TRUNCATED
+        }
         _ => status::ERROR,
     }
 }

@@ -1667,7 +1667,7 @@ fn mcp_lists_six_tools_with_a_recent_and_qualified_tool_and_unchanged_neighbours
     );
     assert_eq!(call["result"]["isError"], json!(false));
     let envelope = &call["result"]["structuredContent"];
-    assert_eq!(envelope["contract_version"], json!(2));
+    assert_eq!(envelope["contract_version"], json!(3));
     assert_eq!(envelope["sessions"][0]["source"], json!("cc"));
     assert_eq!(envelope["sessions"][0]["tail"][0]["role"], json!("user"));
 }
@@ -1685,7 +1685,7 @@ fn cli_memory_recent_accepts_an_omitted_request() {
         .expect("run memory_recent");
     assert_eq!(output.status.code(), Some(0));
     let value: Value = serde_json::from_slice(&output.stdout).expect("json envelope");
-    assert_eq!(value["contract_version"], json!(2));
+    assert_eq!(value["contract_version"], json!(3));
     assert_eq!(value["sessions"].as_array().unwrap().len(), 5);
     assert!(value.get("side_effects").is_none());
 }

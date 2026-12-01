@@ -25,7 +25,7 @@ chrono = { version = "0.4", features = ["serde"] }
 toml_edit = "0.22"
 regex = "1.10"
 zstd = "0.13"
-rusqlite = { version = "0.31", features = ["bundled"] }
+rusqlite = { version = "0.31", features = ["bundled", "hooks"] }
 sha2 = "0.10"
 unicode-normalization = "0.1"
 
@@ -33,3 +33,8 @@ unicode-normalization = "0.1"
 tempfile = "3"
 zstd = "0.13"
 rusqlite = { version = "0.31", features = ["bundled"] }
+
+[features]
+# Deterministic seams for the D acceptance matrix (design §8.0). The release
+# build has no hooks and never reads an environment variable.
+test-hooks = []

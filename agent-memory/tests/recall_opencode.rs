@@ -561,6 +561,7 @@ fn time_budget_is_reported_by_the_provider() {
         max_bytes_per_source: 64 * 1024 * 1024,
         max_elapsed_ms_per_source: 0,
         kb_top_k: 20,
+        rows_cap: agent_memory::recall::budget::DEFAULT_ROWS_CAP,
     };
     let outcome = opencode::search(source, &tokenize(support::NEEDLE), &budget, 400);
     assert_eq!(outcome.status, status::TRUNCATED);

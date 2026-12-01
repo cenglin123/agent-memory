@@ -697,6 +697,7 @@ mod tests {
             config_path: None,
             key: None,
             extra_files: Vec::new(),
+            carrier: Default::default(),
         };
         let budget = Budget::default();
         let status_terms = vec!["status".to_string()];
@@ -749,6 +750,7 @@ mod tests {
             config_path: None,
             key: None,
             extra_files: Vec::new(),
+            carrier: Default::default(),
         };
         let reuse = load_reuse(&source);
         assert_eq!(reuse.get("a.md"), Some(&3));
@@ -787,6 +789,7 @@ mod tests {
             config_path: None,
             key: None,
             extra_files: Vec::new(),
+            carrier: Default::default(),
         };
         let (docs, _) = load_notes(dir.path());
         let by_name: HashMap<String, usize> = docs

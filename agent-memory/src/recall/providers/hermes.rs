@@ -9,24 +9,13 @@
 //! * `messages(id INTEGER PRIMARY KEY, session_id, role, content, …,
 //!   timestamp REAL NOT NULL, active INTEGER DEFAULT 1, display_metadata)`.
 //!
-//! Projection (one definition for search, the live index, `memory_read` and
-//! `memory_recent`): user/assistant `content` rows with `active = 1`. Tool
-//! payloads (`tool_calls` / `tool_name` / `tool_call_id`), `reasoning` and
-//! model-only micro-compaction rows (`display_metadata.model_only`) are not
-//! projected — they are context the model reads, not a message somebody
-//! typed. The insertion order (`ORDER BY id`) is authoritative: Hermes
-//! timestamps can regress (clock skew, compaction re-inserting rows with
-//! their original time).
-//!
-//! Addressing: `Locator::codex`-shaped (`record_index` = the message `id`,
-//! pointer `/content`), schema `hermes-sqlite-v1`. Seconds are converted to
-//! milliseconds once, at the projection edge; every internal timestamp is ms.
-//!
-//! WAL: opened read-only; a writer's committed rows are visible to new
-//! queries. A busy database degrades the request (`DB_LOCKED`) instead of
-//! silently answering from stale pages.
+//! D (carrier observation): the search and readback paths open through
+//! [`crate::recall::carrier`], read inside one `BEGIN DEFERRED` snapshot, and
+//! compare the configured entry before/after the transaction with the handle
+//! SQLite actually opened. The whole Hermes home is never walked.
 
 use crate::recall::budget::Budget;
+use crate::recall::carrier::{self, Carrier, IdentityVerdict, Signal, SignalSet};
 use crate::recall::config::SourceConfig;
 use crate::recall::contract::{
     codes, status, RANK_BASIS_LEXICAL_WINDOW, ROLE_ASSISTANT, ROLE_USER, SCHEMA_HERMES_SQLITE_V1,
@@ -40,6 +29,8 @@ use crate::recall::text::{fold_ascii, snippet};
 use rusqlite::Connection;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 /// One projected message: the search/index/read unit.
@@ -51,9 +42,21 @@ pub(crate) struct HermesMessage {
     pub timestamp_ms: i64,
 }
 
-/// Open the configured database read-only. `read_root` follows the strict
-/// snapshot when one is active.
-pub(crate) fn open_db(
+pub(crate) struct HermesSession {
+    pub id: String,
+    pub title: Option<String>,
+    pub cwd: Option<String>,
+    pub last_activity_ms: Option<i64>,
+}
+
+// ---------------------------------------------------------------------------
+// Legacy open path (index construction keeps sharing it until D-6)
+// ---------------------------------------------------------------------------
+
+/// Open the configured database read-only for the background index builder.
+/// This is the pre-D entry point: it keeps its remap fallback so the builder's
+/// behavior is unchanged in this slice.
+pub(crate) fn open_db_legacy(
     source: &SourceConfig,
     read_root: &Path,
 ) -> Result<Connection, rusqlite::Error> {
@@ -82,61 +85,207 @@ fn open_error(message: impl Into<String>) -> rusqlite::Error {
 
 pub(crate) fn db_error_code(error: &rusqlite::Error) -> &'static str {
     match error {
-        rusqlite::Error::SqliteFailure(error, _)
-            if matches!(
-                error.code,
-                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-            ) =>
-        {
-            codes::DB_LOCKED
-        }
+        rusqlite::Error::SqliteFailure(error, _) => match error.code {
+            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked => {
+                codes::DB_LOCKED
+            }
+            rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase => {
+                codes::DB_CORRUPT
+            }
+            _ => codes::DB_UNAVAILABLE,
+        },
         _ => codes::DB_UNAVAILABLE,
     }
 }
 
-fn map_db_error(source: &SourceConfig, error: rusqlite::Error) -> SourceOutcome {
-    let code = db_error_code(&error);
-    let message = if code == codes::DB_LOCKED {
-        "hermes db is busy; retry after the writer commits".to_string()
-    } else {
-        format!("hermes db query failed: {error}")
+/// Database failure -> P2 signal with the original SQLite text preserved.
+pub(crate) fn db_error_signal(error: &rusqlite::Error) -> Signal {
+    let code = db_error_code(error);
+    let reason = match code {
+        codes::DB_CORRUPT => "db_corrupt",
+        codes::DB_LOCKED => "db_locked",
+        _ => "db_unavailable",
     };
-    SourceOutcome {
-        source_id: source.source_id.clone(),
-        status: if code == codes::DB_LOCKED {
-            status::DEGRADED
-        } else {
-            status::UNAVAILABLE
-        },
-        code: Some(code),
-        detail: None,
-        hits: Vec::new(),
-        warnings: Vec::new(),
-        error_message: Some(message),
-        side_effects: Vec::new(),
-        violations: Vec::new(),
+    Signal::database(
+        code,
+        Some(reason),
+        format!("hermes db query failed: {error}"),
+    )
+}
+
+pub(crate) fn status_for_primary(signal: &Signal) -> &'static str {
+    match signal.code {
+        codes::SIDE_EFFECT_VIOLATION => status::ERROR,
+        codes::DB_LOCKED => status::DEGRADED,
+        codes::BUDGET_BYTES | codes::BUDGET_TIME | codes::BUDGET_ROWS => status::TRUNCATED,
+        codes::DB_CORRUPT | codes::DB_UNAVAILABLE => status::UNAVAILABLE,
+        _ => status::UNAVAILABLE,
     }
 }
 
-/// Indexed answers must not masquerade as live when the configured source has
-/// disappeared, become corrupt, or is locked. Preparing both fixed projections
-/// validates the schema without reading message bodies.
-pub fn source_health(source: &SourceConfig, read_root: &Path) -> Option<SourceOutcome> {
-    let conn = match open_db(source, read_root) {
-        Ok(conn) => conn,
-        Err(error) => return Some(map_db_error(source, error)),
-    };
-    for sql in [
-        "SELECT id, title, cwd, COALESCE(last_activity_at, started_at) FROM sessions LIMIT 1",
-        "SELECT id, session_id, role, content, timestamp, display_metadata FROM messages \
-         WHERE active = 1 LIMIT 1",
-    ] {
-        if let Err(error) = conn.prepare(sql) {
-            return Some(map_db_error(source, error));
+fn is_budget(code: &str) -> bool {
+    matches!(
+        code,
+        codes::BUDGET_BYTES | codes::BUDGET_TIME | codes::BUDGET_ROWS
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Budget tracker + cancellation (§4.3)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BudgetStop {
+    Rows,
+    Bytes,
+    Time,
+}
+
+impl BudgetStop {
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            BudgetStop::Rows => codes::BUDGET_ROWS,
+            BudgetStop::Bytes => codes::BUDGET_BYTES,
+            BudgetStop::Time => codes::BUDGET_TIME,
         }
     }
-    None
+
+    pub(crate) fn reason(&self) -> &'static str {
+        match self {
+            BudgetStop::Rows => "rows",
+            BudgetStop::Bytes => "bytes",
+            BudgetStop::Time => "time",
+        }
+    }
 }
+
+#[derive(Debug)]
+pub(crate) enum ReaderStop {
+    Budget(BudgetStop),
+    Db(rusqlite::Error),
+}
+
+pub(crate) struct BudgetTracker {
+    started: Instant,
+    max_elapsed_ms: u64,
+    max_bytes: u64,
+    rows_cap: u64,
+    rows: u64,
+    bytes: u64,
+    statement_id: Arc<AtomicU64>,
+}
+
+impl BudgetTracker {
+    pub(crate) fn new(budget: &Budget) -> Self {
+        #[cfg(feature = "test-hooks")]
+        let rows_cap = crate::recall::test_hooks::rows_cap().unwrap_or(budget.rows_cap);
+        #[cfg(not(feature = "test-hooks"))]
+        let rows_cap = budget.rows_cap;
+        BudgetTracker {
+            started: Instant::now(),
+            max_elapsed_ms: budget.max_elapsed_ms_per_source,
+            max_bytes: budget.max_bytes_per_source,
+            rows_cap,
+            rows: 0,
+            bytes: 0,
+            statement_id: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn rows(&self) -> u64 {
+        self.rows
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    pub(crate) fn next_statement(&mut self, statement: &'static str) {
+        #[cfg(feature = "test-hooks")]
+        {
+            let id = crate::recall::test_hooks::next_statement_id(statement);
+            self.statement_id.store(id, Ordering::SeqCst);
+        }
+        #[cfg(not(feature = "test-hooks"))]
+        let _ = statement;
+    }
+
+    /// Rows and deadline are checked *before* every `next()`.
+    pub(crate) fn pre_next(&self) -> Option<BudgetStop> {
+        let elapsed = self.started.elapsed().as_millis() as u64;
+        let stop = if self.rows >= self.rows_cap {
+            Some(BudgetStop::Rows)
+        } else if elapsed >= self.max_elapsed_ms {
+            Some(BudgetStop::Time)
+        } else {
+            None
+        };
+        #[cfg(feature = "test-hooks")]
+        crate::recall::test_hooks::record_checkpoint(
+            self.statement_id.load(Ordering::SeqCst),
+            "pre_next",
+            elapsed,
+            stop.is_some(),
+        );
+        stop
+    }
+
+    pub(crate) fn account_row(&mut self, bytes: u64) -> Option<BudgetStop> {
+        self.rows += 1;
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.bytes >= self.max_bytes {
+            Some(BudgetStop::Bytes)
+        } else {
+            None
+        }
+    }
+}
+
+pub(crate) fn install_progress(conn: &Connection, tracker: &BudgetTracker) {
+    let started = tracker.started;
+    let max_elapsed_ms = tracker.max_elapsed_ms;
+    let statement_id = tracker.statement_id.clone();
+    conn.progress_handler(
+        1000,
+        Some(move || {
+            let elapsed = started.elapsed().as_millis() as u64;
+            let expired = elapsed >= max_elapsed_ms;
+            #[cfg(feature = "test-hooks")]
+            {
+                let returned = expired || crate::recall::test_hooks::progress_cancel();
+                crate::recall::test_hooks::record_checkpoint(
+                    statement_id.load(Ordering::SeqCst),
+                    "progress",
+                    elapsed,
+                    returned,
+                );
+                returned
+            }
+            #[cfg(not(feature = "test-hooks"))]
+            {
+                let _ = &statement_id;
+                expired
+            }
+        }),
+    );
+}
+
+pub(crate) fn remove_progress(conn: &Connection) {
+    conn.progress_handler(0, None::<fn() -> bool>);
+}
+
+// ---------------------------------------------------------------------------
+// Streaming readers (no whole-session materialization)
+// ---------------------------------------------------------------------------
+
+const SESSIONS_SQL: &str = "SELECT id, title, cwd, COALESCE(last_activity_at, started_at) \
+     FROM sessions ORDER BY COALESCE(last_activity_at, started_at, 0) DESC, id ASC";
+const MESSAGES_SQL: &str = "SELECT id, role, content, timestamp, display_metadata FROM messages \
+     WHERE session_id = ?1 AND active = 1 AND role IN ('user', 'assistant') \
+       AND content IS NOT NULL AND content != '' \
+     ORDER BY id ASC";
 
 fn model_only(metadata: Option<&str>) -> bool {
     metadata
@@ -145,52 +294,315 @@ fn model_only(metadata: Option<&str>) -> bool {
         .unwrap_or(false)
 }
 
-/// Load one session's projected messages, insertion order.
-pub(crate) fn load_messages(
-    conn: &Connection,
-    session_id: &str,
-) -> Result<Vec<HermesMessage>, rusqlite::Error> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT id, role, content, timestamp, display_metadata FROM messages \
-         WHERE session_id = ?1 AND active = 1 AND role IN ('user', 'assistant') \
-           AND content IS NOT NULL AND content != '' \
-         ORDER BY id ASC",
-    )?;
-    let rows = stmt
-        .query_map([session_id], |row| {
-            let id: i64 = row.get(0)?;
-            let role: String = row.get(1)?;
-            let content: String = row.get(2)?;
-            let timestamp: Option<f64> = row.get(3)?;
-            let metadata: Option<String> = row.get(4)?;
-            Ok((id, role, content, timestamp, metadata))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows
-        .into_iter()
-        .filter(|(_, _, _, _, metadata)| !model_only(metadata.as_deref()))
-        .map(|(id, role, content, timestamp, _)| HermesMessage {
-            id,
-            role: if role == "assistant" {
-                ROLE_ASSISTANT
-            } else {
-                ROLE_USER
-            },
-            content,
-            timestamp_ms: timestamp
-                .map(|value| (value * 1000.0).round() as i64)
-                .unwrap_or(0),
-        })
-        .collect())
+fn is_interrupt(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(inner, _)
+            if inner.code == rusqlite::ErrorCode::OperationInterrupted
+    )
 }
 
-/// Sessions metadata: id, title, cwd and last-activity milliseconds.
-pub(crate) struct HermesSession {
-    pub id: String,
-    pub title: Option<String>,
-    pub cwd: Option<String>,
-    pub last_activity_ms: Option<i64>,
+/// Partial rows stay usable: a budget stop keeps everything read so far.
+pub(crate) fn stream_sessions(
+    conn: &Connection,
+    tracker: &mut BudgetTracker,
+) -> (Vec<HermesSession>, Option<ReaderStop>) {
+    tracker.next_statement("sessions");
+    let mut stmt = match conn.prepare(SESSIONS_SQL) {
+        Ok(stmt) => stmt,
+        Err(error) => return (Vec::new(), Some(ReaderStop::Db(error))),
+    };
+    let mut sessions = Vec::new();
+    {
+        let mut rows = match stmt.query([]) {
+            Ok(rows) => rows,
+            Err(error) => return (sessions, Some(ReaderStop::Db(error))),
+        };
+        loop {
+            if let Some(stop) = tracker.pre_next() {
+                return (sessions, Some(ReaderStop::Budget(stop)));
+            }
+            let row = match rows.next() {
+                Ok(Some(row)) => row,
+                Ok(None) => break,
+                Err(error) if is_interrupt(&error) => {
+                    return (sessions, Some(ReaderStop::Budget(BudgetStop::Time)))
+                }
+                Err(error) => return (sessions, Some(ReaderStop::Db(error))),
+            };
+            let id: String = match row.get(0) {
+                Ok(value) => value,
+                Err(error) => return (sessions, Some(ReaderStop::Db(error))),
+            };
+            let title: Option<String> = row.get(1).ok();
+            let cwd: Option<String> = row.get(2).ok();
+            let last_activity: Option<f64> = row.get(3).ok();
+            if let Some(stop) = tracker.account_row(0) {
+                return (sessions, Some(ReaderStop::Budget(stop)));
+            }
+            sessions.push(HermesSession {
+                id,
+                title: title.filter(|value| !value.is_empty()),
+                cwd: cwd.filter(|value| !value.is_empty()),
+                last_activity_ms: last_activity.map(|value| (value * 1000.0).round() as i64),
+            });
+        }
+    }
+    (sessions, None)
 }
+
+pub(crate) fn stream_messages(
+    conn: &Connection,
+    session_id: &str,
+    tracker: &mut BudgetTracker,
+) -> (Vec<HermesMessage>, Option<ReaderStop>) {
+    tracker.next_statement("messages");
+    let mut stmt = match conn.prepare(MESSAGES_SQL) {
+        Ok(stmt) => stmt,
+        Err(error) => return (Vec::new(), Some(ReaderStop::Db(error))),
+    };
+    let mut messages = Vec::new();
+    {
+        let mut rows = match stmt.query([session_id]) {
+            Ok(rows) => rows,
+            Err(error) => return (messages, Some(ReaderStop::Db(error))),
+        };
+        loop {
+            if let Some(stop) = tracker.pre_next() {
+                return (messages, Some(ReaderStop::Budget(stop)));
+            }
+            let row = match rows.next() {
+                Ok(Some(row)) => row,
+                Ok(None) => break,
+                Err(error) if is_interrupt(&error) => {
+                    return (messages, Some(ReaderStop::Budget(BudgetStop::Time)))
+                }
+                Err(error) => return (messages, Some(ReaderStop::Db(error))),
+            };
+            let id: i64 = match row.get(0) {
+                Ok(value) => value,
+                Err(error) => return (messages, Some(ReaderStop::Db(error))),
+            };
+            let role: String = match row.get(1) {
+                Ok(value) => value,
+                Err(error) => return (messages, Some(ReaderStop::Db(error))),
+            };
+            let content: String = match row.get(2) {
+                Ok(value) => value,
+                Err(error) => return (messages, Some(ReaderStop::Db(error))),
+            };
+            let timestamp: Option<f64> = row.get(3).ok();
+            let metadata: Option<String> = row.get(4).ok();
+            if model_only(metadata.as_deref()) {
+                if let Some(stop) = tracker.account_row(0) {
+                    return (messages, Some(ReaderStop::Budget(stop)));
+                }
+                continue;
+            }
+            let bytes = (content.len() + 64) as u64;
+            let stop = tracker.account_row(bytes);
+            #[cfg(feature = "test-hooks")]
+            if crate::recall::test_hooks::row_capture() {
+                crate::recall::test_hooks::capture(
+                    "business_rows",
+                    json!({
+                        "session_id": session_id,
+                        "id": id,
+                        "content": content.chars().take(200).collect::<String>(),
+                    }),
+                );
+            }
+            messages.push(HermesMessage {
+                id,
+                role: if role == "assistant" {
+                    ROLE_ASSISTANT
+                } else {
+                    ROLE_USER
+                },
+                content,
+                timestamp_ms: timestamp
+                    .map(|value| (value * 1000.0).round() as i64)
+                    .unwrap_or(0),
+            });
+            if let Some(stop) = stop {
+                return (messages, Some(ReaderStop::Budget(stop)));
+            }
+        }
+    }
+    (messages, None)
+}
+
+/// Same-transaction, no-projection existence probe for the readback path.
+pub(crate) fn existence_probe(
+    conn: &Connection,
+    session_id: &str,
+    message_id: u64,
+    tracker: &mut BudgetTracker,
+) -> Result<bool, ReaderStop> {
+    tracker.next_statement("probe");
+    let mut stmt = conn
+        .prepare("SELECT 1 FROM messages WHERE session_id = ?1 AND id = ?2 LIMIT 1")
+        .map_err(ReaderStop::Db)?;
+    if let Some(stop) = tracker.pre_next() {
+        return Err(ReaderStop::Budget(stop));
+    }
+    let found = match stmt.query_row(rusqlite::params![session_id, message_id as i64], |_row| {
+        Ok(())
+    }) {
+        Ok(()) => true,
+        Err(rusqlite::Error::QueryReturnedNoRows) => false,
+        Err(error) if is_interrupt(&error) => return Err(ReaderStop::Budget(BudgetStop::Time)),
+        Err(error) => return Err(ReaderStop::Db(error)),
+    };
+    tracker.account_row(0);
+    Ok(found)
+}
+
+// ---------------------------------------------------------------------------
+// Transaction boundaries
+// ---------------------------------------------------------------------------
+
+pub(crate) fn schema_probe(conn: &Connection, signals: &mut SignalSet) {
+    if let Err(error) = conn.query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0)) {
+        let code = db_error_code(&error);
+        signals.push(Signal::database(
+            code,
+            Some("schema_probe"),
+            format!("hermes schema probe failed: {error}"),
+        ));
+    }
+}
+
+/// `COMMIT` -> `ROLLBACK` -> confirm autocommit. Failure to release is the one
+/// contract-level failure that must not be silently swallowed.
+pub(crate) fn end_read_tx(conn: &Connection, signals: &mut SignalSet) {
+    if conn.is_autocommit() {
+        signals.mark_after_sampling(carrier::AfterSampling::Released);
+        return;
+    }
+    #[cfg(feature = "test-hooks")]
+    if crate::recall::test_hooks::tx_release_fail() {
+        signals.push(carrier::tx_not_released_signal());
+        signals.mark_after_sampling(carrier::AfterSampling::InTransaction);
+        return;
+    }
+    if let Err(error) = conn.execute_batch("COMMIT") {
+        signals.push(db_error_signal(&error));
+    }
+    if !conn.is_autocommit() {
+        let _ = conn.execute_batch("ROLLBACK");
+    }
+    if conn.is_autocommit() {
+        signals.mark_after_sampling(carrier::AfterSampling::Released);
+    } else {
+        signals.push(carrier::tx_not_released_signal());
+        signals.mark_after_sampling(carrier::AfterSampling::InTransaction);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Source health (cache-hit evidence, §7.2)
+// ---------------------------------------------------------------------------
+
+pub struct CarrierHealth {
+    pub detail: Value,
+}
+
+/// Validate the live carrier for an indexed answer. Failure is a source
+/// failure; success carries the identity evidence the caller attaches to the
+/// cache hit (`cache:"unverified"`, `health:"ok"`).
+#[allow(clippy::result_large_err)]
+pub fn source_health(
+    source: &SourceConfig,
+    read_root: &Path,
+) -> Result<CarrierHealth, SourceOutcome> {
+    let mut signals = SignalSet::default();
+    let carrier = match carrier::resolve_carrier(source, read_root) {
+        Ok(carrier) => carrier,
+        Err(error) => {
+            signals.push(carrier::carrier_error_signal(&error));
+            return Err(failure_outcome(source, signals, None));
+        }
+    };
+    let conn = match carrier::open_carrier(&carrier) {
+        Ok(conn) => conn,
+        Err(error) => {
+            signals.push(db_error_signal(&error));
+            return Err(failure_outcome(source, signals, Some(&carrier)));
+        }
+    };
+    #[cfg(feature = "test-hooks")]
+    crate::recall::test_hooks::increment("hermes_sqlite_open");
+    schema_probe(&conn, &mut signals);
+    for sql in [
+        "SELECT id, title, cwd, COALESCE(last_activity_at, started_at) FROM sessions LIMIT 1",
+        "SELECT id, session_id, role, content, timestamp, display_metadata FROM messages \
+         WHERE active = 1 LIMIT 1",
+    ] {
+        if let Err(error) = conn.prepare(sql) {
+            signals.push(db_error_signal(&error));
+            return Err(failure_outcome(source, signals, Some(&carrier)));
+        }
+    }
+    let before = carrier::observe_before(&conn, &carrier);
+    let after = carrier::observe_after(&conn, &carrier, &before);
+    if let Some(error) = &after.aux_violation {
+        signals.push(carrier::carrier_error_signal(error));
+    }
+    if after.unexplained_main_change {
+        signals.push(Signal::identity(
+            "CARRIER_UNEXPLAINED_CHANGE",
+            "carrier_unexplained_change",
+            "main database changed without an observed commit or auxiliary change",
+            false,
+        ));
+    }
+    let verdict = carrier::adjudicate(&carrier.baseline, before.o2.as_ref(), &after.o3);
+    if let Some(signal) = carrier::identity_unknown_signal(&verdict) {
+        signals.push(signal);
+    }
+    if source.carrier.identity_strict {
+        if let Some(signal) = carrier::strict_identity_signal(&verdict) {
+            signals.push(signal);
+        }
+    }
+    if signals
+        .primary()
+        .map(|signal| signal.blocking)
+        .unwrap_or(false)
+    {
+        return Err(failure_outcome(source, signals, Some(&carrier)));
+    }
+    let detail = carrier::carrier_detail(
+        &signals,
+        &carrier::CarrierEvidence {
+            carrier: Some(&carrier),
+            verdict: Some(&verdict),
+            o2: before.o2.as_ref(),
+            observed: Some(&after.o3),
+            writer: Some(&after.writer),
+            after: Some(&after),
+            aux: Some(&after.aux),
+        },
+    );
+    let mut detail = match detail {
+        Value::Object(map) => map,
+        other => {
+            let mut map = Map::new();
+            map.insert("carrier".into(), other);
+            map
+        }
+    };
+    detail.insert("cache".into(), Value::String("unverified".into()));
+    detail.insert("health".into(), Value::String("ok".into()));
+    Ok(CarrierHealth {
+        detail: Value::Object(detail),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Search
+// ---------------------------------------------------------------------------
 
 #[derive(Default)]
 pub struct ScanFilters<'a> {
@@ -237,11 +649,9 @@ impl ScanFilters<'_> {
     }
 }
 
+/// Sessions metadata, kept for `memory_recent` and index construction.
 pub(crate) fn load_sessions(conn: &Connection) -> Result<Vec<HermesSession>, rusqlite::Error> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT id, title, cwd, COALESCE(last_activity_at, started_at) FROM sessions \
-         ORDER BY COALESCE(last_activity_at, started_at, 0) DESC, id ASC",
-    )?;
+    let mut stmt = conn.prepare_cached(SESSIONS_SQL)?;
     let rows = stmt
         .query_map([], |row| {
             Ok((
@@ -259,6 +669,52 @@ pub(crate) fn load_sessions(conn: &Connection) -> Result<Vec<HermesSession>, rus
             title: title.filter(|value| !value.is_empty()),
             cwd: cwd.filter(|value| !value.is_empty()),
             last_activity_ms: last_activity_at.map(|value| (value * 1000.0).round() as i64),
+        })
+        .collect())
+}
+
+/// Load one session's projected messages, insertion order (recent path).
+pub(crate) fn load_messages(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<Vec<HermesMessage>, rusqlite::Error> {
+    #[cfg(feature = "test-hooks")]
+    if let Some(code) = crate::recall::test_hooks::injected_statement_error("messages") {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(code as i32),
+            Some("injected statement error".into()),
+        ));
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, role, content, timestamp, display_metadata FROM messages \
+         WHERE session_id = ?1 AND active = 1 AND role IN ('user', 'assistant') \
+           AND content IS NOT NULL AND content != '' \
+         ORDER BY id ASC",
+    )?;
+    let rows = stmt
+        .query_map([session_id], |row| {
+            let id: i64 = row.get(0)?;
+            let role: String = row.get(1)?;
+            let content: String = row.get(2)?;
+            let timestamp: Option<f64> = row.get(3)?;
+            let metadata: Option<String> = row.get(4)?;
+            Ok((id, role, content, timestamp, metadata))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows
+        .into_iter()
+        .filter(|(_, _, _, _, metadata)| !model_only(metadata.as_deref()))
+        .map(|(id, role, content, timestamp, _)| HermesMessage {
+            id,
+            role: if role == "assistant" {
+                ROLE_ASSISTANT
+            } else {
+                ROLE_USER
+            },
+            content,
+            timestamp_ms: timestamp
+                .map(|value| (value * 1000.0).round() as i64)
+                .unwrap_or(0),
         })
         .collect())
 }
@@ -340,8 +796,8 @@ fn hit_for(
     })
 }
 
-/// Term scan over every session (or one filtered session). The budget caps
-/// bytes and wall clock exactly like the other scan providers.
+/// Term scan over the carrier. `observe_root` is accepted for signature
+/// compatibility and ignored: D observes the carrier, never the whole home.
 pub fn search_at(
     source: &SourceConfig,
     terms: &[String],
@@ -351,103 +807,425 @@ pub fn search_at(
     read_root: &Path,
     observe_root: bool,
 ) -> SourceOutcome {
-    let _started = Instant::now();
-    let window = if observe_root {
-        Some(Window::open(read_root))
-    } else {
-        None
-    };
-    let result = search_inner(source, terms, budget, snippet_bytes, filters, read_root);
-    let mut outcome = match result {
-        Ok(outcome) => outcome,
-        Err(error) => return map_db_error(source, error),
-    };
+    let _ = observe_root;
+    // Diagnostic opt-in only (`diagnostics.carrier.observe_root`). Its diff is
+    // C-level side effects; it never changes status, code or priority.
+    let window = source.carrier.observe_root.then(|| Window::open(read_root));
+    let mut outcome = search_carrier(source, terms, budget, snippet_bytes, filters, read_root);
     if let Some(window) = window {
-        let (side_effects, violations) = window.close();
-        outcome.side_effects = side_effects;
-        if !violations.is_empty() {
-            outcome.violations = violations;
-            outcome.status = status::ERROR;
-            outcome.error_message =
-                Some("observed root changed outside the C-level runtime artifacts".to_string());
-        }
+        let (effects, _violations) = window.close();
+        outcome.side_effects.extend(effects);
     }
     outcome
 }
 
-fn search_inner(
+fn failure_outcome(
+    source: &SourceConfig,
+    signals: SignalSet,
+    carrier: Option<&Carrier>,
+) -> SourceOutcome {
+    let primary = signals.primary().cloned();
+    let mut detail = Map::new();
+    if let Some(primary) = &primary {
+        detail.insert(
+            "reason".into(),
+            Value::String(primary.reason.unwrap_or(primary.code).into()),
+        );
+    }
+    if let Some(carrier) = carrier {
+        detail.insert(
+            "carrier".into(),
+            carrier::carrier_detail(
+                &signals,
+                &carrier::CarrierEvidence {
+                    carrier: Some(carrier),
+                    verdict: None,
+                    o2: None,
+                    observed: None,
+                    writer: None,
+                    after: None,
+                    aux: None,
+                },
+            ),
+        );
+    }
+    SourceOutcome {
+        source_id: source.source_id.clone(),
+        status: primary
+            .as_ref()
+            .map(status_for_primary)
+            .unwrap_or(status::UNAVAILABLE),
+        code: primary.as_ref().map(|signal| signal.code),
+        detail: Some(Value::Object(detail)),
+        hits: Vec::new(),
+        warnings: Vec::new(),
+        error_message: primary.map(|signal| signal.message),
+        side_effects: Vec::new(),
+        violations: Vec::new(),
+    }
+}
+
+fn finalize_search(
+    source: &SourceConfig,
+    signals: &SignalSet,
+    hits: &[SourceHit],
+    carrier: &Carrier,
+    verdict: Option<&IdentityVerdict>,
+    before: Option<&carrier::BeforeObservation>,
+    after: Option<&carrier::AfterObservation>,
+) -> SourceOutcome {
+    let primary = signals.primary().cloned();
+    let mut hits = hits.to_vec();
+    if let Some(primary) = &primary {
+        if !is_budget(primary.code) {
+            hits.clear();
+        }
+    }
+    rank_hits(&mut hits);
+    let mut detail = Map::new();
+    detail.insert(
+        "carrier".into(),
+        carrier::carrier_detail(
+            signals,
+            &carrier::CarrierEvidence {
+                carrier: Some(carrier),
+                verdict,
+                o2: before.and_then(|observation| observation.o2.as_ref()),
+                observed: after.map(|after| &after.o3),
+                writer: after.map(|after| &after.writer),
+                after,
+                aux: after.map(|after| after.aux.as_slice()),
+            },
+        ),
+    );
+    if let Some(primary) = &primary {
+        detail.insert(
+            "reason".into(),
+            Value::String(primary.reason.unwrap_or(primary.code).into()),
+        );
+    }
+    SourceOutcome {
+        source_id: source.source_id.clone(),
+        status: primary
+            .as_ref()
+            .map(status_for_primary)
+            .unwrap_or(if hits.is_empty() {
+                status::EMPTY
+            } else {
+                status::OK
+            }),
+        code: primary.as_ref().map(|signal| signal.code),
+        detail: Some(Value::Object(detail)),
+        hits,
+        warnings: Vec::new(),
+        error_message: primary.map(|signal| signal.message),
+        side_effects: Vec::new(),
+        violations: Vec::new(),
+    }
+}
+
+fn search_carrier(
     source: &SourceConfig,
     terms: &[String],
     budget: &Budget,
     snippet_bytes: usize,
     filters: ScanFilters<'_>,
     read_root: &Path,
-) -> Result<SourceOutcome, rusqlite::Error> {
-    let conn = open_db(source, read_root)?;
-    let started = Instant::now();
-    let sessions = load_sessions(&conn)?;
+) -> SourceOutcome {
+    let mut signals = SignalSet::default();
     let mut hits: Vec<SourceHit> = Vec::new();
+    let mut side_effects = Vec::new();
     let mut scanned_sessions = 0u64;
     let mut scanned_messages = 0u64;
-    let mut consumed_bytes = 0u64;
-    let mut stop: Option<&'static str> = None;
-    'sessions: for session in &sessions {
-        if consumed_bytes >= budget.max_bytes_per_source {
-            stop = Some(codes::BUDGET_BYTES);
-            break;
+    let mut budget_stop: Option<BudgetStop> = None;
+
+    let carrier = match carrier::resolve_carrier(source, read_root) {
+        Ok(carrier) => Some(carrier),
+        Err(error) => {
+            signals.push(carrier::carrier_error_signal(&error));
+            None
         }
-        if started.elapsed().as_millis() as u64 >= budget.max_elapsed_ms_per_source {
-            stop = Some(codes::BUDGET_TIME);
-            break;
-        }
-        if filters
-            .session_id
-            .is_some_and(|session_id| session.id != session_id)
-        {
-            continue;
-        }
-        let messages = load_messages(&conn, &session.id)?;
-        for message in &messages {
-            scanned_messages += 1;
-            consumed_bytes += (message.content.len() + 64) as u64;
-            if consumed_bytes >= budget.max_bytes_per_source {
-                stop = Some(codes::BUDGET_BYTES);
-                break 'sessions;
+    };
+
+    let mut conn: Option<Connection> = None;
+    if let Some(carrier) = &carrier {
+        #[cfg(feature = "test-hooks")]
+        crate::recall::test_hooks::run_hook("before_open_hook");
+        match carrier::open_carrier(carrier) {
+            Ok(opened) => {
+                #[cfg(feature = "test-hooks")]
+                crate::recall::test_hooks::increment("hermes_sqlite_open");
+                conn = Some(opened);
             }
-            if started.elapsed().as_millis() as u64 >= budget.max_elapsed_ms_per_source {
-                stop = Some(codes::BUDGET_TIME);
-                break 'sessions;
-            }
-            if filters.allows(message) {
-                if let Some(hit) = hit_for(source, session, message, terms, snippet_bytes) {
-                    hits.push(hit);
+            Err(error) => signals.push(db_error_signal(&error)),
+        }
+    }
+
+    if let Some(carrier) = &carrier {
+        if let Some(conn) = conn.as_ref() {
+            schema_probe(conn, &mut signals);
+            let observation = carrier::observe_before(conn, carrier);
+            let mut tracker = BudgetTracker::new(budget);
+            install_progress(conn, &tracker);
+            if let Err(error) = conn.execute_batch("BEGIN DEFERRED") {
+                signals.push(db_error_signal(&error));
+            } else {
+                let (sessions, stop) = stream_sessions(conn, &mut tracker);
+                if let Some(stop) = stop {
+                    match stop {
+                        ReaderStop::Budget(value) => budget_stop = Some(value),
+                        ReaderStop::Db(error) => signals.push(db_error_signal(&error)),
+                    }
+                }
+                #[cfg(feature = "test-hooks")]
+                crate::recall::test_hooks::run_hook("after_snapshot_hook");
+                'sessions: for session in &sessions {
+                    if filters
+                        .session_id
+                        .is_some_and(|session_id| session.id != session_id)
+                    {
+                        continue;
+                    }
+                    #[cfg(feature = "test-hooks")]
+                    crate::recall::test_hooks::run_hook("mid_query_hook");
+                    let (messages, stop) = stream_messages(conn, &session.id, &mut tracker);
+                    scanned_sessions += 1;
+                    for message in &messages {
+                        scanned_messages += 1;
+                        if filters.allows(message) {
+                            if let Some(hit) =
+                                hit_for(source, session, message, terms, snippet_bytes)
+                            {
+                                hits.push(hit);
+                            }
+                        }
+                    }
+                    if let Some(stop) = stop {
+                        match stop {
+                            ReaderStop::Budget(value) => {
+                                budget_stop = Some(value);
+                                break 'sessions;
+                            }
+                            ReaderStop::Db(error) => {
+                                signals.push(db_error_signal(&error));
+                                break 'sessions;
+                            }
+                        }
+                    }
                 }
             }
+            // Cleanup order: statements are dropped by the reader scopes;
+            // remove the cancel source; end the transaction; confirm release.
+            remove_progress(conn);
+            end_read_tx(conn, &mut signals);
+            #[cfg(feature = "test-hooks")]
+            crate::recall::test_hooks::capture(
+                "tx_release_state",
+                json!({"autocommit": conn.is_autocommit()}),
+            );
+            #[cfg(feature = "test-hooks")]
+            crate::recall::test_hooks::run_hook("after_tx_release_hook");
+            let after = carrier::observe_after(conn, carrier, &observation);
+            for effect in carrier::aux_side_effects(&observation, &after) {
+                side_effects.push(effect);
+            }
+            if let Some(error) = &after.aux_violation {
+                signals.push(carrier::carrier_error_signal(error));
+            }
+            if after.unexplained_main_change {
+                signals.push(Signal::identity(
+                    "CARRIER_UNEXPLAINED_CHANGE",
+                    "carrier_unexplained_change",
+                    "main database changed without an observed commit or auxiliary change",
+                    false,
+                ));
+            }
+            let mut verdict =
+                carrier::adjudicate(&carrier.baseline, observation.o2.as_ref(), &after.o3);
+            if signals.tx_not_released().is_some() {
+                if matches!(verdict, IdentityVerdict::Verified) {
+                    verdict = IdentityVerdict::Unknown("tx_not_released");
+                }
+                signals.mark_after_sampling(carrier::AfterSampling::InTransaction);
+            }
+            if let Some(signal) = carrier::identity_unknown_signal(&verdict) {
+                signals.push(signal);
+            }
+            if source.carrier.identity_strict {
+                if let Some(signal) = carrier::strict_identity_signal(&verdict) {
+                    signals.push(signal);
+                }
+            }
+            if let Some(stop) = budget_stop {
+                signals.push(Signal::budget(stop.code(), stop.reason()));
+            }
+            #[cfg(feature = "test-hooks")]
+            crate::recall::test_hooks::capture(
+                "o3_probe_capture",
+                json!({
+                    "ran": true,
+                    "identity": after.o3.to_json(),
+                    "verdict": verdict.as_str(),
+                }),
+            );
+            let mut outcome = finalize_search(
+                source,
+                &signals,
+                &hits,
+                carrier,
+                Some(&verdict),
+                Some(&observation),
+                Some(&after),
+            );
+            outcome.side_effects = side_effects;
+            if let Some(Value::Object(map)) = outcome.detail.take() {
+                let mut map = map;
+                map.insert("sessions".into(), Value::from(scanned_sessions));
+                map.insert("messages".into(), Value::from(scanned_messages));
+                if let Some(stop) = budget_stop {
+                    map.insert("budget".into(), json!({"reason": stop.code()}));
+                }
+                outcome.detail = Some(Value::Object(map));
+            }
+            return outcome;
         }
-        scanned_sessions += 1;
     }
-    rank_hits(&mut hits);
-    let mut detail = Map::new();
-    detail.insert("sessions".into(), Value::from(scanned_sessions));
-    detail.insert("messages".into(), Value::from(scanned_messages));
-    if let Some(reason) = stop {
-        detail.insert("budget".into(), json!({"reason": reason}));
+
+    // No connection: either O1 failed or the open failed. O3 still runs from
+    // the configured entry so "open failed + entry repointed" is `replaced`.
+    if let Some(carrier) = carrier.as_ref() {
+        let path_only = carrier::observe_after_path_only(carrier);
+        if let Some(error) = &path_only.aux_violation {
+            signals.push(carrier::carrier_error_signal(error));
+        }
+        let verdict = carrier::adjudicate(&carrier.baseline, None, &path_only.o3);
+        if let Some(signal) = carrier::identity_unknown_signal(&verdict) {
+            signals.push(signal);
+        }
+        if source.carrier.identity_strict {
+            if let Some(signal) = carrier::strict_identity_signal(&verdict) {
+                signals.push(signal);
+            }
+        }
+        #[cfg(feature = "test-hooks")]
+        crate::recall::test_hooks::capture(
+            "o3_probe_capture",
+            json!({
+                "ran": true,
+                "identity": path_only.o3.to_json(),
+                "verdict": verdict.as_str(),
+            }),
+        );
+        let primary = signals.primary().cloned();
+        let detail = carrier::carrier_detail(
+            &signals,
+            &carrier::CarrierEvidence {
+                carrier: Some(carrier),
+                verdict: Some(&verdict),
+                o2: None,
+                observed: Some(&path_only.o3),
+                writer: None,
+                after: None,
+                aux: Some(&path_only.aux),
+            },
+        );
+        let mut map = Map::new();
+        if let Some(primary) = &primary {
+            map.insert(
+                "reason".into(),
+                Value::String(primary.reason.unwrap_or(primary.code).into()),
+            );
+        }
+        map.insert("carrier".into(), detail);
+        return SourceOutcome {
+            source_id: source.source_id.clone(),
+            status: primary
+                .as_ref()
+                .map(status_for_primary)
+                .unwrap_or(status::UNAVAILABLE),
+            code: primary.as_ref().map(|signal| signal.code),
+            detail: Some(Value::Object(map)),
+            hits: Vec::new(),
+            warnings: Vec::new(),
+            error_message: primary.map(|signal| signal.message),
+            side_effects: Vec::new(),
+            violations: Vec::new(),
+        };
     }
-    Ok(SourceOutcome {
+
+    failure_outcome(source, signals, None)
+}
+
+// ---------------------------------------------------------------------------
+// Readback request shape (moved ahead of any snapshot copy)
+// ---------------------------------------------------------------------------
+
+/// Hermes-specific locator validation. Called after the generic ref structure
+/// checks and before the strict-snapshot refusal / any copy.
+pub(crate) fn validate_read_request(
+    source: &SourceConfig,
+    reference: &HitRef,
+) -> Result<(), crate::recall::contract::RecallError> {
+    let configured_rel = source.db.clone().unwrap_or_default().replace('\\', "/");
+    if configured_rel.is_empty() || reference.rel_path != configured_rel {
+        return Err(crate::recall::contract::RecallError::new(
+            codes::REF_LOCATOR_MISSING,
+            "hermes ref rel_path does not match the configured db",
+        ));
+    }
+    let locator = &reference.locator;
+    let session_id = locator.session_id.as_deref().unwrap_or("");
+    if session_id.is_empty() {
+        return Err(crate::recall::contract::RecallError::new(
+            codes::REF_LOCATOR_MISSING,
+            "hermes locator requires a session_id",
+        ));
+    }
+    let Some(message_id) = locator.record_index else {
+        return Err(crate::recall::contract::RecallError::new(
+            codes::REF_LOCATOR_MISSING,
+            "hermes locator requires a record_index (the message id)",
+        ));
+    };
+    let expected = message_id.to_string();
+    if locator.message_id.as_deref() != Some(expected.as_str()) {
+        return Err(crate::recall::contract::RecallError::new(
+            codes::REF_LOCATOR_MISSING,
+            "hermes locator message_id does not match record_index",
+        ));
+    }
+    if locator.pointer.as_deref() != Some("/content") {
+        return Err(crate::recall::contract::RecallError::new(
+            codes::REF_LOCATOR_MISSING,
+            "hermes locator requires the /content pointer",
+        ));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Strict D1 refusal (search)
+// ---------------------------------------------------------------------------
+
+/// `--strict-snapshot` + Hermes: refuse before `effective_mode`, so no cache,
+/// no live handle and no copy is ever opened (design §6.2).
+pub(crate) fn strict_d1_outcome(source: &SourceConfig) -> SourceOutcome {
+    SourceOutcome {
         source_id: source.source_id.clone(),
-        status: if stop.is_some() {
-            status::TRUNCATED
-        } else if hits.is_empty() {
-            status::EMPTY
-        } else {
-            status::OK
-        },
-        code: stop,
-        detail: Some(Value::Object(detail)),
-        hits,
+        status: status::UNAVAILABLE,
+        code: Some(codes::DB_UNAVAILABLE),
+        detail: Some(serde_json::json!({
+            "reason": "strict_snapshot_unsupported_for_hermes_db",
+            "strict_snapshot": "unsupported",
+        })),
+        hits: Vec::new(),
         warnings: Vec::new(),
-        error_message: None,
+        error_message: Some(
+            "--strict-snapshot is not supported for hermes live databases \
+             (strict_snapshot_unsupported_for_hermes_db)"
+                .to_string(),
+        ),
         side_effects: Vec::new(),
         violations: Vec::new(),
-    })
+    }
 }

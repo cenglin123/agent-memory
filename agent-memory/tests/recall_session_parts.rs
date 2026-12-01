@@ -87,7 +87,7 @@ impl Fixture {
             .unwrap();
         assert!(reply.status.success(), "{:?}", reply);
         let envelope: Value = serde_json::from_slice(&reply.stdout).unwrap();
-        assert_eq!(envelope["contract_version"], 2);
+        assert_eq!(envelope["contract_version"], 3);
         envelope["sessions"][0]["tail"].as_array().unwrap().clone()
     }
 }

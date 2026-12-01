@@ -4242,7 +4242,7 @@ fn build_hermes(
         .reset()
         .map_err(|error| BuildError::Failed(format!("index clear failed: {error}")))?;
 
-    let readonly = hermes::open_db(source, Path::new(&source.root))
+    let readonly = hermes::open_db_legacy(source, Path::new(&source.root))
         .map_err(|error| BuildError::Unavailable(format!("hermes db cannot be opened: {error}")))?;
     let sessions = hermes::load_sessions(&readonly)
         .map_err(|error| BuildError::Failed(format!("hermes sessions query failed: {error}")))?;

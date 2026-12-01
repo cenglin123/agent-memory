@@ -81,7 +81,7 @@ fn case(
 
 #[test]
 fn frozen_tables_have_no_duplicates_and_consistent_sets() {
-    assert_eq!(ALL_ERROR_CODES.len(), 35);
+    assert_eq!(ALL_ERROR_CODES.len(), 36);
     let unique: BTreeSet<&&str> = ALL_ERROR_CODES.iter().collect();
     assert_eq!(unique.len(), ALL_ERROR_CODES.len(), "error codes repeat");
 
@@ -126,7 +126,7 @@ fn frozen_tables_have_no_duplicates_and_consistent_sets() {
     // Full-text L3 adds the `exact` block (index state / fallback reason);
     // L5b adds the `hybrid` block (branches, fusion, thresholds version) and
     // `resolved_mode` (which path answered this source).
-    assert_eq!(DETAIL_KEYS.len(), 14);
+    assert_eq!(DETAIL_KEYS.len(), 15);
     assert!(DETAIL_KEYS.contains(&"exact"));
     assert!(DETAIL_KEYS.contains(&"hybrid"));
     assert!(DETAIL_KEYS.contains(&"resolved_mode"));
@@ -135,7 +135,7 @@ fn frozen_tables_have_no_duplicates_and_consistent_sets() {
     assert!(DETAIL_KEYS.contains(&"archive"));
     assert!(DETAIL_KEYS.contains(&"semantic"));
     assert_eq!(REF_KEYS.len(), 8);
-    assert_eq!(READ_RESPONSE_KEYS.len(), 9);
+    assert_eq!(READ_RESPONSE_KEYS.len(), 11);
 }
 
 #[test]

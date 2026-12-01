@@ -202,6 +202,8 @@ pub struct StrictSnapshot {
 
 impl StrictSnapshot {
     pub fn create(source_root: &Path) -> Result<StrictSnapshot, String> {
+        #[cfg(feature = "test-hooks")]
+        crate::recall::test_hooks::increment("copy");
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|value| value.as_nanos())
