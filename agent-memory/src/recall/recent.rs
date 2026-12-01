@@ -761,7 +761,11 @@ fn collect_source(source: &SourceConfig, request: &RecentRequest) -> Collected {
         SourceKind::ClaudeCode => collect_claude(source, request),
         SourceKind::Dsh => collect_dsh(source, request),
         SourceKind::Hermes => collect_hermes(source, request),
-        SourceKind::Kb | SourceKind::Device | SourceKind::Docs | SourceKind::Archive => {
+        SourceKind::Kb
+        | SourceKind::Device
+        | SourceKind::Docs
+        | SourceKind::Memfiles
+        | SourceKind::Archive => {
             Collected::unsupported(
                 &source.source_id,
                 "not_a_session_source",

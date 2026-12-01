@@ -290,6 +290,9 @@ pub fn memory_read_with(
     let schema_ok = match source.kind {
         SourceKind::Kb | SourceKind::Device => reference.schema_gen == SCHEMA_MD_V1,
         SourceKind::Docs => reference.schema_gen == crate::recall::contract::SCHEMA_DOCS_MD_V1,
+        SourceKind::Memfiles => {
+            reference.schema_gen == crate::recall::contract::SCHEMA_MEMFILES_MD_V1
+        }
         SourceKind::Opencode => matches!(
             reference.schema_gen.as_str(),
             SCHEMA_JSON_LEGACY_V1 | SCHEMA_SQLITE_V1 | SCHEMA_SQLITE_V2
@@ -384,6 +387,19 @@ pub fn memory_read_with(
             Vec::new(),
         );
     }
+    if options.strict_snapshot && source.kind == SourceKind::Memfiles {
+        // A memfiles root is a common ancestor such as `~/.config`; copying it
+        // would clone unrelated configuration. Readback already verifies the
+        // file is a member of the explicit allow-list.
+        return ReadResponse::failure(
+            &RecallError::new(
+                codes::DB_UNAVAILABLE,
+                "--strict-snapshot is not supported for memfiles sources \
+                 (strict_snapshot_unsupported_for_memfiles_root)",
+            ),
+            Vec::new(),
+        );
+    }
     if source.kind == SourceKind::Archive {
         // Archive objects are immutable and content-addressed: a read is
         // already a snapshot, and copying the whole object store per read is
@@ -429,6 +445,7 @@ pub fn memory_read_with(
         && source.kind != SourceKind::Codex
         && source.kind != SourceKind::ClaudeCode
         && source.kind != SourceKind::Dsh
+        && source.kind != SourceKind::Memfiles
     {
         // Codex rollouts, Claude Code transcripts and DSH session logs are live
         // append files: an observed-root diff would report the agent's own
@@ -440,6 +457,7 @@ pub fn memory_read_with(
     let outcome = match source.kind {
         SourceKind::Kb | SourceKind::Device => read_text(request, &read_root),
         SourceKind::Docs => read_docs(source, request, &read_root),
+        SourceKind::Memfiles => read_memfiles(source, request, &read_root),
         SourceKind::Opencode => read_opencode(source, request, &read_root),
         SourceKind::Codex => read_codex(source, request, &read_root),
         SourceKind::ClaudeCode => read_claude_code(source, request, &read_root),
@@ -763,6 +781,77 @@ fn read_docs(
                 Some(reference.source_id.clone()),
                 Some(serde_json::json!({
                     "expected": expected,
+                    "observed": observed,
+                })),
+            ));
+        }
+    }
+
+    Ok(ReadOutcome {
+        segments: vec![segment],
+        warnings,
+        truncated,
+    })
+}
+
+/// `memfiles` refs use the same chunk shape as `docs`, but the ref is admitted
+/// only when its `rel_path` is still one of the explicitly configured files.
+fn read_memfiles(
+    source: &SourceConfig,
+    request: &ReadRequest,
+    read_root: &Path,
+) -> Result<ReadOutcome, RecallError> {
+    let reference = &request.reference;
+    if reference.schema_gen != crate::recall::contract::SCHEMA_MEMFILES_MD_V1 {
+        return Err(RecallError::new(
+            codes::REF_SOURCE_MISMATCH,
+            "memfiles sources use memfiles-md-v1",
+        ));
+    }
+    if crate::recall::memfiles::find(source, &reference.rel_path)
+        .map_err(|_| {
+            RecallError::new(
+                codes::REF_READ_FAILED,
+                "memfiles allow-list cannot be expanded",
+            )
+        })?
+        .is_none()
+    {
+        return Err(RecallError::new(
+            codes::REF_LOCATOR_MISSING,
+            "not-in-source-file-set: rel_path is not in the configured memfiles patterns",
+        ));
+    }
+    // `open_text_at_root` canonicalizes the candidate, confines it below the
+    // root and refuses every link/reparse hop; membership above decides whether
+    // this rel_path is allowed at all.
+    let (path, _canonical_root, mut file, file_len) =
+        open_text_at_root(read_root, &reference.rel_path)?;
+
+    let start = docs_chunk_start(reference)?;
+    let range = reference.text_range;
+    let len = range.byte_end.saturating_sub(range.byte_start);
+    let end = start.saturating_add(len).min(file_len);
+    if start > file_len || start > end {
+        return Err(RecallError::new(
+            codes::REF_OUT_OF_RANGE,
+            "chunk is outside the file",
+        ));
+    }
+    let line_start = count_newlines_before(&mut file, start)?;
+    let (segment, truncated) = read_span_segment(
+        &mut file, start, end, line_start, file_len, request, reference,
+    )?;
+
+    let mut warnings = Vec::new();
+    if let Some(expected_hash) = &reference.fingerprint.file_sha256 {
+        let observed = file_sha256_streaming(&path)
+            .map_err(|_| RecallError::new(codes::REF_READ_FAILED, "file hash failed"))?;
+        if &observed != expected_hash {
+            warnings.push(WarningEntry::file_stale(
+                Some(reference.source_id.clone()),
+                Some(serde_json::json!({
+                    "expected": expected_hash,
                     "observed": observed,
                 })),
             ));
@@ -2805,23 +2894,24 @@ fn locator_without_marker(value: &Value, schema_gen: &str) -> Result<Locator, Re
             reject_unknown(map, &[], "ref.locator")?;
             Ok(Locator::empty())
         }
-        crate::recall::contract::SCHEMA_DOCS_MD_V1 => {
-            // A docs ref addresses one heading chunk: the pointer names its
-            // start byte, `text_range` its length.
+        crate::recall::contract::SCHEMA_DOCS_MD_V1
+        | crate::recall::contract::SCHEMA_MEMFILES_MD_V1 => {
+            // A docs/memfiles ref addresses one heading chunk: the pointer
+            // names its start byte, `text_range` its length.
             reject_unknown(map, &["pointer"], "ref.locator")?;
             let pointer = required_string(map, "pointer", "ref.locator")?;
             let Some(rest) = pointer.strip_prefix("/chunk/") else {
                 return Err(RecallError::invalid(
                     "ref.locator.pointer",
                     "invalid_pointer",
-                    "docs pointer must be /chunk/<byte offset>",
+                    "document pointer must be /chunk/<byte offset>",
                 ));
             };
             if rest.parse::<u64>().is_err() {
                 return Err(RecallError::invalid(
                     "ref.locator.pointer",
                     "invalid_pointer",
-                    "docs pointer must be /chunk/<byte offset>",
+                    "document pointer must be /chunk/<byte offset>",
                 ));
             }
             let mut locator = Locator::empty();

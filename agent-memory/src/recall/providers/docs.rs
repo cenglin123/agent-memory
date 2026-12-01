@@ -1,11 +1,13 @@
-//! Docs provider: the scan path for a process-document source.
+//! Docs/memfiles provider: the scan path for a process-document tree or an
+//! explicit host-memory-file allow-list.
 //!
 //! The index answers ordinary queries; this scan answers the two cases the
 //! trigram index cannot: an explicit `mode:"legacy"` and a query whose CJK runs
 //! are shorter than three characters (no lexical part exists, so the hybrid
 //! branch is empty). The chunking rule is the index builder's
 //! ([`crate::recall::docs`]), so a scan hit and an index hit describe the same
-//! byte range.
+//! byte range. `files`/`file_set`/`max_file_bytes` are `memfiles` inputs; a
+//! `docs` request leaves them empty and enumerates from its root.
 
 use crate::recall::budget::Budget;
 use crate::recall::config::SourceConfig;
@@ -28,6 +30,13 @@ pub struct DocsRequest<'a> {
     pub snippet_bytes: usize,
     pub read_root: &'a Path,
     pub observe_root: bool,
+    /// `memfiles`: the already-expanded allow-list. `None` means a `docs`
+    /// request enumerated from `read_root`.
+    pub files: Option<&'a [(String, std::path::PathBuf)]>,
+    /// `memfiles`: index at most this many bytes of one file.
+    pub max_file_bytes: Option<usize>,
+    /// `memfiles`: pre-expansion report (missing patterns, skipped entries).
+    pub file_set: Option<&'a crate::recall::memfiles::FileSet>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +72,15 @@ fn match_text(text: &str, terms: &[String]) -> Option<Match> {
     })
 }
 
+/// Largest prefix length at or below `limit` that ends on a UTF-8 boundary.
+fn floor_char_boundary(bytes: &[u8], limit: usize) -> usize {
+    let mut end = limit.min(bytes.len());
+    while end > 0 && end < bytes.len() && (bytes[end] & 0b1100_0000) == 0b1000_0000 {
+        end -= 1;
+    }
+    end
+}
+
 pub fn search(request: &DocsRequest<'_>) -> SourceOutcome {
     let window = if request.observe_root {
         Some(Window::open(request.read_root))
@@ -87,29 +105,34 @@ fn scan(request: &DocsRequest<'_>) -> SourceOutcome {
     let source = request.source;
     let started = Instant::now();
     let root_sha = root_sha256(&source.root);
-    let files = match crate::recall::docs::files_at(
-        &request.read_root.to_string_lossy(),
-        &source.include,
-        &source.exclude,
-    ) {
-        Ok(files) => files,
-        Err(error) => {
-            return SourceOutcome {
-                source_id: source.source_id.clone(),
-                status: status::UNAVAILABLE,
-                code: Some(codes::SOURCE_ROOT_INVALID),
-                detail: Some(serde_json::json!({"reason": "root_unreadable"})),
-                hits: Vec::new(),
-                warnings: Vec::new(),
-                error_message: Some(format!("docs root cannot be read: {error}")),
-                side_effects: Vec::new(),
-                violations: Vec::new(),
+    let files = match request.files {
+        Some(files) => files.to_vec(),
+        None => match crate::recall::docs::files_at(
+            &request.read_root.to_string_lossy(),
+            &source.include,
+            &source.exclude,
+        ) {
+            Ok(files) => files,
+            Err(error) => {
+                return SourceOutcome {
+                    source_id: source.source_id.clone(),
+                    status: status::UNAVAILABLE,
+                    code: Some(codes::SOURCE_ROOT_INVALID),
+                    detail: Some(serde_json::json!({"reason": "root_unreadable"})),
+                    hits: Vec::new(),
+                    warnings: Vec::new(),
+                    error_message: Some(format!("docs root cannot be read: {error}")),
+                    side_effects: Vec::new(),
+                    violations: Vec::new(),
+                }
             }
-        }
+        },
     };
 
     let mut hits: Vec<SourceHit> = Vec::new();
     let mut unreadable = 0u64;
+    let mut binary = 0u64;
+    let mut truncated_files = 0u64;
     let mut consumed = 0u64;
     let mut stop: Option<StopReason> = None;
     for (rel, path) in files {
@@ -121,12 +144,19 @@ fn scan(request: &DocsRequest<'_>) -> SourceOutcome {
             stop = Some(StopReason::Time);
             break;
         }
-        let Ok(bytes) = std::fs::read(&path) else {
+        let Ok(mut bytes) = std::fs::read(&path) else {
             unreadable += 1;
             continue;
         };
+        if let Some(limit) = request.max_file_bytes {
+            if bytes.len() > limit {
+                let end = floor_char_boundary(&bytes, limit);
+                bytes.truncate(end);
+                truncated_files += 1;
+            }
+        }
         let Ok(body) = std::str::from_utf8(&bytes) else {
-            unreadable += 1;
+            binary += 1;
             continue;
         };
         consumed += bytes.len() as u64;
@@ -150,10 +180,10 @@ fn scan(request: &DocsRequest<'_>) -> SourceOutcome {
             locator.pointer = Some(format!("/chunk/{}", chunk.start));
             let hit = HitRef {
                 source_id: source.source_id.clone(),
-                source_kind: crate::recall::contract::SOURCE_KIND_DOCS.to_string(),
+                source_kind: source.kind.as_str().to_string(),
                 root_sha256: root_sha.clone(),
                 rel_path: rel.clone(),
-                schema_gen: crate::recall::contract::SCHEMA_DOCS_MD_V1.to_string(),
+                schema_gen: crate::recall::fulltext::query::schema_gen_for(source).to_string(),
                 locator,
                 fingerprint: Fingerprint {
                     range_sha256: sha256_hex(text.as_bytes()),
@@ -189,9 +219,20 @@ fn scan(request: &DocsRequest<'_>) -> SourceOutcome {
     rank_hits(&mut hits);
 
     let mut detail = Map::new();
+    if let Some(set) = request.file_set {
+        for (key, value) in set.detail() {
+            detail.insert(key, value);
+        }
+    }
     if unreadable > 0 {
         detail.insert("reason".into(), Value::String("unreadable".to_string()));
         detail.insert("skipped_unreadable".into(), Value::from(unreadable));
+    }
+    if binary > 0 {
+        detail.insert("skipped_binary".into(), Value::from(binary));
+    }
+    if truncated_files > 0 {
+        detail.insert("truncated_files".into(), Value::from(truncated_files));
     }
     if let Some(reason) = stop {
         let mut budget = Map::new();

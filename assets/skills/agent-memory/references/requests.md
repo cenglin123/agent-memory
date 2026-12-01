@@ -137,6 +137,7 @@
 | 目标 | 请求 |
 |---|---|
 | 查标识符或错误码 | `{"query": "INDEX_REQUIRED", "mode": "exact"}` |
+| 查宿主记忆文件 | `{"query": "部署偏好", "sources": ["host_mem"]}`（该源 `kind:"memfiles"`，文件须在 `recall.json` 的 `files` 显式登记或 glob 命中；`ref` 按块回读） |
 | 概念、换了说法 | `{"query": "接上另一个窗口的做法", "limit": 10}` |
 | 限定一个会话 | `{"query": "部署脚本", "session_id": "<会话 id>"}` |
 | 只看用户发言 | `{"query": "预算", "roles": ["user"]}` |

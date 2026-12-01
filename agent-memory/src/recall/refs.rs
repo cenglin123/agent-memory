@@ -284,6 +284,10 @@ pub fn locator_schema(source_kind: &str, schema_gen: &str) -> Option<&'static [&
         (crate::recall::contract::SOURCE_KIND_DOCS, crate::recall::contract::SCHEMA_DOCS_MD_V1) => {
             Some(&["pointer"])
         }
+        (
+            crate::recall::contract::SOURCE_KIND_MEMFILES,
+            crate::recall::contract::SCHEMA_MEMFILES_MD_V1,
+        ) => Some(&["pointer"]),
         (_, SCHEMA_JSON_LEGACY_V1) | (_, SCHEMA_SQLITE_V1) => {
             Some(&["session_id", "message_id", "part_id"])
         }

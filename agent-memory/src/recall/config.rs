@@ -31,6 +31,7 @@ pub enum SourceKind {
     Dsh,
     Archive,
     Hermes,
+    Memfiles,
 }
 
 impl SourceKind {
@@ -45,6 +46,7 @@ impl SourceKind {
             SourceKind::Dsh => "dsh",
             SourceKind::Archive => "archive",
             SourceKind::Hermes => "hermes",
+            SourceKind::Memfiles => "memfiles",
         }
     }
 
@@ -59,6 +61,7 @@ impl SourceKind {
             "dsh" => Some(SourceKind::Dsh),
             "archive" => Some(SourceKind::Archive),
             "hermes" => Some(SourceKind::Hermes),
+            "memfiles" => Some(SourceKind::Memfiles),
             _ => None,
         }
     }
@@ -75,6 +78,7 @@ impl SourceKind {
                 | SourceKind::Hermes
                 | SourceKind::Device
                 | SourceKind::Docs
+                | SourceKind::Memfiles
         )
     }
 }
@@ -96,6 +100,9 @@ pub struct SourceConfig {
     pub include: Vec<String>,
     /// `docs` only: paths skipped after `include`.
     pub exclude: Vec<String>,
+    /// `memfiles` only: drive-absolute file patterns (explicit files or bounded
+    /// globs). Empty for every other kind.
+    pub files: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -370,7 +377,7 @@ impl RecallConfig {
                 return Err(RecallError::invalid(
                     &format!("sources[{index}].kind"),
                     "unsupported_kind",
-                    "kind must be one of kb, device, docs, opencode, codex, claude_code, dsh, hermes, archive",
+                    "kind must be one of kb, device, docs, opencode, codex, claude_code, dsh, hermes, archive, memfiles",
                 ));
             }
         }
@@ -578,7 +585,7 @@ fn parse_source(value: &Value, index: usize, v2: bool) -> Result<SourceConfig, R
         RecallError::invalid(
             &format!("{path}.kind"),
             "unsupported_kind",
-            "kind must be one of kb, device, opencode, codex, claude_code, dsh, hermes, archive",
+            "kind must be one of kb, device, docs, opencode, codex, claude_code, dsh, hermes, archive, memfiles",
         )
     })?;
     if kind == SourceKind::Archive && !v2 {
@@ -599,6 +606,9 @@ fn parse_source(value: &Value, index: usize, v2: bool) -> Result<SourceConfig, R
         allowed.push("include");
         allowed.push("exclude");
     }
+    if kind == SourceKind::Memfiles {
+        allowed.push("files");
+    }
     reject_unknown(map, &allowed, &path)?;
 
     let source_id = require(map, "source_id", &path)?;
@@ -614,11 +624,41 @@ fn parse_source(value: &Value, index: usize, v2: bool) -> Result<SourceConfig, R
         _ => return Err(invalid_type(&format!("{path}.source_id"), "string")),
     };
 
-    let root = require(map, "root", &path)?;
-    let root = root
-        .as_str()
-        .ok_or_else(|| invalid_type(&format!("{path}.root"), "string"))?;
-    validate_drive_path(root, &format!("{path}.root"))?;
+    let files = if kind == SourceKind::Memfiles {
+        parse_files(map, &path)?
+    } else {
+        Vec::new()
+    };
+    let root = match map.get("root") {
+        Some(value) => {
+            let root = value
+                .as_str()
+                .ok_or_else(|| invalid_type(&format!("{path}.root"), "string"))?;
+            validate_drive_path(root, &format!("{path}.root"))?;
+            root.to_string()
+        }
+        None if kind == SourceKind::Memfiles => {
+            derive_memfiles_root(&files, &format!("{path}.root"))?
+        }
+        None => {
+            return Err(RecallError::invalid(
+                &format!("{path}.root"),
+                "missing_key",
+                format!("{path}.root is required"),
+            ))
+        }
+    };
+    if kind == SourceKind::Memfiles {
+        for (index, pattern) in files.iter().enumerate() {
+            if !crate::recall::memfiles::pattern_within_root(pattern, &root) {
+                return Err(RecallError::invalid(
+                    &format!("{path}.files[{index}]"),
+                    "outside_root",
+                    "memfiles patterns must be located inside the source root",
+                ));
+            }
+        }
+    }
 
     let enabled = require(map, "enabled", &path)?;
     let enabled = enabled
@@ -637,7 +677,7 @@ fn parse_source(value: &Value, index: usize, v2: bool) -> Result<SourceConfig, R
         if let Some(child) = opt {
             let child_path = format!("{path}.{key}");
             validate_drive_path(child, &child_path)?;
-            if !is_inside_root(child, root) {
+            if !is_inside_root(child, &root) {
                 return Err(RecallError::invalid(
                     &child_path,
                     "outside_root",
@@ -660,6 +700,62 @@ fn parse_source(value: &Value, index: usize, v2: bool) -> Result<SourceConfig, R
         storage: storage.map(|s| s.to_string()),
         include,
         exclude,
+        files,
+    })
+}
+
+/// `memfiles` file allow-list: a non-empty array of drive-absolute patterns.
+/// `~` is not expanded (there is no ambient home resolution); wildcards are
+/// allowed only below the drive prefix.
+fn parse_files(
+    map: &Map<String, Value>,
+    path: &str,
+) -> Result<Vec<String>, RecallError> {
+    let value = require(map, "files", path)?;
+    let array = value
+        .as_array()
+        .ok_or_else(|| invalid_type(&format!("{path}.files"), "array"))?;
+    if array.is_empty() {
+        return Err(RecallError::invalid(
+            &format!("{path}.files"),
+            "empty_files",
+            "memfiles sources need at least one file pattern",
+        ));
+    }
+    let mut out = Vec::with_capacity(array.len());
+    for (index, item) in array.iter().enumerate() {
+        let item_path = format!("{path}.files[{index}]");
+        let raw = item
+            .as_str()
+            .ok_or_else(|| invalid_type(&item_path, "string"))?;
+        let pattern = crate::recall::memfiles::normalize_pattern(raw);
+        if pattern.trim_start().starts_with('~') {
+            return Err(RecallError::invalid(
+                &item_path,
+                "home_relative_not_supported",
+                "memfiles patterns must be drive-absolute; write the absolute home path",
+            ));
+        }
+        validate_drive_path(&pattern, &item_path)?;
+        if pattern.contains(':') && pattern.split(':').count() > 2 {
+            return Err(RecallError::invalid(
+                &item_path,
+                "invalid_glob",
+                "memfiles patterns must carry exactly one drive prefix",
+            ));
+        }
+        out.push(pattern);
+    }
+    Ok(out)
+}
+
+fn derive_memfiles_root(files: &[String], path: &str) -> Result<String, RecallError> {
+    crate::recall::memfiles::derive_root(files).ok_or_else(|| {
+        RecallError::invalid(
+            path,
+            "files_must_share_root",
+            "memfiles patterns must share a directory below the drive root; set root explicitly",
+        )
     })
 }
 
@@ -1183,6 +1279,95 @@ mod tests {
         value["source_order"] = serde_json::json!(["kb", "device"]);
         let err = RecallConfig::from_value(&value).unwrap_err();
         assert_eq!(err.detail.unwrap()["reason"], "source_order_mismatch");
+    }
+
+    fn memfiles_config(source: Value) -> Value {
+        serde_json::json!({
+            "version": 2,
+            "sources": [source],
+            "source_order": ["host_mem"],
+            "interpreter": {"kb": {"command": "C:/python.exe"}},
+            "domain": "default",
+            "telemetry": {"enabled": false}
+        })
+    }
+
+    #[test]
+    fn memfiles_derives_its_root_from_the_shared_literal_prefix() {
+        let value = memfiles_config(serde_json::json!({
+            "source_id": "host_mem", "kind": "memfiles",
+            "files": [
+                "C:/Host/.config/opencode/memories.md",
+                "C:/Host/.config/codex/memories.md"
+            ],
+            "enabled": true
+        }));
+        let cfg = RecallConfig::from_value(&value).expect("valid memfiles");
+        assert_eq!(cfg.sources[0].kind, SourceKind::Memfiles);
+        assert_eq!(cfg.sources[0].root, "C:/Host/.config");
+        assert_eq!(cfg.sources[0].files.len(), 2);
+
+        let value = memfiles_config(serde_json::json!({
+            "source_id": "host_mem", "kind": "memfiles",
+            "files": ["C:/Host/.config/opencode/memories.md"],
+            "enabled": true
+        }));
+        let cfg = RecallConfig::from_value(&value).expect("valid single-file memfiles");
+        assert_eq!(cfg.sources[0].root, "C:/Host/.config/opencode");
+
+        let value = memfiles_config(serde_json::json!({
+            "source_id": "host_mem", "kind": "memfiles",
+            "files": ["C:/Host/.config/*/memories.md"],
+            "enabled": true
+        }));
+        let cfg = RecallConfig::from_value(&value).expect("valid glob memfiles");
+        assert_eq!(cfg.sources[0].root, "C:/Host/.config");
+    }
+
+    #[test]
+    fn memfiles_rejects_relative_tilde_and_out_of_root_patterns() {
+        for files in [
+            serde_json::json!(["relative/memories.md"]),
+            serde_json::json!(["~/.config/opencode/memories.md"]),
+            serde_json::json!([r"\\server\share\memories.md"]),
+            serde_json::json!([]),
+            serde_json::json!(["C:/Host/*/../memories.md"]),
+        ] {
+            let value = memfiles_config(serde_json::json!({
+                "source_id": "host_mem", "kind": "memfiles",
+                "files": files,
+                "enabled": true
+            }));
+            assert!(
+                RecallConfig::from_value(&value).is_err(),
+                "files {files} must be rejected"
+            );
+        }
+
+        let value = memfiles_config(serde_json::json!({
+            "source_id": "host_mem", "kind": "memfiles",
+            "root": "C:/Host/.config",
+            "files": ["C:/Other/memories.md"],
+            "enabled": true
+        }));
+        let err = RecallConfig::from_value(&value).unwrap_err();
+        assert_eq!(err.detail.unwrap()["reason"], "outside_root");
+
+        let value = memfiles_config(serde_json::json!({
+            "source_id": "host_mem", "kind": "memfiles",
+            "files": ["C:/one/memories.md", "D:/two/memories.md"],
+            "enabled": true
+        }));
+        let err = RecallConfig::from_value(&value).unwrap_err();
+        assert_eq!(err.detail.unwrap()["reason"], "files_must_share_root");
+    }
+
+    #[test]
+    fn files_is_only_known_on_memfiles_sources() {
+        let mut value = v2_config();
+        value["sources"][0]["files"] = serde_json::json!(["C:/vault/memories.md"]);
+        let err = RecallConfig::from_value(&value).unwrap_err();
+        assert_eq!(err.detail.unwrap()["path"], "sources[0].files");
     }
 
     #[test]

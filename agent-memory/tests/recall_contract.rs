@@ -597,7 +597,7 @@ fn schema_generation_table_includes_codex_rollout() {
     // Full-text L2 adds the Claude Code transcript generation; the DSH source
     // adds its frame-logical generation; the docs source adds its chunk
     // generation; Hermes adds its SQLite generation.
-    assert_eq!(ALL_SCHEMA_GENS.len(), 10);
+    assert_eq!(ALL_SCHEMA_GENS.len(), 11);
     let unique: BTreeSet<&&str> = ALL_SCHEMA_GENS.iter().collect();
     assert_eq!(unique.len(), ALL_SCHEMA_GENS.len());
     assert!(ALL_SCHEMA_GENS.contains(&SCHEMA_CODEX_ROLLOUT_V1));
@@ -605,6 +605,7 @@ fn schema_generation_table_includes_codex_rollout() {
     assert!(ALL_SCHEMA_GENS.contains(&"dsh-jsonl"));
     assert!(ALL_SCHEMA_GENS.contains(&"hermes-sqlite-v1"));
     assert!(ALL_SCHEMA_GENS.contains(&"docs-md-v1"));
+    assert!(ALL_SCHEMA_GENS.contains(&"memfiles-md-v1"));
     assert_eq!(SCHEMA_CODEX_ROLLOUT_V1, "codex-rollout-v1");
     assert_eq!(SOURCE_KIND_CODEX, "codex");
 

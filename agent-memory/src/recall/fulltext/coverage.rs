@@ -116,6 +116,7 @@ fn stale_since(source: &SourceConfig, meta: &IndexMeta) -> Option<i64> {
         SourceKind::Hermes => hermes_stale_since(source, meta),
         SourceKind::Device => files_stale_since(source, meta),
         SourceKind::Docs => super::build::docs_stale_since(source, meta),
+        SourceKind::Memfiles => super::build::memfiles_stale_since(source, meta),
         SourceKind::Kb | SourceKind::Archive => None,
     }
 }

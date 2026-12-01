@@ -272,6 +272,7 @@ pub fn index_source(
         SourceKind::Hermes => build_hermes(source, &path, rebuild),
         SourceKind::Device => build_files(source, &path, rebuild),
         SourceKind::Docs => build_docs(source, &path, rebuild),
+        SourceKind::Memfiles => build_memfiles(source, &path, rebuild),
         SourceKind::Kb | SourceKind::Archive => Err(BuildError::Unsupported(
             "source kind is not indexed".to_string(),
         )),
@@ -3532,11 +3533,13 @@ fn collect_files(root: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
 // Process documents (docs): one unit per heading chunk
 // ---------------------------------------------------------------------------
 
-/// Newest docs change the index has not seen: a changed file, a file that
+/// Newest file-set change the index has not seen: a changed file, a file that
 /// disappeared (its rows must be dropped) or an unreadable one.
-pub(crate) fn docs_stale_since(source: &SourceConfig, meta: &IndexMeta) -> Option<i64> {
+fn files_stale_since(
+    files: &[(String, PathBuf)],
+    meta: &IndexMeta,
+) -> Option<i64> {
     let watermark = serde_json::from_value::<FilesWatermark>(meta.watermark.clone()).ok()?;
-    let files = crate::recall::docs::files(source).ok()?;
     let current: Vec<&String> = files.iter().map(|(rel, _)| rel).collect();
     let mut newest: Option<i64> = if watermark
         .files
@@ -3549,10 +3552,10 @@ pub(crate) fn docs_stale_since(source: &SourceConfig, meta: &IndexMeta) -> Optio
         None
     };
     for (rel, path) in files {
-        let Some((size, mtime_ns)) = file_stamp(&path) else {
+        let Some((size, mtime_ns)) = file_stamp(path) else {
             continue;
         };
-        let changed = match watermark.files.get(&rel) {
+        let changed = match watermark.files.get(rel) {
             None => true,
             Some(stamp) => stamp.size != size || stamp.mtime_ns != mtime_ns,
         };
@@ -3563,6 +3566,16 @@ pub(crate) fn docs_stale_since(source: &SourceConfig, meta: &IndexMeta) -> Optio
     newest
 }
 
+pub(crate) fn docs_stale_since(source: &SourceConfig, meta: &IndexMeta) -> Option<i64> {
+    let files = crate::recall::docs::files(source).ok()?;
+    files_stale_since(&files, meta)
+}
+
+pub(crate) fn memfiles_stale_since(source: &SourceConfig, meta: &IndexMeta) -> Option<i64> {
+    let set = crate::recall::memfiles::expand(source).ok()?;
+    files_stale_since(&set.files, meta)
+}
+
 fn build_docs(
     source: &SourceConfig,
     index_path: &Path,
@@ -3570,6 +3583,50 @@ fn build_docs(
 ) -> Result<Stats, BuildError> {
     let files = crate::recall::docs::files(source)
         .map_err(|error| BuildError::Unavailable(error.to_string()))?;
+    build_file_set(source, index_path, rebuild, files, None, None)
+}
+
+/// Largest prefix length at or below `limit` that ends on a UTF-8 boundary.
+fn floor_char_boundary(bytes: &[u8], limit: usize) -> usize {
+    let mut end = limit.min(bytes.len());
+    while end > 0 && end < bytes.len() && (bytes[end] & 0b1100_0000) == 0b1000_0000 {
+        end -= 1;
+    }
+    end
+}
+
+fn build_memfiles(
+    source: &SourceConfig,
+    index_path: &Path,
+    rebuild: bool,
+) -> Result<Stats, BuildError> {
+    let set = crate::recall::memfiles::expand(source)
+        .map_err(|error| BuildError::Unavailable(error.to_string()))?;
+    if set.is_empty() {
+        return Err(BuildError::Unavailable(format!(
+            "no memfiles matched: {} pattern(s) missing or unusable",
+            set.missing_patterns.len().max(1)
+        )));
+    }
+    let expansion = Value::Object(set.detail());
+    build_file_set(
+        source,
+        index_path,
+        rebuild,
+        set.files,
+        Some(crate::recall::memfiles::MAX_FILE_BYTES),
+        Some(expansion),
+    )
+}
+
+fn build_file_set(
+    source: &SourceConfig,
+    index_path: &Path,
+    rebuild: bool,
+    files: Vec<(String, PathBuf)>,
+    max_file_bytes: Option<usize>,
+    expansion: Option<Value>,
+) -> Result<Stats, BuildError> {
     let mut conn = open_writable(index_path)
         .map_err(|error| BuildError::Failed(format!("index cannot be opened: {error}")))?;
     let tx = conn
@@ -3596,6 +3653,8 @@ fn build_docs(
 
     let mut seen: Vec<String> = Vec::new();
     let mut skipped_unreadable = 0u64;
+    let mut skipped_binary = 0u64;
+    let mut truncated_files = 0u64;
     for (rel, path) in &files {
         seen.push(rel.clone());
         let Some((size, mtime_ns)) = file_stamp(path) else {
@@ -3612,12 +3671,24 @@ fn build_docs(
         if unchanged {
             continue;
         }
-        let Ok(bytes) = std::fs::read(path) else {
+        let Ok(mut bytes) = std::fs::read(path) else {
             skipped_unreadable += 1;
             continue;
         };
+        if let Some(limit) = max_file_bytes {
+            if bytes.len() > limit {
+                let end = floor_char_boundary(&bytes, limit);
+                bytes.truncate(end);
+                truncated_files += 1;
+            }
+        }
         let Ok(body) = std::str::from_utf8(&bytes) else {
-            skipped_unreadable += 1;
+            // A binary carrier is not an error: record its stamp so a steady
+            // state does not re-read it every round, and report the skip.
+            skipped_binary += 1;
+            watermark
+                .files
+                .insert(rel.clone(), FileStamp { size, mtime_ns });
             continue;
         };
         writer
@@ -3694,8 +3765,21 @@ fn build_docs(
         .map_err(|error| BuildError::Failed(format!("index commit failed: {error}")))?;
 
     let mut detail = json!({ "files": watermark.files.len() });
+    if let Some(Value::Object(expansion)) = expansion {
+        for (key, value) in expansion {
+            if key != "files" {
+                detail[&key] = value;
+            }
+        }
+    }
     if skipped_unreadable > 0 {
         detail["skipped_unreadable"] = json!(skipped_unreadable);
+    }
+    if skipped_binary > 0 {
+        detail["skipped_binary"] = json!(skipped_binary);
+    }
+    if truncated_files > 0 {
+        detail["truncated_files"] = json!(truncated_files);
     }
     Ok(Stats {
         rows,

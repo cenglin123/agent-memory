@@ -14,6 +14,7 @@ use crate::recall::contract::{
 };
 use crate::recall::fulltext::hybrid::HybridFilters;
 use crate::recall::fulltext::{self, query::ExactFilters, Order};
+use crate::recall::memfiles;
 use crate::recall::providers::{
     archive, claude_code, codex, device, docs, dsh, hermes, kb, opencode, DomainSelection,
     SourceHit, SourceOutcome,
@@ -1103,9 +1104,9 @@ fn effective_mode(
         } else {
             SearchMode::Legacy
         },
-        // A docs source has no scan path: without its index the source is
-        // degraded with INDEX_REQUIRED, never silently empty.
-        index_required: source.kind == SourceKind::Docs && !ready,
+        // A docs/memfiles source without its index is degraded with
+        // INDEX_REQUIRED, never silently empty.
+        index_required: matches!(source.kind, SourceKind::Docs | SourceKind::Memfiles) && !ready,
     }
 }
 
@@ -1350,6 +1351,25 @@ fn scan_source(
             violations: Vec::new(),
         };
     }
+    if source.kind == SourceKind::Memfiles {
+        // A memfiles root is a common ancestor (`~/.config`); copying it would
+        // clone unrelated configuration. The scan reads only allow-listed files.
+        return SourceOutcome {
+            source_id: source.source_id.clone(),
+            status: status::UNAVAILABLE,
+            code: Some(codes::DB_UNAVAILABLE),
+            detail: Some(serde_json::json!({
+                "reason": "strict_snapshot_unsupported_for_memfiles_root",
+            })),
+            hits: Vec::new(),
+            warnings: Vec::new(),
+            error_message: Some(
+                "--strict-snapshot is not supported for memfiles sources".to_string(),
+            ),
+            side_effects: Vec::new(),
+            violations: Vec::new(),
+        };
+    }
     let snapshot = match StrictSnapshot::create(Path::new(&source.root)) {
         Ok(snapshot) => snapshot,
         Err(reason) => {
@@ -1445,17 +1465,40 @@ fn dispatch(
             request.session_id.as_deref(),
             read_root,
         ),
-        SourceKind::Docs => {
+        SourceKind::Docs | SourceKind::Memfiles => {
             if request.session_id.is_some() {
                 return session_filter_not_applicable(source);
             }
+            if source.kind == SourceKind::Docs {
+                return docs::search(&docs::DocsRequest {
+                    source,
+                    terms,
+                    budget: &request.budget,
+                    snippet_bytes: request.snippet_bytes,
+                    read_root,
+                    observe_root,
+                    files: None,
+                    max_file_bytes: None,
+                    file_set: None,
+                });
+            }
+            let set = match memfiles::expand(source) {
+                Ok(set) if !set.is_empty() => set,
+                Ok(set) => return memfiles_unavailable(source, Some(&set), None),
+                Err(error) => return memfiles_unavailable(source, None, Some(error)),
+            };
+            // A memfiles root is a shared directory such as `~/.config`; other
+            // host writes there are normal, so no observed-root window.
             docs::search(&docs::DocsRequest {
                 source,
                 terms,
                 budget: &request.budget,
                 snippet_bytes: request.snippet_bytes,
                 read_root,
-                observe_root,
+                observe_root: false,
+                files: Some(&set.files),
+                max_file_bytes: Some(memfiles::MAX_FILE_BYTES),
+                file_set: Some(&set),
             })
         }
         SourceKind::Hermes => hermes::search_at(
@@ -1530,6 +1573,54 @@ fn session_filter_not_applicable(source: &SourceConfig) -> SourceOutcome {
         hits: Vec::new(),
         warnings: Vec::new(),
         error_message: None,
+        side_effects: Vec::new(),
+        violations: Vec::new(),
+    }
+}
+
+/// The explicit file allow-list currently yields nothing readable. The source
+/// is `unavailable` (never a silent empty result) and every other source keeps
+/// answering.
+fn memfiles_unavailable(
+    source: &SourceConfig,
+    set: Option<&memfiles::FileSet>,
+    error: Option<std::io::Error>,
+) -> SourceOutcome {
+    let mut detail = match set {
+        Some(set) => {
+            let mut detail = set.detail();
+            detail.insert(
+                "reason".into(),
+                Value::String("no_files_matched".to_string()),
+            );
+            detail
+        }
+        None => {
+            let mut detail = Map::new();
+            detail.insert(
+                "reason".into(),
+                Value::String("allow_list_unreadable".to_string()),
+            );
+            detail
+        }
+    };
+    if let Some(error) = &error {
+        detail.insert(
+            "io_error".into(),
+            Value::String(error.kind().to_string()),
+        );
+    }
+    SourceOutcome {
+        source_id: source.source_id.clone(),
+        status: status::UNAVAILABLE,
+        code: Some(codes::SOURCE_ROOT_INVALID),
+        detail: Some(Value::Object(detail)),
+        hits: Vec::new(),
+        warnings: Vec::new(),
+        error_message: Some(match error {
+            Some(error) => format!("memfiles allow-list cannot be read: {error}"),
+            None => "memfiles allow-list matched no readable file".to_string(),
+        }),
         side_effects: Vec::new(),
         violations: Vec::new(),
     }

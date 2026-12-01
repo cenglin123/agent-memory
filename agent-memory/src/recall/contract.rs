@@ -327,8 +327,12 @@ pub const SCHEMA_HERMES_SQLITE_V1: &str = "hermes-sqlite-v1";
 /// Process-document generation: a markdown file read through a heading chunk.
 /// `locator.pointer` is `/chunk/<start byte>`; `text_range` is chunk-relative.
 pub const SCHEMA_DOCS_MD_V1: &str = "docs-md-v1";
+/// Host memory-file generation: the same heading-chunk shape as `docs-md-v1`,
+/// but the file set is an explicit allow-list of host memory files rather than a
+/// documentation tree.
+pub const SCHEMA_MEMFILES_MD_V1: &str = "memfiles-md-v1";
 
-pub const ALL_SCHEMA_GENS: [&str; 10] = [
+pub const ALL_SCHEMA_GENS: [&str; 11] = [
     SCHEMA_MD_V1,
     SCHEMA_JSON_LEGACY_V1,
     SCHEMA_SQLITE_V1,
@@ -339,6 +343,7 @@ pub const ALL_SCHEMA_GENS: [&str; 10] = [
     SCHEMA_DSH_JSONL,
     SCHEMA_HERMES_SQLITE_V1,
     SCHEMA_DOCS_MD_V1,
+    SCHEMA_MEMFILES_MD_V1,
 ];
 
 pub const SOURCE_KIND_KB: &str = "kb";
@@ -351,6 +356,7 @@ pub const SOURCE_KIND_DSH: &str = "dsh";
 /// Hermes live source kind (the recall source, not the 006 brief plugin).
 pub const SOURCE_KIND_HERMES: &str = "hermes";
 pub const SOURCE_KIND_ARCHIVE: &str = "archive";
+pub const SOURCE_KIND_MEMFILES: &str = "memfiles";
 
 /// Stage-2 S5 index-unit origin: the unit was built from the live source.
 pub const ORIGIN_LIVE: &str = "live";

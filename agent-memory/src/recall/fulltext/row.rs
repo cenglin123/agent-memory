@@ -106,9 +106,11 @@ impl Row {
                     self.pointer.as_deref().unwrap_or("/"),
                 )
             }
-            SourceKind::Kb | SourceKind::Device | SourceKind::Docs | SourceKind::Archive => {
-                Locator::empty()
-            }
+            SourceKind::Kb
+            | SourceKind::Device
+            | SourceKind::Docs
+            | SourceKind::Memfiles
+            | SourceKind::Archive => Locator::empty(),
         }
     }
 

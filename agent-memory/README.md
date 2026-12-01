@@ -42,7 +42,7 @@ The crate has **no entry point that resolves against real agent data**:
 
 ```sh
 cargo build
-cargo test          # 787 tests (3 ignored): unit + integration + 5 compile-fail doctests
+cargo test          # 1,480 tests (5 ignored): unit + integration + 5 compile-fail doctests
 cargo test --release --test p3_sqlite_scale -- --ignored --nocapture   # OpenCode-scale capture budget
 cargo test --release --test recall_opencode scale_fixture_full_scan_within_latency_target -- --ignored
 cargo tree          # no tauri / GUI dependency anywhere in the tree
@@ -1058,10 +1058,13 @@ only for `opencode` and `codex` sources, and must stay inside the source
      "storage": "C:/Users/x/.codex/sessions", "enabled": true},
     {"source_id": "cc", "kind": "claude_code",
      "root": "C:/Users/x/.claude/projects", "enabled": true},
+    {"source_id": "host_mem", "kind": "memfiles",
+     "files": ["<user-home>/.config/opencode/memories.md",
+               "<user-home>/.config/*/memories.md"], "enabled": true},
     {"source_id": "archive", "kind": "archive",
      "root": "C:/Users/x/.agent-memory", "enabled": true}
   ],
-  "source_order": ["kb", "oc", "cx", "cc", "archive"],
+  "source_order": ["kb", "oc", "cx", "cc", "host_mem", "archive"],
   "interpreter": {"kb": {"command": "C:/python/python.exe"}},
   "domain": "default",
   "telemetry": {"enabled": false},
@@ -1430,6 +1433,37 @@ store: a read-only search cannot create an `applied` or `confirmed` event.
   `mode:"legacy"`, a source without an index (still flagged `INDEX_REQUIRED`),
   and a query whose CJK runs are shorter than the trigram minimum, where the
   index cannot produce a single lexical part.
+- **Host memory files**: `kind = "memfiles"` with `files` = an explicit
+  allow-list of drive-absolute host memory files or bounded globs (for example
+  `.../.config/*/memories.md`). This is the generic source for files a host
+  injects into every session but keeps outside its session store (OpenCode's
+  `~/.config/opencode/memories.md` today, another host tomorrow), so the
+  experience can enter unified recall and reach every other host. It differs
+  from `docs` (a *recursive documentation tree* with `include`/`exclude`) and
+  from `device` (dated `YYYY-MM-DD_*.md` notes under one root): a memfiles
+  source reads **only** the named files, never a whole directory on its own.
+  A glob descends only as deep as its own segments; `**` is the explicit
+  deep-walk opt-in and is bounded. Symlinks/junctions are never followed and a
+  matched non-file is skipped. `root` is optional: when absent it is the
+  deepest common directory of the patterns' literal prefixes, so `rel_path`
+  stays relative and no absolute home path enters a ref; an explicit `root`
+  must contain every pattern. `~` is not expanded (the crate has no real-home
+  resolution), so an installer writes the absolute path. Each file uses the
+  docs chunking rule (level-1..3 headings, 4 KiB chunks) with
+  `schema_gen = "memfiles-md-v1"` and the same `/chunk/<start>` pointer, so
+  `memory_read` returns exactly that section. One file is indexed up to 4 MiB
+  (`truncated_files` in the report); invalid UTF-8 is skipped
+  (`skipped_binary`). A missing or unreadable pattern is recorded
+  (`missing_patterns` / `skipped_unreadable`) and other files still index; a
+  source whose allow-list yields nothing readable is `unavailable`, never a
+  silent empty result, and other sources keep answering. Reads are read-only
+  and re-check membership: a forged `rel_path` outside the configured patterns
+  is rejected with `REF_LOCATOR_MISSING`, not served from the shared root.
+  `index:false` skips the live cache but the scan path stays readable, like
+  `docs`. `--strict-snapshot` is refused (the root can be a shared config
+  directory) and no observed-root window is reported (other host writes there
+  are normal). Memfiles participate in the lexical channel only; one file's
+  sections are separate results, never collapsed by session.
 - **Codex**: `kind = "codex"` with `root` = the Codex home. `storage`
   (default `<root>/sessions`) is the only rollout tree enumerated
   (`archived_sessions` is read only when `storage` points at it), and titles

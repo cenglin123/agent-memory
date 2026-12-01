@@ -22,6 +22,7 @@ pub mod brief;
 pub mod config;
 pub mod device_meta;
 pub mod docs;
+pub mod memfiles;
 pub mod contract;
 pub mod domain;
 pub mod eval;
