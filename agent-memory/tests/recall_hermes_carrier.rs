@@ -975,6 +975,76 @@ fn a20c_projection_filtered_is_locator_missing() {
     assert_eq!(exit, 5, "{response}");
 }
 
+#[cfg(windows)]
+#[test]
+fn a9c_aux_violation_seen_before_and_restored_after_is_retained() {
+    let _serial = serial();
+    let _reset = ResetOnDrop;
+    let home = Home::new();
+    create_db(&home.db(), "alphamarker");
+    let outside = home.dir.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let aux = home.root.join("state.db-wal");
+    {
+        let aux = aux.clone();
+        let outside = outside.clone();
+        arm_once("after_open_hook", move || make_junction(&aux, &outside));
+    }
+    {
+        let aux = aux.clone();
+        arm_once("after_tx_release_hook", move || remove_junction(&aux));
+    }
+    let config = home.config(&home.db());
+    let response = search(
+        json!({"query": "alphamarker", "sources": ["hermes"]}),
+        &config,
+    );
+    assert_eq!(
+        response["source_status"][0]["code"], "DB_UNAVAILABLE",
+        "{response}"
+    );
+    assert_eq!(
+        response["source_status"][0]["detail"]["reason"], "aux_outside_root",
+        "{response}"
+    );
+    assert_eq!(
+        response["source_status"][0]["status"], "unavailable",
+        "{response}"
+    );
+    let reasons = signal_reasons(&response["source_status"][0]["detail"]["carrier"].clone());
+    assert!(
+        reasons.iter().any(|reason| reason == "aux_outside_root"),
+        "before-sample aux violation must survive: {response}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a1u_relative_symlink_escape_is_outside_root_before_open() {
+    let _serial = serial();
+    let _reset = ResetOnDrop;
+    let home = Home::new();
+    let outside = home.dir.path().join("outside");
+    create_db(&outside.join("state.db"), "outsidemarker");
+    let link = home.root.join("link.db");
+    std::os::unix::fs::symlink("../outside/state.db", &link).unwrap();
+    let config = home.config(&link);
+    hooks::reset_all();
+    let response = search(
+        json!({"query": "outsidemarker", "sources": ["hermes"]}),
+        &config,
+    );
+    assert_eq!(
+        response["source_status"][0]["code"], "DB_UNAVAILABLE",
+        "{response}"
+    );
+    assert_eq!(
+        response["source_status"][0]["detail"]["reason"], "carrier_outside_root",
+        "{response}"
+    );
+    assert_eq!(hooks::counter("hermes_sqlite_open"), 0, "{response}");
+}
+
 // ---------------------------------------------------------------------------
 // A7 / A8 — DB errors are not masked
 // ---------------------------------------------------------------------------
@@ -1401,7 +1471,10 @@ fn a17b_release_not_confirmed_without_other_errors() {
         "{read_response}"
     );
     assert_eq!(read_exit, 2, "{read_response}");
-    let diagnostics = read_response["diagnostics"].as_array().unwrap();
+    let diagnostics = read_response["diagnostics"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     assert!(
         !diagnostics
             .iter()
@@ -1477,6 +1550,135 @@ fn a17b_identity_verdict_outranks_release_failure() {
     assert_eq!(carrier["identity"], "replaced", "{response}");
     assert_eq!(carrier["after_sampling"], "in_transaction", "{response}");
     writer.execute_batch("ROLLBACK;").unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn a17b_identity_strict_does_not_outrank_release_failure() {
+    let _serial = serial();
+    let _reset = ResetOnDrop;
+    let home = Home::new();
+    create_db(&home.db(), "alphamarker");
+    let config = home.write_config(
+        &home.db(),
+        json!({"diagnostics": {"carrier": {"identity_strict": true}}}),
+    );
+    let initial = search(
+        json!({"query": "alphamarker", "sources": ["hermes"]}),
+        &config,
+    );
+    let reference = first_ref(&initial);
+    hooks::set_identity_injection(Some(hooks::IdentityInjection::Unsupported(
+        "file_id_info_unsupported",
+    )));
+    hooks::set_tx_release_fail(true);
+    let (response, _exit, _) = run_with_status(
+        Op::Search,
+        &json!({"query": "alphamarker", "sources": ["hermes"]}),
+        &config,
+        ExecutionOptions::default(),
+    );
+    assert_eq!(
+        response["source_status"][0]["code"], "DB_UNAVAILABLE",
+        "{response}"
+    );
+    assert_eq!(
+        response["source_status"][0]["detail"]["reason"], "tx_not_released",
+        "{response}"
+    );
+    let read_response = read(json!({"ref": reference, "max_bytes": 4096}), &config);
+    assert_eq!(read_response["code"], "DB_UNAVAILABLE", "{read_response}");
+    assert_eq!(
+        read_response["detail"]["reason"], "tx_not_released",
+        "{read_response}"
+    );
+    assert_eq!(
+        read_response["detail"]["carrier"]["after_sampling"], "in_transaction",
+        "{read_response}"
+    );
+}
+
+#[test]
+fn a17b_commit_failure_does_not_keep_a_pre_release_ref_primary() {
+    let _serial = serial();
+    let _reset = ResetOnDrop;
+    let home = Home::new();
+    create_db(&home.db(), "alphamarker");
+    let config = home.config(&home.db());
+    let initial = search(
+        json!({"query": "alphamarker", "sources": ["hermes"]}),
+        &config,
+    );
+    let reference = first_ref(&initial);
+    let session = reference["locator"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let id = reference["locator"]["record_index"].as_i64().unwrap();
+    let conn = Connection::open(home.db()).unwrap();
+    let old: String = conn
+        .query_row(
+            "SELECT content FROM messages WHERE session_id=?1 AND id=?2",
+            rusqlite::params![session, id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut bytes = old.clone().into_bytes();
+    let last = bytes.len() - 1;
+    bytes[last] = if bytes[last] == b'a' { b'b' } else { b'a' };
+    conn.execute(
+        "UPDATE messages SET content=?1 WHERE session_id=?2 AND id=?3",
+        rusqlite::params![String::from_utf8(bytes).unwrap(), session, id],
+    )
+    .unwrap();
+    drop(conn);
+    hooks::set_tx_commit_fail(true);
+    let (response, exit, _) = run_with_status(
+        Op::Read,
+        &json!({"ref": reference, "max_bytes": 4096}),
+        &config,
+        ExecutionOptions::default(),
+    );
+    assert_eq!(response["code"], "DB_LOCKED", "{response}");
+    assert_eq!(exit, 2, "{response}");
+    assert_eq!(
+        response["detail"]["carrier"]["after_sampling"], "released",
+        "{response}"
+    );
+    let diagnostics = response["diagnostics"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        diagnostics.iter().any(|entry| entry["code"] == "REF_STALE"),
+        "the ref decision runs after the transaction boundary: {response}"
+    );
+}
+
+#[test]
+fn a20d_readback_budget_is_a_failure_not_a_success() {
+    let _serial = serial();
+    let _reset = ResetOnDrop;
+    let home = Home::new();
+    create_db_rows(&home.db(), "alphamarker", 1, 5);
+    let config = home.config(&home.db());
+    let initial = search(
+        json!({"query": "alphamarker", "sources": ["hermes"]}),
+        &config,
+    );
+    let reference = first_ref(&initial);
+    hooks::set_rows_cap(Some(1));
+    let (response, exit, is_error) = run_with_status(
+        Op::Read,
+        &json!({"ref": reference, "max_bytes": 4096}),
+        &config,
+        ExecutionOptions::default(),
+    );
+    assert_eq!(response["ok"], false, "{response}");
+    assert_eq!(response["code"], "BUDGET_ROWS", "{response}");
+    assert_eq!(response["truncated"], true, "{response}");
+    assert_eq!(exit, 2, "{response}");
+    assert!(is_error, "{response}");
 }
 
 // ---------------------------------------------------------------------------
@@ -2003,16 +2205,21 @@ fn a4b_unix_replaced_is_proven_by_o1_o3_only() {
 }
 
 // ---------------------------------------------------------------------------
-// Rows whose controlled fixture or privilege is not available in this run
+// Controlled long SQL: natural expiry and release (A14c-2 / A17)
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "A14c-2 needs a CPU-bound controlled SQL statement; production SQL is a plain indexed scan, so a natural 4s progress expiry cannot be constructed without inventing a statement"]
 fn a14c2_natural_deadline_requests_cancel_at_the_first_expired_checkpoint() {
     let _serial = serial();
+    let _reset = ResetOnDrop;
     let home = Home::new();
-    create_db_rows(&home.db(), "alphamarker", 1, 200_000);
-    let config = home.config(&home.db());
+    create_db_rows(&home.db(), "alphamarker", 1, 5);
+    let config = home.write_config(
+        &home.db(),
+        json!({"diagnostics": {"carrier": {"test_long_sql": true}}}),
+    );
+    hooks::reset_all();
+    // Re-arm after reset: the config also arms long SQL when loaded below.
     let (response, _exit, _) = run_with_status(
         Op::Search,
         &json!({
@@ -2027,28 +2234,69 @@ fn a14c2_natural_deadline_requests_cancel_at_the_first_expired_checkpoint() {
         "{response}"
     );
     let log = hooks::checkpoints();
-    let progress: Vec<_> = log
+    let long: Vec<_> = log
+        .iter()
+        .filter(|checkpoint| checkpoint.statement == "long_sql")
+        .collect();
+    let progress: Vec<_> = long
         .iter()
         .filter(|checkpoint| checkpoint.source == "progress")
+        .copied()
         .collect();
-    let first_expired = progress
+    let index = progress
         .iter()
-        .find(|checkpoint| checkpoint.elapsed_ms >= 4000)
+        .position(|checkpoint| checkpoint.elapsed_ms >= 4000)
         .expect("a progress checkpoint past the deadline");
-    assert!(first_expired.returned);
+    assert!(progress[index].returned, "{progress:?}");
+    if index > 0 {
+        assert!(!progress[index - 1].returned, "{progress:?}");
+    }
+    assert!(
+        !long
+            .iter()
+            .any(|checkpoint| checkpoint.source == "pre_next" && checkpoint.returned),
+        "the cancel must come from the progress handler, not a row check: {long:?}"
+    );
+    let releases = hooks::captures("tx_release_state");
+    assert!(releases.iter().all(|state| state["autocommit"] == true));
 }
 
 #[test]
-#[ignore = "A17 runs 100 calls with ≥20 controlled 4s expiry fixtures (>80s); run explicitly with --ignored"]
 fn a17_concurrency_pressure_never_lies_and_always_releases() {
     let _serial = serial();
+    let _reset = ResetOnDrop;
     let home = Home::new();
-    create_db_rows(&home.db(), "alphamarker", 2, 20_000);
-    let config = home.config(&home.db());
+    create_db_rows(&home.db(), "alphamarker", 2, 20);
+    let config = home.write_config(
+        &home.db(),
+        json!({"diagnostics": {"carrier": {"test_long_sql": true}}}),
+    );
+    hooks::reset_all();
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let stop = stop.clone();
+        let path = home.db();
+        std::thread::spawn(move || {
+            let conn = Connection::open(path).unwrap();
+            let mut n = 0;
+            while !stop.load(Ordering::Relaxed) {
+                let _ = conn.execute(
+                    "INSERT INTO messages (session_id, role, content, timestamp) \
+                     VALUES ('sess-0','user',?1,?2)",
+                    rusqlite::params![format!("writer row {n} alphamarker"), 300.0 + n as f64],
+                );
+                n += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        })
+    };
     let mut expiries = 0;
-    for _ in 0..100 {
+    for _ in 0..20 {
         let response = search(
-            json!({"query": "alphamarker", "sources": ["hermes"]}),
+            json!({
+                "query": "alphamarker", "sources": ["hermes"],
+                "budget": {"max_elapsed_ms_per_source": 4000}
+            }),
             &config,
         );
         assert_ne!(
@@ -2059,16 +2307,24 @@ fn a17_concurrency_pressure_never_lies_and_always_releases() {
             expiries += 1;
         }
     }
-    assert!(expiries >= 20, "expiry_observed = {expiries}");
+    stop.store(true, Ordering::Relaxed);
+    writer.join().unwrap();
+    assert_eq!(expiries, 20, "expiry_observed = {expiries}");
     let releases = hooks::captures("tx_release_state");
-    assert!(!releases.is_empty());
+    assert!(releases.len() >= 20);
     assert!(releases.iter().all(|state| state["autocommit"] == true));
+    let checkpoint = Connection::open(home.db()).unwrap();
+    let busy: i64 = checkpoint
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+        .unwrap_or(0);
+    assert_eq!(busy, 0);
 }
 
+#[cfg(unix)]
 #[test]
-#[ignore = "A18 needs a read-only -shm directory (POSIX owner/permission setup) that this harness cannot create portably"]
 fn a18_readonly_wal_records_its_actual_outcome() {
     let _serial = serial();
+    let _reset = ResetOnDrop;
     let home = Home::new();
     create_db(&home.db(), "alphamarker");
     let writer = Connection::open(home.db()).unwrap();
@@ -2083,12 +2339,6 @@ fn a18_readonly_wal_records_its_actual_outcome() {
     let status = response["source_status"][0]["status"].as_str().unwrap();
     assert!(status == "ok" || status == "unavailable", "{response}");
     assert!(!response.to_string().contains("immutable"));
-}
-
-#[test]
-#[ignore = "A21 ② needs an identity violation injected inside the MCP server process; the test seam is in-process and the server is out-of-process"]
-fn a21_identity_violation_over_mcp_wire() {
-    // Documented gap, not a pass.
 }
 
 struct Mcp {
@@ -2143,6 +2393,26 @@ impl Mcp {
     fn call(&mut self, tool: &str, arguments: Value) -> Value {
         self.request("tools/call", json!({"name": tool, "arguments": arguments}))
     }
+
+    /// Send a `tools/call` without reading its response, so the test can act
+    /// while the server is still inside the request.
+    fn start_call(&mut self, tool: &str, arguments: Value) -> i64 {
+        let id = self.id;
+        self.id += 1;
+        self.send(json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments}
+        }));
+        id
+    }
+
+    fn read_id(&mut self, id: i64) -> Value {
+        let mut line = String::new();
+        self.stdout.read_line(&mut line).unwrap();
+        let response: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["id"], json!(id));
+        response
+    }
 }
 
 impl Drop for Mcp {
@@ -2156,6 +2426,56 @@ fn mcp_result(response: &Value) -> &Value {
     response
         .get("result")
         .unwrap_or_else(|| panic!("expected a result, got {response}"))
+}
+
+/// `isError` must be a real serialized field, and the text payload must equal
+/// `structuredContent` field by field.
+fn assert_wire(result: &Value) {
+    assert!(
+        result.get("isError").is_some(),
+        "result.isError is missing: {result}"
+    );
+    let text = result["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing text payload: {result}"));
+    let parsed: Value = serde_json::from_str(text).expect("text payload is JSON");
+    assert_eq!(&parsed, &result["structuredContent"], "{result}");
+}
+
+#[cfg(windows)]
+#[test]
+fn a21_identity_violation_over_mcp_wire() {
+    let _serial = serial();
+    let _reset = ResetOnDrop;
+    let fixture = junction_home("alphamarker", "betamarker");
+    let config = fixture.home.write_config(
+        &fixture.current.join("state.db"),
+        json!({"diagnostics": {"carrier": {"test_long_sql": true}}}),
+    );
+    let mut mcp = Mcp::start(&config, false);
+    // The long statement keeps the request alive while the entry is repointed.
+    let id = mcp.start_call(
+        "memory_search",
+        json!({"query": "alphamarker", "sources": ["hermes"]}),
+    );
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    repoint(&fixture.current, &fixture.payload_b);
+    let response = mcp.read_id(id);
+    let result = mcp_result(&response).clone();
+    assert_wire(&result);
+    assert_eq!(result["isError"], false, "{response}");
+    let structured = &result["structuredContent"];
+    assert_eq!(
+        structured["source_status"][0]["code"], "SIDE_EFFECT_VIOLATION",
+        "{response}"
+    );
+    assert_eq!(structured["source_status"][0]["status"], "error");
+    assert_eq!(structured["errors"].as_array().unwrap().len(), 1);
+    assert!(structured["pagination"]["sources_incomplete"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|source| source == "hermes"));
 }
 
 #[test]
@@ -2176,6 +2496,7 @@ fn a21_mcp_is_error_matrix() {
         json!({"query": "alphamarker", "sources": ["hermes"]}),
     );
     let result = mcp_result(&response).clone();
+    assert_wire(&result);
     assert_eq!(result["isError"], false, "{response}");
     let structured = &result["structuredContent"];
     assert_eq!(structured["source_status"][0]["code"], "DB_LOCKED");
@@ -2200,6 +2521,7 @@ fn a21_mcp_is_error_matrix() {
         json!({"query": "alphamarker", "sources": ["hermes"]}),
     );
     let result = mcp_result(&response).clone();
+    assert_wire(&result);
     assert_eq!(result["isError"], false, "{response}");
     assert_eq!(
         result["structuredContent"]["source_status"][0]["code"],
@@ -2221,6 +2543,7 @@ fn a21_mcp_is_error_matrix() {
         json!({"sources": ["hermes"], "limit": 5, "tail_turns": 1}),
     );
     let result = mcp_result(&response).clone();
+    assert_wire(&result);
     assert_eq!(result["isError"], false, "{response}");
     assert_eq!(
         result["structuredContent"]["source_status"][0]["code"],
@@ -2242,6 +2565,7 @@ fn a21_mcp_is_error_matrix() {
         json!({"query": "alphamarker", "sources": ["hermes"]}),
     );
     let result = mcp_result(&response).clone();
+    assert_wire(&result);
     assert_eq!(result["isError"], false, "{response}");
     assert_eq!(
         result["structuredContent"]["source_status"][0]["code"],
@@ -2251,6 +2575,54 @@ fn a21_mcp_is_error_matrix() {
         result["structuredContent"]["source_status"][0]["detail"]["reason"],
         "strict_snapshot_unsupported_for_hermes_db"
     );
+    drop(mcp);
+
+    // ⑥ recent tail corruption over the wire: partial, one RECORD_SKIPPED.
+    let home = Home::new();
+    create_db_rows(&home.db(), "alphamarker", 3, 2);
+    let config = home.write_config(
+        &home.db(),
+        json!({"diagnostics": {"carrier": {"test_statement_error_once": true}}}),
+    );
+    let mut mcp = Mcp::start(&config, false);
+    let response = mcp.call(
+        "memory_recent",
+        json!({"sources": ["hermes"], "limit": 5, "tail_turns": 1}),
+    );
+    let result = mcp_result(&response).clone();
+    assert_wire(&result);
+    assert_eq!(result["isError"], false, "{response}");
+    assert_eq!(
+        result["structuredContent"]["source_status"][0]["status"], "partial",
+        "{response}"
+    );
+    assert_eq!(
+        result["structuredContent"]["errors"][0]["code"], "RECORD_SKIPPED",
+        "{response}"
+    );
+    drop(mcp);
+
+    // Readback budget (exit 2) is a result with `isError:true`.
+    let home = Home::new();
+    create_db(&home.db(), "alphamarker");
+    let initial_config = home.config(&home.db());
+    let initial = search(
+        json!({"query": "alphamarker", "sources": ["hermes"]}),
+        &initial_config,
+    );
+    let reference = first_ref(&initial);
+    let capped = home.write_config(
+        &home.db(),
+        json!({"diagnostics": {"carrier": {"test_rows_cap": 1}}}),
+    );
+    let mut mcp = Mcp::start(&capped, false);
+    let response = mcp.call("memory_read", json!({"ref": reference}));
+    assert!(response.get("error").is_none(), "{response}");
+    let result = mcp_result(&response).clone();
+    assert_wire(&result);
+    assert_eq!(result["isError"], true, "{response}");
+    assert_eq!(result["structuredContent"]["ok"], false);
+    assert_eq!(result["structuredContent"]["code"], "BUDGET_ROWS");
     drop(mcp);
 
     // A read failure that exits 2 (DB unavailable/corrupt) must be a result
@@ -2268,6 +2640,7 @@ fn a21_mcp_is_error_matrix() {
     let response = mcp.call("memory_read", json!({"ref": reference}));
     assert!(response.get("error").is_none(), "{response}");
     let result = mcp_result(&response).clone();
+    assert_wire(&result);
     assert_eq!(result["isError"], true, "{response}");
     assert_eq!(result["structuredContent"]["ok"], false);
     assert_eq!(result["structuredContent"]["code"], "DB_CORRUPT");

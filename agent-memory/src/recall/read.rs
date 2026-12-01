@@ -229,15 +229,16 @@ impl ReadResponse {
         response
     }
 
-    /// Budget stop on the readback path: not a failure, no segments, truncated.
-    fn truncated(
+    /// Readback budget stop: a failure in the frozen §5.6 shape (`ok:false`,
+    /// exit 2), with `truncated:true` and no segments. It is not a success.
+    fn budget(
         code: &'static str,
         side_effects: Vec<SideEffect>,
         diagnostics: Vec<DiagnosticEntry>,
         detail: Option<Value>,
     ) -> Self {
         ReadResponse {
-            ok: true,
+            ok: false,
             code: Some(code),
             segments: Vec::new(),
             text: None,
@@ -248,7 +249,7 @@ impl ReadResponse {
             side_effects,
             diagnostics,
             detail,
-            exit_code: 0,
+            exit_code: 2,
         }
     }
 
@@ -1603,21 +1604,64 @@ fn read_dsh(
 /// re-verifies the range/row fingerprints against the live row.
 /// Hermes live readback (D-3): one transaction, three-object identity, and the
 /// `diagnostics[]` / `detail.carrier` contract. Never opens a tree window.
+/// Query outcome inside the read transaction. Ref freshness is **not** decided
+/// here: C①–C④ run only after `end_read_tx` and the terminal carrier check.
+enum HermesQueryOutcome {
+    Row {
+        messages: Vec<hermes::HermesMessage>,
+        target: usize,
+    },
+    Empty {
+        exists: bool,
+    },
+    Failed(crate::recall::contract::RecallError),
+    Budget(hermes::BudgetStop),
+}
+
+fn budget_reason(code: &'static str) -> &'static str {
+    match code {
+        codes::BUDGET_ROWS => "rows",
+        codes::BUDGET_BYTES => "bytes",
+        _ => "time",
+    }
+}
+
+fn db_reason(code: &'static str) -> &'static str {
+    match code {
+        codes::DB_CORRUPT => "db_corrupt",
+        codes::DB_LOCKED => "db_locked",
+        _ => "db_unavailable",
+    }
+}
+
 fn read_hermes_live(source: &SourceConfig, request: &ReadRequest) -> ReadResponse {
     let mut signals = SignalSet::default();
     let mut side_effects = Vec::new();
     let mut carrier: Option<Carrier> = None;
-    let mut detail: Option<Value> = None;
-    let outcome: Result<ReadOutcome, RecallError>;
+    let mut query: Option<HermesQueryOutcome> = None;
+    let mut carrier_block: Option<Value> = None;
 
     match carrier::resolve_carrier(source, Path::new(&source.root)) {
         Err(error) => {
             signals.push(carrier::carrier_error_signal(&error));
-            outcome = Err(RecallError::new(error.signal_code(), error.message()));
-            detail = Some(carrier::carrier_detail(
-                &signals,
-                &carrier::CarrierEvidence::new(),
-            ));
+            // E①: no O1 baseline. The ending probe is diagnostic only.
+            let mut diagnostic = Map::new();
+            diagnostic.insert("identity".into(), Value::String("unknown".into()));
+            if let Some(db) = source.db.as_deref() {
+                match carrier::probe_carrier(Path::new(db)) {
+                    Ok(probe) => {
+                        diagnostic.insert("current_state".into(), probe.to_json());
+                    }
+                    Err(error) => {
+                        diagnostic.insert(
+                            "current_state".into(),
+                            serde_json::json!({"state": "unavailable", "reason": error.reason()}),
+                        );
+                    }
+                }
+            }
+            diagnostic.insert("signals".into(), Value::Array(signals.detail_signals()));
+            carrier_block = Some(Value::Object(diagnostic));
         }
         Ok(resolved) => {
             carrier = Some(resolved);
@@ -1627,21 +1671,35 @@ fn read_hermes_live(source: &SourceConfig, request: &ReadRequest) -> ReadRespons
             match carrier::open_carrier(resolved) {
                 Err(error) => {
                     signals.push(hermes::db_error_signal(&error));
-                    outcome = Err(RecallError::new(
-                        hermes::db_error_code(&error),
-                        format!("hermes db cannot be opened: {error}"),
+                    query = Some(HermesQueryOutcome::Failed(
+                        crate::recall::contract::RecallError::new(
+                            hermes::db_error_code(&error),
+                            format!("hermes db cannot be opened: {error}"),
+                        ),
                     ));
                 }
                 Ok(conn) => {
                     #[cfg(feature = "test-hooks")]
                     crate::recall::test_hooks::increment("hermes_sqlite_open");
+                    #[cfg(feature = "test-hooks")]
+                    crate::recall::test_hooks::run_hook("after_open_hook");
                     hermes::schema_probe(&conn, &mut signals);
                     let observation = carrier::observe_before(&conn, resolved);
                     let mut tracker = hermes::BudgetTracker::new(&Default::default());
+                    #[cfg(feature = "test-hooks")]
+                    let long_sql = resolved.long_sql || crate::recall::test_hooks::long_sql();
+                    #[cfg(not(feature = "test-hooks"))]
+                    let long_sql = resolved.long_sql;
+                    tracker.enable_long_sql(long_sql);
                     hermes::install_progress(&conn, &tracker);
+                    let watchdog =
+                        hermes::InterruptWatchdog::arm(&conn, tracker.watchdog_after());
                     #[cfg(feature = "test-hooks")]
                     crate::recall::test_hooks::run_hook("mid_query_hook");
-                    outcome = run_hermes_read_query(&conn, request, &mut tracker, &mut signals);
+                    query = Some(run_hermes_read_query(&conn, request, &mut tracker));
+                    // Cleanup: business statements are gone, stop the fallback
+                    // interrupt thread, remove the cancel source, end the tx.
+                    drop(watchdog);
                     hermes::remove_progress(&conn);
                     hermes::end_read_tx(&conn, &mut signals);
                     #[cfg(feature = "test-hooks")]
@@ -1655,27 +1713,28 @@ fn read_hermes_live(source: &SourceConfig, request: &ReadRequest) -> ReadRespons
                     for effect in carrier::aux_side_effects(&observation, &tail) {
                         side_effects.push(effect);
                     }
-                    if let Some(error) = &tail.aux_violation {
-                        signals.push(carrier::carrier_error_signal(error));
+                    let aux_violations: Vec<carrier::CarrierError> = [
+                        observation.aux_violations.as_slice(),
+                        tail.aux_violations.as_slice(),
+                    ]
+                    .concat();
+                    let classification = carrier::classify(carrier::ClassifyInput {
+                        carrier: resolved,
+                        o2: observation.o2.as_ref(),
+                        o2_error: observation.o2_error.as_ref(),
+                        o3: &tail.o3,
+                        aux_violations: &aux_violations,
+                        unexplained_main_change: tail.unexplained_main_change,
+                    });
+                    for signal in classification.signals {
+                        signals.push(signal);
                     }
-                    if tail.unexplained_main_change {
-                        signals.push(carrier::Signal::identity(
-                            "CARRIER_UNEXPLAINED_CHANGE",
-                            "carrier_unexplained_change",
-                            "main database changed without an observed commit or auxiliary change",
-                            false,
-                        ));
-                    }
-                    let mut judgement =
-                        carrier::adjudicate(&resolved.baseline, observation.o2.as_ref(), &tail.o3);
+                    let mut judgement = classification.verdict;
                     if signals.tx_not_released().is_some() {
                         if matches!(judgement, IdentityVerdict::Verified) {
                             judgement = IdentityVerdict::Unknown("tx_not_released");
                         }
                         signals.mark_after_sampling(carrier::AfterSampling::InTransaction);
-                    }
-                    if let Some(signal) = carrier::identity_unknown_signal(&judgement) {
-                        signals.push(signal);
                     }
                     if source.carrier.identity_strict {
                         if let Some(signal) = carrier::strict_identity_signal(&judgement) {
@@ -1691,7 +1750,7 @@ fn read_hermes_live(source: &SourceConfig, request: &ReadRequest) -> ReadRespons
                             "verdict": judgement.as_str(),
                         }),
                     );
-                    detail = Some(carrier::carrier_detail(
+                    carrier_block = Some(carrier::carrier_detail(
                         &signals,
                         &carrier::CarrierEvidence {
                             carrier: Some(resolved),
@@ -1709,18 +1768,22 @@ fn read_hermes_live(source: &SourceConfig, request: &ReadRequest) -> ReadRespons
     }
 
     // E②: opening failed (or O1 failed). O3 still runs from the configured
-    // entry so "open failed + entry repointed" is judged `replaced`. E① has no
-    // O1 baseline, so the re-probe is diagnostic only.
-    if detail.is_none() {
+    // entry so "open failed + entry repointed" is judged `replaced`.
+    if carrier_block.is_none() {
         if let Some(resolved) = carrier.as_ref() {
             let path_only = carrier::observe_after_path_only(resolved);
-            if let Some(error) = &path_only.aux_violation {
-                signals.push(carrier::carrier_error_signal(error));
-            }
-            let judgement = carrier::adjudicate(&resolved.baseline, None, &path_only.o3);
-            if let Some(signal) = carrier::identity_unknown_signal(&judgement) {
+            let classification = carrier::classify(carrier::ClassifyInput {
+                carrier: resolved,
+                o2: None,
+                o2_error: None,
+                o3: &path_only.o3,
+                aux_violations: &path_only.aux_violations,
+                unexplained_main_change: false,
+            });
+            for signal in classification.signals {
                 signals.push(signal);
             }
+            let judgement = classification.verdict;
             if source.carrier.identity_strict {
                 if let Some(signal) = carrier::strict_identity_signal(&judgement) {
                     signals.push(signal);
@@ -1735,7 +1798,7 @@ fn read_hermes_live(source: &SourceConfig, request: &ReadRequest) -> ReadRespons
                     "verdict": judgement.as_str(),
                 }),
             );
-            detail = Some(carrier::carrier_detail(
+            carrier_block = Some(carrier::carrier_detail(
                 &signals,
                 &carrier::CarrierEvidence {
                     carrier: Some(resolved),
@@ -1747,22 +1810,39 @@ fn read_hermes_live(source: &SourceConfig, request: &ReadRequest) -> ReadRespons
                     aux: Some(&path_only.aux),
                 },
             ));
-        } else {
-            detail = Some(carrier::carrier_detail(
-                &signals,
-                &carrier::CarrierEvidence::new(),
-            ));
         }
+    }
+
+    // Content judgement C①–C④ now runs, after release and the terminal check.
+    let mut read_outcome: Result<ReadOutcome, crate::recall::contract::RecallError> = Err(
+        crate::recall::contract::RecallError::new(
+            codes::DB_UNAVAILABLE,
+            "hermes readback did not evaluate content",
+        ),
+    );
+    if let Some(outcome) = query {
+        let (result, ref_signals) = judge_hermes_query(outcome, request);
+        for signal in ref_signals {
+            signals.push(signal);
+        }
+        read_outcome = result;
     }
 
     let primary = signals.primary().cloned();
     let diagnostics = signals.diagnostics(8);
-    // The readback `detail` object carries `detail.carrier`; the search/health
-    // builders return the carrier object itself, so wrap it here once. The
-    // primary reason is exposed as `detail.reason` (design §3.7 / A20b).
-    let detail = detail.map(|value| {
+    let detail = carrier_block.map(|block| {
+        let mut block = block;
+        if let Value::Object(map) = &mut block {
+            // Bodies were built before C①–C④ ran; refresh the frozen ledger so
+            // the ref decision is visible in `detail.carrier.signals[]`.
+            map.insert("signals".into(), Value::Array(signals.detail_signals()));
+            map.insert(
+                "after_sampling".into(),
+                Value::String(signals.after_sampling().as_str().into()),
+            );
+        }
         let mut map = Map::new();
-        map.insert("carrier".into(), value);
+        map.insert("carrier".into(), block);
         if let Some(signal) = &primary {
             map.insert(
                 "reason".into(),
@@ -1773,15 +1853,15 @@ fn read_hermes_live(source: &SourceConfig, request: &ReadRequest) -> ReadRespons
     });
     match &primary {
         Some(signal) if is_budget_code(signal.code) => {
-            ReadResponse::truncated(signal.code, side_effects, diagnostics, detail)
+            ReadResponse::budget(signal.code, side_effects, diagnostics, detail)
         }
         Some(signal) => ReadResponse::failure_with(
-            &RecallError::new(signal.code, signal.message.clone()),
+            &crate::recall::contract::RecallError::new(signal.code, signal.message.clone()),
             side_effects,
             diagnostics,
             detail,
         ),
-        None => match outcome {
+        None => match read_outcome {
             Ok(outcome) => ReadResponse::success_with(outcome, side_effects, diagnostics, detail),
             Err(error) => ReadResponse::failure_with(&error, side_effects, diagnostics, detail),
         },
@@ -1795,27 +1875,169 @@ fn is_budget_code(code: &str) -> bool {
     )
 }
 
-/// Projection rows + content judgement C①–C④. Runs inside the caller's
-/// transaction; the caller ends it even when this returns `Err`.
-fn run_hermes_read_query(
-    conn: &rusqlite::Connection,
+/// C①–C④ on the recorded query outcome. Called only after `end_read_tx`.
+fn judge_hermes_query(
+    outcome: HermesQueryOutcome,
     request: &ReadRequest,
-    tracker: &mut hermes::BudgetTracker,
-    signals: &mut SignalSet,
-) -> Result<ReadOutcome, RecallError> {
+) -> (
+    Result<ReadOutcome, crate::recall::contract::RecallError>,
+    Vec<carrier::Signal>,
+) {
     let reference = &request.reference;
     let locator = &reference.locator;
     let session_id = locator.session_id.as_deref().unwrap_or("");
     let Some(message_id) = locator.record_index else {
-        return Err(RecallError::new(
+        return (
+            Err(crate::recall::contract::RecallError::new(
+                codes::REF_LOCATOR_MISSING,
+                "hermes locator requires a record_index (the message id)",
+            )),
+            Vec::new(),
+        );
+    };
+    match outcome {
+        HermesQueryOutcome::Row { messages, target } => {
+            let mut signals = Vec::new();
+            let message = &messages[target];
+            let content = &message.content;
+            let expected_range = TextRange::from_span(content.as_bytes(), 0, content.len());
+            if reference.text_range != expected_range {
+                signals.push(carrier::Signal::ref_freshness(
+                    codes::REF_OUT_OF_RANGE,
+                    "range_mismatch",
+                    "message text_range is outside the current projection",
+                ));
+                return (
+                    Err(crate::recall::contract::RecallError::new(
+                        codes::REF_OUT_OF_RANGE,
+                        "message text_range does not match the current projection",
+                    )),
+                    signals,
+                );
+            }
+            let range_sha = sha256_hex(content.as_bytes());
+            if reference.fingerprint.range_sha256 != range_sha {
+                signals.push(carrier::Signal::ref_freshness(
+                    codes::REF_STALE,
+                    "hash_mismatch",
+                    "message content changed since the ref was issued",
+                ));
+                return (
+                    Err(crate::recall::contract::RecallError::new(
+                        codes::REF_STALE,
+                        "message content changed since the ref was issued",
+                    )),
+                    signals,
+                );
+            }
+            if let Some(expected) = &reference.fingerprint.row_sha256 {
+                let row_sha = sha256_hex(format!("{}:{}", message_id, content).as_bytes());
+                if expected != &row_sha {
+                    signals.push(carrier::Signal::ref_freshness(
+                        codes::REF_STALE,
+                        "row_hash_mismatch",
+                        "message row changed since the ref was issued",
+                    ));
+                    return (
+                        Err(crate::recall::contract::RecallError::new(
+                            codes::REF_STALE,
+                            "message row changed since the ref was issued",
+                        )),
+                        signals,
+                    );
+                }
+            }
+            let start = target.saturating_sub(request.context_before);
+            let end = target
+                .saturating_add(request.context_after)
+                .saturating_add(1)
+                .min(messages.len());
+            let windows = messages[start..end]
+                .iter()
+                .map(|message| {
+                    (
+                        Locator::codex(
+                            session_id,
+                            Some(&message.id.to_string()),
+                            message.id as u64,
+                            "/content",
+                        ),
+                        message.content.clone(),
+                    )
+                })
+                .collect();
+            match assemble_codex_segments(windows, request.max_bytes) {
+                Ok((segments, truncated)) => (
+                    Ok(ReadOutcome {
+                        segments,
+                        warnings: Vec::new(),
+                        truncated,
+                    }),
+                    signals,
+                ),
+                Err(error) => (Err(error), signals),
+            }
+        }
+        HermesQueryOutcome::Empty { exists } => {
+            let reason = if exists {
+                "projection_filtered"
+            } else {
+                "row_missing"
+            };
+            let message = if exists {
+                "message exists but is filtered out of the projection"
+            } else {
+                "message no longer exists in this snapshot"
+            };
+            (
+                Err(crate::recall::contract::RecallError::new(
+                    codes::REF_LOCATOR_MISSING,
+                    "message is gone or no longer a projected row",
+                )),
+                vec![carrier::Signal::ref_freshness(
+                    codes::REF_LOCATOR_MISSING,
+                    reason,
+                    message,
+                )],
+            )
+        }
+        HermesQueryOutcome::Failed(error) => {
+            let signal = if is_budget_code(error.code) {
+                carrier::Signal::budget(error.code, budget_reason(error.code))
+            } else {
+                carrier::Signal::database(error.code, Some(db_reason(error.code)), error.message.clone())
+            };
+            (Err(error), vec![signal])
+        }
+        HermesQueryOutcome::Budget(stop) => (
+            Err(crate::recall::contract::RecallError::new(
+                stop.code(),
+                "hermes read budget reached",
+            )),
+            vec![carrier::Signal::budget(stop.code(), stop.reason())],
+        ),
+    }
+}
+
+/// Runs inside the caller's transaction: only gathers the query outcome and
+/// the business-row evidence. No `REF_*` signal is produced here.
+fn run_hermes_read_query(
+    conn: &rusqlite::Connection,
+    request: &ReadRequest,
+    tracker: &mut hermes::BudgetTracker,
+) -> HermesQueryOutcome {
+    let reference = &request.reference;
+    let locator = &reference.locator;
+    let session_id = locator.session_id.as_deref().unwrap_or("");
+    let Some(message_id) = locator.record_index else {
+        return HermesQueryOutcome::Failed(crate::recall::contract::RecallError::new(
             codes::REF_LOCATOR_MISSING,
             "hermes locator requires a record_index (the message id)",
         ));
     };
 
     if let Err(error) = conn.execute_batch("BEGIN DEFERRED") {
-        signals.push(hermes::db_error_signal(&error));
-        return Err(RecallError::new(
+        return HermesQueryOutcome::Failed(crate::recall::contract::RecallError::new(
             hermes::db_error_code(&error),
             format!("hermes read failed: {error}"),
         ));
@@ -1824,17 +2046,12 @@ fn run_hermes_read_query(
     let (messages, stop) = hermes::stream_messages(conn, session_id, tracker);
     match stop {
         Some(hermes::ReaderStop::Db(error)) => {
-            signals.push(hermes::db_error_signal(&error));
-            return Err(RecallError::new(
+            return HermesQueryOutcome::Failed(crate::recall::contract::RecallError::new(
                 hermes::db_error_code(&error),
                 format!("hermes read failed: {error}"),
             ));
         }
-        Some(hermes::ReaderStop::Budget(value)) => {
-            // C④: budget truncation is not an evaluation of ref freshness.
-            signals.push(carrier::Signal::budget(value.code(), value.reason()));
-            return Err(RecallError::new(value.code(), "hermes read budget reached"));
-        }
+        Some(hermes::ReaderStop::Budget(value)) => return HermesQueryOutcome::Budget(value),
         None => {}
     }
 
@@ -1842,10 +2059,9 @@ fn run_hermes_read_query(
         .iter()
         .position(|message| message.id as u64 == message_id)
     {
-        // C①: the business statement returned the row. Compare range and hash.
-        let message = &messages[target];
         #[cfg(feature = "test-hooks")]
         if crate::recall::test_hooks::row_capture() {
+            let message = &messages[target];
             crate::recall::test_hooks::capture(
                 "business_row",
                 serde_json::json!({
@@ -1855,111 +2071,21 @@ fn run_hermes_read_query(
                 }),
             );
         }
-        let content = &message.content;
-        let expected_range = TextRange::from_span(content.as_bytes(), 0, content.len());
-        if reference.text_range != expected_range {
-            signals.push(carrier::Signal::ref_freshness(
-                codes::REF_OUT_OF_RANGE,
-                "range_mismatch",
-                "message text_range is outside the current projection",
-            ));
-            return Err(RecallError::new(
-                codes::REF_OUT_OF_RANGE,
-                "message text_range does not match the current projection",
-            ));
-        }
-        let range_sha = sha256_hex(content.as_bytes());
-        if reference.fingerprint.range_sha256 != range_sha {
-            signals.push(carrier::Signal::ref_freshness(
-                codes::REF_STALE,
-                "hash_mismatch",
-                "message content changed since the ref was issued",
-            ));
-            return Err(RecallError::new(
-                codes::REF_STALE,
-                "message content changed since the ref was issued",
-            ));
-        }
-        if let Some(expected) = &reference.fingerprint.row_sha256 {
-            let row_sha = sha256_hex(format!("{}:{}", message_id, content).as_bytes());
-            if expected != &row_sha {
-                signals.push(carrier::Signal::ref_freshness(
-                    codes::REF_STALE,
-                    "row_hash_mismatch",
-                    "message row changed since the ref was issued",
-                ));
-                return Err(RecallError::new(
-                    codes::REF_STALE,
-                    "message row changed since the ref was issued",
-                ));
-            }
-        }
-        let start = target.saturating_sub(request.context_before);
-        let end = target
-            .saturating_add(request.context_after)
-            .saturating_add(1)
-            .min(messages.len());
-        let windows = messages[start..end]
-            .iter()
-            .map(|message| {
-                (
-                    Locator::codex(
-                        session_id,
-                        Some(&message.id.to_string()),
-                        message.id as u64,
-                        "/content",
-                    ),
-                    message.content.clone(),
-                )
-            })
-            .collect();
-        let (segments, truncated) = assemble_codex_segments(windows, request.max_bytes)?;
-        return Ok(ReadOutcome {
-            segments,
-            warnings: Vec::new(),
-            truncated,
-        });
+        return HermesQueryOutcome::Row { messages, target };
     }
 
-    // C②: the projection query returned nothing. Only the same-transaction
-    // existence probe may say "row missing" vs "projection filtered".
+    // Same-transaction, no-projection existence probe.
     match hermes::existence_probe(conn, session_id, message_id, tracker) {
-        Ok(true) => {
-            signals.push(carrier::Signal::ref_freshness(
-                codes::REF_LOCATOR_MISSING,
-                "projection_filtered",
-                "message exists but is filtered out of the projection",
-            ));
-            Err(RecallError::new(
-                codes::REF_LOCATOR_MISSING,
-                "message is gone or no longer a projected row",
-            ))
-        }
-        Ok(false) => {
-            signals.push(carrier::Signal::ref_freshness(
-                codes::REF_LOCATOR_MISSING,
-                "row_missing",
-                "message no longer exists in this snapshot",
-            ));
-            Err(RecallError::new(
-                codes::REF_LOCATOR_MISSING,
-                "message is gone or no longer a projected row",
-            ))
-        }
+        Ok(exists) => HermesQueryOutcome::Empty { exists },
         Err(hermes::ReaderStop::Db(error)) => {
-            signals.push(hermes::db_error_signal(&error));
-            Err(RecallError::new(
+            HermesQueryOutcome::Failed(crate::recall::contract::RecallError::new(
                 hermes::db_error_code(&error),
                 format!("hermes read failed: {error}"),
             ))
         }
-        Err(hermes::ReaderStop::Budget(value)) => {
-            signals.push(carrier::Signal::budget(value.code(), value.reason()));
-            Err(RecallError::new(value.code(), "hermes read budget reached"))
-        }
+        Err(hermes::ReaderStop::Budget(value)) => HermesQueryOutcome::Budget(value),
     }
 }
-
 
 
 /// The [`read_dsh`] scan over a decoded logical log.

@@ -103,10 +103,15 @@ struct McpSession {
 
 impl McpSession {
     fn start(config: &Path) -> McpSession {
+        Self::start_flags(config, &[])
+    }
+
+    fn start_flags(config: &Path, extra: &[&str]) -> McpSession {
         let mut child = Command::new(bin())
             .arg("mcp")
             .arg("--config")
             .arg(config)
+            .args(extra)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -450,4 +455,53 @@ fn mcp_search_schema_declares_the_session_id_filter() {
         .as_str()
         .unwrap()
         .contains("reuse"));
+}
+
+#[test]
+fn non_hermes_exit_two_read_is_an_error_result_not_a_protocol_error() {
+    // The MCP wrapper narrows `exit_code == 2` to request-level codes only. A
+    // non-Hermes read refused by the memfiles strict-snapshot rule still exits
+    // 2, and must surface as `result.isError:true` with the frozen envelope.
+    let env = support::TestEnv::new();
+    let root = env.root("mem-strict");
+    let file = root.join("memories.md");
+    env.write("mem-strict/memories.md", b"strict needle\n");
+    let config = env.write_json(
+        "mem-strict-config.json",
+        &json!({
+            "version": 2,
+            "sources": [{
+                "source_id": "mem",
+                "kind": "memfiles",
+                "root": root.to_string_lossy().replace('\\', "/"),
+                "files": [file.to_string_lossy().replace('\\', "/")],
+                "enabled": true,
+                "index": true
+            }],
+            "source_order": ["mem"],
+            "domain": "default",
+            "telemetry": {"enabled": false},
+            "interpreter": {"kb": {"command": python_exe(), "args": ["-B"], "env": {}}}
+        }),
+    );
+    let search = run_cli("memory_search", &config, &json!({"query": "needle"}));
+    assert!(
+        search.code == 0 || search.code == 10,
+        "{}",
+        search.value
+    );
+    assert!(!search.value["results"].as_array().unwrap().is_empty());
+    let reference = search.value["results"][0]["ref"].clone();
+
+    let mut mcp = McpSession::start_flags(&config, &["--strict-snapshot"]);
+    let response = mcp.call("memory_read", json!({"ref": reference}));
+    assert!(response.get("error").is_none(), "{response}");
+    let result = &response["result"];
+    assert_eq!(result["isError"], json!(true), "{response}");
+    assert_eq!(result["structuredContent"]["ok"], json!(false));
+    assert_eq!(
+        result["structuredContent"]["code"],
+        json!("DB_UNAVAILABLE"),
+        "{response}"
+    );
 }

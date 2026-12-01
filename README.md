@@ -52,6 +52,19 @@ powershell -ExecutionPolicy Bypass -File assets/scripts/61-install-agent-memory.
 
 这些是**数据契约**，不是代码依赖。契约变更（目录、frontmatter、会话来源格式）必须同时更新本仓文档与两个 SKILL，并按契约版本标注。
 
+## 设计状态：Hermes 载体级观测（D 方案）
+
+设计稿：`docs/plans/active/20261202-hermes-carrier-observation.md`（v3）。本期只在 **Windows** 上承诺 `identity:"verified"`；**Unix 明确为 `unknown`**，只保留 O1/O3 能确认的 `replaced`/`missing`/`outside_root`，不阻断实现，Unix 身份绑定另立设计。
+
+### 响应契约 v3（Hermes 载体级观测）
+
+- `contract_version` 由 2 升到 3；旧客户端忽略未知键。
+- `memory_read` 新增：失败 secondary 的 `diagnostics[]`（≤8 条，含 `suppressed` 计数）与顶层 `detail.carrier`（身份、`signals[]`、`writer_activity`、`after_sampling`、`aux`）。两者为空/不适用时省略，非 Hermes 响应的键集不变。
+- 搜索/健康检查的载体证据在 `source_status[].detail.carrier`；缓存命中另带 `cache:"unverified"`、`health:"ok"`。
+- 新增错误码 `BUDGET_ROWS`（行数预算；`status=truncated`）；`BUDGET_BYTES`/`BUDGET_TIME` 保持不变。
+- Unix 的载体身份固定为 `detail.carrier.identity:"unknown"` + `reason:"carrier_identity_unverified_unix"`，不阻断（`identity_strict` 可转 `DB_UNAVAILABLE`）；Unix 永不输出 `verified`。
+- 搜索的 `errors[]` 每源只放一条 primary；secondary 只在 `detail.carrier.signals[]`。读回失败时 `ok:false` ⇒ MCP `result.isError:true`；搜索/recent 的 `isError` 仍只覆盖 9 个请求/ref 码，失败判断需同时看 `status`/`code`/退出码。
+
 ## 许可
 
 见 `agent-memory/LICENSE` 与 `agent-memory/NOTICE`（上游 cc-switch v4.0.20 session_manager，MIT）。

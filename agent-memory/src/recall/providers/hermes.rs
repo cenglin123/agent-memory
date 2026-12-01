@@ -173,7 +173,12 @@ pub(crate) struct BudgetTracker {
     rows: u64,
     bytes: u64,
     statement_id: Arc<AtomicU64>,
+    long_sql: bool,
 }
+
+const LONG_SQL: &str =
+    "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 60000000) \
+                        SELECT count(*) FROM c";
 
 impl BudgetTracker {
     pub(crate) fn new(budget: &Budget) -> Self {
@@ -189,6 +194,24 @@ impl BudgetTracker {
             rows: 0,
             bytes: 0,
             statement_id: Arc::new(AtomicU64::new(0)),
+            long_sql: false,
+        }
+    }
+
+    pub(crate) fn enable_long_sql(&mut self, enabled: bool) {
+        self.long_sql = enabled;
+    }
+
+    pub(crate) fn watchdog_after(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.max_elapsed_ms.saturating_add(1000))
+    }
+
+    fn take_long_sql(&mut self) -> bool {
+        if self.long_sql {
+            self.long_sql = false;
+            true
+        } else {
+            false
         }
     }
 
@@ -276,6 +299,61 @@ pub(crate) fn remove_progress(conn: &Connection) {
     conn.progress_handler(0, None::<fn() -> bool>);
 }
 
+/// Independent hard fallback: request `sqlite3_interrupt` at soft budget +
+/// 1000 ms if the progress handler has not already stopped the statement.
+/// The thread only holds the raw pointer while the connection is alive; `Drop`
+/// joins it before the connection is closed (declared after `conn`).
+pub(crate) struct InterruptWatchdog {
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl InterruptWatchdog {
+    pub(crate) fn arm(conn: &Connection, after: std::time::Duration) -> Self {
+        let db = unsafe { conn.handle() } as usize;
+        let (stop, wait) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            if matches!(
+                wait.recv_timeout(after),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ) {
+                // SAFETY: the connection outlives this thread; `Drop` joins
+                // before `conn` is dropped. FULLMUTEX permits the call.
+                unsafe {
+                    rusqlite::ffi::sqlite3_interrupt(db as *mut rusqlite::ffi::sqlite3);
+                }
+            }
+        });
+        InterruptWatchdog {
+            stop: Some(stop),
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for InterruptWatchdog {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run_long_sql(conn: &Connection, tracker: &mut BudgetTracker) -> Option<ReaderStop> {
+    tracker.next_statement("long_sql");
+    if let Some(stop) = tracker.pre_next() {
+        return Some(ReaderStop::Budget(stop));
+    }
+    match conn.query_row(LONG_SQL, [], |row| row.get::<_, i64>(0)) {
+        Ok(_) => None,
+        Err(error) if is_interrupt(&error) => Some(ReaderStop::Budget(BudgetStop::Time)),
+        Err(error) => Some(ReaderStop::Db(error)),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Streaming readers (no whole-session materialization)
 // ---------------------------------------------------------------------------
@@ -310,12 +388,18 @@ pub(crate) fn stream_sessions(
     tracker.next_statement("sessions");
     let mut stmt = match conn.prepare(SESSIONS_SQL) {
         Ok(stmt) => stmt,
+        Err(error) if is_interrupt(&error) => {
+            return (Vec::new(), Some(ReaderStop::Budget(BudgetStop::Time)))
+        }
         Err(error) => return (Vec::new(), Some(ReaderStop::Db(error))),
     };
     let mut sessions = Vec::new();
     {
         let mut rows = match stmt.query([]) {
             Ok(rows) => rows,
+            Err(error) if is_interrupt(&error) => {
+                return (sessions, Some(ReaderStop::Budget(BudgetStop::Time)))
+            }
             Err(error) => return (sessions, Some(ReaderStop::Db(error))),
         };
         loop {
@@ -356,15 +440,26 @@ pub(crate) fn stream_messages(
     session_id: &str,
     tracker: &mut BudgetTracker,
 ) -> (Vec<HermesMessage>, Option<ReaderStop>) {
+    if tracker.take_long_sql() {
+        if let Some(stop) = run_long_sql(conn, tracker) {
+            return (Vec::new(), Some(stop));
+        }
+    }
     tracker.next_statement("messages");
     let mut stmt = match conn.prepare(MESSAGES_SQL) {
         Ok(stmt) => stmt,
+        Err(error) if is_interrupt(&error) => {
+            return (Vec::new(), Some(ReaderStop::Budget(BudgetStop::Time)))
+        }
         Err(error) => return (Vec::new(), Some(ReaderStop::Db(error))),
     };
     let mut messages = Vec::new();
     {
         let mut rows = match stmt.query([session_id]) {
             Ok(rows) => rows,
+            Err(error) if is_interrupt(&error) => {
+                return (messages, Some(ReaderStop::Budget(BudgetStop::Time)))
+            }
             Err(error) => return (messages, Some(ReaderStop::Db(error))),
         };
         loop {
@@ -442,7 +537,13 @@ pub(crate) fn existence_probe(
     tracker.next_statement("probe");
     let mut stmt = conn
         .prepare("SELECT 1 FROM messages WHERE session_id = ?1 AND id = ?2 LIMIT 1")
-        .map_err(ReaderStop::Db)?;
+        .map_err(|error| {
+            if is_interrupt(&error) {
+                ReaderStop::Budget(BudgetStop::Time)
+            } else {
+                ReaderStop::Db(error)
+            }
+        })?;
     if let Some(stop) = tracker.pre_next() {
         return Err(ReaderStop::Budget(stop));
     }
@@ -486,7 +587,17 @@ pub(crate) fn end_read_tx(conn: &Connection, signals: &mut SignalSet) {
         signals.mark_after_sampling(carrier::AfterSampling::InTransaction);
         return;
     }
-    if let Err(error) = conn.execute_batch("COMMIT") {
+    #[cfg(feature = "test-hooks")]
+    let injected_commit_failure = crate::recall::test_hooks::tx_commit_fail();
+    #[cfg(not(feature = "test-hooks"))]
+    let injected_commit_failure = false;
+    if injected_commit_failure {
+        signals.push(Signal::database(
+            codes::DB_LOCKED,
+            Some("db_locked"),
+            "hermes db query failed: database is locked (injected commit failure)".to_string(),
+        ));
+    } else if let Err(error) = conn.execute_batch("COMMIT") {
         signals.push(db_error_signal(&error));
     }
     if !conn.is_autocommit() {
@@ -508,9 +619,9 @@ pub struct CarrierHealth {
     pub detail: Value,
 }
 
-/// Validate the live carrier for an indexed answer. Failure is a source
-/// failure; success carries the identity evidence the caller attaches to the
-/// cache hit (`cache:"unverified"`, `health:"ok"`).
+/// Validate the live carrier for an indexed answer. Every sampled evidence
+/// survives into the failure outcome: the terminal classifier runs even when
+/// the schema/projection probe already failed.
 #[allow(clippy::result_large_err)]
 pub fn source_health(
     source: &SourceConfig,
@@ -533,6 +644,7 @@ pub fn source_health(
     };
     #[cfg(feature = "test-hooks")]
     crate::recall::test_hooks::increment("hermes_sqlite_open");
+    let mut schema_failed = false;
     schema_probe(&conn, &mut signals);
     for sql in [
         "SELECT id, title, cwd, COALESCE(last_activity_at, started_at) FROM sessions LIMIT 1",
@@ -540,38 +652,32 @@ pub fn source_health(
          WHERE active = 1 LIMIT 1",
     ] {
         if let Err(error) = conn.prepare(sql) {
+            schema_failed = true;
             signals.push(db_error_signal(&error));
-            return Err(failure_outcome(source, signals, Some(&carrier)));
         }
     }
     let before = carrier::observe_before(&conn, &carrier);
     let after = carrier::observe_after(&conn, &carrier, &before);
-    if let Some(error) = &after.aux_violation {
-        signals.push(carrier::carrier_error_signal(error));
-    }
-    if after.unexplained_main_change {
-        signals.push(Signal::identity(
-            "CARRIER_UNEXPLAINED_CHANGE",
-            "carrier_unexplained_change",
-            "main database changed without an observed commit or auxiliary change",
-            false,
-        ));
-    }
-    let verdict = carrier::adjudicate(&carrier.baseline, before.o2.as_ref(), &after.o3);
-    if let Some(signal) = carrier::identity_unknown_signal(&verdict) {
-        signals.push(signal);
-    }
+    let classification = carrier::classify(carrier::ClassifyInput {
+        carrier: &carrier,
+        o2: before.o2.as_ref(),
+        o2_error: before.o2_error.as_ref(),
+        o3: &after.o3,
+        aux_violations: &[
+            before.aux_violations.as_slice(),
+            after.aux_violations.as_slice(),
+        ]
+        .concat(),
+        unexplained_main_change: after.unexplained_main_change,
+    });
+    signals.extend(carrier::SignalSet::from_signals(
+        classification.signals.clone(),
+    ));
+    let verdict = classification.verdict;
     if source.carrier.identity_strict {
         if let Some(signal) = carrier::strict_identity_signal(&verdict) {
             signals.push(signal);
         }
-    }
-    if signals
-        .primary()
-        .map(|signal| signal.blocking)
-        .unwrap_or(false)
-    {
-        return Err(failure_outcome(source, signals, Some(&carrier)));
     }
     let detail = carrier::carrier_detail(
         &signals,
@@ -593,6 +699,14 @@ pub fn source_health(
             map
         }
     };
+    if schema_failed
+        || signals
+            .primary()
+            .map(|signal| signal.blocking)
+            .unwrap_or(false)
+    {
+        return Err(failure_outcome_detail(source, signals, detail));
+    }
     detail.insert("cache".into(), Value::String("unverified".into()));
     detail.insert("health".into(), Value::String("ok".into()));
     Ok(CarrierHealth {
@@ -865,6 +979,35 @@ fn failure_outcome(
     }
 }
 
+fn failure_outcome_detail(
+    source: &SourceConfig,
+    signals: SignalSet,
+    detail: Map<String, Value>,
+) -> SourceOutcome {
+    let primary = signals.primary().cloned();
+    let mut detail = detail;
+    if let Some(primary) = &primary {
+        detail.insert(
+            "reason".into(),
+            Value::String(primary.reason.unwrap_or(primary.code).into()),
+        );
+    }
+    SourceOutcome {
+        source_id: source.source_id.clone(),
+        status: primary
+            .as_ref()
+            .map(status_for_primary)
+            .unwrap_or(status::UNAVAILABLE),
+        code: primary.as_ref().map(|signal| signal.code),
+        detail: Some(Value::Object(detail)),
+        hits: Vec::new(),
+        warnings: Vec::new(),
+        error_message: primary.map(|signal| signal.message),
+        side_effects: Vec::new(),
+        violations: Vec::new(),
+    }
+}
+
 fn finalize_search(
     source: &SourceConfig,
     signals: &SignalSet,
@@ -956,6 +1099,8 @@ fn search_carrier(
                 #[cfg(feature = "test-hooks")]
                 crate::recall::test_hooks::increment("hermes_sqlite_open");
                 conn = Some(opened);
+                #[cfg(feature = "test-hooks")]
+                crate::recall::test_hooks::run_hook("after_open_hook");
             }
             Err(error) => signals.push(db_error_signal(&error)),
         }
@@ -966,7 +1111,13 @@ fn search_carrier(
             schema_probe(conn, &mut signals);
             let observation = carrier::observe_before(conn, carrier);
             let mut tracker = BudgetTracker::new(budget);
+            #[cfg(feature = "test-hooks")]
+            let long_sql = carrier.long_sql || crate::recall::test_hooks::long_sql();
+            #[cfg(not(feature = "test-hooks"))]
+            let long_sql = carrier.long_sql;
+            tracker.enable_long_sql(long_sql);
             install_progress(conn, &tracker);
+            let watchdog = InterruptWatchdog::arm(conn, tracker.watchdog_after());
             if let Err(error) = conn.execute_batch("BEGIN DEFERRED") {
                 signals.push(db_error_signal(&error));
             } else {
@@ -1015,7 +1166,8 @@ fn search_carrier(
                 }
             }
             // Cleanup order: statements are dropped by the reader scopes;
-            // remove the cancel source; end the transaction; confirm release.
+            // stop the watchdog, remove the cancel source, end the transaction.
+            drop(watchdog);
             remove_progress(conn);
             end_read_tx(conn, &mut signals);
             #[cfg(feature = "test-hooks")]
@@ -1029,27 +1181,33 @@ fn search_carrier(
             for effect in carrier::aux_side_effects(&observation, &after) {
                 side_effects.push(effect);
             }
-            if let Some(error) = &after.aux_violation {
-                signals.push(carrier::carrier_error_signal(error));
+            let aux_violations: Vec<carrier::CarrierError> = [
+                observation.aux_violations.as_slice(),
+                after.aux_violations.as_slice(),
+            ]
+            .concat();
+            let classification = carrier::classify(carrier::ClassifyInput {
+                carrier,
+                o2: observation.o2.as_ref(),
+                o2_error: observation.o2_error.as_ref(),
+                o3: &after.o3,
+                aux_violations: &aux_violations,
+                unexplained_main_change: after.unexplained_main_change,
+            });
+            for signal in classification.signals {
+                signals.push(signal);
             }
-            if after.unexplained_main_change {
-                signals.push(Signal::identity(
-                    "CARRIER_UNEXPLAINED_CHANGE",
-                    "carrier_unexplained_change",
-                    "main database changed without an observed commit or auxiliary change",
-                    false,
-                ));
-            }
-            let mut verdict =
-                carrier::adjudicate(&carrier.baseline, observation.o2.as_ref(), &after.o3);
-            if signals.tx_not_released().is_some() {
-                if matches!(verdict, IdentityVerdict::Verified) {
+            let verdict = {
+                let mut verdict = classification.verdict;
+                if signals.tx_not_released().is_some()
+                    && matches!(verdict, IdentityVerdict::Verified)
+                {
                     verdict = IdentityVerdict::Unknown("tx_not_released");
                 }
+                verdict
+            };
+            if signals.tx_not_released().is_some() {
                 signals.mark_after_sampling(carrier::AfterSampling::InTransaction);
-            }
-            if let Some(signal) = carrier::identity_unknown_signal(&verdict) {
-                signals.push(signal);
             }
             if source.carrier.identity_strict {
                 if let Some(signal) = carrier::strict_identity_signal(&verdict) {
@@ -1095,13 +1253,18 @@ fn search_carrier(
     // the configured entry so "open failed + entry repointed" is `replaced`.
     if let Some(carrier) = carrier.as_ref() {
         let path_only = carrier::observe_after_path_only(carrier);
-        if let Some(error) = &path_only.aux_violation {
-            signals.push(carrier::carrier_error_signal(error));
-        }
-        let verdict = carrier::adjudicate(&carrier.baseline, None, &path_only.o3);
-        if let Some(signal) = carrier::identity_unknown_signal(&verdict) {
+        let classification = carrier::classify(carrier::ClassifyInput {
+            carrier,
+            o2: None,
+            o2_error: None,
+            o3: &path_only.o3,
+            aux_violations: &path_only.aux_violations,
+            unexplained_main_change: false,
+        });
+        for signal in classification.signals {
             signals.push(signal);
         }
+        let verdict = classification.verdict;
         if source.carrier.identity_strict {
             if let Some(signal) = carrier::strict_identity_signal(&verdict) {
                 signals.push(signal);
@@ -1153,7 +1316,35 @@ fn search_carrier(
         };
     }
 
-    failure_outcome(source, signals, None)
+    // E①: no O1 baseline, so the ending probe is diagnostic only. It must not
+    // change the verdict or invent a `replaced`, but it is recorded.
+    let mut diagnostic = Map::new();
+    diagnostic.insert("identity".into(), Value::String("unknown".into()));
+    if let Some(db) = source.db.as_deref() {
+        match carrier::probe_carrier(Path::new(db)) {
+            Ok(probe) => {
+                diagnostic.insert("current_state".into(), probe.to_json());
+            }
+            Err(error) => {
+                diagnostic.insert(
+                    "current_state".into(),
+                    json!({"state": "unavailable", "reason": error.reason()}),
+                );
+            }
+        }
+    }
+    diagnostic.insert("signals".into(), Value::Array(signals.detail_signals()));
+    if let Some(primary) = signals.primary() {
+        diagnostic.insert(
+            "reason".into(),
+            Value::String(primary.reason.unwrap_or(primary.code).into()),
+        );
+    }
+    failure_outcome_detail(source, signals, {
+        let mut map = Map::new();
+        map.insert("carrier".into(), Value::Object(diagnostic));
+        map
+    })
 }
 
 // ---------------------------------------------------------------------------

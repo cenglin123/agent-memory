@@ -126,12 +126,33 @@ pub struct SourceConfig {
 }
 
 /// `sources[].diagnostics.carrier` (§3.6 / §7.1).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CarrierOptions {
     /// Fail closed when the platform cannot prove the carrier identity.
     pub identity_strict: bool,
     /// Diagnostic-only whole-tree window. Never changes error priority.
     pub observe_root: bool,
+    /// Read-only lock wait. Missing = 1000 ms; clamped to 1..=5000 ms.
+    pub busy_timeout_ms: u64,
+    /// Test-only controlled long SQL (rejected outside `test-hooks`).
+    pub test_long_sql: bool,
+    /// Test-only one-shot `messages` corruption for MCP acceptance.
+    pub test_statement_error_once: bool,
+    /// Test-only row cap for readback budget acceptance.
+    pub test_rows_cap: Option<u64>,
+}
+
+impl Default for CarrierOptions {
+    fn default() -> Self {
+        CarrierOptions {
+            identity_strict: false,
+            observe_root: false,
+            busy_timeout_ms: 1000,
+            test_long_sql: false,
+            test_statement_error_once: false,
+            test_rows_cap: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -841,7 +862,14 @@ fn parse_carrier_options(
     };
     let carrier_path = format!("{diagnostics_path}.carrier");
     let carrier = as_object(value, &carrier_path)?;
-    reject_unknown(carrier, &["identity_strict", "observe_root"], &carrier_path)?;
+    let mut allowed = vec!["identity_strict", "observe_root", "busy_timeout_ms"];
+    #[cfg(feature = "test-hooks")]
+    {
+        allowed.push("test_long_sql");
+        allowed.push("test_statement_error_once");
+        allowed.push("test_rows_cap");
+    }
+    reject_unknown(carrier, &allowed, &carrier_path)?;
     let mut options = CarrierOptions::default();
     for (key, slot) in [
         ("identity_strict", &mut options.identity_strict),
@@ -852,6 +880,36 @@ fn parse_carrier_options(
                 value
                     .as_bool()
                     .ok_or_else(|| invalid_type(&format!("{carrier_path}.{key}"), "boolean"))?;
+        }
+    }
+    if let Some(value) = carrier.get("busy_timeout_ms") {
+        let parsed = value.as_u64().ok_or_else(|| {
+            invalid_type(&format!("{carrier_path}.busy_timeout_ms"), "integer")
+        })?;
+        options.busy_timeout_ms = parsed.clamp(1, 5000);
+    }
+    #[cfg(feature = "test-hooks")]
+    {
+        options.test_long_sql = carrier
+            .get("test_long_sql")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        options.test_statement_error_once = carrier
+            .get("test_statement_error_once")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if options.test_long_sql {
+            crate::recall::test_hooks::set_long_sql(true);
+        }
+        if options.test_statement_error_once {
+            crate::recall::test_hooks::set_statement_error_once(
+                "messages",
+                Some(rusqlite::ErrorCode::DatabaseCorrupt),
+            );
+        }
+        options.test_rows_cap = carrier.get("test_rows_cap").and_then(Value::as_u64);
+        if let Some(cap) = options.test_rows_cap {
+            crate::recall::test_hooks::set_rows_cap(Some(cap));
         }
     }
     Ok(options)

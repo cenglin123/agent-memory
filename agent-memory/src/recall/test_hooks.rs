@@ -42,6 +42,7 @@ struct State {
     root_probe_fail: bool,
     progress_cancel: bool,
     tx_release_fail: bool,
+    tx_commit_fail: bool,
     rows_cap: Option<u64>,
     hooks: HashMap<&'static str, HookFn>,
     captures: HashMap<&'static str, Vec<Value>>,
@@ -52,6 +53,7 @@ struct State {
     statement_errors_once: HashMap<&'static str, ErrorCode>,
     next_statement_id: u64,
     row_capture: bool,
+    long_sql: bool,
 }
 
 fn state() -> &'static Mutex<State> {
@@ -140,6 +142,17 @@ pub fn tx_release_fail() -> bool {
     with_state(|state| state.tx_release_fail)
 }
 
+/// Force `COMMIT` to return `SQLITE_LOCKED` once (the following `ROLLBACK`
+/// still succeeds), so the readback can prove that ref freshness is decided
+/// only after the transaction boundary.
+pub fn set_tx_commit_fail(fail: bool) {
+    with_state(|state| state.tx_commit_fail = fail);
+}
+
+pub fn tx_commit_fail() -> bool {
+    with_state(|state| state.tx_commit_fail)
+}
+
 // ---------------------------------------------------------------------------
 // Checkpoint log (statement-scoped progress/pre_next sequence)
 // ---------------------------------------------------------------------------
@@ -202,6 +215,16 @@ pub fn set_row_capture(enabled: bool) {
 
 pub fn row_capture() -> bool {
     with_state(|state| state.row_capture)
+}
+
+/// Arm the controlled long SQL statement used by A14c-2/A17 (and the
+/// cross-process A21 identity barrier).
+pub fn set_long_sql(enabled: bool) {
+    with_state(|state| state.long_sql = enabled);
+}
+
+pub fn long_sql() -> bool {
+    with_state(|state| state.long_sql)
 }
 
 // ---------------------------------------------------------------------------
