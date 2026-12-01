@@ -292,28 +292,54 @@ mod win {
     /// Final path in `VOLUME_NAME_GUID` form. It is deliberately **not**
     /// stripped: containment compares GUID-form paths on both sides (root and
     /// carrier), so a DOS-form canonical path must never be mixed in.
-    pub(super) fn final_path_from_handle(handle: Handle) -> Option<PathBuf> {
+    pub(super) fn final_path_from_handle(handle: Handle) -> Result<PathBuf, ProbeError> {
+        #[cfg(feature = "test-hooks")]
+        if let Some(injection) = crate::recall::test_hooks::take_final_path_injection() {
+            return Err(match injection {
+                crate::recall::test_hooks::FinalPathInjection::AccessDenied => {
+                    ProbeError::AccessDenied
+                }
+                crate::recall::test_hooks::FinalPathInjection::NotFound => ProbeError::NotFound,
+                crate::recall::test_hooks::FinalPathInjection::Other => {
+                    ProbeError::Io("injected final path failure".into())
+                }
+            });
+        }
         unsafe {
             let raw = handle as *mut c_void;
             let needed = GetFinalPathNameByHandleW(raw, std::ptr::null_mut(), 0, VOLUME_NAME_GUID);
-            if needed == 0 || needed > GETFINALPATH_MAX_WCHARS {
-                return None;
+            if needed == 0 {
+                return Err(path_error());
+            }
+            if needed > GETFINALPATH_MAX_WCHARS {
+                return Err(ProbeError::Unsupported("final_path_too_long"));
             }
             let mut buffer = vec![0u16; needed as usize];
             let written =
                 GetFinalPathNameByHandleW(raw, buffer.as_mut_ptr(), needed, VOLUME_NAME_GUID);
-            if written == 0 || written > needed {
-                return None;
+            if written == 0 {
+                return Err(path_error());
+            }
+            if written > needed {
+                return Err(ProbeError::Io(format!(
+                    "GetFinalPathNameByHandleW wrote {written} > {needed}"
+                )));
             }
             buffer.truncate(written as usize);
-            Some(PathBuf::from(String::from_utf16_lossy(&buffer)))
+            Ok(PathBuf::from(String::from_utf16_lossy(&buffer)))
         }
     }
 
-    /// `FileIdInfo` + the GUID final path from one borrowed handle.
-    pub(super) fn handle_evidence(
-        handle: Handle,
-    ) -> Result<(FileIdentity, Option<PathBuf>), ProbeError> {
+    fn path_error() -> ProbeError {
+        match last_error() {
+            ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => ProbeError::NotFound,
+            ERROR_ACCESS_DENIED => ProbeError::AccessDenied,
+            ERROR_INVALID_HANDLE => ProbeError::Unsupported("win32_get_handle_null"),
+            other => ProbeError::Io(format!("GetFinalPathNameByHandleW failed with {other}")),
+        }
+    }
+
+    pub(super) fn file_identity(handle: Handle) -> Result<FileIdentity, ProbeError> {
         #[cfg(feature = "test-hooks")]
         if let Some(injection) = crate::recall::test_hooks::identity_injection() {
             return match injection {
@@ -347,20 +373,16 @@ mod win {
                 ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED => {
                     ProbeError::Unsupported("file_id_info_unsupported")
                 }
-                other => {
-                    return Err(ProbeError::Unsupported(match other {
-                        0 => "file_id_info_unsupported",
-                        _ => "file_id_info_failed",
-                    }))
-                }
+                other => ProbeError::Unsupported(match other {
+                    0 => "file_id_info_unsupported",
+                    _ => "file_id_info_failed",
+                }),
             });
         }
-        let identity = FileIdentity::Win32 {
+        Ok(FileIdentity::Win32 {
             volume_serial: info.volume_serial,
             file_id: info.file_id.identifier,
-        };
-        let final_path = final_path_from_handle(handle);
-        Ok((identity, final_path))
+        })
     }
 }
 
@@ -483,8 +505,11 @@ fn root_final_path(path: &Path) -> Result<PathBuf, ProbeError> {
             ProbeError::AccessDenied => ProbeError::AccessDenied,
             _ => ProbeError::Unsupported("root_unverifiable"),
         })?;
-        win::final_path_from_handle(handle.raw())
-            .ok_or(ProbeError::Unsupported("root_unverifiable"))
+        win::final_path_from_handle(handle.raw()).map_err(|error| match error {
+            ProbeError::NotFound => ProbeError::NotFound,
+            ProbeError::AccessDenied => ProbeError::AccessDenied,
+            _ => ProbeError::Unsupported("root_unverifiable"),
+        })
     }
     #[cfg(not(windows))]
     {
@@ -530,27 +555,37 @@ pub fn probe_carrier(path: &Path) -> Result<CarrierProbe, ProbeError> {
     #[cfg(windows)]
     {
         let handle = win::open_probe(path, false)?;
-        let handle_path = win::final_path_from_handle(handle.raw());
-        match win::handle_evidence(handle.raw()) {
-            Ok((identity, _)) => Ok(CarrierProbe {
-                path: path.to_path_buf(),
-                stat: Some(stat),
-                final_path: handle_path,
-                identity: Some(identity),
-                identity_reason: None,
-                absent: false,
-            }),
-            Err(ProbeError::AccessDenied) => Err(ProbeError::AccessDenied),
-            Err(ProbeError::NotFound) => Err(ProbeError::NotFound),
-            Err(ProbeError::Unsupported(_)) | Err(ProbeError::Io(_)) => Ok(CarrierProbe {
-                path: path.to_path_buf(),
-                stat: Some(stat),
-                final_path: handle_path,
-                identity: None,
-                identity_reason: Some("identity_unsupported"),
-                absent: false,
-            }),
+        let final_path = win::final_path_from_handle(handle.raw());
+        if let Err(ProbeError::AccessDenied) = final_path {
+            return Err(ProbeError::AccessDenied);
         }
+        if let Err(ProbeError::NotFound) = final_path {
+            return Err(ProbeError::NotFound);
+        }
+        let identity = win::file_identity(handle.raw());
+        if let Err(ProbeError::AccessDenied) = identity {
+            return Err(ProbeError::AccessDenied);
+        }
+        if let Err(ProbeError::NotFound) = identity {
+            return Err(ProbeError::NotFound);
+        }
+        let (identity, identity_reason) = match identity {
+            Ok(identity) => (Some(identity), None),
+            Err(_) => (None, Some("identity_unsupported")),
+        };
+        let (final_path, path_reason) = match final_path {
+            Ok(path) => (Some(path), None),
+            Err(_) => (None, Some("final_path_unavailable")),
+        };
+        let identity_reason = identity_reason.or(path_reason);
+        Ok(CarrierProbe {
+            path: path.to_path_buf(),
+            stat: Some(stat),
+            final_path,
+            identity,
+            identity_reason,
+            absent: false,
+        })
     }
     #[cfg(not(windows))]
     {
@@ -663,6 +698,16 @@ fn path_with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(value)
 }
 
+/// Root-relative fallback for a path that is lexically outside the configured
+/// root. Never expose an absolute path in `aux[].rel` / diagnostics.
+fn external_rel(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "state.db".to_string());
+    format!("<external>/{name}")
+}
+
 /// Containment is decided on final paths, component-wise. Case differences
 /// that survive resolution are refused (fail closed) rather than folded.
 fn is_below(root: &Path, path: &Path) -> bool {
@@ -688,9 +733,11 @@ fn aux_precheck(
             .strip_prefix(configured_root)
             .map(|value| value.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|_| {
-                path.file_name()
+                let name = path
+                    .file_name()
                     .map(|name| name.to_string_lossy().to_string())
-                    .unwrap_or_default()
+                    .unwrap_or_else(|| "state.db".to_string());
+                format!("<external>/{name}")
             });
         if is_reparse(&metadata) || metadata.file_type().is_symlink() {
             match comparison_final_path(&path) {
@@ -699,6 +746,7 @@ fn aux_precheck(
                         return Err(CarrierError::AuxOutsideRoot(rel));
                     }
                 }
+                Err(ProbeError::AccessDenied) => return Err(CarrierError::AccessDenied),
                 Err(_) => return Err(CarrierError::AuxOutsideRoot(rel)),
             }
         }
@@ -768,7 +816,7 @@ pub fn resolve_carrier(source: &SourceConfig, read_root: &Path) -> Result<Carrie
     let rel = configured_db
         .strip_prefix(&configured_root)
         .map(|value| value.to_string_lossy().replace('\\', "/"))
-        .unwrap_or_else(|_| db.replace('\\', "/"));
+        .unwrap_or_else(|_| external_rel(&configured_db));
     Ok(Carrier {
         configured_root,
         configured_db,
@@ -832,20 +880,36 @@ pub fn probe_open_handle(conn: &Connection) -> Result<Option<CarrierProbe>, Prob
         if rc != rusqlite::ffi::SQLITE_OK || handle == 0 || handle == -1isize {
             return Ok(None);
         }
-        match win::handle_evidence(handle) {
-            Ok((identity, final_path)) => Ok(Some(CarrierProbe {
-                path: PathBuf::new(),
-                stat: None,
-                final_path,
-                identity: Some(identity),
-                identity_reason: None,
-                absent: false,
-            })),
-            // §2.6: a refused identity query is ACCESS_DENIED, not "capability
-            // absent". Capability/I-O failures degrade to no O2.
+        let identity = win::file_identity(handle);
+        let final_path = win::final_path_from_handle(handle);
+        if let Err(ProbeError::AccessDenied) = final_path {
+            return Err(ProbeError::AccessDenied);
+        }
+        match identity {
             Err(ProbeError::AccessDenied) => Err(ProbeError::AccessDenied),
             Err(ProbeError::NotFound) => Ok(None),
             Err(ProbeError::Unsupported(_)) | Err(ProbeError::Io(_)) => Ok(None),
+            Ok(identity) => match final_path {
+                Ok(path) => Ok(Some(CarrierProbe {
+                    path: PathBuf::new(),
+                    stat: None,
+                    final_path: Some(path),
+                    identity: Some(identity),
+                    identity_reason: None,
+                    absent: false,
+                })),
+                Err(ProbeError::NotFound) => Err(ProbeError::NotFound),
+                // §2.6: a refused path query is ACCESS_DENIED, not "no O2".
+                // Other path failures keep the identity but never verify.
+                Err(_) => Ok(Some(CarrierProbe {
+                    path: PathBuf::new(),
+                    stat: None,
+                    final_path: None,
+                    identity: Some(identity),
+                    identity_reason: Some("final_path_unavailable"),
+                    absent: false,
+                })),
+            },
         }
     }
 }
@@ -967,19 +1031,39 @@ fn aux_snapshot(carrier: &Carrier) -> (Vec<AuxSnapshot>, Vec<CarrierError>) {
             }
         };
         if is_reparse(&metadata) || metadata.file_type().is_symlink() {
-            let outside = match comparison_final_path(&path) {
-                Ok(resolved) => !is_below(&carrier.root_final_dos, &resolved),
-                Err(_) => true,
-            };
-            if outside {
-                violations.push(CarrierError::AuxOutsideRoot(rel.clone()));
-                snapshots.push(AuxSnapshot {
-                    rel,
-                    state: AuxState::OutsideRoot,
-                    len: 0,
-                    mtime_nanos: 0,
-                });
-                continue;
+            match comparison_final_path(&path) {
+                Ok(resolved) => {
+                    if !is_below(&carrier.root_final_dos, &resolved) {
+                        violations.push(CarrierError::AuxOutsideRoot(rel.clone()));
+                        snapshots.push(AuxSnapshot {
+                            rel,
+                            state: AuxState::OutsideRoot,
+                            len: 0,
+                            mtime_nanos: 0,
+                        });
+                        continue;
+                    }
+                }
+                Err(ProbeError::AccessDenied) => {
+                    violations.push(CarrierError::AccessDenied);
+                    snapshots.push(AuxSnapshot {
+                        rel,
+                        state: AuxState::AccessDenied,
+                        len: 0,
+                        mtime_nanos: 0,
+                    });
+                    continue;
+                }
+                Err(_) => {
+                    violations.push(CarrierError::AuxOutsideRoot(rel.clone()));
+                    snapshots.push(AuxSnapshot {
+                        rel,
+                        state: AuxState::OutsideRoot,
+                        len: 0,
+                        mtime_nanos: 0,
+                    });
+                    continue;
+                }
             }
         }
         match std::fs::metadata(&path) {
@@ -1036,7 +1120,7 @@ pub fn diagnostic_path_state(source: &SourceConfig) -> Value {
     let root = PathBuf::from(&source.root);
     let root_dos = resolve_links(&root).unwrap_or_else(|_| root.clone());
     let rel = crate::recall::port::reader::rel_from_root(&source.root, &db_path)
-        .unwrap_or_else(|| db.to_string());
+        .unwrap_or_else(|| external_rel(&db_path));
     let synthetic = Carrier {
         configured_root: root,
         configured_db: db_path.clone(),
@@ -1749,7 +1833,10 @@ impl SignalSet {
             };
             set.dedup()
         };
-        let total = deduped.len();
+        let total: usize = deduped
+            .iter()
+            .map(|signal| 1 + signal.suppressed as usize)
+            .sum();
         if total <= max {
             return deduped
                 .into_iter()
@@ -1793,7 +1880,9 @@ impl SignalSet {
         let mut dropped_by_class = [0u32; 6];
         for signal in &deduped {
             if !kept_keys.contains(&signal.key()) {
-                dropped_by_class[signal.class as usize] += 1;
+                // A dropped representative stands for itself *and* every
+                // duplicate folded into it.
+                dropped_by_class[signal.class as usize] += 1 + signal.suppressed;
             }
         }
         for (class, dropped) in dropped_by_class.iter().enumerate() {

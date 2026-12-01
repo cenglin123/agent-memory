@@ -13,7 +13,7 @@
 use agent_memory::recall::carrier::Signal;
 use agent_memory::recall::carrier::{self, FileIdentity, SignalSet};
 use agent_memory::recall::config::load_config;
-use agent_memory::recall::contract::codes;
+use agent_memory::recall::contract::{codes, is_error_code, IS_ERROR_CODES};
 use agent_memory::recall::fulltext::build::index_all;
 use agent_memory::recall::ops::{execute, ExecutionOptions, Op};
 use agent_memory::recall::test_hooks as hooks;
@@ -247,6 +247,34 @@ fn arm_once(name: &'static str, action: impl Fn() + Send + Sync + 'static) {
             }
         })),
     );
+}
+
+/// Capture `wal_checkpoint(TRUNCATE)` from the release hook (connection open,
+/// transaction already ended). `busy` must be 0.
+fn arm_release_checkpoint(db: &Path, once: bool) {
+    let db = db.to_path_buf();
+    let action = Arc::new(move || {
+        let conn = Connection::open(&db).unwrap();
+        conn.busy_timeout(std::time::Duration::from_millis(2000))
+            .unwrap();
+        let busy: i64 = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+            .unwrap();
+        hooks::capture("release_checkpoint", json!({"busy": busy}));
+    });
+    if once {
+        let once = Arc::new(AtomicBool::new(false));
+        hooks::set_hook(
+            "after_tx_release_hook",
+            Some(Arc::new(move || {
+                if !once.swap(true, Ordering::SeqCst) {
+                    action();
+                }
+            })),
+        );
+    } else {
+        hooks::set_hook("after_tx_release_hook", Some(action));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -579,6 +607,35 @@ fn a9c_auxiliary_directory_is_not_a_file_and_is_refused_before_open() {
 // A16 — identity capability vs root containment
 // ---------------------------------------------------------------------------
 
+#[cfg(windows)]
+#[test]
+fn a16f_windows_final_path_access_denied_is_classified() {
+    let _serial = serial();
+    let _reset = ResetOnDrop;
+    let home = Home::new();
+    create_db(&home.db(), "alphamarker");
+    let config = home.config(&home.db());
+    hooks::reset_all();
+    // root final path, O1, O2 succeed; the ending probe's path query is refused.
+    hooks::set_final_path_injection(3, hooks::FinalPathInjection::AccessDenied);
+    let response = search(
+        json!({"query": "alphamarker", "sources": ["hermes"]}),
+        &config,
+    );
+    assert_eq!(
+        response["source_status"][0]["code"], "DB_UNAVAILABLE",
+        "{response}"
+    );
+    assert_eq!(
+        response["source_status"][0]["detail"]["reason"], "carrier_access_denied",
+        "{response}"
+    );
+    assert_ne!(
+        response["source_status"][0]["detail"]["carrier"]["identity"], "verified",
+        "{response}"
+    );
+}
+
 #[test]
 fn a15a_diagnostics_are_failure_only_and_counted_by_class() {
     let mut set = SignalSet::default();
@@ -588,11 +645,13 @@ fn a15a_diagnostics_are_failure_only_and_counted_by_class() {
         "primary",
         true,
     ));
-    for reason in ["d0", "d1", "d2"] {
-        set.push(Signal::database(codes::DB_LOCKED, Some(reason), "db"));
+    for _ in 0..3 {
+        set.push(Signal::database(codes::DB_LOCKED, Some("db_dup"), "db"));
     }
-    for reason in ["h0", "h1", "h2", "h3", "h4", "h5", "h6", "h7", "h8", "h9"] {
-        set.push(Signal::ref_freshness(codes::REF_STALE, reason, "ref"));
+    for reason in ["h0", "h1", "h2", "h3", "h4", "h5", "h6", "h7", "h8"] {
+        for _ in 0..2 {
+            set.push(Signal::ref_freshness(codes::REF_STALE, reason, "ref"));
+        }
     }
     set.push(Signal::identity(
         "CARRIER_IDENTITY_UNAVAILABLE",
@@ -608,14 +667,19 @@ fn a15a_diagnostics_are_failure_only_and_counted_by_class() {
             .any(|entry| entry.code == "CARRIER_IDENTITY_UNAVAILABLE"),
         "non-blocking carrier notes must not enter diagnostics: {diagnostics:?}"
     );
-    assert!(diagnostics
+    let db_entry = diagnostics
         .iter()
-        .any(|entry| entry.code == codes::DB_LOCKED));
-    assert!(diagnostics
+        .find(|entry| entry.code == codes::DB_LOCKED)
+        .expect("database representative");
+    assert_eq!(db_entry.suppressed, 2, "dedup count must be preserved");
+    let ref_entry = diagnostics
         .iter()
-        .any(|entry| entry.code == codes::REF_STALE));
+        .find(|entry| entry.code == codes::REF_STALE)
+        .expect("ref representative");
+    // Its own duplicate (1) plus the two dropped REF reps (2 each).
+    assert_eq!(ref_entry.suppressed, 5, "per-class drop count");
     let suppressed: u32 = diagnostics.iter().map(|entry| entry.suppressed).sum();
-    assert_eq!(suppressed as usize + diagnostics.len(), 13);
+    assert_eq!(suppressed as usize + diagnostics.len(), 21);
 }
 
 #[test]
@@ -955,6 +1019,36 @@ fn a15c_stable_open_path_notadb_and_independent_o3_observation() {
 }
 
 #[test]
+fn a19_e1_diagnostic_does_not_leak_absolute_aux_rel() {
+    use agent_memory::recall::config::{CarrierOptions, SourceConfig, SourceKind};
+    let home = Home::new();
+    let outside = home.dir.path().join("outside.db");
+    create_db(&outside, "outsidemarker");
+    let source = SourceConfig {
+        source_id: "hermes".to_string(),
+        kind: SourceKind::Hermes,
+        root: home.root.to_string_lossy().to_string(),
+        enabled: true,
+        index: true,
+        db: Some(outside.to_string_lossy().to_string()),
+        storage: None,
+        include: Vec::new(),
+        exclude: Vec::new(),
+        files: Vec::new(),
+        host: None,
+        config_path: None,
+        key: None,
+        extra_files: Vec::new(),
+        carrier: CarrierOptions::default(),
+    };
+    let state = agent_memory::recall::carrier::diagnostic_path_state(&source);
+    let aux = state["aux"][0]["rel"].as_str().unwrap();
+    assert!(aux.starts_with("<external>/"), "{state}");
+    assert!(!aux.contains(&home.root.to_string_lossy().to_string()));
+    assert!(!aux.contains(':'), "absolute drive prefix leaked: {state}");
+}
+
+#[test]
 fn a20a_query_failure_does_not_write_ref_freshness() {
     let _serial = serial();
     let _reset = ResetOnDrop;
@@ -1209,6 +1303,58 @@ fn a9c_aux_access_denied_is_recorded_not_treated_as_absent() {
             .iter()
             .any(|reason| reason == "carrier_access_denied"),
         "aux access denial must enter the ledger: {response}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a9c_aux_link_permission_denied_is_not_outside_root() {
+    let _serial = serial();
+    let _reset = ResetOnDrop;
+    let home = Home::new();
+    create_db(&home.db(), "alphamarker");
+    let outside = home.dir.path().join("outside-denied");
+    let target = outside.join("sub");
+    std::fs::create_dir_all(&target).unwrap();
+    let aux = home.root.join("state.db-wal");
+    {
+        let aux = aux.clone();
+        let target = target.clone();
+        arm_once("after_open_hook", move || {
+            make_junction(&aux, &target);
+            let status = Command::new("icacls")
+                .arg(&aux)
+                .arg("/deny")
+                .arg("*S-1-1-0:(F)")
+                .status()
+                .expect("icacls deny");
+            assert!(status.success(), "icacls deny failed");
+        });
+    }
+    let config = home.config(&home.db());
+    let response = search(
+        json!({"query": "alphamarker", "sources": ["hermes"]}),
+        &config,
+    );
+    let _ = Command::new("icacls")
+        .arg(&aux)
+        .arg("/remove:d")
+        .arg("*S-1-1-0")
+        .status();
+    assert_eq!(
+        response["source_status"][0]["code"], "DB_UNAVAILABLE",
+        "{response}"
+    );
+    let reasons = signal_reasons(&response["source_status"][0]["detail"]["carrier"].clone());
+    assert!(
+        reasons
+            .iter()
+            .any(|reason| reason == "carrier_access_denied"),
+        "a refused link target is access denied, not outside_root: {response}"
+    );
+    assert!(
+        !reasons.iter().any(|reason| reason == "aux_outside_root"),
+        "{response}"
     );
 }
 
@@ -1831,6 +1977,35 @@ fn a17b_commit_failure_does_not_keep_a_pre_release_ref_primary() {
 }
 
 #[test]
+fn a17b_commit_failure_keeps_the_previous_query_error() {
+    let _serial = serial();
+    let _reset = ResetOnDrop;
+    let home = Home::new();
+    create_db(&home.db(), "alphamarker");
+    let config = home.config(&home.db());
+    let initial = search(
+        json!({"query": "alphamarker", "sources": ["hermes"]}),
+        &config,
+    );
+    let reference = first_ref(&initial);
+    std::fs::write(home.db(), b"not a database").unwrap();
+    hooks::set_tx_commit_fail(true);
+    let (response, exit, _) = run_with_status(
+        Op::Read,
+        &json!({"ref": reference, "max_bytes": 4096}),
+        &config,
+        ExecutionOptions::default(),
+    );
+    // The query already produced DB_CORRUPT; the later COMMIT failure must not
+    // replace it with DB_LOCKED in the primary slot.
+    assert_eq!(response["code"], "DB_CORRUPT", "{response}");
+    assert_eq!(exit, 2, "{response}");
+    let signals = response["detail"]["carrier"]["signals"].to_string();
+    assert!(signals.contains("DB_CORRUPT"), "{response}");
+    assert!(signals.contains("DB_LOCKED"), "{response}");
+}
+
+#[test]
 fn a20d_readback_budget_is_a_failure_not_a_success() {
     let _serial = serial();
     let _reset = ResetOnDrop;
@@ -2160,6 +2335,29 @@ fn a13d_health_resolve_failure_reports_the_path_state() {
 }
 
 #[test]
+fn a13d_health_open_failure_keeps_aux_violation() {
+    use agent_memory::recall::providers::hermes::source_health;
+    let _serial = serial();
+    let _reset = ResetOnDrop;
+    let home = Home::new();
+    create_db(&home.db(), "alphamarker");
+    let config = home.config(&home.db());
+    let parsed = load_config(&config).unwrap();
+    let source = parsed.source("hermes").unwrap();
+    hooks::reset_all();
+    hooks::set_fail_open_once(true);
+    hooks::set_aux_access_denied_once(true);
+    let outcome = source_health(source, Path::new(&source.root)).unwrap_err();
+    let reasons = signal_reasons(&outcome.detail.as_ref().expect("detail")["carrier"].clone());
+    assert!(
+        reasons
+            .iter()
+            .any(|reason| reason == "carrier_access_denied"),
+        "E2 must keep the aux violation (deleting the aux check must fail this): {outcome:?}"
+    );
+}
+
+#[test]
 fn a14a_row_budget_truncates_and_keeps_partial_hits() {
     let _serial = serial();
     let _reset = ResetOnDrop;
@@ -2427,11 +2625,18 @@ fn a14c2_natural_deadline_requests_cancel_at_the_first_expired_checkpoint() {
     let _reset = ResetOnDrop;
     let home = Home::new();
     create_db_rows(&home.db(), "alphamarker", 1, 5);
+    {
+        let setup = Connection::open(home.db()).unwrap();
+        setup
+            .execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+            .unwrap();
+    }
     let config = home.write_config(
         &home.db(),
         json!({"diagnostics": {"carrier": {"test_long_sql": true}}}),
     );
     hooks::reset_all();
+    arm_release_checkpoint(&home.db(), true);
     // Re-arm after reset: the config also arms long SQL when loaded below.
     let (response, _exit, _) = run_with_status(
         Op::Search,
@@ -2475,6 +2680,18 @@ fn a14c2_natural_deadline_requests_cancel_at_the_first_expired_checkpoint() {
     let releases = hooks::captures("tx_release_state");
     assert!(!releases.is_empty());
     assert!(releases.iter().all(|state| state["autocommit"] == true));
+    let long_result = hooks::captures("long_sql_result");
+    assert!(
+        long_result
+            .iter()
+            .any(|capture| capture["interrupted"] == true),
+        "the long statement must return SQLITE_INTERRUPT: {long_result:?}"
+    );
+    let checkpoints = hooks::captures("release_checkpoint");
+    assert!(
+        !checkpoints.is_empty() && checkpoints.iter().all(|capture| capture["busy"] == 0),
+        "the release hook must TRUNCATE without a reader: {checkpoints:?}"
+    );
 }
 
 #[test]
@@ -2483,12 +2700,19 @@ fn a14c2b_watchdog_interrupts_when_the_progress_handler_is_disabled() {
     let _reset = ResetOnDrop;
     let home = Home::new();
     create_db_rows(&home.db(), "alphamarker", 1, 5);
+    {
+        let setup = Connection::open(home.db()).unwrap();
+        setup
+            .execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+            .unwrap();
+    }
     let config = home.write_config(
         &home.db(),
         json!({"diagnostics": {"carrier": {"test_long_sql": true}}}),
     );
     hooks::reset_all();
     hooks::set_disable_progress(true);
+    arm_release_checkpoint(&home.db(), true);
     let started = std::time::Instant::now();
     let (response, _exit, _) = run_with_status(
         Op::Search,
@@ -2518,6 +2742,18 @@ fn a14c2b_watchdog_interrupts_when_the_progress_handler_is_disabled() {
     let releases = hooks::captures("tx_release_state");
     assert!(!releases.is_empty());
     assert!(releases.iter().all(|state| state["autocommit"] == true));
+    let long_result = hooks::captures("long_sql_result");
+    assert!(
+        long_result
+            .iter()
+            .any(|capture| capture["interrupted"] == true),
+        "the watchdog must interrupt the long statement itself: {long_result:?}"
+    );
+    let checkpoints = hooks::captures("release_checkpoint");
+    assert!(
+        !checkpoints.is_empty() && checkpoints.iter().all(|capture| capture["busy"] == 0),
+        "the release hook must TRUNCATE without a reader: {checkpoints:?}"
+    );
 }
 
 fn assert_first_expiry(log: &[hooks::Checkpoint]) {
@@ -2540,12 +2776,24 @@ fn a17_concurrency_pressure_never_lies_and_always_releases() {
     let _reset = ResetOnDrop;
     let home = Home::new();
     create_db_rows(&home.db(), "alphamarker", 2, 10_000);
-    {
-        let setup = Connection::open(home.db()).unwrap();
-        setup
-            .execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
-            .unwrap();
+    // Keep the seed connection open: it holds WAL mode + a non-empty WAL with
+    // committed frames the first read snapshot depends on.
+    let seed = Connection::open(home.db()).unwrap();
+    seed.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+        .unwrap();
+    for n in 0..100 {
+        seed.execute(
+            "INSERT INTO messages (session_id, role, content, timestamp) \
+             VALUES ('sess-1','user',?1,?2)",
+            rusqlite::params![format!("seed row {n} alphamarker"), 1000.0 + n as f64],
+        )
+        .unwrap();
     }
+    let wal = home.root.join("state.db-wal");
+    assert!(
+        std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0) > 0,
+        "the fixture must start with non-empty WAL frames"
+    );
     let normal = home.config(&home.db());
     let long_config = home.write_config(
         &home.db(),
@@ -2558,8 +2806,14 @@ fn a17_concurrency_pressure_never_lies_and_always_releases() {
         );
         first_ref(&initial)
     };
+    let expected_sha = reference["fingerprint"]["range_sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
     hooks::reset_all();
     let stop = Arc::new(AtomicBool::new(false));
+    let saw_busy = Arc::new(AtomicBool::new(false));
+    let (writer_ready_tx, writer_ready_rx) = std::sync::mpsc::channel();
     let writer = {
         let stop = stop.clone();
         let path = home.db();
@@ -2567,6 +2821,8 @@ fn a17_concurrency_pressure_never_lies_and_always_releases() {
             let conn = Connection::open(path).unwrap();
             conn.busy_timeout(std::time::Duration::from_millis(2000))
                 .unwrap();
+            conn.execute_batch("PRAGMA wal_autocheckpoint=0;").unwrap();
+            let _ = writer_ready_tx.send(());
             let mut n = 0;
             while !stop.load(Ordering::Relaxed) {
                 match conn.execute(
@@ -2592,25 +2848,43 @@ fn a17_concurrency_pressure_never_lies_and_always_releases() {
         })
     };
     let checkpoints_seen = Arc::new(std::sync::Mutex::new(Vec::<i64>::new()));
+    let (checkpoint_ready_tx, checkpoint_ready_rx) = std::sync::mpsc::channel();
     let checkpointer = {
         let stop = stop.clone();
         let path = home.db();
         let seen = checkpoints_seen.clone();
+        let saw_busy = saw_busy.clone();
         std::thread::spawn(move || {
             let conn = Connection::open(path).unwrap();
+            conn.busy_timeout(std::time::Duration::from_millis(1000))
+                .unwrap();
+            conn.execute_batch("PRAGMA wal_autocheckpoint=0;").unwrap();
+            let _ = checkpoint_ready_tx.send(());
             while !stop.load(Ordering::Relaxed) {
                 if let Ok(busy) = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
                     row.get::<_, i64>(0)
                 }) {
+                    if busy == 1 {
+                        saw_busy.store(true, Ordering::SeqCst);
+                    }
                     seen.lock().unwrap().push(busy);
                 }
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                std::thread::sleep(std::time::Duration::from_millis(25));
             }
         })
     };
+    // Both workers must be live before the first call.
+    writer_ready_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("writer ready");
+    checkpoint_ready_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("checkpointer ready");
+
     let mut expiries = 0;
     for _ in 0..20 {
         hooks::clear_checkpoints();
+        saw_busy.store(false, Ordering::SeqCst);
         let response = search(
             json!({
                 "query": "alphamarker", "sources": ["hermes"],
@@ -2627,6 +2901,10 @@ fn a17_concurrency_pressure_never_lies_and_always_releases() {
             "{response}"
         );
         assert_first_expiry(&hooks::checkpoints());
+        assert!(
+            saw_busy.load(Ordering::SeqCst),
+            "a checkpoint must see this call's read snapshot"
+        );
         expiries += 1;
     }
     for _ in 0..40 {
@@ -2635,18 +2913,42 @@ fn a17_concurrency_pressure_never_lies_and_always_releases() {
             &normal,
         );
         assert_ne!(response["source_status"][0]["status"], "error");
+        let results = response["results"].as_array().unwrap();
+        assert!(!results.is_empty(), "{response}");
+        assert!(
+            results.iter().all(|hit| hit["snippet"]
+                .as_str()
+                .is_some_and(|text| text.contains("alphamarker"))),
+            "torn/mismatched snippet: {response}"
+        );
     }
     for _ in 0..40 {
         let response = read(json!({"ref": reference, "max_bytes": 4096}), &normal);
-        assert_ne!(response["code"], "SIDE_EFFECT_VIOLATION", "{response}");
+        assert_eq!(response["ok"], true, "{response}");
+        assert!(
+            response["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("alphamarker")),
+            "torn readback: {response}"
+        );
+        assert_eq!(
+            response["range_sha256"], expected_sha,
+            "readback hash changed: {response}"
+        );
     }
     stop.store(true, Ordering::Relaxed);
     writer.join().unwrap();
     checkpointer.join().unwrap();
+
     assert_eq!(expiries, 20, "expiry_observed = {expiries}");
     let releases = hooks::captures("tx_release_state");
-    assert!(releases.len() >= 100);
+    assert_eq!(releases.len(), 100, "one release record per call");
     assert!(releases.iter().all(|state| state["autocommit"] == true));
+    let long_results = hooks::captures("long_sql_result");
+    assert_eq!(long_results.len(), 20);
+    assert!(long_results
+        .iter()
+        .all(|capture| capture["interrupted"] == true));
     assert!(
         checkpoints_seen.lock().unwrap().contains(&1),
         "at least one concurrent checkpoint must observe the read snapshot"
@@ -2657,7 +2959,6 @@ fn a17_concurrency_pressure_never_lies_and_always_releases() {
         .expect("final checkpoint");
     assert_eq!(busy, 0);
 }
-
 #[cfg(unix)]
 #[test]
 fn a18_readonly_wal_records_its_actual_outcome() {
@@ -2723,9 +3024,36 @@ impl Mcp {
         let id = self.id;
         self.id += 1;
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
-        let mut line = String::new();
-        self.stdout.read_line(&mut line).unwrap();
-        serde_json::from_str(&line).unwrap()
+        self.read_line_timeout(std::time::Duration::from_secs(30))
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    fn read_line_timeout(&mut self, timeout: std::time::Duration) -> Result<Value, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let stdout = &mut self.stdout;
+            let handle = scope.spawn(move || {
+                let mut line = String::new();
+                let read = stdout.read_line(&mut line);
+                let _ = tx.send((read, line));
+            });
+            match rx.recv_timeout(timeout) {
+                Ok((read, line)) => {
+                    let _ = handle.join();
+                    match read {
+                        Ok(0) => Err("mcp closed stdout".to_string()),
+                        Ok(_) => serde_json::from_str(&line).map_err(|error| error.to_string()),
+                        Err(error) => Err(format!("mcp read failed: {error}")),
+                    }
+                }
+                Err(_) => {
+                    // A live but silent child must not block the suite forever.
+                    let _ = self.child.kill();
+                    let _ = handle.join();
+                    Err("mcp response timeout".to_string())
+                }
+            }
+        })
     }
 
     fn call(&mut self, tool: &str, arguments: Value) -> Value {
@@ -2745,9 +3073,9 @@ impl Mcp {
     }
 
     fn read_id(&mut self, id: i64) -> Value {
-        let mut line = String::new();
-        self.stdout.read_line(&mut line).unwrap();
-        let response: Value = serde_json::from_str(&line).unwrap();
+        let response = self
+            .read_line_timeout(std::time::Duration::from_secs(30))
+            .unwrap_or_else(|error| panic!("{error}"));
         assert_eq!(response["id"], json!(id));
         response
     }
@@ -2801,8 +3129,10 @@ fn a21_identity_violation_over_mcp_wire() {
     // Real cross-process barrier: wait until the child has sampled O1/O2,
     // then repoint and release it. No timing-based sleep.
     let ready = barrier.join("ready");
+    let error = barrier.join("error");
     let started = std::time::Instant::now();
     while !ready.is_file() {
+        assert!(!error.is_file(), "server barrier failed: {error:?}");
         assert!(
             started.elapsed() < std::time::Duration::from_secs(10),
             "the server did not reach the O1/O2 barrier"
@@ -2811,6 +3141,16 @@ fn a21_identity_violation_over_mcp_wire() {
     }
     repoint(&fixture.current, &fixture.payload_b);
     std::fs::write(barrier.join("go"), b"1").unwrap();
+    let ack = barrier.join("go_ack");
+    let started = std::time::Instant::now();
+    while !ack.is_file() {
+        assert!(!error.is_file(), "server barrier failed: {error:?}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "the server did not consume the barrier release"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     let response = mcp.read_id(id);
     let result = mcp_result(&response).clone();
     assert_wire(&result);
@@ -2839,6 +3179,22 @@ fn a21_identity_violation_over_mcp_wire() {
 fn a21_mcp_is_error_matrix() {
     let _serial = serial();
     let _reset = ResetOnDrop;
+    assert_eq!(IS_ERROR_CODES.len(), 9);
+    for code in IS_ERROR_CODES {
+        assert!(is_error_code(code), "{code} must be in IS_ERROR_CODES");
+    }
+    for code in [
+        codes::DB_LOCKED,
+        codes::DB_CORRUPT,
+        codes::DB_UNAVAILABLE,
+        codes::SIDE_EFFECT_VIOLATION,
+        codes::RECORD_SKIPPED,
+    ] {
+        assert!(
+            !is_error_code(code),
+            "{code} must not flip search/recent isError"
+        );
+    }
     // ① DB_LOCKED
     let home = Home::new();
     create_db(&home.db(), "alphamarker");

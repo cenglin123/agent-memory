@@ -178,7 +178,7 @@ pub(crate) struct BudgetTracker {
 
 const LONG_SQL: &str =
     "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 60000000) \
-                        SELECT count(*) FROM c";
+                        SELECT count(*) + (SELECT count(*) FROM messages) FROM c";
 
 impl BudgetTracker {
     pub(crate) fn new(budget: &Budget) -> Self {
@@ -306,22 +306,31 @@ pub(crate) fn remove_progress(conn: &Connection) {
 /// Test-only cross-process barrier: after O1/O2 are sampled, create `ready`
 /// and wait for the parent to write `go` (which happens after it repoints the
 /// configured entry). Release builds compile this to a no-op.
-pub(crate) fn barrier_wait(carrier: &Carrier) {
+pub(crate) fn barrier_wait(carrier: &Carrier) -> Result<(), ()> {
     #[cfg(feature = "test-hooks")]
     {
         let Some(dir) = &carrier.test_barrier else {
-            return;
+            return Ok(());
         };
         let _ = crate::test_support::create_dir_all(dir);
         let _ = crate::test_support::write_file(dir.join("ready"), b"1");
         let go = dir.join("go");
         let started = Instant::now();
-        while !go.is_file() && started.elapsed() < std::time::Duration::from_secs(15) {
+        while !go.is_file() {
+            if started.elapsed() >= std::time::Duration::from_secs(15) {
+                let _ = crate::test_support::write_file(dir.join("error"), b"barrier timeout");
+                return Err(());
+            }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        let _ = crate::test_support::write_file(dir.join("go_ack"), b"1");
+        return Ok(());
     }
     #[cfg(not(feature = "test-hooks"))]
-    let _ = carrier;
+    {
+        let _ = carrier;
+        Ok(())
+    }
 }
 
 /// Independent hard fallback: request `sqlite3_interrupt` at soft budget +
@@ -376,9 +385,30 @@ fn run_long_sql(conn: &Connection, tracker: &mut BudgetTracker) -> Option<Reader
         return Some(ReaderStop::Budget(stop));
     }
     match conn.query_row(LONG_SQL, [], |row| row.get::<_, i64>(0)) {
-        Ok(_) => None,
-        Err(error) if is_interrupt(&error) => Some(ReaderStop::Budget(BudgetStop::Time)),
-        Err(error) => Some(ReaderStop::Db(error)),
+        Ok(_) => {
+            #[cfg(feature = "test-hooks")]
+            crate::recall::test_hooks::capture(
+                "long_sql_result",
+                json!({"ok": true, "interrupted": false}),
+            );
+            None
+        }
+        Err(error) if is_interrupt(&error) => {
+            #[cfg(feature = "test-hooks")]
+            crate::recall::test_hooks::capture(
+                "long_sql_result",
+                json!({"ok": false, "interrupted": true}),
+            );
+            Some(ReaderStop::Budget(BudgetStop::Time))
+        }
+        Err(error) => {
+            #[cfg(feature = "test-hooks")]
+            crate::recall::test_hooks::capture(
+                "long_sql_result",
+                json!({"ok": false, "interrupted": false, "error": error.to_string()}),
+            );
+            Some(ReaderStop::Db(error))
+        }
     }
 }
 
@@ -1198,7 +1228,13 @@ fn search_carrier(
         if let Some(conn) = conn.as_ref() {
             schema_probe(conn, &mut signals);
             let observation = carrier::observe_before(conn, carrier);
-            barrier_wait(carrier);
+            if barrier_wait(carrier).is_err() {
+                signals.push(Signal::database(
+                    codes::DB_UNAVAILABLE,
+                    Some("test_barrier_timeout"),
+                    "test carrier barrier timed out",
+                ));
+            }
             let mut tracker = BudgetTracker::new(budget);
             tracker.enable_long_sql(carrier.long_sql);
             install_progress(conn, &tracker);

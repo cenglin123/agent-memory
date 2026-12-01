@@ -1686,7 +1686,13 @@ fn read_hermes_live(source: &SourceConfig, request: &ReadRequest) -> ReadRespons
                     crate::recall::test_hooks::run_hook("after_open_hook");
                     hermes::schema_probe(&conn, &mut signals);
                     let observation = carrier::observe_before(&conn, resolved);
-                    hermes::barrier_wait(resolved);
+                    if hermes::barrier_wait(resolved).is_err() {
+                        signals.push(carrier::Signal::database(
+                            codes::DB_UNAVAILABLE,
+                            Some("test_barrier_timeout"),
+                            "test carrier barrier timed out",
+                        ));
+                    }
                     let mut tracker = hermes::BudgetTracker::new(&Default::default());
                     tracker.enable_long_sql(resolved.long_sql);
                     hermes::install_progress(&conn, &tracker);
@@ -1818,12 +1824,21 @@ fn read_hermes_live(source: &SourceConfig, request: &ReadRequest) -> ReadRespons
             "hermes readback did not evaluate content",
         ));
     if commit_failed {
-        // C③: a COMMIT error means the query outcome is a DB failure. Ref
-        // freshness is not evaluated and no `REF_*` signal may be produced.
-        read_outcome = Err(crate::recall::contract::RecallError::new(
-            codes::DB_UNAVAILABLE,
-            "hermes read transaction could not commit",
-        ));
+        // C③: a COMMIT error means ref freshness is not evaluated. Keep the
+        // query's own failure/budget signal (e.g. DB_CORRUPT) so P2 still sees
+        // the original error; only Row/Empty lose their REF decision.
+        if let Some(outcome) = query {
+            let (result, failure_signals) = judge_after_commit_failure(outcome);
+            for signal in failure_signals {
+                signals.push(signal);
+            }
+            read_outcome = result;
+        } else {
+            read_outcome = Err(crate::recall::contract::RecallError::new(
+                codes::DB_UNAVAILABLE,
+                "hermes read transaction could not commit",
+            ));
+        }
     } else if let Some(outcome) = query {
         let (result, ref_signals) = judge_hermes_query(outcome, request);
         for signal in ref_signals {
@@ -1869,6 +1884,44 @@ fn read_hermes_live(source: &SourceConfig, request: &ReadRequest) -> ReadRespons
             Ok(outcome) => ReadResponse::success_with(outcome, side_effects, diagnostics, detail),
             Err(error) => ReadResponse::failure_with(&error, side_effects, diagnostics, detail),
         },
+    }
+}
+
+/// On COMMIT failure the query outcome still contributes its own DB/budget
+/// failure; only Row/Empty suppress ref judgement (they become C③).
+fn judge_after_commit_failure(
+    outcome: HermesQueryOutcome,
+) -> (
+    Result<ReadOutcome, crate::recall::contract::RecallError>,
+    Vec<carrier::Signal>,
+) {
+    match outcome {
+        HermesQueryOutcome::Row { .. } | HermesQueryOutcome::Empty { .. } => (
+            Err(crate::recall::contract::RecallError::new(
+                codes::DB_UNAVAILABLE,
+                "hermes read transaction could not commit",
+            )),
+            Vec::new(),
+        ),
+        HermesQueryOutcome::Failed(error) => {
+            let signal = if is_budget_code(error.code) {
+                carrier::Signal::budget(error.code, budget_reason(error.code))
+            } else {
+                carrier::Signal::database(
+                    error.code,
+                    Some(db_reason(error.code)),
+                    error.message.clone(),
+                )
+            };
+            (Err(error), vec![signal])
+        }
+        HermesQueryOutcome::Budget(stop) => (
+            Err(crate::recall::contract::RecallError::new(
+                stop.code(),
+                "hermes read budget reached",
+            )),
+            vec![carrier::Signal::budget(stop.code(), stop.reason())],
+        ),
     }
 }
 

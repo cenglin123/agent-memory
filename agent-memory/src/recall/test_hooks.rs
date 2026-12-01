@@ -26,6 +26,13 @@ pub enum IdentityInjection {
     AccessDenied,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FinalPathInjection {
+    AccessDenied,
+    NotFound,
+    Other,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Checkpoint {
     pub statement_id: u64,
@@ -57,6 +64,7 @@ struct State {
     aux_access_denied_once: bool,
     fail_open_once: bool,
     o3_access_denied_once: bool,
+    final_path_inject: Option<(u32, FinalPathInjection)>,
 }
 
 fn state() -> &'static Mutex<State> {
@@ -264,6 +272,25 @@ pub fn take_o3_access_denied() -> bool {
         let armed = state.o3_access_denied_once;
         state.o3_access_denied_once = false;
         armed
+    })
+}
+
+/// Inject a `GetFinalPathNameByHandleW` failure after `skip` successful path
+/// queries, so the real probe path (O1/O2/O3) sees the mapping.
+pub fn set_final_path_injection(skip: u32, kind: FinalPathInjection) {
+    with_state(|state| state.final_path_inject = Some((skip, kind)));
+}
+
+pub fn take_final_path_injection() -> Option<FinalPathInjection> {
+    with_state(|state| {
+        let (skip, kind) = state.final_path_inject?;
+        if skip > 0 {
+            state.final_path_inject = Some((skip - 1, kind));
+            None
+        } else {
+            state.final_path_inject = None;
+            Some(kind)
+        }
     })
 }
 
