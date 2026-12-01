@@ -12,7 +12,7 @@
   获取方式二选一：
   1. 从 [GitHub Release v0.2.3](https://github.com/cenglin123/agent-memory/releases/tag/v0.2.3)
      下载 `agent-memory.exe`，SHA-256 必须为
-     `051dab80f991578fbd798c6e85c4a50932a7da01b0cd0ecda37c2aecd9a497c7`（15,738,368 字节）；
+     `5c8ce93952b977babd8ac9dafafca73daff49699226a2a8f1332c8ff458a18a3`（15,734,272 字节）；
   2. 从完整套件 `assets/dist/agent-memory/` 复制（哈希须与 build-manifest.json 一致）。
 
 ## 安装与校验
