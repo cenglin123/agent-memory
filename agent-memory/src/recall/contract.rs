@@ -43,10 +43,20 @@ pub mod codes {
     pub const DOMAIN_DENIED: &str = "DOMAIN_DENIED";
     pub const DOMAIN_UNREACHABLE: &str = "DOMAIN_UNREACHABLE";
     pub const ARCHIVE_PROVIDER_UNAVAILABLE: &str = "ARCHIVE_PROVIDER_UNAVAILABLE";
+    // `host_instr`: distinguish "host not configured" from "configured but the
+    // key or its files are missing".
+    pub const CONFIG_NOT_FOUND: &str = "CONFIG_NOT_FOUND";
+    pub const CONFIG_UNREADABLE: &str = "CONFIG_UNREADABLE";
+    pub const CONFIG_PARSE_ERROR: &str = "CONFIG_PARSE_ERROR";
+    pub const KEY_MISSING: &str = "KEY_MISSING";
+    pub const KEY_INVALID: &str = "KEY_INVALID";
+    pub const NO_FILES: &str = "NO_FILES";
+    pub const UNSUPPORTED_HOST: &str = "UNSUPPORTED_HOST";
+    pub const PATTERN_INVALID: &str = "PATTERN_INVALID";
 }
 
 /// All error codes, in documentation order. Tests assert uniqueness + length.
-pub const ALL_ERROR_CODES: [&str; 27] = [
+pub const ALL_ERROR_CODES: [&str; 35] = [
     codes::INVALID_REQUEST,
     codes::INVALID_OFFSET,
     codes::SOURCE_NOT_CONFIGURED,
@@ -74,6 +84,14 @@ pub const ALL_ERROR_CODES: [&str; 27] = [
     codes::DOMAIN_DENIED,
     codes::DOMAIN_UNREACHABLE,
     codes::ARCHIVE_PROVIDER_UNAVAILABLE,
+    codes::CONFIG_NOT_FOUND,
+    codes::CONFIG_UNREADABLE,
+    codes::CONFIG_PARSE_ERROR,
+    codes::KEY_MISSING,
+    codes::KEY_INVALID,
+    codes::NO_FILES,
+    codes::UNSUPPORTED_HOST,
+    codes::PATTERN_INVALID,
 ];
 
 pub mod status {
@@ -332,8 +350,11 @@ pub const SCHEMA_DOCS_MD_V1: &str = "docs-md-v1";
 /// but the file set is an explicit allow-list of host memory files rather than a
 /// documentation tree.
 pub const SCHEMA_MEMFILES_MD_V1: &str = "memfiles-md-v1";
+/// Host instruction-file generation: the same heading-chunk shape as
+/// `memfiles-md-v1`, but the file list comes from a host configuration key.
+pub const SCHEMA_HOST_INSTR_MD_V1: &str = "host-instr-md-v1";
 
-pub const ALL_SCHEMA_GENS: [&str; 11] = [
+pub const ALL_SCHEMA_GENS: [&str; 12] = [
     SCHEMA_MD_V1,
     SCHEMA_JSON_LEGACY_V1,
     SCHEMA_SQLITE_V1,
@@ -345,6 +366,7 @@ pub const ALL_SCHEMA_GENS: [&str; 11] = [
     SCHEMA_HERMES_SQLITE_V1,
     SCHEMA_DOCS_MD_V1,
     SCHEMA_MEMFILES_MD_V1,
+    SCHEMA_HOST_INSTR_MD_V1,
 ];
 
 pub const SOURCE_KIND_KB: &str = "kb";
@@ -358,6 +380,9 @@ pub const SOURCE_KIND_DSH: &str = "dsh";
 pub const SOURCE_KIND_HERMES: &str = "hermes";
 pub const SOURCE_KIND_ARCHIVE: &str = "archive";
 pub const SOURCE_KIND_MEMFILES: &str = "memfiles";
+/// Host instruction files named by a host configuration key
+/// (`host_instr`). Only OpenCode is implemented in this build.
+pub const SOURCE_KIND_HOST_INSTR: &str = "host_instr";
 
 /// Stage-2 S5 index-unit origin: the unit was built from the live source.
 pub const ORIGIN_LIVE: &str = "live";

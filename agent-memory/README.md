@@ -42,7 +42,7 @@ The crate has **no entry point that resolves against real agent data**:
 
 ```sh
 cargo build
-cargo test          # 1,482 tests (5 ignored): unit + integration + 5 compile-fail doctests
+cargo test          # 1,497 tests (5 ignored): unit + integration + 5 compile-fail doctests
 cargo test --release --test p3_sqlite_scale -- --ignored --nocapture   # OpenCode-scale capture budget
 cargo test --release --test recall_opencode scale_fixture_full_scan_within_latency_target -- --ignored
 cargo tree          # no tauri / GUI dependency anywhere in the tree
@@ -1061,10 +1061,14 @@ only for `opencode` and `codex` sources, and must stay inside the source
     {"source_id": "host_mem", "kind": "memfiles",
      "files": ["<user-home>/.config/opencode/memories.md",
                "<user-home>/.config/*/memories.md"], "enabled": true},
+    {"source_id": "opencode_instr", "kind": "host_instr",
+     "host": "opencode",
+     "config_path": "<user-home>/.config/opencode/opencode.jsonc",
+     "key": "instructions", "extra_files": [], "enabled": true, "index": true},
     {"source_id": "archive", "kind": "archive",
      "root": "C:/Users/x/.agent-memory", "enabled": true}
   ],
-  "source_order": ["kb", "oc", "cx", "cc", "host_mem", "archive"],
+  "source_order": ["kb", "oc", "cx", "cc", "host_mem", "opencode_instr", "archive"],
   "interpreter": {"kb": {"command": "C:/python/python.exe"}},
   "domain": "default",
   "telemetry": {"enabled": false},
@@ -1464,6 +1468,70 @@ store: a read-only search cannot create an `applied` or `confirmed` event.
   directory) and no observed-root window is reported (other host writes there
   are normal). Memfiles participate in the lexical channel only; one file's
   sections are separate results, never collapsed by session.
+- **Host instruction files**: `kind = "host_instr"` reads the **host's own
+  configuration** and indexes the files its `instructions` key names. It is the
+  generic answer to "the host imports these files, but they are not a session
+  store and their names/locations differ per host". OpenCode's
+  `instructions` key is a **site convention for importing ordinary Markdown
+  files**, not an OpenCode built-in memory mechanism: this crate reads the
+  configuration, not a magic filename, so `memory.md`, `memories.md`,
+  `AGENTS.md` or any other path is treated the same. It differs from
+  `memfiles` (a static allow-list owned by the installer), `docs` (a recursive
+  documentation tree with `include`/`exclude`) and `device` (dated
+  `YYYY-MM-DD_*.md` notes under one root): a `host_instr` source derives its
+  file set from the host configuration at every search/build, so changing the
+  configuration changes retrieval without editing `recall.json`: the file set
+  is re-resolved on every search, and a changed set falls back to the live scan
+  (`INDEX_STALE`) until the next index round.
+  Configuration:
+
+  ```json
+  {"source_id": "opencode_instr", "kind": "host_instr",
+   "host": "opencode",
+   "config_path": "<user-home>/.config/opencode/opencode.jsonc",
+   "key": "instructions", "extra_files": [], "enabled": true, "index": true}
+  ```
+
+  `config_path` is drive-absolute; `host` defaults to `opencode` and `key` to
+  `instructions`. The file is **JSONC** (line/block comments and trailing
+  commas are accepted); a parse failure is `unavailable` with
+  `CONFIG_PARSE_ERROR` and the error line/column. The key may hold one string
+  or an array of strings. Each value may be absolute, `~`-relative (the home is
+  inferred from the `.config` ancestor of `config_path`, with
+  `CC_SWITCH_TEST_HOME` as the test-only override), relative to the
+  configuration file's directory, or a bounded glob; `extra_files` appends more
+  patterns for deployments that keep a static list beside the host config;
+  `extra_files` also works when the key is absent.
+  An empty array or a zero-length string value is `NO_FILES`, while an empty
+  element inside an array is `KEY_INVALID`. The source root is the
+  configuration file's directory, but a
+  file outside it is still indexed and reported as `outside_config_dir` (its
+  ref uses `@outside/<hash>/<name>` so no absolute home path enters a ref);
+  nothing is silently dropped.
+  Status is explicit, so `source_status` distinguishes "not configured" from
+  "configured but files are missing": missing configuration is `unavailable`
+  with `CONFIG_NOT_FOUND` (unreadable: `CONFIG_UNREADABLE`), a missing key is
+  `KEY_MISSING`, a wrong-typed key is `KEY_INVALID`, a host this build does not
+  implement is `UNSUPPORTED_HOST`, and a configuration whose files all vanished
+  is `NO_FILES`. A partial miss is `ok` (or `empty` when the query has no hit)
+  with `detail.missing_patterns` and the surviving files still answer.
+  Paths are read-only: the configuration and every named file are opened for
+  reading only, links/junctions of **referenced files** are never followed
+  (`config_path` itself is trusted host input and may be a symlink), and no
+  directory is walked unless a pattern carries `**`. Files whose name/extension marks a credential
+  or key carrier (`.env`, `*.pem`, `id_rsa`, …) are skipped and counted in
+  `skipped_sensitive`; a content probe rejects NUL-containing binaries
+  (`skipped_binary`); a directory named by the configuration is
+  `skipped_directories` and also appears in `missing_patterns`. The resolved
+  files reuse the `memfiles` heading-chunk pipeline, 4 MiB per-file limit and
+  reference shape, with `schema_gen = "host-instr-md-v1"`; reads re-resolve the
+  configuration and reject a `rel_path` it no longer names. `index:false` skips
+  the cache but leaves the scan readable; `--strict-snapshot` is refused
+  because the source root is the host configuration directory. Only
+  `host = "opencode"` is implemented in this build; `host`/`key` are stored
+  explicitly so a Claude/Codex reader can be added without changing the
+  configuration schema. Host instruction files participate in the lexical
+  channel only and are never collapsed by session.
 - **Codex**: `kind = "codex"` with `root` = the Codex home. `storage`
   (default `<root>/sessions`) is the only rollout tree enumerated
   (`archived_sessions` is read only when `storage` points at it), and titles

@@ -406,7 +406,10 @@ pub fn search(
     // A docs chunk has no semantic branch and the trigram index needs three
     // characters: a two-character CJK query would otherwise return "nothing
     // found" with no reason. Fall back to the scan, which matches substrings.
-    if matches!(source.kind, SourceKind::Docs | SourceKind::Memfiles) && lexical.parts.is_empty()
+    if matches!(
+        source.kind,
+        SourceKind::Docs | SourceKind::Memfiles | SourceKind::HostInstr
+    ) && lexical.parts.is_empty()
     {
         return HybridSearch::Fallback(FallbackReason {
             code: crate::recall::contract::SHORT_TERMS_FALLBACK,
@@ -576,7 +579,10 @@ pub fn search(
     // carries how many candidates that session contributed.
     let mut session_counts: BTreeMap<String, u64> = BTreeMap::new();
     let mut kept: Vec<Candidate> = Vec::new();
-    if matches!(source.kind, SourceKind::Docs | SourceKind::Memfiles) {
+    if matches!(
+        source.kind,
+        SourceKind::Docs | SourceKind::Memfiles | SourceKind::HostInstr
+    ) {
         // One docs/memfiles file holds many chunks; collapsing by "session"
         // would make every chunk but the best unreachable.
         kept = ordered;

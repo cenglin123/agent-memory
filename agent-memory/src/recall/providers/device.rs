@@ -693,6 +693,10 @@ mod tests {
             include: Vec::new(),
             exclude: Vec::new(),
             files: Vec::new(),
+            host: None,
+            config_path: None,
+            key: None,
+            extra_files: Vec::new(),
         };
         let budget = Budget::default();
         let status_terms = vec!["status".to_string()];
@@ -741,6 +745,10 @@ mod tests {
             include: Vec::new(),
             exclude: Vec::new(),
             files: Vec::new(),
+            host: None,
+            config_path: None,
+            key: None,
+            extra_files: Vec::new(),
         };
         let reuse = load_reuse(&source);
         assert_eq!(reuse.get("a.md"), Some(&3));
@@ -775,6 +783,10 @@ mod tests {
             include: Vec::new(),
             exclude: Vec::new(),
             files: Vec::new(),
+            host: None,
+            config_path: None,
+            key: None,
+            extra_files: Vec::new(),
         };
         let (docs, _) = load_notes(dir.path());
         let by_name: HashMap<String, usize> = docs

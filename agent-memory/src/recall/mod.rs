@@ -29,6 +29,7 @@ pub mod eval;
 pub mod fulltext;
 pub mod graph;
 pub mod hash;
+pub mod host_instr;
 pub mod ops;
 pub mod pointer;
 pub mod port;

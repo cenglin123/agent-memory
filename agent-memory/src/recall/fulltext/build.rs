@@ -273,6 +273,7 @@ pub fn index_source(
         SourceKind::Device => build_files(source, &path, rebuild),
         SourceKind::Docs => build_docs(source, &path, rebuild),
         SourceKind::Memfiles => build_memfiles(source, &path, rebuild),
+        SourceKind::HostInstr => build_host_instr(source, &path, rebuild),
         SourceKind::Kb | SourceKind::Archive => Err(BuildError::Unsupported(
             "source kind is not indexed".to_string(),
         )),
@@ -3576,6 +3577,34 @@ pub(crate) fn memfiles_stale_since(source: &SourceConfig, meta: &IndexMeta) -> O
     files_stale_since(&set.files, meta)
 }
 
+pub(crate) fn host_instr_stale_since(source: &SourceConfig, meta: &IndexMeta) -> Option<i64> {
+    let resolution = crate::recall::host_instr::resolve(source).ok()?;
+    files_stale_since(&resolution.files, meta)
+}
+
+/// Whether an existing index covers exactly the file set the host
+/// configuration names right now. A mismatch (file added or removed) means an
+/// indexed `exact`/`hybrid` answer could name a file the configuration no
+/// longer imports, so the caller must answer from the live scan instead.
+pub(crate) fn host_instr_files_match(source: &SourceConfig, meta: &IndexMeta) -> bool {
+    let Ok(watermark) =
+        serde_json::from_value::<FilesWatermark>(meta.watermark.clone())
+    else {
+        return false;
+    };
+    let Ok(resolution) = crate::recall::host_instr::resolve(source) else {
+        return false;
+    };
+    let live: std::collections::BTreeSet<&str> = resolution
+        .files
+        .iter()
+        .map(|(rel, _)| rel.as_str())
+        .collect();
+    let indexed: std::collections::BTreeSet<&str> =
+        watermark.files.keys().map(String::as_str).collect();
+    live == indexed
+}
+
 fn build_docs(
     source: &SourceConfig,
     index_path: &Path,
@@ -3606,6 +3635,29 @@ fn build_memfiles(
         Some(crate::recall::memfiles::MAX_FILE_BYTES),
         Some(expansion),
         prune_stale,
+    )
+}
+
+fn build_host_instr(
+    source: &SourceConfig,
+    index_path: &Path,
+    rebuild: bool,
+) -> Result<Stats, BuildError> {
+    let resolution = crate::recall::host_instr::resolve(source).map_err(|error| {
+        BuildError::Unavailable(format!("{}: {}", error.code, error.message))
+    })?;
+    let expansion = Value::Object(resolution.detail());
+    // An empty resolved set is still a successful build: it clears rows left
+    // by files that disappeared. A missing key or an unreadable configuration
+    // fails above, so an old index is not replaced by an empty one.
+    build_file_set(
+        source,
+        index_path,
+        rebuild,
+        resolution.files,
+        Some(crate::recall::memfiles::MAX_FILE_BYTES),
+        Some(expansion),
+        !resolution.walk_truncated,
     )
 }
 

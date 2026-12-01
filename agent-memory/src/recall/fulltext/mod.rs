@@ -1272,6 +1272,23 @@ pub fn index_ready(config: &RecallConfig, source: &SourceConfig) -> bool {
     open_for_query(config, source).2 == IndexState::Ready
 }
 
+/// Whether a readable `host_instr` index still covers the current file set.
+/// Non-`host_instr` sources have no configuration-derived file set and stay
+/// `true`; the caller only consults this after [`index_ready`].
+pub fn host_instr_index_matches(config: &RecallConfig, source: &SourceConfig) -> bool {
+    if source.kind != SourceKind::HostInstr {
+        return true;
+    }
+    let (conn, _path, state) = open_for_query(config, source);
+    if state != IndexState::Ready {
+        return false;
+    }
+    let Ok(Some(meta)) = IndexMeta::load(&conn) else {
+        return false;
+    };
+    build::host_instr_files_match(source, &meta)
+}
+
 /// Placeholder connection handed back when the index cannot be opened. It is
 /// never queried: callers branch on [`IndexState`] first.
 fn unreachable_connection() -> Connection {

@@ -349,6 +349,7 @@ pub fn schema_gen_for(source: &SourceConfig) -> &'static str {
         SourceKind::Device => crate::recall::contract::SCHEMA_MD_V1,
         SourceKind::Docs => crate::recall::contract::SCHEMA_DOCS_MD_V1,
         SourceKind::Memfiles => crate::recall::contract::SCHEMA_MEMFILES_MD_V1,
+        SourceKind::HostInstr => crate::recall::contract::SCHEMA_HOST_INSTR_MD_V1,
         SourceKind::Kb | SourceKind::Archive => crate::recall::contract::SCHEMA_MD_V1,
     }
 }

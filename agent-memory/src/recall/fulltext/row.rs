@@ -110,6 +110,7 @@ impl Row {
             | SourceKind::Device
             | SourceKind::Docs
             | SourceKind::Memfiles
+            | SourceKind::HostInstr
             | SourceKind::Archive => Locator::empty(),
         }
     }

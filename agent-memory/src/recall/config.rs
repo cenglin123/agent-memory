@@ -32,6 +32,7 @@ pub enum SourceKind {
     Archive,
     Hermes,
     Memfiles,
+    HostInstr,
 }
 
 impl SourceKind {
@@ -47,6 +48,7 @@ impl SourceKind {
             SourceKind::Archive => "archive",
             SourceKind::Hermes => "hermes",
             SourceKind::Memfiles => "memfiles",
+            SourceKind::HostInstr => "host_instr",
         }
     }
 
@@ -62,6 +64,7 @@ impl SourceKind {
             "archive" => Some(SourceKind::Archive),
             "hermes" => Some(SourceKind::Hermes),
             "memfiles" => Some(SourceKind::Memfiles),
+            "host_instr" => Some(SourceKind::HostInstr),
             _ => None,
         }
     }
@@ -79,6 +82,7 @@ impl SourceKind {
                 | SourceKind::Device
                 | SourceKind::Docs
                 | SourceKind::Memfiles
+                | SourceKind::HostInstr
         )
     }
 }
@@ -103,6 +107,19 @@ pub struct SourceConfig {
     /// `memfiles` only: drive-absolute file patterns (explicit files or bounded
     /// globs). Empty for every other kind.
     pub files: Vec<String>,
+    /// `host_instr` only: the host whose configuration file is read. Only
+    /// `opencode` is resolved in this build; other values report
+    /// `UNSUPPORTED_HOST` at runtime.
+    pub host: Option<String>,
+    /// `host_instr` only: drive-absolute path of the host configuration file.
+    pub config_path: Option<String>,
+    /// `host_instr` only: the configuration key holding the file list
+    /// (defaults to `instructions`).
+    pub key: Option<String>,
+    /// `host_instr` only: extra explicit file patterns appended to the ones the
+    /// host configuration names. Relative patterns resolve against the
+    /// configuration file's directory, and `~` is expanded.
+    pub extra_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -274,15 +291,11 @@ impl RecallConfig {
                 .ok_or_else(|| invalid_type("version", "integer"))?,
             _ => return Err(invalid_type("version", "integer")),
         };
-        if version_number != CONFIG_VERSION as u64
-            && version_number != CONFIG_VERSION_V1 as u64
-        {
+        if version_number != CONFIG_VERSION as u64 && version_number != CONFIG_VERSION_V1 as u64 {
             return Err(RecallError::invalid(
                 "version",
                 "unsupported_version",
-                format!(
-                    "configuration version must be {CONFIG_VERSION_V1} or {CONFIG_VERSION}"
-                ),
+                format!("configuration version must be {CONFIG_VERSION_V1} or {CONFIG_VERSION}"),
             ));
         }
         let version = version_number as u32;
@@ -399,7 +412,10 @@ impl RecallConfig {
                     "source_order must not repeat a source_id",
                 ));
             }
-            if unsupported_sources.iter().any(|skipped| skipped.source_id == id) {
+            if unsupported_sources
+                .iter()
+                .any(|skipped| skipped.source_id == id)
+            {
                 continue;
             }
             source_order.push(id.to_string());
@@ -465,7 +481,10 @@ impl RecallConfig {
         // full-text cache is a deletable derivative of live sources, so it must
         // never sit inside an Archive tree either.
         let mut reserved_paths: Vec<(&str, &str)> = Vec::new();
-        if let Some(path) = telemetry.as_ref().and_then(|telemetry| telemetry.path.as_deref()) {
+        if let Some(path) = telemetry
+            .as_ref()
+            .and_then(|telemetry| telemetry.path.as_deref())
+        {
             reserved_paths.push(("telemetry.path", path));
         }
         if let Some(path) = cache_root.as_deref() {
@@ -477,11 +496,8 @@ impl RecallConfig {
                     continue;
                 }
                 for reserved in ["archive", "derived"] {
-                    let area = format!(
-                        "{}/{}",
-                        source.root.trim_end_matches(['/', '\\']),
-                        reserved
-                    );
+                    let area =
+                        format!("{}/{}", source.root.trim_end_matches(['/', '\\']), reserved);
                     if is_inside_root(path, &area) {
                         return Err(RecallError::invalid(
                             key,
@@ -553,9 +569,9 @@ fn parse_glob_list(
         .ok_or_else(|| invalid_type(&format!("{path}.{key}"), "array"))?;
     let mut out = Vec::with_capacity(array.len());
     for (index, item) in array.iter().enumerate() {
-        let pattern = item.as_str().ok_or_else(|| {
-            invalid_type(&format!("{path}.{key}[{index}]"), "string")
-        })?;
+        let pattern = item
+            .as_str()
+            .ok_or_else(|| invalid_type(&format!("{path}.{key}[{index}]"), "string"))?;
         let normalized = pattern.replace('\\', "/");
         let bad = normalized.is_empty()
             || normalized.starts_with('/')
@@ -585,7 +601,7 @@ fn parse_source(value: &Value, index: usize, v2: bool) -> Result<SourceConfig, R
         RecallError::invalid(
             &format!("{path}.kind"),
             "unsupported_kind",
-            "kind must be one of kb, device, docs, opencode, codex, claude_code, dsh, hermes, archive, memfiles",
+            "kind must be one of kb, device, docs, opencode, codex, claude_code, dsh, hermes, archive, memfiles, host_instr",
         )
     })?;
     if kind == SourceKind::Archive && !v2 {
@@ -609,6 +625,12 @@ fn parse_source(value: &Value, index: usize, v2: bool) -> Result<SourceConfig, R
     if kind == SourceKind::Memfiles {
         allowed.push("files");
     }
+    if kind == SourceKind::HostInstr {
+        allowed.push("host");
+        allowed.push("config_path");
+        allowed.push("key");
+        allowed.push("extra_files");
+    }
     reject_unknown(map, &allowed, &path)?;
 
     let source_id = require(map, "source_id", &path)?;
@@ -629,6 +651,57 @@ fn parse_source(value: &Value, index: usize, v2: bool) -> Result<SourceConfig, R
     } else {
         Vec::new()
     };
+    let host = if kind == SourceKind::HostInstr {
+        Some(match map.get("host") {
+            None => "opencode".to_string(),
+            Some(value) => value
+                .as_str()
+                .filter(|host| !host.trim().is_empty())
+                .ok_or_else(|| invalid_type(&format!("{path}.host"), "non-empty string"))?
+                .trim()
+                .to_string(),
+        })
+    } else {
+        None
+    };
+    let config_path = if kind == SourceKind::HostInstr {
+        let value = require(map, "config_path", &path)?;
+        let raw = value
+            .as_str()
+            .ok_or_else(|| invalid_type(&format!("{path}.config_path"), "string"))?;
+        let normalized = crate::recall::memfiles::normalize_pattern(raw);
+        validate_drive_path(&normalized, &format!("{path}.config_path"))?;
+        Some(normalized)
+    } else {
+        None
+    };
+    let key = if kind == SourceKind::HostInstr {
+        match map.get("key") {
+            None => Some("instructions".to_string()),
+            Some(value) => Some(
+                value
+                    .as_str()
+                    .filter(|key| !key.trim().is_empty())
+                    .ok_or_else(|| invalid_type(&format!("{path}.key"), "non-empty string"))?
+                    .trim()
+                    .to_string(),
+            ),
+        }
+    } else {
+        None
+    };
+    let extra_files = if kind == SourceKind::HostInstr {
+        parse_extra_files(map, &path)?
+    } else {
+        Vec::new()
+    };
+    if kind == SourceKind::HostInstr && map.contains_key("root") {
+        return Err(RecallError::invalid(
+            &format!("{path}.root"),
+            "not_supported",
+            "host_instr derives its root from config_path; remove root",
+        ));
+    }
     let root = match map.get("root") {
         Some(value) => {
             let root = value
@@ -639,6 +712,30 @@ fn parse_source(value: &Value, index: usize, v2: bool) -> Result<SourceConfig, R
         }
         None if kind == SourceKind::Memfiles => {
             derive_memfiles_root(&files, &format!("{path}.root"))?
+        }
+        None if kind == SourceKind::HostInstr => {
+            let config_path = config_path
+                .as_deref()
+                .expect("host_instr config_path parsed above");
+            Path::new(config_path)
+                .parent()
+                .map(|parent| {
+                    let normalized =
+                        crate::recall::memfiles::normalize_pattern(&parent.to_string_lossy());
+                    if normalized.len() == 2 && normalized.ends_with(':') {
+                        format!("{normalized}/")
+                    } else {
+                        normalized
+                    }
+                })
+                .filter(|parent| !parent.is_empty())
+                .ok_or_else(|| {
+                    RecallError::invalid(
+                        &format!("{path}.config_path"),
+                        "invalid_config_path",
+                        "config_path must name a file below a directory",
+                    )
+                })?
         }
         None => {
             return Err(RecallError::invalid(
@@ -701,16 +798,17 @@ fn parse_source(value: &Value, index: usize, v2: bool) -> Result<SourceConfig, R
         include,
         exclude,
         files,
+        host,
+        config_path,
+        key,
+        extra_files,
     })
 }
 
 /// `memfiles` file allow-list: a non-empty array of drive-absolute patterns.
 /// `~` is not expanded (there is no ambient home resolution); wildcards are
 /// allowed only below the drive prefix.
-fn parse_files(
-    map: &Map<String, Value>,
-    path: &str,
-) -> Result<Vec<String>, RecallError> {
+fn parse_files(map: &Map<String, Value>, path: &str) -> Result<Vec<String>, RecallError> {
     let value = require(map, "files", path)?;
     let array = value
         .as_array()
@@ -745,6 +843,34 @@ fn parse_files(
             ));
         }
         out.push(pattern);
+    }
+    Ok(out)
+}
+
+/// `host_instr` extra file patterns: an optional array of non-empty strings.
+/// Unlike `memfiles`, relative paths and `~` are allowed here: they resolve
+/// against the host configuration file's directory at runtime.
+fn parse_extra_files(map: &Map<String, Value>, path: &str) -> Result<Vec<String>, RecallError> {
+    let Some(value) = map.get("extra_files") else {
+        return Ok(Vec::new());
+    };
+    let array = value
+        .as_array()
+        .ok_or_else(|| invalid_type(&format!("{path}.extra_files"), "array"))?;
+    let mut out = Vec::with_capacity(array.len());
+    for (index, item) in array.iter().enumerate() {
+        let item_path = format!("{path}.extra_files[{index}]");
+        let raw = item
+            .as_str()
+            .ok_or_else(|| invalid_type(&item_path, "string"))?;
+        if raw.trim().is_empty() {
+            return Err(RecallError::invalid(
+                &item_path,
+                "empty_pattern",
+                "host_instr extra_files entries must be non-empty",
+            ));
+        }
+        out.push(crate::recall::memfiles::normalize_pattern(raw.trim()));
     }
     Ok(out)
 }
@@ -815,9 +941,9 @@ fn parse_kb(value: &Value) -> Result<KbInterpreter, RecallError> {
         Some(Value::Object(entries)) => {
             let mut env = BTreeMap::new();
             for (key, value) in entries {
-                let value = value.as_str().ok_or_else(|| {
-                    invalid_type(&format!("interpreter.kb.env.{key}"), "string")
-                })?;
+                let value = value
+                    .as_str()
+                    .ok_or_else(|| invalid_type(&format!("interpreter.kb.env.{key}"), "string"))?;
                 env.insert(key.clone(), value.to_string());
             }
             env
@@ -825,11 +951,7 @@ fn parse_kb(value: &Value) -> Result<KbInterpreter, RecallError> {
         Some(_) => return Err(invalid_type("interpreter.kb.env", "object")),
     };
 
-    Ok(KbInterpreter {
-        command,
-        args,
-        env,
-    })
+    Ok(KbInterpreter { command, args, env })
 }
 
 fn parse_telemetry(value: &Value) -> Result<TelemetryConfig, RecallError> {
@@ -900,10 +1022,7 @@ fn parse_telemetry(value: &Value) -> Result<TelemetryConfig, RecallError> {
     })
 }
 
-fn as_object<'a>(
-    value: &'a Value,
-    path: &str,
-) -> Result<&'a Map<String, Value>, RecallError> {
+fn as_object<'a>(value: &'a Value, path: &str) -> Result<&'a Map<String, Value>, RecallError> {
     value
         .as_object()
         .ok_or_else(|| invalid_type(path, "object"))
@@ -964,11 +1083,7 @@ fn reject_unknown(
 }
 
 fn invalid_type(path: &str, expected: &str) -> RecallError {
-    RecallError::invalid(
-        path,
-        "invalid_type",
-        format!("{path} must be {expected}"),
-    )
+    RecallError::invalid(path, "invalid_type", format!("{path} must be {expected}"))
 }
 
 fn is_drive_absolute(value: &str) -> bool {
@@ -1168,10 +1283,7 @@ mod tests {
             "query_text_ttl_days": 0
         });
         let err = RecallConfig::from_value(&value).unwrap_err();
-        assert_eq!(
-            err.detail.unwrap()["path"],
-            "telemetry.query_text_ttl_days"
-        );
+        assert_eq!(err.detail.unwrap()["path"], "telemetry.query_text_ttl_days");
 
         let mut value = v2_config();
         value["telemetry"] = serde_json::json!({
@@ -1202,11 +1314,7 @@ mod tests {
         let cfg = RecallConfig::from_value(&value).expect("archive + embedding");
         assert_eq!(cfg.sources[1].kind, SourceKind::Archive);
         assert_eq!(
-            cfg.interpreter
-                .embedding
-                .as_ref()
-                .unwrap()
-                .generation_key(),
+            cfg.interpreter.embedding.as_ref().unwrap().generation_key(),
             "embed-v1;model=bge-small-zh-v1.5;dim=512;norm=l2;backend=python"
         );
     }
@@ -1230,7 +1338,12 @@ mod tests {
 
     #[test]
     fn rejects_unc_and_relative_roots() {
-        for root in [r"\\server\share", "//server/share", "relative/path", r"\\?\C:\x"] {
+        for root in [
+            r"\\server\share",
+            "//server/share",
+            "relative/path",
+            r"\\?\C:\x",
+        ] {
             let mut value = v1_config();
             value["sources"][0]["root"] = serde_json::json!(root);
             assert!(
@@ -1368,6 +1481,88 @@ mod tests {
         value["sources"][0]["files"] = serde_json::json!(["C:/vault/memories.md"]);
         let err = RecallConfig::from_value(&value).unwrap_err();
         assert_eq!(err.detail.unwrap()["path"], "sources[0].files");
+    }
+
+    fn host_instr_config(source: Value) -> Value {
+        serde_json::json!({
+            "version": 2,
+            "sources": [source],
+            "source_order": ["opencode_instr"],
+            "interpreter": {"kb": {"command": "C:/python.exe"}},
+            "domain": "default",
+            "telemetry": {"enabled": false}
+        })
+    }
+
+    #[test]
+    fn host_instr_defaults_host_key_and_root() {
+        let value = host_instr_config(serde_json::json!({
+            "source_id": "opencode_instr", "kind": "host_instr",
+            "config_path": "C:/Host/.config/opencode/opencode.jsonc",
+            "enabled": true
+        }));
+        let cfg = RecallConfig::from_value(&value).expect("valid host_instr");
+        let source = &cfg.sources[0];
+        assert_eq!(source.kind, SourceKind::HostInstr);
+        assert_eq!(source.root, "C:/Host/.config/opencode");
+        assert_eq!(source.host.as_deref(), Some("opencode"));
+        assert_eq!(source.key.as_deref(), Some("instructions"));
+        assert!(source.extra_files.is_empty());
+        assert!(source.index);
+
+        let value = host_instr_config(serde_json::json!({
+            "source_id": "opencode_instr", "kind": "host_instr",
+            "config_path": "C:/Host/.config/opencode/opencode.jsonc",
+            "host": "opencode", "key": "rules",
+            "extra_files": ["notes/extra.md", "~/.agents/AGENTS.md"],
+            "enabled": true, "index": false
+        }));
+        let cfg = RecallConfig::from_value(&value).expect("valid host_instr overrides");
+        let source = &cfg.sources[0];
+        assert_eq!(source.key.as_deref(), Some("rules"));
+        assert_eq!(source.extra_files.len(), 2);
+        assert!(!source.index);
+    }
+
+    #[test]
+    fn host_instr_rejects_relative_config_paths_and_foreign_keys() {
+        for config_path in [
+            "relative/opencode.jsonc",
+            "~/.config/opencode/opencode.jsonc",
+        ] {
+            let value = host_instr_config(serde_json::json!({
+                "source_id": "opencode_instr", "kind": "host_instr",
+                "config_path": config_path,
+                "enabled": true
+            }));
+            assert!(
+                RecallConfig::from_value(&value).is_err(),
+                "config_path {config_path} must be rejected"
+            );
+        }
+
+        let value = host_instr_config(serde_json::json!({
+            "source_id": "opencode_instr", "kind": "host_instr",
+            "config_path": "C:/Host/.config/opencode/opencode.jsonc",
+            "extra_files": [""],
+            "enabled": true
+        }));
+        assert!(RecallConfig::from_value(&value).is_err());
+
+        let value = host_instr_config(serde_json::json!({
+            "source_id": "opencode_instr", "kind": "host_instr",
+            "config_path": "C:/Host/.config/opencode/opencode.jsonc",
+            "root": "C:/Host",
+            "enabled": true
+        }));
+        let err = RecallConfig::from_value(&value).unwrap_err();
+        assert_eq!(err.detail.unwrap()["reason"], "not_supported");
+
+        let mut value = v2_config();
+        value["sources"][0]["config_path"] =
+            serde_json::json!("C:/Host/.config/opencode/opencode.jsonc");
+        let err = RecallConfig::from_value(&value).unwrap_err();
+        assert_eq!(err.detail.unwrap()["path"], "sources[0].config_path");
     }
 
     #[test]

@@ -293,6 +293,9 @@ pub fn memory_read_with(
         SourceKind::Memfiles => {
             reference.schema_gen == crate::recall::contract::SCHEMA_MEMFILES_MD_V1
         }
+        SourceKind::HostInstr => {
+            reference.schema_gen == crate::recall::contract::SCHEMA_HOST_INSTR_MD_V1
+        }
         SourceKind::Opencode => matches!(
             reference.schema_gen.as_str(),
             SCHEMA_JSON_LEGACY_V1 | SCHEMA_SQLITE_V1 | SCHEMA_SQLITE_V2
@@ -400,6 +403,18 @@ pub fn memory_read_with(
             Vec::new(),
         );
     }
+    if options.strict_snapshot && source.kind == SourceKind::HostInstr {
+        // The source root is the host configuration directory, which also
+        // carries credentials. Readback reads only the named file.
+        return ReadResponse::failure(
+            &RecallError::new(
+                codes::DB_UNAVAILABLE,
+                "--strict-snapshot is not supported for host_instr sources \
+                 (strict_snapshot_unsupported_for_host_instr_root)",
+            ),
+            Vec::new(),
+        );
+    }
     if source.kind == SourceKind::Archive {
         // Archive objects are immutable and content-addressed: a read is
         // already a snapshot, and copying the whole object store per read is
@@ -446,6 +461,7 @@ pub fn memory_read_with(
         && source.kind != SourceKind::ClaudeCode
         && source.kind != SourceKind::Dsh
         && source.kind != SourceKind::Memfiles
+        && source.kind != SourceKind::HostInstr
     {
         // Codex rollouts, Claude Code transcripts and DSH session logs are live
         // append files: an observed-root diff would report the agent's own
@@ -458,6 +474,7 @@ pub fn memory_read_with(
         SourceKind::Kb | SourceKind::Device => read_text(request, &read_root),
         SourceKind::Docs => read_docs(source, request, &read_root),
         SourceKind::Memfiles => read_memfiles(source, request, &read_root),
+        SourceKind::HostInstr => read_host_instr(source, request),
         SourceKind::Opencode => read_opencode(source, request, &read_root),
         SourceKind::Codex => read_codex(source, request, &read_root),
         SourceKind::ClaudeCode => read_claude_code(source, request, &read_root),
@@ -827,6 +844,93 @@ fn read_memfiles(
     // this rel_path is allowed at all.
     let (path, _canonical_root, mut file, file_len) =
         open_text_at_root(read_root, &reference.rel_path)?;
+
+    let start = docs_chunk_start(reference)?;
+    let range = reference.text_range;
+    let len = range.byte_end.saturating_sub(range.byte_start);
+    let end = start.saturating_add(len).min(file_len);
+    if start > file_len || start > end {
+        return Err(RecallError::new(
+            codes::REF_OUT_OF_RANGE,
+            "chunk is outside the file",
+        ));
+    }
+    let line_start = count_newlines_before(&mut file, start)?;
+    let (segment, truncated) = read_span_segment(
+        &mut file, start, end, line_start, file_len, request, reference,
+    )?;
+
+    let mut warnings = Vec::new();
+    if let Some(expected_hash) = &reference.fingerprint.file_sha256 {
+        let observed = file_sha256_streaming(&path)
+            .map_err(|_| RecallError::new(codes::REF_READ_FAILED, "file hash failed"))?;
+        if &observed != expected_hash {
+            warnings.push(WarningEntry::file_stale(
+                Some(reference.source_id.clone()),
+                Some(serde_json::json!({
+                    "expected": expected_hash,
+                    "observed": observed,
+                })),
+            ));
+        }
+    }
+
+    Ok(ReadOutcome {
+        segments: vec![segment],
+        warnings,
+        truncated,
+    })
+}
+
+/// `host_instr` refs use the same chunk shape as `memfiles`, but the file list
+/// is re-resolved from the host configuration. A ref is admitted only while the
+/// configuration still names its `rel_path`.
+fn read_host_instr(
+    source: &SourceConfig,
+    request: &ReadRequest,
+) -> Result<ReadOutcome, RecallError> {
+    let reference = &request.reference;
+    if reference.schema_gen != crate::recall::contract::SCHEMA_HOST_INSTR_MD_V1 {
+        return Err(RecallError::new(
+            codes::REF_SOURCE_MISMATCH,
+            "host_instr sources use host-instr-md-v1",
+        ));
+    }
+    let path = crate::recall::host_instr::find(source, &reference.rel_path)
+        .map_err(|error| {
+            RecallError::new(
+                codes::REF_READ_FAILED,
+                format!(
+                    "host_instr configuration cannot be resolved: {} ({})",
+                    error.code, error.message
+                ),
+            )
+        })?
+        .ok_or_else(|| {
+            RecallError::new(
+                codes::REF_LOCATOR_MISSING,
+                "not-in-source-file-set: rel_path is not in the host instructions",
+            )
+        })?;
+    // Re-check the whole parent chain after membership resolution: the
+    // configuration could have been re-pointed between `find` and open.
+    if crate::recall::host_instr::has_link_on_path(&path) {
+        return Err(RecallError::new(
+            codes::REF_LOCATOR_MISSING,
+            "reparse-point: host instruction readback does not follow links",
+        ));
+    }
+    // Reuse the single readback confinement helper: the file's own parent is
+    // the root and its name is the relative path, so every link/reparse hop at
+    // or below that directory is refused and the opened handle is re-checked.
+    let parent = path.parent().ok_or_else(|| {
+        RecallError::new(codes::REF_LOCATOR_MISSING, "file has no parent directory")
+    })?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| RecallError::new(codes::REF_LOCATOR_MISSING, "file has no name"))?;
+    let name = name.to_string_lossy();
+    let (path, _canonical_root, mut file, file_len) = open_text_at_root(parent, &name)?;
 
     let start = docs_chunk_start(reference)?;
     let range = reference.text_range;
@@ -2895,7 +2999,8 @@ fn locator_without_marker(value: &Value, schema_gen: &str) -> Result<Locator, Re
             Ok(Locator::empty())
         }
         crate::recall::contract::SCHEMA_DOCS_MD_V1
-        | crate::recall::contract::SCHEMA_MEMFILES_MD_V1 => {
+        | crate::recall::contract::SCHEMA_MEMFILES_MD_V1
+        | crate::recall::contract::SCHEMA_HOST_INSTR_MD_V1 => {
             // A docs/memfiles ref addresses one heading chunk: the pointer
             // names its start byte, `text_range` its length.
             reject_unknown(map, &["pointer"], "ref.locator")?;

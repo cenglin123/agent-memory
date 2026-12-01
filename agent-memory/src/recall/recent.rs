@@ -765,6 +765,7 @@ fn collect_source(source: &SourceConfig, request: &RecentRequest) -> Collected {
         | SourceKind::Device
         | SourceKind::Docs
         | SourceKind::Memfiles
+        | SourceKind::HostInstr
         | SourceKind::Archive => {
             Collected::unsupported(
                 &source.source_id,

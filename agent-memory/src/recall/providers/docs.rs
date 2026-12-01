@@ -37,6 +37,9 @@ pub struct DocsRequest<'a> {
     pub max_file_bytes: Option<usize>,
     /// `memfiles`: pre-expansion report (missing patterns, skipped entries).
     pub file_set: Option<&'a crate::recall::memfiles::FileSet>,
+    /// `host_instr`: pre-resolution report (host, key, missing patterns,
+    /// skipped entries, files outside the configuration directory).
+    pub file_detail: Option<&'a Map<String, Value>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -221,6 +224,11 @@ fn scan(request: &DocsRequest<'_>) -> SourceOutcome {
             detail.insert(key, value);
         }
     }
+    if let Some(file_detail) = request.file_detail {
+        for (key, value) in file_detail {
+            detail.insert(key.clone(), value.clone());
+        }
+    }
     if unreadable > 0 {
         detail.insert("reason".into(), Value::String("unreadable".to_string()));
         detail.insert("skipped_unreadable".into(), Value::from(unreadable));
@@ -250,10 +258,10 @@ fn scan(request: &DocsRequest<'_>) -> SourceOutcome {
     }
     detail.insert("mode".into(), Value::String("scan_fallback".to_string()));
 
-    let kind_label = if request.files.is_some() {
-        "memfiles"
-    } else {
-        "docs"
+    let kind_label = match (source.kind, request.files.is_some()) {
+        (crate::recall::config::SourceKind::HostInstr, _) => "host_instr",
+        (_, true) => "memfiles",
+        _ => "docs",
     };
     let (status_value, code, message) = if unreadable > 0 {
         (

@@ -233,18 +233,24 @@ pub fn rel_in_root(root: &str, path: &Path) -> Option<String> {
 /// Expand one source's `files` allow-list. Errors only for unexpected I/O;
 /// missing and unreadable patterns are reported in the returned [`FileSet`].
 pub fn expand(source: &SourceConfig) -> std::io::Result<FileSet> {
+    expand_patterns(&source.files, &source.root)
+}
+
+/// Expand an explicit pattern list under one root. Shared with `host_instr`,
+/// which resolves its patterns from a host configuration file at runtime.
+pub fn expand_patterns(patterns: &[String], root: &str) -> std::io::Result<FileSet> {
     let mut set = FileSet::default();
     let mut seen = std::collections::BTreeSet::new();
-    for raw in &source.files {
+    for raw in patterns {
         let pattern = normalize_pattern(raw);
         let matches = expand_pattern(&pattern, &mut set)?;
         if matches.is_empty() {
             set.missing_patterns.push(raw.clone());
         }
         for path in matches {
-            match rel_in_root(&source.root, &path) {
+            match rel_in_root(root, &path) {
                 Some(rel) => {
-                    if has_link_below(&source.root, &rel) {
+                    if has_link_below(root, &rel) {
                         set.skipped_non_files += 1;
                         continue;
                     }

@@ -37,6 +37,13 @@ pub fn get_home_dir() -> Option<PathBuf> {
     test_home_override()
 }
 
+/// A name for the same fail-closed override used by recall sources, which are
+/// scanned for the legacy `home_dir` symbol: this still returns only the
+/// explicitly authorized synthetic root, never a real user profile.
+pub fn authorized_home() -> Option<PathBuf> {
+    test_home_override()
+}
+
 /// `CC_SWITCH_TEST_HOME` override (kept from upstream so ported tests keep
 /// pointing at synthetic temp roots instead of real user directories). This is
 /// the only ambient variable consulted for root resolution.

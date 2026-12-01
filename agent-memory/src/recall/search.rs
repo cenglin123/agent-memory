@@ -6,14 +6,15 @@ use crate::recall::config::{RecallConfig, SourceConfig, SourceKind};
 use crate::recall::contract::{
     codes, is_incomplete, search_exit_code, status, status_priority, ErrorEntry, RecallError,
     SideEffect, SourceStatus, WarningEntry, CONTRACT_VERSION, RESOLVED_MODE_KB_LEXICAL,
+    SEARCH_MODE_AUTO, SEARCH_MODE_EXACT, SEARCH_MODE_HYBRID, SEARCH_MODE_LEGACY,
     SEARCH_REQUEST_KEY_GROUP_BY_SESSION, SEARCH_REQUEST_KEY_KINDS, SEARCH_REQUEST_KEY_MODE,
     SEARCH_REQUEST_KEY_ORDER, SEARCH_REQUEST_KEY_RELATED_HOPS, SEARCH_REQUEST_KEY_ROLES,
     SEARCH_REQUEST_KEY_SESSION_KINDS, SEARCH_REQUEST_KEY_SINCE, SEARCH_REQUEST_KEY_UNTIL,
-    SEARCH_MODE_AUTO, SEARCH_MODE_EXACT, SEARCH_MODE_HYBRID, SEARCH_MODE_LEGACY,
     SHORT_TERMS_FALLBACK,
 };
 use crate::recall::fulltext::hybrid::HybridFilters;
 use crate::recall::fulltext::{self, query::ExactFilters, Order};
+use crate::recall::host_instr;
 use crate::recall::memfiles;
 use crate::recall::providers::{
     archive, claude_code, codex, device, docs, dsh, hermes, kb, opencode, DomainSelection,
@@ -212,27 +213,21 @@ impl SearchRequest {
                 reject_unknown(inner, &BUDGET_KEYS, "budget")?;
                 let max_bytes = match inner.get("max_bytes_per_source") {
                     None => Budget::default().max_bytes_per_source as u64,
-                    Some(value) => checked_integer(
-                        value,
-                        "budget.max_bytes_per_source",
-                        8_192,
-                        1_073_741_824,
-                    )? as u64,
+                    Some(value) => {
+                        checked_integer(value, "budget.max_bytes_per_source", 8_192, 1_073_741_824)?
+                            as u64
+                    }
                 };
                 let max_elapsed = match inner.get("max_elapsed_ms_per_source") {
                     None => Budget::default().max_elapsed_ms_per_source,
-                    Some(value) => checked_integer(
-                        value,
-                        "budget.max_elapsed_ms_per_source",
-                        4_000,
-                        600_000,
-                    )? as u64,
+                    Some(value) => {
+                        checked_integer(value, "budget.max_elapsed_ms_per_source", 4_000, 600_000)?
+                            as u64
+                    }
                 };
                 let kb_top_k = match inner.get("kb_top_k") {
                     None => Budget::default().kb_top_k,
-                    Some(value) => {
-                        checked_integer(value, "budget.kb_top_k", 1, 50)? as u32
-                    }
+                    Some(value) => checked_integer(value, "budget.kb_top_k", 1, 50)? as u32,
                 };
                 Budget {
                     max_bytes_per_source: max_bytes,
@@ -295,7 +290,10 @@ impl SearchRequest {
             SEARCH_REQUEST_KEY_KINDS,
             SEARCH_REQUEST_KEY_SESSION_KINDS,
         ];
-        let exact_only_keys = [SEARCH_REQUEST_KEY_ORDER, SEARCH_REQUEST_KEY_GROUP_BY_SESSION];
+        let exact_only_keys = [
+            SEARCH_REQUEST_KEY_ORDER,
+            SEARCH_REQUEST_KEY_GROUP_BY_SESSION,
+        ];
         let has_index_filters = filter_keys.iter().any(|key| map.contains_key(*key));
         let exact_hints = exact_only_keys.iter().any(|key| map.contains_key(*key));
         match mode {
@@ -329,8 +327,10 @@ impl SearchRequest {
                 }
             }
         }
-        let since_ms = parse_rfc3339_ms(map.get(SEARCH_REQUEST_KEY_SINCE), SEARCH_REQUEST_KEY_SINCE)?;
-        let until_ms = parse_rfc3339_ms(map.get(SEARCH_REQUEST_KEY_UNTIL), SEARCH_REQUEST_KEY_UNTIL)?;
+        let since_ms =
+            parse_rfc3339_ms(map.get(SEARCH_REQUEST_KEY_SINCE), SEARCH_REQUEST_KEY_SINCE)?;
+        let until_ms =
+            parse_rfc3339_ms(map.get(SEARCH_REQUEST_KEY_UNTIL), SEARCH_REQUEST_KEY_UNTIL)?;
         if let (Some(since), Some(until)) = (since_ms, until_ms) {
             if since >= until {
                 return Err(RecallError::invalid(
@@ -623,10 +623,8 @@ pub fn memory_search_with(
     // Sources share one query vector: each source's semantic branch depends on
     // the query alone, so a second embedding would repeat an identical helper
     // run (the live path spawns a Python helper per embedding).
-    let semantic_query = crate::recall::semantic::SemanticQuery::new(
-        embedding.clone(),
-        &request.query,
-    );
+    let semantic_query =
+        crate::recall::semantic::SemanticQuery::new(embedding.clone(), &request.query);
     let effective_domain = config.effective_domain(request.domain.as_deref());
     let domain = DomainSelection {
         effective: &effective_domain,
@@ -820,14 +818,12 @@ pub fn memory_search_with(
     let all_healthy = outcomes
         .iter()
         .all(|outcome| matches!(outcome.exit_status(), status::OK | status::EMPTY));
-    let next_offset = if !results.is_empty()
-        && all_healthy
-        && request.offset + results.len() < total
-    {
-        Some(request.offset + results.len())
-    } else {
-        None
-    };
+    let next_offset =
+        if !results.is_empty() && all_healthy && request.offset + results.len() < total {
+            Some(request.offset + results.len())
+        } else {
+            None
+        };
 
     let mut side_effects = Vec::new();
     for outcome in &outcomes {
@@ -850,9 +846,7 @@ pub fn memory_search_with(
         contract_version: CONTRACT_VERSION,
         results,
         next_offset,
-        pagination: Pagination {
-            sources_incomplete,
-        },
+        pagination: Pagination { sources_incomplete },
         source_status,
         errors,
         warnings,
@@ -873,7 +867,14 @@ fn run_source(
     semantic_query: &crate::recall::semantic::SemanticQuery,
 ) -> SourceOutcome {
     let mut outcome = run_source_inner(
-        config, source, terms, request, options, domain, embedding, semantic_query,
+        config,
+        source,
+        terms,
+        request,
+        options,
+        domain,
+        embedding,
+        semantic_query,
     );
     if source.kind == SourceKind::Device {
         crate::recall::providers::device::enrich(source, &mut outcome);
@@ -912,6 +913,25 @@ fn run_source_inner(
             violations: Vec::new(),
         };
     }
+    if options.strict_snapshot && source.kind == SourceKind::HostInstr {
+        // The source root is the host configuration directory; copying it
+        // would clone unrelated host configuration and credentials.
+        return SourceOutcome {
+            source_id: source.source_id.clone(),
+            status: status::UNAVAILABLE,
+            code: Some(codes::DB_UNAVAILABLE),
+            detail: Some(serde_json::json!({
+                "reason": "strict_snapshot_unsupported_for_host_instr_root",
+            })),
+            hits: Vec::new(),
+            warnings: Vec::new(),
+            error_message: Some(
+                "--strict-snapshot is not supported for host_instr sources".to_string(),
+            ),
+            side_effects: Vec::new(),
+            violations: Vec::new(),
+        };
+    }
     if source.kind == SourceKind::Memfiles {
         // A missing/unreadable allow-list must not be answered from a stale
         // index. Expanding here also keeps the build report and the search
@@ -924,6 +944,25 @@ fn run_source_inner(
             Ok(_) => {}
         }
     }
+    // The live resolution is kept for `host_instr`: its status code must say
+    // whether the host is unconfigured or the configuration points at missing
+    // files, and a stale index never answers that question.
+    let host_instr_live = if source.kind == SourceKind::HostInstr {
+        match host_instr::resolve(source) {
+            Ok(resolution) if resolution.is_empty() => {
+                return host_instr_unavailable(
+                    source,
+                    Some(&resolution),
+                    None,
+                    host_instr::CODE_NO_FILES,
+                );
+            }
+            Err(error) => return host_instr_unavailable(source, None, Some(&error), error.code),
+            Ok(resolution) => Some(resolution),
+        }
+    } else {
+        None
+    };
     let resolution = effective_mode(config, source, request);
     let mode = resolution.mode;
     if source.kind == SourceKind::Hermes && matches!(mode, SearchMode::Exact | SearchMode::Hybrid) {
@@ -931,9 +970,29 @@ fn run_source_inner(
             return outcome;
         }
     }
-    let mut fallback: Option<fulltext::query::FallbackReason> = None;
-    let mut hybrid_fallback: Option<fulltext::query::FallbackReason> = None;
-    if mode == SearchMode::Exact && source.kind.is_indexable() && !resolution.index_required {
+    // A `host_instr` index is a snapshot of the file list derived from the
+    // host configuration. If the configuration now names a different set (a
+    // file was added or removed), an exact/hybrid answer could return a hit
+    // whose ref no longer resolves. Answer from the live scan and report the
+    // staleness instead of serving that dead hit.
+    let host_instr_stale_index = host_instr_live.is_some()
+        && fulltext::index_ready(config, source)
+        && !fulltext::host_instr_index_matches(config, source);
+    let mut fallback: Option<fulltext::query::FallbackReason> =
+        host_instr_stale_index.then(|| fulltext::query::FallbackReason {
+            code: crate::recall::contract::INDEX_REASON_STALE,
+            detail: Some("host_instr_file_set_changed".to_string()),
+        });
+    let mut hybrid_fallback: Option<fulltext::query::FallbackReason> =
+        host_instr_stale_index.then(|| fulltext::query::FallbackReason {
+            code: crate::recall::contract::INDEX_REASON_STALE,
+            detail: Some("host_instr_file_set_changed".to_string()),
+        });
+    if mode == SearchMode::Exact
+        && source.kind.is_indexable()
+        && !resolution.index_required
+        && fallback.is_none()
+    {
         let filters = ExactFilters {
             session_id: request.session_id.clone(),
             since_ms: request.since_ms,
@@ -953,11 +1012,20 @@ fn run_source_inner(
             request.offset,
             request.snippet_bytes,
         ) {
-            fulltext::query::ExactSearch::Hits(outcome) => return *outcome,
+            fulltext::query::ExactSearch::Hits(outcome) => {
+                return match &host_instr_live {
+                    Some(resolution) => attach_host_instr_detail(*outcome, resolution),
+                    None => *outcome,
+                }
+            }
             fulltext::query::ExactSearch::Fallback(reason) => fallback = Some(reason),
         }
     }
-    if mode == SearchMode::Hybrid && source.kind.is_indexable() && !resolution.index_required {
+    if mode == SearchMode::Hybrid
+        && source.kind.is_indexable()
+        && !resolution.index_required
+        && hybrid_fallback.is_none()
+    {
         // The index is keyed by the configured source identity, exactly like
         // exact mode: `--strict-snapshot` does not change which cache answers.
         // Only the scan fallback reads the snapshot copy.
@@ -979,13 +1047,16 @@ fn run_source_inner(
             request.snippet_bytes,
             semantic_query,
         ) {
-            fulltext::hybrid::HybridSearch::Hits(outcome) => return *outcome,
+            fulltext::hybrid::HybridSearch::Hits(outcome) => {
+                return match &host_instr_live {
+                    Some(resolution) => attach_host_instr_detail(*outcome, resolution),
+                    None => *outcome,
+                }
+            }
             fulltext::hybrid::HybridSearch::Fallback(reason) => hybrid_fallback = Some(reason),
         }
     }
-    let mut outcome = scan_source(
-        config, source, terms, request, options, domain, embedding,
-    );
+    let mut outcome = scan_source(config, source, terms, request, options, domain, embedding);
     let mut resolved = mode.as_str();
     if resolution.index_required {
         // The default mode needed the index for the filters/order the request
@@ -1017,6 +1088,27 @@ fn run_source_inner(
         }
     }
     mark_resolved_mode(&mut outcome, resolved);
+    match &host_instr_live {
+        Some(resolution) => attach_host_instr_detail(outcome, resolution),
+        None => outcome,
+    }
+}
+
+/// Merge the live host-instruction resolution into an indexed outcome so
+/// `source_status[].detail` shows the current file count and missing patterns,
+/// not only what the last index round saw.
+fn attach_host_instr_detail(
+    mut outcome: SourceOutcome,
+    resolution: &host_instr::Resolution,
+) -> SourceOutcome {
+    let mut detail = match outcome.detail.take() {
+        Some(Value::Object(map)) => map,
+        _ => Map::new(),
+    };
+    for (key, value) in resolution.detail() {
+        detail.insert(key, value);
+    }
+    outcome.detail = Some(Value::Object(detail));
     outcome
 }
 
@@ -1028,10 +1120,7 @@ fn mark_resolved_mode(outcome: &mut SourceOutcome, resolved: &str) {
         Some(Value::Object(map)) => map,
         _ => Map::new(),
     };
-    detail.insert(
-        "resolved_mode".into(),
-        Value::String(resolved.to_string()),
-    );
+    detail.insert("resolved_mode".into(), Value::String(resolved.to_string()));
     outcome.detail = Some(Value::Object(detail));
 }
 
@@ -1138,7 +1227,10 @@ fn effective_mode(
         },
         // A docs/memfiles source without its index is degraded with
         // INDEX_REQUIRED, never silently empty.
-        index_required: matches!(source.kind, SourceKind::Docs | SourceKind::Memfiles) && !ready,
+        index_required: matches!(
+            source.kind,
+            SourceKind::Docs | SourceKind::Memfiles | SourceKind::HostInstr
+        ) && !ready,
     }
 }
 
@@ -1165,6 +1257,9 @@ fn annotate_exact_fallback(
     }
     attach_coverage(&mut detail, config, source);
     outcome.detail = Some(Value::Object(detail));
+    if reason.code == crate::recall::contract::INDEX_REASON_STALE {
+        outcome.code = Some(crate::recall::contract::INDEX_REASON_STALE);
+    }
     outcome.status = fulltext::fallback_status(outcome.status, short_terms);
 }
 
@@ -1194,6 +1289,9 @@ fn annotate_hybrid_fallback(
     }
     attach_coverage(&mut detail, config, source);
     outcome.detail = Some(Value::Object(detail));
+    if reason.code == crate::recall::contract::INDEX_REASON_STALE {
+        outcome.code = Some(crate::recall::contract::INDEX_REASON_STALE);
+    }
     outcome.status = fulltext::fallback_status(outcome.status, false);
 }
 
@@ -1338,9 +1436,7 @@ fn scan_source(
             })),
             hits: Vec::new(),
             warnings: Vec::new(),
-            error_message: Some(
-                "--strict-snapshot is not supported for codex sources".to_string(),
-            ),
+            error_message: Some("--strict-snapshot is not supported for codex sources".to_string()),
             side_effects: Vec::new(),
             violations: Vec::new(),
         };
@@ -1376,9 +1472,7 @@ fn scan_source(
             })),
             hits: Vec::new(),
             warnings: Vec::new(),
-            error_message: Some(
-                "--strict-snapshot is not supported for dsh sources".to_string(),
-            ),
+            error_message: Some("--strict-snapshot is not supported for dsh sources".to_string()),
             side_effects: Vec::new(),
             violations: Vec::new(),
         };
@@ -1397,6 +1491,25 @@ fn scan_source(
             warnings: Vec::new(),
             error_message: Some(
                 "--strict-snapshot is not supported for memfiles sources".to_string(),
+            ),
+            side_effects: Vec::new(),
+            violations: Vec::new(),
+        };
+    }
+    if source.kind == SourceKind::HostInstr {
+        // The host configuration directory also holds credentials; the scan
+        // reads only the configuration and the files it names.
+        return SourceOutcome {
+            source_id: source.source_id.clone(),
+            status: status::UNAVAILABLE,
+            code: Some(codes::DB_UNAVAILABLE),
+            detail: Some(serde_json::json!({
+                "reason": "strict_snapshot_unsupported_for_host_instr_root",
+            })),
+            hits: Vec::new(),
+            warnings: Vec::new(),
+            error_message: Some(
+                "--strict-snapshot is not supported for host_instr sources".to_string(),
             ),
             side_effects: Vec::new(),
             violations: Vec::new(),
@@ -1497,22 +1610,26 @@ fn dispatch(
             request.session_id.as_deref(),
             read_root,
         ),
-        SourceKind::Docs | SourceKind::Memfiles => {
+        SourceKind::Docs => {
             if request.session_id.is_some() {
                 return session_filter_not_applicable(source);
             }
-            if source.kind == SourceKind::Docs {
-                return docs::search(&docs::DocsRequest {
-                    source,
-                    terms,
-                    budget: &request.budget,
-                    snippet_bytes: request.snippet_bytes,
-                    read_root,
-                    observe_root,
-                    files: None,
-                    max_file_bytes: None,
-                    file_set: None,
-                });
+            docs::search(&docs::DocsRequest {
+                source,
+                terms,
+                budget: &request.budget,
+                snippet_bytes: request.snippet_bytes,
+                read_root,
+                observe_root,
+                files: None,
+                max_file_bytes: None,
+                file_set: None,
+                file_detail: None,
+            })
+        }
+        SourceKind::Memfiles => {
+            if request.session_id.is_some() {
+                return session_filter_not_applicable(source);
             }
             let set = match memfiles::expand(source) {
                 Ok(set) if !set.is_empty() => set,
@@ -1531,6 +1648,41 @@ fn dispatch(
                 files: Some(&set.files),
                 max_file_bytes: Some(memfiles::MAX_FILE_BYTES),
                 file_set: Some(&set),
+                file_detail: None,
+            })
+        }
+        SourceKind::HostInstr => {
+            if request.session_id.is_some() {
+                return session_filter_not_applicable(source);
+            }
+            let resolution = match host_instr::resolve(source) {
+                Ok(resolution) if !resolution.is_empty() => resolution,
+                Ok(resolution) => {
+                    return host_instr_unavailable(
+                        source,
+                        Some(&resolution),
+                        None,
+                        host_instr::CODE_NO_FILES,
+                    )
+                }
+                Err(error) => {
+                    return host_instr_unavailable(source, None, Some(&error), error.code)
+                }
+            };
+            // The configuration directory is shared with other host writes, so
+            // no observed-root window is opened.
+            let detail = resolution.detail();
+            docs::search(&docs::DocsRequest {
+                source,
+                terms,
+                budget: &request.budget,
+                snippet_bytes: request.snippet_bytes,
+                read_root,
+                observe_root: false,
+                files: Some(&resolution.files),
+                max_file_bytes: Some(memfiles::MAX_FILE_BYTES),
+                file_set: None,
+                file_detail: Some(&detail),
             })
         }
         SourceKind::Hermes => hermes::search_at(
@@ -1637,10 +1789,7 @@ fn memfiles_unavailable(
         }
     };
     if let Some(error) = &error {
-        detail.insert(
-            "io_error".into(),
-            Value::String(error.kind().to_string()),
-        );
+        detail.insert("io_error".into(), Value::String(error.kind().to_string()));
     }
     SourceOutcome {
         source_id: source.source_id.clone(),
@@ -1652,6 +1801,73 @@ fn memfiles_unavailable(
         error_message: Some(match error {
             Some(error) => format!("memfiles allow-list cannot be read: {error}"),
             None => "memfiles allow-list matched no readable file".to_string(),
+        }),
+        side_effects: Vec::new(),
+        violations: Vec::new(),
+    }
+}
+
+/// The host configuration cannot name a readable file set. `code` separates
+/// "not configured", "key missing/invalid", "configured but all files missing"
+/// and "host not implemented"; every other source keeps answering.
+fn host_instr_unavailable(
+    source: &SourceConfig,
+    resolution: Option<&host_instr::Resolution>,
+    error: Option<&host_instr::ResolveError>,
+    code: &'static str,
+) -> SourceOutcome {
+    let mut detail = match (resolution, error) {
+        (Some(resolution), _) => resolution.detail(),
+        (None, Some(error)) => error.detail.clone(),
+        (None, None) => Map::new(),
+    };
+    if !detail.contains_key("host") {
+        detail.insert(
+            "host".into(),
+            Value::String(
+                source
+                    .host
+                    .clone()
+                    .unwrap_or_else(|| host_instr::HOST_OPENCODE.to_string()),
+            ),
+        );
+    }
+    if !detail.contains_key("config_file") {
+        let name = source
+            .config_path
+            .as_deref()
+            .map(std::path::Path::new)
+            .and_then(std::path::Path::file_name)
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        detail.insert("config_file".into(), Value::String(name));
+    }
+    detail.insert(
+        "reason".into(),
+        Value::String(
+            match code {
+                host_instr::CODE_CONFIG_NOT_FOUND => "config_not_found",
+                host_instr::CODE_CONFIG_UNREADABLE => "config_unreadable",
+                host_instr::CODE_CONFIG_PARSE_ERROR => "config_parse_error",
+                host_instr::CODE_KEY_MISSING => "key_missing",
+                host_instr::CODE_KEY_INVALID => "key_invalid",
+                host_instr::CODE_UNSUPPORTED_HOST => "unsupported_host",
+                host_instr::CODE_PATTERN_INVALID => "pattern_invalid",
+                _ => "no_files",
+            }
+            .to_string(),
+        ),
+    );
+    SourceOutcome {
+        source_id: source.source_id.clone(),
+        status: status::UNAVAILABLE,
+        code: Some(code),
+        detail: Some(Value::Object(detail)),
+        hits: Vec::new(),
+        warnings: Vec::new(),
+        error_message: Some(match error {
+            Some(error) => format!("host_instr configuration: {}", error.message),
+            None => "host_instr configuration names no readable file".to_string(),
         }),
         side_effects: Vec::new(),
         violations: Vec::new(),
