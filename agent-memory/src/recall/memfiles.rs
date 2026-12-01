@@ -15,6 +15,7 @@
 //! private absolute path has to be embedded in a ref.
 
 use crate::recall::config::{normalize_for_compare, SourceConfig};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Bytes of one file that are indexed. A larger file contributes only its
@@ -91,12 +92,45 @@ impl FileSet {
 /// Normalize one configured pattern to `/` separators. Store this form in
 /// [`SourceConfig::files`] so matching, root derivation and readback agree.
 pub fn normalize_pattern(raw: &str) -> String {
-    raw.replace('\\', "/")
+    let mut out = String::with_capacity(raw.len());
+    let mut last_slash = false;
+    for ch in raw.chars() {
+        if ch == '/' || ch == '\\' {
+            if !last_slash {
+                out.push('/');
+                last_slash = true;
+            }
+        } else {
+            out.push(ch);
+            last_slash = false;
+        }
+    }
+    while out.len() > 1 && out.ends_with('/') {
+        out.pop();
+    }
+    out
 }
 
 /// Whether a pattern contains a glob metacharacter this crate understands.
 pub fn has_glob(pattern: &str) -> bool {
     pattern.contains('*') || pattern.contains('?')
+}
+
+/// Read at most `max` bytes of one file, plus one byte to detect truncation.
+/// The returned prefix ends on a UTF-8 boundary; `true` means more bytes exist.
+pub fn read_limited(path: &Path, max: usize) -> std::io::Result<(Vec<u8>, bool)> {
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(max as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() <= max {
+        return Ok((bytes, false));
+    }
+    let mut end = max;
+    while end > 0 && (bytes[end] & 0b1100_0000) == 0b1000_0000 {
+        end -= 1;
+    }
+    bytes.truncate(end);
+    Ok((bytes, true))
 }
 
 /// The directory that bounds one pattern, using **strings only** (no filesystem
@@ -161,27 +195,39 @@ pub fn pattern_within_root(pattern: &str, root: &str) -> bool {
     literal == root || literal.starts_with(&format!("{root}/"))
 }
 
+/// Whether any component below `root` is a link/reparse point. `readback`
+/// refuses such a path, so indexing it would produce a hit that cannot be read.
+fn has_link_below(root: &str, rel: &str) -> bool {
+    let mut current = PathBuf::from(root);
+    for component in rel.split('/') {
+        current.push(component);
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if is_link_or_reparse(&metadata) => return true,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
 /// Root-relative `/`-separated name of `path`, using the same ASCII-folded
 /// comparison as the rest of the configuration layer.
 pub fn rel_in_root(root: &str, path: &Path) -> Option<String> {
-    let path_text = path.to_string_lossy().replace('\\', "/");
-    let root_text = root.replace('\\', "/");
-    let root_text = root_text.trim_end_matches('/');
-    let path_folded = normalize_for_compare(&path_text);
-    let root_folded = normalize_for_compare(root_text);
-    if path_folded == root_folded {
+    let path_text = normalize_pattern(&path.to_string_lossy());
+    let root_text = normalize_pattern(root);
+    let path_parts: Vec<&str> = path_text.split('/').filter(|part| !part.is_empty()).collect();
+    let root_parts: Vec<&str> = root_text.split('/').filter(|part| !part.is_empty()).collect();
+    if path_parts.len() <= root_parts.len() {
         return None;
     }
-    let prefix = format!("{root_folded}/");
-    if !path_folded.starts_with(&prefix) {
+    let under_root = path_parts
+        .iter()
+        .zip(root_parts.iter())
+        .all(|(path_part, root_part)| path_part.eq_ignore_ascii_case(root_part));
+    if !under_root {
         return None;
     }
-    // `normalize_for_compare` folds ASCII only, so byte offsets are stable.
-    let rel = &path_text[prefix.len()..];
-    if rel.is_empty() {
-        return None;
-    }
-    Some(rel.replace('\\', "/"))
+    Some(path_parts[root_parts.len()..].join("/"))
 }
 
 /// Expand one source's `files` allow-list. Errors only for unexpected I/O;
@@ -198,6 +244,10 @@ pub fn expand(source: &SourceConfig) -> std::io::Result<FileSet> {
         for path in matches {
             match rel_in_root(&source.root, &path) {
                 Some(rel) => {
+                    if has_link_below(&source.root, &rel) {
+                        set.skipped_non_files += 1;
+                        continue;
+                    }
                     if seen.insert(rel.clone()) {
                         set.files.push((rel, path));
                     }

@@ -117,6 +117,32 @@ fn one_host_memory_file_is_indexed_and_read_back() {
 }
 
 #[test]
+fn doubled_separators_are_normalized_and_stay_readable() {
+    let env = support::TestEnv::new();
+    let cache = env.root("cache");
+    let host = env.root("host");
+    let memory = host.join(".config/opencode/memories.md");
+    write_text(&memory, "# Normalized\nneedle-normalized\n");
+    let doubled = p(&memory).replace("/opencode/", "//opencode//");
+    let config_path = config(&env, memfiles_source(vec![doubled], None, true), &cache);
+    build(&config_path);
+    let response = search(
+        &config_path,
+        json!({"query": "needle-normalized", "mode": "exact", "sources": ["host_mem"]}),
+    );
+    assert_eq!(response.results.len(), 1, "{response:?}");
+    assert_eq!(response.results[0].reference.rel_path, "memories.md");
+    let read_back = read(
+        &config_path,
+        serde_json::to_value(&response.results[0].reference).unwrap(),
+    );
+    assert!(
+        read_back.segments[0].text.contains("needle-normalized"),
+        "{read_back:?}"
+    );
+}
+
+#[test]
 fn a_glob_indexes_every_host_memory_file() {
     let env = support::TestEnv::new();
     let cache = env.root("cache");
@@ -205,17 +231,20 @@ fn a_source_with_no_readable_file_is_unavailable_but_does_not_break_others() {
             .find(|report| report.source_id == id)
             .unwrap()
     };
+    // The build records the empty allow-list (and leaves an empty index rather
+    // than stale rows); the search response is what reports the source as
+    // unavailable.
+    let host_report = by_id("host_mem");
     assert_eq!(
-        by_id("host_mem").status,
-        "unavailable",
-        "{:?}",
-        by_id("host_mem")
+        host_report.detail.as_ref().unwrap()["files"],
+        json!(0),
+        "{host_report:?}"
     );
-    assert!(by_id("host_mem")
-        .error
-        .as_deref()
-        .unwrap_or("")
-        .contains("no memfiles"));
+    assert_eq!(
+        host_report.detail.as_ref().unwrap()["missing_patterns"],
+        json!(1),
+        "{host_report:?}"
+    );
     assert_eq!(by_id("docs").status, "built");
 
     let response = search(
@@ -229,6 +258,59 @@ fn a_source_with_no_readable_file_is_unavailable_but_does_not_break_others() {
         .find(|status| status.source_id == "host_mem")
         .unwrap();
     assert_eq!(host_status.status, "unavailable", "{host_status:?}");
+}
+
+#[test]
+fn deleting_or_binarizing_a_file_drops_its_rows() {
+    let env = support::TestEnv::new();
+    let cache = env.root("cache");
+    let host = env.root("host");
+    let memory = host.join(".config/opencode/memories.md");
+    write_text(&memory, "# Alpha\nneedle-alpha\n");
+    let config_path = config(&env, memfiles_source(vec![p(&memory)], None, true), &cache);
+    build(&config_path);
+    let first = search(
+        &config_path,
+        json!({"query": "needle-alpha", "mode": "exact", "sources": ["host_mem"]}),
+    );
+    assert_eq!(first.results.len(), 1, "{first:?}");
+
+    // Text -> binary: the old chunk must disappear from the index, not be
+    // served with a ref that readback has to reject.
+    write(&memory, b"\xff\xfe\x00needle-alpha\x00");
+    let binary_build = build(&config_path);
+    assert_eq!(
+        binary_build[0].detail.as_ref().unwrap()["skipped_binary"],
+        json!(1),
+        "{:?}",
+        binary_build[0]
+    );
+    let binary_hit = search(
+        &config_path,
+        json!({"query": "needle-alpha", "mode": "exact", "sources": ["host_mem"]}),
+    );
+    assert_eq!(binary_hit.results.len(), 0, "{binary_hit:?}");
+
+    // Delete: the empty allow-list clears rows instead of leaving a stale hit.
+    std::fs::remove_file(&memory).unwrap();
+    let deleted_build = build(&config_path);
+    assert_eq!(
+        deleted_build[0].detail.as_ref().unwrap()["files"],
+        json!(0),
+        "{:?}",
+        deleted_build[0]
+    );
+    let deleted_hit = search(
+        &config_path,
+        json!({"query": "needle-alpha", "sources": ["host_mem"]}),
+    );
+    assert_eq!(deleted_hit.results.len(), 0, "{deleted_hit:?}");
+    let status = deleted_hit
+        .source_status
+        .iter()
+        .find(|status| status.source_id == "host_mem")
+        .unwrap();
+    assert_eq!(status.status, "unavailable", "{status:?}");
 }
 
 #[cfg(windows)]

@@ -242,7 +242,8 @@ pub const ALL_ORDERS: [&str; 3] = [ORDER_NEWEST, ORDER_OLDEST, ORDER_RELEVANCE];
 
 /// Index-unit channels and roles stored per row.
 pub const ROLE_USER: &str = "user";
-/// Process documents (`docs`) only: a documentation chunk is not a turn.
+/// Process documents (`docs`) and host memory files (`memfiles`): a file chunk
+/// is not a conversation turn.
 pub const ROLE_DOC: &str = "doc";
 pub const ROLE_ASSISTANT: &str = "assistant";
 pub const ROLE_TOOL: &str = "tool";

@@ -892,6 +892,38 @@ fn run_source_inner(
     embedding: Option<&crate::recall::semantic::EmbeddingPlan>,
     semantic_query: &crate::recall::semantic::SemanticQuery,
 ) -> SourceOutcome {
+    if options.strict_snapshot && source.kind == SourceKind::Memfiles {
+        // Readback refuses a memfiles snapshot (the root can be a shared config
+        // directory); the index branch must refuse it too, or a hit would be
+        // returned that `memory_read --strict-snapshot` cannot open.
+        return SourceOutcome {
+            source_id: source.source_id.clone(),
+            status: status::UNAVAILABLE,
+            code: Some(codes::DB_UNAVAILABLE),
+            detail: Some(serde_json::json!({
+                "reason": "strict_snapshot_unsupported_for_memfiles_root",
+            })),
+            hits: Vec::new(),
+            warnings: Vec::new(),
+            error_message: Some(
+                "--strict-snapshot is not supported for memfiles sources".to_string(),
+            ),
+            side_effects: Vec::new(),
+            violations: Vec::new(),
+        };
+    }
+    if source.kind == SourceKind::Memfiles {
+        // A missing/unreadable allow-list must not be answered from a stale
+        // index. Expanding here also keeps the build report and the search
+        // response on the same "unavailable" verdict.
+        match memfiles::expand(source) {
+            Ok(set) if set.is_empty() => {
+                return memfiles_unavailable(source, Some(&set), None);
+            }
+            Err(error) => return memfiles_unavailable(source, None, Some(error)),
+            Ok(_) => {}
+        }
+    }
     let resolution = effective_mode(config, source, request);
     let mode = resolution.mode;
     if source.kind == SourceKind::Hermes && matches!(mode, SearchMode::Exact | SearchMode::Hybrid) {

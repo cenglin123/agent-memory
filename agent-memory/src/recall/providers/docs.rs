@@ -72,15 +72,6 @@ fn match_text(text: &str, terms: &[String]) -> Option<Match> {
     })
 }
 
-/// Largest prefix length at or below `limit` that ends on a UTF-8 boundary.
-fn floor_char_boundary(bytes: &[u8], limit: usize) -> usize {
-    let mut end = limit.min(bytes.len());
-    while end > 0 && end < bytes.len() && (bytes[end] & 0b1100_0000) == 0b1000_0000 {
-        end -= 1;
-    }
-    end
-}
-
 pub fn search(request: &DocsRequest<'_>) -> SourceOutcome {
     let window = if request.observe_root {
         Some(Window::open(request.read_root))
@@ -144,16 +135,19 @@ fn scan(request: &DocsRequest<'_>) -> SourceOutcome {
             stop = Some(StopReason::Time);
             break;
         }
-        let Ok(mut bytes) = std::fs::read(&path) else {
-            unreadable += 1;
-            continue;
+        let read = match request.max_file_bytes {
+            Some(limit) => crate::recall::memfiles::read_limited(&path, limit),
+            None => std::fs::read(&path).map(|bytes| (bytes, false)),
         };
-        if let Some(limit) = request.max_file_bytes {
-            if bytes.len() > limit {
-                let end = floor_char_boundary(&bytes, limit);
-                bytes.truncate(end);
-                truncated_files += 1;
+        let (bytes, truncated) = match read {
+            Ok(result) => result,
+            Err(_) => {
+                unreadable += 1;
+                continue;
             }
+        };
+        if truncated {
+            truncated_files += 1;
         }
         let Ok(body) = std::str::from_utf8(&bytes) else {
             binary += 1;
@@ -161,6 +155,9 @@ fn scan(request: &DocsRequest<'_>) -> SourceOutcome {
         };
         consumed += bytes.len() as u64;
         let file_title = crate::recall::docs::file_title(&rel, body);
+        // One file hash per file, not one per chunk: a 4 MiB file scanned in
+        // 4 KiB chunks would otherwise hash the same bytes a thousand times.
+        let file_sha = file_sha256_streaming(&path).ok();
         let modified = std::fs::metadata(&path)
             .and_then(|meta| meta.modified())
             .ok()
@@ -187,7 +184,7 @@ fn scan(request: &DocsRequest<'_>) -> SourceOutcome {
                 locator,
                 fingerprint: Fingerprint {
                     range_sha256: sha256_hex(text.as_bytes()),
-                    file_sha256: file_sha256_streaming(&path).ok(),
+                    file_sha256: file_sha.clone(),
                     row_sha256: None,
                 },
                 // The ref is chunk-relative, like an indexed docs ref.
@@ -253,11 +250,16 @@ fn scan(request: &DocsRequest<'_>) -> SourceOutcome {
     }
     detail.insert("mode".into(), Value::String("scan_fallback".to_string()));
 
+    let kind_label = if request.files.is_some() {
+        "memfiles"
+    } else {
+        "docs"
+    };
     let (status_value, code, message) = if unreadable > 0 {
         (
             status::PARTIAL,
             Some(codes::RECORD_SKIPPED),
-            Some(format!("{unreadable} docs file(s) unreadable")),
+            Some(format!("{unreadable} {kind_label} file(s) unreadable")),
         )
     } else if let Some(reason) = stop {
         (
@@ -266,7 +268,7 @@ fn scan(request: &DocsRequest<'_>) -> SourceOutcome {
                 StopReason::Bytes => codes::BUDGET_BYTES,
                 StopReason::Time => codes::BUDGET_TIME,
             }),
-            Some("docs source budget exhausted".to_string()),
+            Some(format!("{kind_label} source budget exhausted")),
         )
     } else if hits.is_empty() {
         (status::EMPTY, None, None)

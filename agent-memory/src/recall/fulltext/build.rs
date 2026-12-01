@@ -3583,16 +3583,7 @@ fn build_docs(
 ) -> Result<Stats, BuildError> {
     let files = crate::recall::docs::files(source)
         .map_err(|error| BuildError::Unavailable(error.to_string()))?;
-    build_file_set(source, index_path, rebuild, files, None, None)
-}
-
-/// Largest prefix length at or below `limit` that ends on a UTF-8 boundary.
-fn floor_char_boundary(bytes: &[u8], limit: usize) -> usize {
-    let mut end = limit.min(bytes.len());
-    while end > 0 && end < bytes.len() && (bytes[end] & 0b1100_0000) == 0b1000_0000 {
-        end -= 1;
-    }
-    end
+    build_file_set(source, index_path, rebuild, files, None, None, true)
 }
 
 fn build_memfiles(
@@ -3602,13 +3593,11 @@ fn build_memfiles(
 ) -> Result<Stats, BuildError> {
     let set = crate::recall::memfiles::expand(source)
         .map_err(|error| BuildError::Unavailable(error.to_string()))?;
-    if set.is_empty() {
-        return Err(BuildError::Unavailable(format!(
-            "no memfiles matched: {} pattern(s) missing or unusable",
-            set.missing_patterns.len().max(1)
-        )));
-    }
     let expansion = Value::Object(set.detail());
+    // An empty allow-list is still a successful build: it clears rows left by
+    // files that disappeared, and the detail records the missing patterns.
+    // A truncated walk is not authoritative, so existing rows are kept.
+    let prune_stale = !set.walk_truncated;
     build_file_set(
         source,
         index_path,
@@ -3616,6 +3605,7 @@ fn build_memfiles(
         set.files,
         Some(crate::recall::memfiles::MAX_FILE_BYTES),
         Some(expansion),
+        prune_stale,
     )
 }
 
@@ -3626,6 +3616,7 @@ fn build_file_set(
     files: Vec<(String, PathBuf)>,
     max_file_bytes: Option<usize>,
     expansion: Option<Value>,
+    prune_stale: bool,
 ) -> Result<Stats, BuildError> {
     let mut conn = open_writable(index_path)
         .map_err(|error| BuildError::Failed(format!("index cannot be opened: {error}")))?;
@@ -3658,7 +3649,13 @@ fn build_file_set(
     for (rel, path) in &files {
         seen.push(rel.clone());
         let Some((size, mtime_ns)) = file_stamp(path) else {
+            // The file vanished or cannot be stat'ed: its old rows must not
+            // survive as a readable hit.
             skipped_unreadable += 1;
+            writer
+                .remove_rel_path(rel)
+                .map_err(|error| BuildError::Failed(error.to_string()))?;
+            watermark.files.remove(rel);
             continue;
         };
         let unchanged = !rebuild
@@ -3671,21 +3668,32 @@ fn build_file_set(
         if unchanged {
             continue;
         }
-        let Ok(mut bytes) = std::fs::read(path) else {
-            skipped_unreadable += 1;
-            continue;
+        let read = match max_file_bytes {
+            Some(limit) => crate::recall::memfiles::read_limited(path, limit),
+            None => std::fs::read(path).map(|bytes| (bytes, false)),
         };
-        if let Some(limit) = max_file_bytes {
-            if bytes.len() > limit {
-                let end = floor_char_boundary(&bytes, limit);
-                bytes.truncate(end);
-                truncated_files += 1;
+        let (bytes, truncated) = match read {
+            Ok(result) => result,
+            Err(_) => {
+                skipped_unreadable += 1;
+                writer
+                    .remove_rel_path(rel)
+                    .map_err(|error| BuildError::Failed(error.to_string()))?;
+                watermark.files.remove(rel);
+                continue;
             }
+        };
+        if truncated {
+            truncated_files += 1;
         }
         let Ok(body) = std::str::from_utf8(&bytes) else {
-            // A binary carrier is not an error: record its stamp so a steady
-            // state does not re-read it every round, and report the skip.
+            // A binary carrier is not an error, but its previous text rows are
+            // stale: drop them, then record the stamp so a steady state does
+            // not re-read it every round.
             skipped_binary += 1;
+            writer
+                .remove_rel_path(rel)
+                .map_err(|error| BuildError::Failed(error.to_string()))?;
             watermark
                 .files
                 .insert(rel.clone(), FileStamp { size, mtime_ns });
@@ -3731,17 +3739,19 @@ fn build_file_set(
             .insert(rel.clone(), FileStamp { size, mtime_ns });
     }
 
-    let stale: Vec<String> = watermark
-        .files
-        .keys()
-        .filter(|rel| !seen.contains(rel))
-        .cloned()
-        .collect();
-    for rel in stale {
-        writer
-            .remove_rel_path(&rel)
-            .map_err(|error| BuildError::Failed(error.to_string()))?;
-        watermark.files.remove(&rel);
+    if prune_stale {
+        let stale: Vec<String> = watermark
+            .files
+            .keys()
+            .filter(|rel| !seen.contains(rel))
+            .cloned()
+            .collect();
+        for rel in stale {
+            writer
+                .remove_rel_path(&rel)
+                .map_err(|error| BuildError::Failed(error.to_string()))?;
+            watermark.files.remove(&rel);
+        }
     }
 
     let finalize = cost::phase("finalize");

@@ -42,7 +42,7 @@ The crate has **no entry point that resolves against real agent data**:
 
 ```sh
 cargo build
-cargo test          # 1,480 tests (5 ignored): unit + integration + 5 compile-fail doctests
+cargo test          # 1,482 tests (5 ignored): unit + integration + 5 compile-fail doctests
 cargo test --release --test p3_sqlite_scale -- --ignored --nocapture   # OpenCode-scale capture budget
 cargo test --release --test recall_opencode scale_fixture_full_scan_within_latency_target -- --ignored
 cargo tree          # no tauri / GUI dependency anywhere in the tree
