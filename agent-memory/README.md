@@ -48,6 +48,42 @@ cargo test --release --test recall_opencode scale_fixture_full_scan_within_laten
 cargo tree          # no tauri / GUI dependency anywhere in the tree
 ```
 
+## Release 0.2.5 — Hermes carrier observation (`src/recall/carrier.rs`)
+
+The Hermes live source is observed at the **SQLite carrier**, not at the whole
+Hermes home. `contract_version` is 3.
+
+- **O1/O2/O3 identity.** O1 probes the configured entry before SQLite opens;
+  O2 reads `FileIdInfo` from the handle SQLite actually opened (Windows
+  `SQLITE_FCNTL_WIN32_GET_HANDLE`); O3 re-resolves the configured entry at the
+  end. Windows reports `identity:"verified"` only when all three agree. Unix
+  compares O1/O3 path metadata only, reports `identity:"unknown"` +
+  `carrier_identity_unverified_unix`, and never opens the database file to
+  probe it.
+- **One read snapshot.** Search and readback use `BEGIN DEFERRED`; sessions
+  and messages are read in that transaction. Rows, bytes and the deadline are
+  checked before every row; `progress_handler` requests cancellation at the
+  first expired checkpoint, with an independent `sqlite3_interrupt` fallback at
+  soft budget + 1000 ms.
+- **Readback priority.** Ref validation runs before any strict copy or D1
+  refusal. E1–E4 and C1–C4 are separate; ref freshness is decided after the
+  transaction is released. `diagnostics[]` (failed secondaries) and
+  `detail.carrier` are response fields; empty cases are omitted.
+- **Strict D1.** `--strict-snapshot` refuses Hermes with `DB_UNAVAILABLE` +
+  `strict_snapshot_unsupported_for_hermes_db` before opening a cache or the
+  live database.
+- **Errors and cache.** `memory_recent` maps corrupt pages to `DB_CORRUPT`
+  (initial = source unavailable, tail = `partial`/`RECORD_SKIPPED`). Exact and
+  hybrid cache hits carry `cache:"unverified"`/`health:"ok"`; strict cache
+  hits are refused by D1.
+- **Diagnostics.** `sources[].diagnostics.carrier.observe_root: true` records
+  whole-tree changes as structural blocking signals in
+  `detail.carrier.signals[]` and `side_effects[]`, without replacing the
+  carrier/DB/ref primary.
+- **MCP `isError`.** Search/recent `isError` remains the nine request/ref codes
+  (checked over the serialized `tools/call` response); a readback `ok:false`
+  is `result.isError:true` even when it exits 2.
+
 ## SQLite evidence capture (`src/capture_sqlite.rs`, P3, stage-2 S1)
 
 OpenCode keeps its sessions in SQLite (V1 `session`/`message`/`part`, V2
