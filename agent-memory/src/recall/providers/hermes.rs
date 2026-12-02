@@ -1089,8 +1089,38 @@ pub fn search_at(
     let window = source.carrier.observe_root.then(|| Window::open(read_root));
     let mut outcome = search_carrier(source, terms, budget, snippet_bytes, filters, read_root);
     if let Some(window) = window {
-        let (effects, _violations) = window.close();
+        let (effects, violations) = window.close();
         outcome.side_effects.extend(effects);
+        if !violations.is_empty() {
+            // §7.1: the explicit diagnostic window's violations are structural
+            // blocking signals inside `detail.carrier.signals[]`; they do not
+            // rewrite the primary chosen by the carrier/DB/ref ledger.
+            let mut detail = match outcome.detail.take() {
+                Some(Value::Object(map)) => map,
+                _ => Map::new(),
+            };
+            let mut carrier = match detail.remove("carrier") {
+                Some(Value::Object(map)) => map,
+                _ => Map::new(),
+            };
+            let mut signals = match carrier.remove("signals") {
+                Some(Value::Array(signals)) => signals,
+                _ => Vec::new(),
+            };
+            for target in violations {
+                signals.push(json!({
+                    "class": "structural",
+                    "code": codes::SIDE_EFFECT_VIOLATION,
+                    "reason": "root_changed",
+                    "message": format!("observed root changed: {target}"),
+                    "target": target,
+                    "blocking": true,
+                }));
+            }
+            carrier.insert("signals".into(), Value::Array(signals));
+            detail.insert("carrier".into(), Value::Object(carrier));
+            outcome.detail = Some(Value::Object(detail));
+        }
     }
     outcome
 }

@@ -185,6 +185,16 @@ fn signal_classes(response: &Value) -> Vec<String> {
         })
         .unwrap_or_default()
 }
+fn version_marker(text: &str) -> Option<u32> {
+    text.split("ver-").nth(1).and_then(|rest| {
+        rest.chars()
+            .take_while(|ch| ch.is_ascii_digit())
+            .collect::<String>()
+            .parse()
+            .ok()
+    })
+}
+
 fn signal_reasons(value: &Value) -> Vec<String> {
     let signals = value
         .get("detail")
@@ -338,6 +348,52 @@ fn a1_unrelated_log_changes_do_not_block() {
             .unwrap()
             .iter()
             .any(|signal| signal["blocking"] == true),
+        "{response}"
+    );
+}
+
+#[test]
+fn a1b_observe_root_violation_is_a_structural_blocking_signal() {
+    let _serial = serial();
+    let _reset = ResetOnDrop;
+    let home = Home::new();
+    create_db(&home.db(), "alphamarker");
+    let noise = home.root.join("noise.txt");
+    std::fs::write(&noise, b"before").unwrap();
+    let config = home.write_config(
+        &home.db(),
+        json!({"diagnostics": {"carrier": {"observe_root": true}}}),
+    );
+    {
+        let noise = noise.clone();
+        arm_once("after_snapshot_hook", move || {
+            std::fs::write(&noise, b"after").unwrap();
+        });
+    }
+    let response = search(
+        json!({"query": "alphamarker", "sources": ["hermes"]}),
+        &config,
+    );
+    assert_eq!(response["source_status"][0]["status"], "ok", "{response}");
+    let structural = response["source_status"][0]["detail"]["carrier"]["signals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|signal| {
+            signal["class"] == "structural"
+                && signal["blocking"] == true
+                && signal["target"] == "noise.txt"
+        });
+    assert!(
+        structural,
+        "observe_root violations must be structural blocking signals: {response}"
+    );
+    assert!(
+        response["side_effects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|effect| effect["target"] == "noise.txt"),
         "{response}"
     );
 }
@@ -730,6 +786,49 @@ fn a16e_o3_access_denied_survives_a_confirmed_replacement() {
             .iter()
             .any(|reason| reason == "carrier_access_denied"),
         "O3 refusal must stay in the ledger under a confirmed replacement: {response}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a16g_o2_path_outside_survives_identity_unsupported() {
+    let _serial = serial();
+    let _reset = ResetOnDrop;
+    let home = Home::new();
+    let payload_a = home.root.join("payloads").join("a");
+    create_db(&payload_a.join("state.db"), "alphamarker");
+    let outside = home.dir.path().join("outside");
+    create_db(&outside.join("state.db"), "outsidemarker");
+    let current = home.root.join("current.db");
+    make_junction(&current, &payload_a);
+    let config = home.config(&current.join("state.db"));
+    hooks::reset_all();
+    hooks::set_identity_injection(Some(hooks::IdentityInjection::Unsupported(
+        "file_id_info_unsupported",
+    )));
+    {
+        let current = current.clone();
+        let outside = outside.clone();
+        arm_once("before_open_hook", move || repoint(&current, &outside));
+    }
+    {
+        let current = current.clone();
+        let payload_a = payload_a.clone();
+        arm_once("after_open_hook", move || repoint(&current, &payload_a));
+    }
+    let response = search(
+        json!({"query": "alphamarker", "sources": ["hermes"]}),
+        &config,
+    );
+    // O1=A (inside), O2=outside, O3=A. File ID is unsupported, so only the
+    // retained O2 final path can prove the outside-root read.
+    assert_eq!(
+        response["source_status"][0]["code"], "SIDE_EFFECT_VIOLATION",
+        "{response}"
+    );
+    assert_eq!(
+        response["source_status"][0]["detail"]["carrier"]["identity"], "outside_root",
+        "{response}"
     );
 }
 
@@ -2789,6 +2888,18 @@ fn a17_concurrency_pressure_never_lies_and_always_releases() {
         )
         .unwrap();
     }
+    seed.execute(
+        "INSERT INTO sessions (id, cwd, title, started_at, ended_at, last_activity_at) \
+         VALUES ('sess-ver','/work','ver-0',2000.0,NULL,2000.0)",
+        [],
+    )
+    .unwrap();
+    seed.execute(
+        "INSERT INTO messages (session_id, role, content, timestamp) \
+         VALUES ('sess-ver','user','alphamarker ver-0',2000.0)",
+        [],
+    )
+    .unwrap();
     let wal = home.root.join("state.db-wal");
     assert!(
         std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0) > 0,
@@ -2814,6 +2925,9 @@ fn a17_concurrency_pressure_never_lies_and_always_releases() {
     let stop = Arc::new(AtomicBool::new(false));
     let saw_busy = Arc::new(AtomicBool::new(false));
     let (writer_ready_tx, writer_ready_rx) = std::sync::mpsc::channel();
+    let (commit_tx, commit_rx) = std::sync::mpsc::channel::<()>();
+    let (version_ack_tx, version_ack_rx) = std::sync::mpsc::channel::<u64>();
+    let version_ack_rx = Arc::new(std::sync::Mutex::new(version_ack_rx));
     let writer = {
         let stop = stop.clone();
         let path = home.db();
@@ -2823,27 +2937,46 @@ fn a17_concurrency_pressure_never_lies_and_always_releases() {
                 .unwrap();
             conn.execute_batch("PRAGMA wal_autocheckpoint=0;").unwrap();
             let _ = writer_ready_tx.send(());
-            let mut n = 0;
-            while !stop.load(Ordering::Relaxed) {
-                match conn.execute(
-                    "INSERT INTO messages (session_id, role, content, timestamp) \
-                     VALUES ('sess-0','user',?1,?2)",
-                    rusqlite::params![format!("writer row {n} alphamarker"), 300.0 + n as f64],
-                ) {
-                    Ok(_) => {}
-                    Err(rusqlite::Error::SqliteFailure(inner, _))
-                        if matches!(
-                            inner.code,
-                            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-                        ) =>
-                    {
-                        std::thread::sleep(std::time::Duration::from_millis(20));
-                        continue;
+            let mut n = 0u64;
+            loop {
+                match commit_rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                    Ok(()) => loop {
+                        n += 1;
+                        let ts = 3000.0 + n as f64;
+                        let sql = format!(
+                            "BEGIN; \
+                             DELETE FROM messages WHERE session_id='sess-ver'; \
+                             UPDATE sessions SET title='ver-{n}' WHERE id='sess-ver'; \
+                             INSERT INTO messages (session_id, role, content, timestamp) \
+                               VALUES ('sess-ver','user','alphamarker ver-{n}',{ts}); \
+                             COMMIT;"
+                        );
+                        match conn.execute_batch(&sql) {
+                            Ok(()) => {
+                                let _ = version_ack_tx.send(n);
+                                break;
+                            }
+                            Err(rusqlite::Error::SqliteFailure(inner, _))
+                                if matches!(
+                                    inner.code,
+                                    rusqlite::ErrorCode::DatabaseBusy
+                                        | rusqlite::ErrorCode::DatabaseLocked
+                                ) =>
+                            {
+                                let _ = conn.execute_batch("ROLLBACK;");
+                                n -= 1;
+                                std::thread::sleep(std::time::Duration::from_millis(20));
+                            }
+                            Err(error) => panic!("writer version transaction failed: {error}"),
+                        }
+                    },
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
                     }
-                    Err(error) => panic!("writer insert failed: {error}"),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
-                n += 1;
-                std::thread::sleep(std::time::Duration::from_millis(50));
             }
         })
     };
@@ -2869,7 +3002,7 @@ fn a17_concurrency_pressure_never_lies_and_always_releases() {
                     }
                     seen.lock().unwrap().push(busy);
                 }
-                std::thread::sleep(std::time::Duration::from_millis(25));
+                std::thread::sleep(std::time::Duration::from_millis(100));
             }
         })
     };
@@ -2885,6 +3018,17 @@ fn a17_concurrency_pressure_never_lies_and_always_releases() {
     for _ in 0..20 {
         hooks::clear_checkpoints();
         saw_busy.store(false, Ordering::SeqCst);
+        {
+            let commit = commit_tx.clone();
+            let ack = version_ack_rx.clone();
+            arm_once("after_snapshot_hook", move || {
+                commit.send(()).expect("request version commit");
+                ack.lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("writer commit ack");
+            });
+        }
         let response = search(
             json!({
                 "query": "alphamarker", "sources": ["hermes"],
@@ -2908,18 +3052,41 @@ fn a17_concurrency_pressure_never_lies_and_always_releases() {
         expiries += 1;
     }
     for _ in 0..40 {
+        {
+            let commit = commit_tx.clone();
+            let ack = version_ack_rx.clone();
+            arm_once("after_snapshot_hook", move || {
+                commit.send(()).expect("request version commit");
+                ack.lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("writer commit ack");
+            });
+        }
         let response = search(
-            json!({"query": "alphamarker", "sources": ["hermes"]}),
+            json!({"query": "alphamarker ver", "sources": ["hermes"], "limit": 50}),
             &normal,
         );
         assert_ne!(response["source_status"][0]["status"], "error");
         let results = response["results"].as_array().unwrap();
         assert!(!results.is_empty(), "{response}");
+        let mut saw_versioned = false;
+        for hit in results {
+            if hit["ref"]["locator"]["session_id"] != "sess-ver" {
+                continue;
+            }
+            saw_versioned = true;
+            let title = version_marker(hit["title"].as_str().unwrap_or(""));
+            let snippet = version_marker(hit["snippet"].as_str().unwrap_or(""));
+            assert_eq!(
+                title, snippet,
+                "sessions/messages came from different snapshots: {hit}"
+            );
+            assert!(title.is_some(), "{hit}");
+        }
         assert!(
-            results.iter().all(|hit| hit["snippet"]
-                .as_str()
-                .is_some_and(|text| text.contains("alphamarker"))),
-            "torn/mismatched snippet: {response}"
+            saw_versioned,
+            "the version session must be visible: {response}"
         );
     }
     for _ in 0..40 {

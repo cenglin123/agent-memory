@@ -562,22 +562,19 @@ pub fn probe_carrier(path: &Path) -> Result<CarrierProbe, ProbeError> {
         if let Err(ProbeError::NotFound) = final_path {
             return Err(ProbeError::NotFound);
         }
+        let final_path = final_path.ok();
         let identity = win::file_identity(handle.raw());
-        if let Err(ProbeError::AccessDenied) = identity {
-            return Err(ProbeError::AccessDenied);
-        }
-        if let Err(ProbeError::NotFound) = identity {
-            return Err(ProbeError::NotFound);
-        }
         let (identity, identity_reason) = match identity {
-            Ok(identity) => (Some(identity), None),
-            Err(_) => (None, Some("identity_unsupported")),
+            Ok(identity) => (
+                Some(identity),
+                final_path.is_none().then_some("final_path_unavailable"),
+            ),
+            Err(ProbeError::AccessDenied) => (None, Some("carrier_access_denied")),
+            Err(ProbeError::NotFound) => (None, Some("carrier_not_found")),
+            Err(ProbeError::Unsupported(_)) | Err(ProbeError::Io(_)) => {
+                (None, Some("identity_unsupported"))
+            }
         };
-        let (final_path, path_reason) = match final_path {
-            Ok(path) => (Some(path), None),
-            Err(_) => (None, Some("final_path_unavailable")),
-        };
-        let identity_reason = identity_reason.or(path_reason);
         Ok(CarrierProbe {
             path: path.to_path_buf(),
             stat: Some(stat),
@@ -880,37 +877,34 @@ pub fn probe_open_handle(conn: &Connection) -> Result<Option<CarrierProbe>, Prob
         if rc != rusqlite::ffi::SQLITE_OK || handle == 0 || handle == -1isize {
             return Ok(None);
         }
-        let identity = win::file_identity(handle);
         let final_path = win::final_path_from_handle(handle);
         if let Err(ProbeError::AccessDenied) = final_path {
             return Err(ProbeError::AccessDenied);
         }
-        match identity {
-            Err(ProbeError::AccessDenied) => Err(ProbeError::AccessDenied),
-            Err(ProbeError::NotFound) => Ok(None),
-            Err(ProbeError::Unsupported(_)) | Err(ProbeError::Io(_)) => Ok(None),
-            Ok(identity) => match final_path {
-                Ok(path) => Ok(Some(CarrierProbe {
-                    path: PathBuf::new(),
-                    stat: None,
-                    final_path: Some(path),
-                    identity: Some(identity),
-                    identity_reason: None,
-                    absent: false,
-                })),
-                Err(ProbeError::NotFound) => Err(ProbeError::NotFound),
-                // §2.6: a refused path query is ACCESS_DENIED, not "no O2".
-                // Other path failures keep the identity but never verify.
-                Err(_) => Ok(Some(CarrierProbe {
-                    path: PathBuf::new(),
-                    stat: None,
-                    final_path: None,
-                    identity: Some(identity),
-                    identity_reason: Some("final_path_unavailable"),
-                    absent: false,
-                })),
-            },
+        if let Err(ProbeError::NotFound) = final_path {
+            return Err(ProbeError::NotFound);
         }
+        let final_path = final_path.ok();
+        let identity = win::file_identity(handle);
+        let (identity, identity_reason) = match identity {
+            Ok(identity) => (
+                Some(identity),
+                final_path.is_none().then_some("final_path_unavailable"),
+            ),
+            Err(ProbeError::AccessDenied) => (None, Some("carrier_access_denied")),
+            Err(ProbeError::NotFound) => (None, Some("carrier_not_found")),
+            Err(ProbeError::Unsupported(_)) | Err(ProbeError::Io(_)) => {
+                (None, Some("identity_unsupported"))
+            }
+        };
+        Ok(Some(CarrierProbe {
+            path: PathBuf::new(),
+            stat: None,
+            final_path,
+            identity,
+            identity_reason,
+            absent: false,
+        }))
     }
 }
 
@@ -1483,13 +1477,16 @@ pub fn classify(input: ClassifyInput<'_>) -> Classification {
             false,
         ));
     }
-    // O3's own refusal is independent evidence even when O1/O2 already proved
-    // a replacement or an outside-root path; never drop it from the ledger.
-    if input.o3.identity_reason == Some("carrier_access_denied") {
+    // A refused identity query on any object is independent blocking evidence;
+    // never drop it because another object proved a replacement/outside path.
+    let access_denied = input.o3.identity_reason == Some("carrier_access_denied")
+        || input.o2.and_then(|probe| probe.identity_reason) == Some("carrier_access_denied")
+        || input.carrier.baseline.identity_reason == Some("carrier_access_denied");
+    if access_denied {
         signals.push(Signal::identity(
             codes::DB_UNAVAILABLE,
             "carrier_access_denied",
-            "the ending probe could not query the carrier identity",
+            "a carrier probe could not query the file identity",
             true,
         ));
     }
