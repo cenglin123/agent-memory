@@ -1234,3 +1234,44 @@ fn sidecar_shape_probe_failure_never_exports_exact() {
         "a probe failure must not publish a complete file"
     );
 }
+
+#[test]
+fn confirmed_missing_identity_outranks_a_missing_index_clock() {
+    use std::process::Command;
+    let env = TestEnv::new();
+    let fixture = Fixture::new(&env, true);
+    let config = load_config(&fixture.config).unwrap();
+    agent_memory::recall::fulltext::build::index_all(&config, Some("oc"), false).unwrap();
+    let conn = Connection::open(index_path(&fixture.cache, "oc")).unwrap();
+    // The index keeps its rows but all timestamps are 0, and the tool rows
+    // have a different identity from the source. The source-side missing
+    // identity is confirmed; the missing clock must not mask it.
+    conn.execute("UPDATE doc_keys SET ts = 0", []).unwrap();
+    conn.execute(
+        "UPDATE doc_keys SET part_ordinal = 99 WHERE kind IN ('tool_input','tool_output')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let mut defaults: Value =
+        serde_json::from_slice(&std::fs::read(&fixture.config).unwrap()).unwrap();
+    defaults.as_object_mut().unwrap().remove("freshness");
+    let config_path = env.write_json("missing-clock-config.json", &defaults);
+    let output = Command::new(env!("CARGO_BIN_EXE_agent-memory"))
+        .args(["index-health", "--config"])
+        .arg(&config_path)
+        .args(["--source", "oc", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(8), "{output:?}");
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["status"], "stale", "{value}");
+    assert_eq!(value["kinds"]["tool_input"]["confirmed"], true, "{value}");
+    assert!(
+        value["kinds"]["tool_input"]["affected_sessions"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "{value}"
+    );
+}

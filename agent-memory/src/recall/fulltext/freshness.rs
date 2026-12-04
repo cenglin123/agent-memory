@@ -492,14 +492,9 @@ fn compute_one(
         }
         return stat;
     }
-    if index_newest <= 0 {
-        stat.state = STATE_UNKNOWN.to_string();
-        stat.reason = "no_index_clock".to_string();
-        return stat;
-    }
-    // A source-side confirmed gap outranks the sampled thresholds. Low row
-    // counts or a short established history must not turn "source has a part
-    // identity the index lacks" back into a harmless unestablished state.
+    // A source-side confirmed gap outranks every sampled/time guard. Low row
+    // counts, a short established history or a missing index clock must not
+    // turn "source has a part identity the index lacks" back into ok.
     if confirmed {
         stat.state = STATE_STALE.to_string();
         stat.reason = if confirmed_missing {
@@ -509,6 +504,11 @@ fn compute_one(
         } else {
             "source_lag".to_string()
         };
+        return stat;
+    }
+    if index_newest <= 0 {
+        stat.state = STATE_UNKNOWN.to_string();
+        stat.reason = "no_index_clock".to_string();
         return stat;
     }
     if rows < config.min_kind_rows {
