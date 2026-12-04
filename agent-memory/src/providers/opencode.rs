@@ -478,6 +478,12 @@ fn load_messages_sqlite_v2(
 
     let has_parts = session_parts::available(conn)
         .map_err(|e| format!("Failed to inspect V2 part schema: {e}"))?;
+    let part_columns = if has_parts {
+        session_parts::columns(conn)
+            .map_err(|e| format!("Failed to inspect V2 part columns: {e}"))?
+    } else {
+        session_parts::Columns::default()
+    };
     let mut messages = Vec::new();
     for (row_id, msg_type, ts, data) in rows.flatten() {
         let Ok(msg_value) = serde_json::from_str::<Value>(&data) else {
@@ -524,19 +530,28 @@ fn load_messages_sqlite_v2(
         };
 
         if has_parts && session_parts::is_fallback(&msg_type, &msg_value) {
-            session_parts::visit_message(conn, session_id, &row_id, |part| {
-                if let Some(value) = part.value() {
-                    parts.push((
-                        PartLocator::Sqlite {
-                            table: session_parts::TABLE,
-                            id: part.id,
-                            base: String::new(),
-                        },
-                        value,
-                    ));
-                }
-                true
-            })
+            session_parts::visit_message(
+                conn,
+                part_columns,
+                session_id,
+                &row_id,
+                session_parts::Policy::TextOnly,
+                |part| {
+                    if part.has_usable_text() {
+                        if let Some(value) = part.value() {
+                            parts.push((
+                                PartLocator::Sqlite {
+                                    table: session_parts::TABLE,
+                                    id: part.id(),
+                                    base: String::new(),
+                                },
+                                value,
+                            ));
+                        }
+                    }
+                    true
+                },
+            )
             .map_err(|e| format!("Failed to query V2 message parts: {e}"))?;
         }
 

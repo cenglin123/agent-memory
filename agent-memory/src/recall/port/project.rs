@@ -10,6 +10,10 @@ use serde_json::Value;
 pub enum PartOutcome {
     /// A known text unit. `projection` may be empty (a legal empty block).
     Text { projection: String, is_tool: bool },
+    /// A reasoning block. It reads back like text, but only an explicit
+    /// `kinds:["reasoning"]` request may see it; the projector indexes it
+    /// under `kind=reasoning`, never as conversation text.
+    Thinking { projection: String },
     /// Excluded by the injected predicate (type literal, `synthetic`, `origin`).
     Injected,
     /// A non-text unit type, skipped and counted by type literal.
@@ -21,13 +25,20 @@ pub enum PartOutcome {
 impl PartOutcome {
     pub fn projection(&self) -> Option<&str> {
         match self {
-            PartOutcome::Text { projection, .. } => Some(projection.as_str()),
+            PartOutcome::Text { projection, .. } | PartOutcome::Thinking { projection } => {
+                Some(projection.as_str())
+            }
             _ => None,
         }
     }
 
     pub fn is_legal_empty(&self) -> bool {
-        matches!(self, PartOutcome::Text { projection, .. } if projection.is_empty())
+        match self {
+            PartOutcome::Text { projection, .. } | PartOutcome::Thinking { projection } => {
+                projection.is_empty()
+            }
+            _ => false,
+        }
     }
 }
 
@@ -49,6 +60,7 @@ fn block_type(block: &Value) -> Option<&'static str> {
     match block.get("type").and_then(Value::as_str) {
         Some("text") => Some("text"),
         Some("tool") => Some("tool"),
+        Some("reasoning") => Some("reasoning"),
         _ => None,
     }
 }
@@ -81,6 +93,17 @@ pub fn classify_part(data: &PartData) -> PartOutcome {
                     },
                     _ => PartOutcome::Unresolved {
                         reason: "data_text_not_string",
+                    },
+                },
+                Some("reasoning") => match block.get("text") {
+                    Some(Value::String(text)) => PartOutcome::Thinking {
+                        projection: text.clone(),
+                    },
+                    None | Some(Value::Null) => PartOutcome::Thinking {
+                        projection: String::new(),
+                    },
+                    _ => PartOutcome::Unresolved {
+                        reason: "data_reasoning_not_string",
                     },
                 },
                 Some("tool") => project_tool(block),
@@ -132,30 +155,32 @@ pub(crate) fn tool_part_output(state: Option<&Value>) -> Result<String, &'static
     }
 }
 
-fn project_tool(block: &Value) -> PartOutcome {
-    let name = match tool_part_name(block) {
-        Some(name) => name,
-        None => {
-            return PartOutcome::Unresolved {
-                reason: "data_tool_not_string",
-            }
-        }
-    };
-    let state = block.get("state");
-    let input = state
+/// The searchable input channel of a tool part: `name` + compact input JSON.
+/// The caller truncates it; the projector's whole-block projection stays the
+/// authority for readback.
+pub(crate) fn tool_input_projection(block: &Value) -> Option<String> {
+    let name = tool_part_name(block)?;
+    let input = block
+        .get("state")
         .and_then(|state| state.get("input"))
         .cloned()
         .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
-    let output = match tool_part_output(state) {
-        Ok(output) => output,
-        Err(reason) => return PartOutcome::Unresolved { reason },
+    Some(format!("{name}\n{}", compact_json(&input)))
+}
+
+fn project_tool(block: &Value) -> PartOutcome {
+    let Some(mut projection) = tool_input_projection(block) else {
+        return PartOutcome::Unresolved {
+            reason: "data_tool_not_string",
+        };
     };
-    let mut projection = String::new();
-    projection.push_str(&name);
     projection.push('\n');
-    projection.push_str(&compact_json(&input));
-    projection.push('\n');
-    projection.push_str(&output);
+    // A damaged output no longer hides the input: the block still projects to
+    // name + input, whose ref verifies; the projector separately decides not to
+    // emit an output unit and counts the unresolved output.
+    if let Ok(output) = tool_part_output(block.get("state")) {
+        projection.push_str(&output);
+    }
     PartOutcome::Text {
         projection,
         is_tool: true,
@@ -211,7 +236,10 @@ mod tests {
 
     fn tool_projection(block: Value) -> String {
         match classify_part(&PartData::Block(block)) {
-            PartOutcome::Text { projection, is_tool: true } => projection,
+            PartOutcome::Text {
+                projection,
+                is_tool: true,
+            } => projection,
             _ => panic!("expected a tool projection"),
         }
     }
@@ -289,13 +317,16 @@ mod tests {
             }
         );
 
+        // A damaged output must not take the input down with it: the block
+        // still reads back as name + input, and no output unit is produced.
         let data = PartData::Block(json!({
             "type": "tool", "tool": "bash", "state": {"output": 42}
         }));
         assert_eq!(
             classify_part(&data),
-            PartOutcome::Unresolved {
-                reason: "data_state_output_not_string"
+            PartOutcome::Text {
+                projection: "bash\n{}\n".into(),
+                is_tool: true
             }
         );
 
@@ -326,10 +357,52 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_projects_as_thinking_and_stays_out_of_text() {
+        let data = PartData::Block(json!({"type": "reasoning", "text": "thinkneedle"}));
+        assert_eq!(
+            classify_part(&data),
+            PartOutcome::Thinking {
+                projection: "thinkneedle".into()
+            }
+        );
+        let empty = PartData::Block(json!({"type": "reasoning"}));
+        assert_eq!(
+            classify_part(&empty),
+            PartOutcome::Thinking {
+                projection: String::new()
+            }
+        );
+        let encrypted = PartData::Block(json!({
+            "type": "reasoning",
+            "native": {"reasoningEncryptedContent": "cipher"}
+        }));
+        assert_eq!(
+            classify_part(&encrypted),
+            PartOutcome::Thinking {
+                projection: String::new()
+            }
+        );
+        let damaged = PartData::Block(json!({"type": "reasoning", "text": 7}));
+        assert_eq!(
+            classify_part(&damaged),
+            PartOutcome::Unresolved {
+                reason: "data_reasoning_not_string"
+            }
+        );
+    }
+
+    #[test]
     fn metadata_types_are_ignored_by_literal() {
         for literal in [
-            "snapshot", "patch", "file", "agent", "compaction", "retry", "subtask", "widget",
-            "reasoning", "step",
+            "snapshot",
+            "patch",
+            "file",
+            "agent",
+            "compaction",
+            "retry",
+            "subtask",
+            "widget",
+            "step",
         ] {
             let data = PartData::Block(json!({"type": literal}));
             assert_eq!(

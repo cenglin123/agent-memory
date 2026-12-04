@@ -16,6 +16,7 @@ use crate::recall::contract::{
 use crate::recall::domain::{classify_access, AccessDecision};
 use crate::recall::hash::{file_sha256_streaming, root_sha256, sha256_hex, TextRange};
 use crate::recall::port::model::PortError;
+use crate::recall::port::sqlite_v2::session_parts;
 use crate::recall::port::{classify_part, read_line_bounded, resolve, BoundedLine, PartOutcome};
 use crate::recall::providers::archive::{self as archive_provider, Unit};
 use crate::recall::providers::claude_code::{self, ClaudeRecordOutcome};
@@ -1162,8 +1163,12 @@ pub(crate) fn read_parts_after_resolve(
         ));
     }
     let projection = match classify_part(&part.data) {
-        PartOutcome::Text { projection, .. } if !projection.is_empty() => projection,
-        PartOutcome::Text { .. } => {
+        PartOutcome::Text { projection, .. } | PartOutcome::Thinking { projection }
+            if !projection.is_empty() =>
+        {
+            projection
+        }
+        PartOutcome::Text { .. } | PartOutcome::Thinking { .. } => {
             return Err(RecallError::new(
                 codes::REF_OUT_OF_RANGE,
                 "ref points at an empty part projection",
@@ -1212,8 +1217,17 @@ pub(crate) fn read_parts_after_resolve(
         }
     }
 
+    // Tool/reasoning refs are not part of the text context window (that list
+    // stays text-only, see `parts_for_session`), but a caller must still be able
+    // to read one: return just that part instead of failing with
+    // `REF_LOCATOR_MISSING`.
+    let pointer = reference.locator.pointer.as_deref().unwrap_or("");
+    let non_text = matches!(
+        reference.locator.part_type.as_deref(),
+        Some("tool") | Some("reasoning")
+    ) || matches!(pointer, "/reasoning" | "/state/input" | "/state/output");
     let windows: Vec<(Locator, String)> =
-        if request.context_before == 0 && request.context_after == 0 {
+        if (request.context_before == 0 && request.context_after == 0) || non_text {
             vec![(part.locator.clone(), projection.clone())]
         } else {
             let mut health = crate::recall::port::Health::default();
@@ -3566,6 +3580,7 @@ fn locator_without_marker(value: &Value, schema_gen: &str) -> Result<Locator, Re
                     "session_id",
                     "session_message_id",
                     "part_id",
+                    "part_type",
                     "pointer",
                     "archive_fallback",
                 ],
@@ -3577,24 +3592,67 @@ fn locator_without_marker(value: &Value, schema_gen: &str) -> Result<Locator, Re
             } else {
                 None
             };
-            if part_id.is_some() && pointer != "/text" {
-                return Err(RecallError::invalid(
-                    "ref.locator.pointer",
-                    "invalid_pointer",
-                    "session_part pointer must be /text",
-                ));
+            let part_type = optional_string(map, "part_type", "ref.locator")?;
+            if let Some(part_type) = part_type.as_deref() {
+                if !matches!(part_type, "text" | "tool" | "reasoning") {
+                    return Err(RecallError::invalid(
+                        "ref.locator.part_type",
+                        "unsupported_part_type",
+                        "part_type must be text, tool or reasoning",
+                    ));
+                }
             }
-            if parse_content_pointer(&pointer).is_none() {
-                return Err(RecallError::invalid(
-                    "ref.locator.pointer",
-                    "invalid_pointer",
-                    "pointer must be /text or /content/{i}",
-                ));
+            if part_id.is_some() {
+                if !matches!(
+                    pointer.as_str(),
+                    "/text" | "/reasoning" | "/state/input" | "/state/output"
+                ) {
+                    return Err(RecallError::invalid(
+                        "ref.locator.pointer",
+                        "invalid_pointer",
+                        "session_part pointer must be /text, /reasoning, /state/input or /state/output",
+                    ));
+                }
+                if part_type.is_none() && session_parts::type_from_pointer(&pointer).is_none() {
+                    return Err(RecallError::invalid(
+                        "ref.locator.pointer",
+                        "invalid_pointer",
+                        "session_part pointer must name the part type",
+                    ));
+                }
+            } else {
+                if part_type.is_some() {
+                    return Err(RecallError::invalid(
+                        "ref.locator.part_type",
+                        "unexpected_key",
+                        "part_type requires a part_id",
+                    ));
+                }
+                if parse_content_pointer(&pointer).is_none() {
+                    return Err(RecallError::invalid(
+                        "ref.locator.pointer",
+                        "invalid_pointer",
+                        "pointer must be /text or /content/{i}",
+                    ));
+                }
             }
             let session_id = required_string(map, "session_id", "ref.locator")?;
             let message_id = required_string(map, "session_message_id", "ref.locator")?;
             Ok(match part_id {
-                Some(part_id) => Locator::v2_part(&session_id, &message_id, &part_id),
+                Some(part_id) => {
+                    let mut locator = Locator::v2_part(
+                        &session_id,
+                        &message_id,
+                        &part_id,
+                        part_type.as_deref().unwrap_or(""),
+                        &pointer,
+                    );
+                    // A legacy four-key ref keeps exactly that shape.
+                    if part_type.is_none() {
+                        locator.part_type = None;
+                    }
+                    locator
+                }
                 None => Locator::v2(&session_id, &message_id, &pointer),
             })
         }

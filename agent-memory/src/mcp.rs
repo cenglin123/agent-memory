@@ -159,12 +159,12 @@ fn tools_list() -> Value {
             "until": {"type": "string", "minLength": 1},
             "roles": {
                 "type": "array",
-                "items": {"type": "string", "enum": ["user", "assistant", "tool"]},
+                "items": {"type": "string", "enum": ["user", "assistant", "tool", "doc", "system", "synthetic"]},
                 "minItems": 1
             },
             "kinds": {
                 "type": "array",
-                "items": {"type": "string", "enum": ["text", "tool_input", "tool_output"]},
+                "items": {"type": "string", "enum": ["text", "tool_input", "tool_output", "reasoning"]},
                 "minItems": 1
             },
             "session_kinds": {
@@ -869,6 +869,6 @@ mod tests {
         assert_eq!(PARSE_ERROR, -32700);
         assert_eq!(INVALID_PARAMS, -32602);
         assert_eq!(UNKNOWN_METHOD, -32601);
-        assert_eq!(contract_version(), 3);
+        assert_eq!(contract_version(), 4);
     }
 }

@@ -2605,7 +2605,7 @@ fn a19_other_provider_response_keys_are_unchanged() {
     let path = home.root.join("recall-docs.json");
     std::fs::write(&path, serde_json::to_string_pretty(&config).unwrap()).unwrap();
     let response = search(json!({"query": "needle", "sources": ["docs"]}), &path);
-    assert_eq!(response["contract_version"], 3, "{response}");
+    assert_eq!(response["contract_version"], 4, "{response}");
     // No cache for this docs source: the scan answers with INDEX_REQUIRED,
     // exactly as HEAD does. Version 3 is the only allowed difference.
     assert_eq!(

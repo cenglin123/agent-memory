@@ -51,6 +51,13 @@ pub struct Locator {
     pub message_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub part_id: Option<String>,
+    /// `sqlite-v2` side-table part type (`text` / `tool` / `reasoning`). The
+    /// source identifies a part by `(message_id, ordinal, type)`, so the
+    /// ordinal alone is ambiguous when a text and a reasoning part share it.
+    /// Optional: refs written before this field resolve by `pointer`, and a
+    /// ref that cannot be disambiguated is rejected instead of guessing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_message_id: Option<String>,
     /// Decompressed, 0-based line ordinal (`codex-rollout-v1` only). Missing
@@ -95,6 +102,7 @@ impl Locator {
         self.session_id.is_none()
             && self.message_id.is_none()
             && self.part_id.is_none()
+            && self.part_type.is_none()
             && self.session_message_id.is_none()
             && self.record_index.is_none()
             && self.event_seq.is_none()
@@ -120,6 +128,11 @@ impl Locator {
         let mut right = other.clone();
         left.archive_fallback = None;
         right.archive_fallback = None;
+        // `part_type` narrows which row an ordinal names, it is not a
+        // coordinate: a pre-0.3 ref (no type) and a new one (typed) still
+        // point at the same part when the pointer agrees.
+        left.part_type = None;
+        right.part_type = None;
         left == right
     }
 
@@ -128,6 +141,7 @@ impl Locator {
             session_id: Some(session_id.to_string()),
             message_id: Some(message_id.to_string()),
             part_id: Some(part_id.to_string()),
+            part_type: None,
             session_message_id: None,
             record_index: None,
             event_seq: None,
@@ -144,6 +158,7 @@ impl Locator {
             session_id: Some(session_id.to_string()),
             message_id: None,
             part_id: None,
+            part_type: None,
             session_message_id: Some(session_message_id.to_string()),
             record_index: None,
             event_seq: None,
@@ -155,11 +170,20 @@ impl Locator {
         }
     }
 
-    /// A SQLite V2 text part in the optional `session_part` table.
-    pub fn v2_part(session_id: &str, session_message_id: &str, part_id: &str) -> Self {
+    /// A SQLite V2 part in the optional `session_part` table. `part_type`
+    /// disambiguates rows that share an ordinal (live OpenCode keys parts by
+    /// `(message_id, ordinal, type)`); `pointer` names the channel inside it.
+    pub fn v2_part(
+        session_id: &str,
+        session_message_id: &str,
+        part_id: &str,
+        part_type: &str,
+        pointer: &str,
+    ) -> Self {
         Self {
             part_id: Some(part_id.to_string()),
-            ..Self::v2(session_id, session_message_id, "/text")
+            part_type: Some(part_type.to_string()),
+            ..Self::v2(session_id, session_message_id, pointer)
         }
     }
 
@@ -173,6 +197,7 @@ impl Locator {
             session_id: Some(session_id.to_string()),
             message_id: message_id.map(|value| value.to_string()),
             part_id: None,
+            part_type: None,
             session_message_id: None,
             record_index: Some(record_index),
             event_seq: None,
@@ -198,6 +223,7 @@ impl Locator {
             session_id: Some(session_id.to_string()),
             message_id: None,
             part_id: None,
+            part_type: None,
             session_message_id: None,
             record_index: Some(record_index),
             event_seq,
@@ -217,6 +243,7 @@ impl Locator {
             session_id: None,
             message_id: None,
             part_id: None,
+            part_type: None,
             session_message_id: None,
             record_index: None,
             event_seq: None,
@@ -295,7 +322,13 @@ pub fn locator_schema(source_kind: &str, schema_gen: &str) -> Option<&'static [&
         (_, SCHEMA_JSON_LEGACY_V1) | (_, SCHEMA_SQLITE_V1) => {
             Some(&["session_id", "message_id", "part_id"])
         }
-        (_, SCHEMA_SQLITE_V2) => Some(&["session_id", "session_message_id", "part_id", "pointer"]),
+        (_, SCHEMA_SQLITE_V2) => Some(&[
+            "session_id",
+            "session_message_id",
+            "part_id",
+            "pointer",
+            "part_type",
+        ]),
         (SOURCE_KIND_CODEX, SCHEMA_CODEX_ROLLOUT_V1) => {
             Some(&["session_id", "message_id", "record_index", "pointer"])
         }

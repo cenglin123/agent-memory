@@ -2246,6 +2246,9 @@ fn index_session_rows(
             &row.message_type,
             &row.row_sha256,
             &value,
+            0,
+            None,
+            None,
         );
         if units.is_empty() {
             continue;
@@ -2329,6 +2332,17 @@ fn index_v1_session_rows(
             part.locator.clone(),
             block,
             outcome,
+            match block.get("type").and_then(Value::as_str) {
+                Some("tool") => "tool",
+                Some("reasoning") => "reasoning",
+                _ => "text",
+            },
+            0,
+            "",
+            0,
+            None,
+            None,
+            None,
         );
         if units.is_empty() {
             continue;

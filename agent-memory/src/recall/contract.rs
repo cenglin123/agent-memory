@@ -7,7 +7,7 @@
 use serde::Serialize;
 
 /// Version of this crate's own response contract (not the KB child contract).
-pub const CONTRACT_VERSION: u32 = 3;
+pub const CONTRACT_VERSION: u32 = 4;
 
 /// Stage 7 §C: the frozen `ask.py` time-decay triple. It is appended **only**
 /// by `eval-recall` (through the KB provider's internal option) so a
@@ -154,6 +154,9 @@ pub const WARN_RECENT_TAIL_BUDGET: &str = "WARN_RECENT_TAIL_BUDGET";
 /// `memory_recent`: a bounded backwards window ended before the requested
 /// number of turns was reached.
 pub const WARN_RECENT_TAIL_WINDOW: &str = "WARN_RECENT_TAIL_WINDOW";
+/// `memory_search`: a channel has source-side evidence that the index missed it
+/// (confirmed by `index-health`, not merely a time-gap hint).
+pub const WARN_INDEX_KIND_STALE: &str = "WARN_INDEX_KIND_STALE";
 
 /// The configuration names a source whose `kind` this binary does not know
 /// (written by a newer installer). The source is skipped instead of failing
@@ -174,12 +177,13 @@ pub const RECENT_WARNING_CODES: [&str; 4] = [
 ];
 
 /// `memory_search` warning code set (closed).
-pub const SEARCH_WARNING_CODES: [&str; 5] = [
+pub const SEARCH_WARNING_CODES: [&str; 6] = [
     WARN_RERANK_UNAVAILABLE,
     WARN_RERANK_TIMEOUT,
     WARN_GRAPH_FALLBACK,
     WARN_SOURCE_KIND_UNSUPPORTED,
     WARN_CONFIG_KEY_UNSUPPORTED,
+    WARN_INDEX_KIND_STALE,
 ];
 
 /// `memory_read` warning code set (closed).
@@ -270,13 +274,30 @@ pub const ROLE_USER: &str = "user";
 pub const ROLE_DOC: &str = "doc";
 pub const ROLE_ASSISTANT: &str = "assistant";
 pub const ROLE_TOOL: &str = "tool";
-pub const ALL_ROLES: [&str; 4] = [ROLE_USER, ROLE_ASSISTANT, ROLE_TOOL, ROLE_DOC];
+/// Message-level roles the OpenCode projector now reports truthfully.
+pub const ROLE_SYSTEM: &str = "system";
+pub const ROLE_SYNTHETIC: &str = "synthetic";
+pub const ALL_ROLES: [&str; 6] = [
+    ROLE_USER,
+    ROLE_ASSISTANT,
+    ROLE_TOOL,
+    ROLE_DOC,
+    ROLE_SYSTEM,
+    ROLE_SYNTHETIC,
+];
 
 pub const UNIT_KIND_TEXT: &str = "text";
 pub const UNIT_KIND_TOOL_INPUT: &str = "tool_input";
 pub const UNIT_KIND_TOOL_OUTPUT: &str = "tool_output";
-pub const ALL_UNIT_KINDS: [&str; 3] =
-    [UNIT_KIND_TEXT, UNIT_KIND_TOOL_INPUT, UNIT_KIND_TOOL_OUTPUT];
+/// Reasoning blocks: indexed and readable, but never returned unless the caller
+/// explicitly asks for `kinds:["reasoning"]`.
+pub const UNIT_KIND_REASONING: &str = "reasoning";
+pub const ALL_UNIT_KINDS: [&str; 4] = [
+    UNIT_KIND_TEXT,
+    UNIT_KIND_TOOL_INPUT,
+    UNIT_KIND_TOOL_OUTPUT,
+    UNIT_KIND_REASONING,
+];
 
 pub const SESSION_KIND_INTERACTIVE: &str = "interactive";
 pub const SESSION_KIND_WORKER: &str = "worker";
@@ -307,7 +328,8 @@ pub const SCORE_KIND_BM25: &str = "bm25";
 pub const RANK_BASIS_FULLTEXT_INDEX: &str = "fulltext_index";
 
 /// Frozen `ref` key set.
-pub const REF_KEYS: [&str; 8] = [    "source_id",
+pub const REF_KEYS: [&str; 8] = [
+    "source_id",
     "source_kind",
     "root_sha256",
     "rel_path",
@@ -602,6 +624,16 @@ pub struct WarningEntry {
 }
 
 impl WarningEntry {
+    pub fn index_kind_stale(source_id: Option<String>, stale_kinds: Vec<String>) -> Self {
+        WarningEntry {
+            scope: "source",
+            source_id,
+            hit_id: None,
+            code: WARN_INDEX_KIND_STALE,
+            detail: Some(serde_json::json!({ "stale_kinds": stale_kinds })),
+        }
+    }
+
     pub fn file_stale(source_id: Option<String>, detail: Option<serde_json::Value>) -> Self {
         WarningEntry {
             scope: "ref",

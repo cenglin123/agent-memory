@@ -14,7 +14,8 @@ use super::row::{Row, ROW_COLUMNS};
 
 /// Column ordinal just past [`ROW_COLUMNS`] — where a trailing computed score
 /// column lands (`bm25(units) AS score`).
-const ROW_COLUMNS_COUNT: usize = 20;use super::{
+const ROW_COLUMNS_COUNT: usize = 20;
+use super::{
     fts_phrase, match_expression, open_for_query, parse_terms, IndexMeta, Order, Term,
     CANDIDATE_WINDOW,
 };
@@ -182,6 +183,12 @@ fn run_query(
 
     let mut values: Vec<Box<dyn ToSql>> = vec![Box::new(expression.to_string())];
     let mut where_sql = String::from("units MATCH ?1");
+    // Reasoning is indexed but hidden unless the caller names it explicitly,
+    // across exact and hybrid lexical channels alike.
+    let reasoning_excluded = filters.kinds.is_none();
+    if reasoning_excluded {
+        where_sql.push_str(" AND kind <> 'reasoning'");
+    }
     if let Some(since) = filters.since_ms {
         values.push(Box::new(since));
         where_sql.push_str(&format!(" AND ts >= ?{}", values.len()));
@@ -208,10 +215,7 @@ fn run_query(
             values.push(Box::new(item.clone()));
             placeholders.push(format!("?{}", values.len()));
         }
-        where_sql.push_str(&format!(
-            " AND {column} IN ({})",
-            placeholders.join(", ")
-        ));
+        where_sql.push_str(&format!(" AND {column} IN ({})", placeholders.join(", ")));
     }
 
     let (order_sql, score_sql) = match filters.order {
@@ -272,12 +276,7 @@ fn run_query(
 
     if filters.group_by_session {
         for hit in kept.iter_mut() {
-            let session_id = hit
-                .hit
-                .locator
-                .session_id
-                .clone()
-                .unwrap_or_default();
+            let session_id = hit.hit.locator.session_id.clone().unwrap_or_default();
             let count = group_counts.get(&session_id).copied().unwrap_or(0);
             if let Some(exact) = hit.exact.as_mut() {
                 exact.session_hits = Some(count);
@@ -297,6 +296,9 @@ fn run_query(
     detail.insert("order".into(), json!(filters.order.as_str()));
     detail.insert("candidates".into(), json!(considered));
     detail.insert("group_by_session".into(), json!(filters.group_by_session));
+    if reasoning_excluded {
+        detail.insert("reasoning_excluded".into(), json!(true));
+    }
     detail.insert("short_terms".into(), json!(short.len()));
     if dropped_short > 0 {
         detail.insert("dropped_short_terms".into(), json!(dropped_short));
@@ -322,7 +324,23 @@ fn run_query(
     let mut outer = Map::new();
     outer.insert("exact".into(), Value::Object(detail));
     outer.insert("resolved_mode".into(), json!("exact"));
+    let mut warnings = Vec::new();
     if let Some(coverage) = super::coverage::source_coverage(config, source) {
+        if let Some(stale) = coverage
+            .get("stale_kinds")
+            .and_then(Value::as_array)
+            .filter(|kinds| !kinds.is_empty())
+        {
+            let kinds: Vec<String> = stale
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect();
+            warnings.push(crate::recall::contract::WarningEntry::index_kind_stale(
+                Some(source.source_id.clone()),
+                kinds,
+            ));
+        }
         outer.insert("coverage".into(), coverage);
     }
     Ok(SourceOutcome {
@@ -331,7 +349,7 @@ fn run_query(
         code: None,
         detail: Some(Value::Object(outer)),
         hits: kept,
-        warnings: Vec::new(),
+        warnings,
         error_message: None,
         side_effects: Vec::new(),
         violations: Vec::new(),

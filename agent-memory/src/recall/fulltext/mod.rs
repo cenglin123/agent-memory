@@ -35,6 +35,7 @@ pub mod build;
 pub mod coverage;
 pub mod digest;
 pub mod fallback;
+pub mod freshness;
 pub mod hybrid;
 pub mod query;
 pub(crate) mod row;
@@ -85,7 +86,7 @@ pub const PROJECTOR_VERSION: &str = "projector-2";
 pub const CLAUDE_PROJECTOR_VERSION: &str = "projector-3-claude-qcmd";
 
 /// OpenCode V2: old live indexes did not include assistant side-table text.
-pub const OPENCODE_PROJECTOR_VERSION: &str = "projector-3-opencode-session-part";
+pub const OPENCODE_PROJECTOR_VERSION: &str = "projector-4-opencode-parts";
 
 /// Device notes: the indexed projection now carries the frontmatter summary as
 /// the row title and indexes tags. A device index built by `projector-2` has
@@ -287,7 +288,7 @@ pub fn codex_session_kind(source: Option<&str>) -> &'static str {
 // ---------------------------------------------------------------------------
 
 /// One searchable projection of one source record.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Unit {
     pub session_id: String,
     pub session_kind: &'static str,
@@ -312,6 +313,21 @@ pub struct Unit {
     /// Stage-2 S5: `live` (default) or `archive` (built from committed
     /// evidence because the session is gone from the live source).
     pub origin: &'static str,
+    /// Message type the unit came from (`user`/`assistant`/`system`/...).
+    pub message_type: String,
+    /// Part type inside the message (`message_text`/`text`/`tool`/`reasoning`).
+    /// Together with `part_ordinal` it is the part identity; empty for
+    /// providers that have no parts.
+    pub part_type: &'static str,
+    /// Part ordinal inside the message; `0` for message-level text, `-1` when
+    /// the provider has no part concept.
+    pub part_ordinal: i64,
+    /// `session_message.seq`; `0` when the schema has no `seq` column.
+    pub message_seq: i64,
+    pub agent: Option<String>,
+    pub model: Option<String>,
+    pub tool_name: Option<String>,
+    pub call_id: Option<String>,
 }
 
 impl Unit {
@@ -473,6 +489,9 @@ pub struct IndexMeta {
     /// indexed without an archive source (every pre-S5 index answers exactly
     /// as before).
     pub fallback: Option<FallbackMeta>,
+    /// Per-kind freshness snapshot computed at build finalize. Empty on an
+    /// index written before this field or by a non-OpenCode source.
+    pub kind_stats: std::collections::BTreeMap<String, freshness::KindStat>,
 }
 
 impl IndexMeta {
@@ -490,6 +509,7 @@ impl IndexMeta {
             skipped_oversize: 0,
             watermark,
             fallback: None,
+            kind_stats: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -555,6 +575,9 @@ impl IndexMeta {
                 .unwrap_or(0),
             watermark,
             fallback: get("fallback").and_then(|raw| serde_json::from_str(&raw).ok()),
+            kind_stats: get("kind_stats")
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default(),
         }))
     }
 
@@ -582,6 +605,12 @@ impl IndexMeta {
                 serde_json::to_string(fallback).unwrap_or_else(|_| "null".into()),
             ));
         }
+        if !self.kind_stats.is_empty() {
+            entries.push((
+                "kind_stats",
+                serde_json::to_string(&self.kind_stats).unwrap_or_else(|_| "{}".into()),
+            ));
+        }
         let mut statement = conn.prepare("INSERT INTO meta(key, value) VALUES (?1, ?2)")?;
         for (key, value) in entries {
             statement.execute(rusqlite::params![key, value])?;
@@ -607,7 +636,17 @@ CREATE TABLE IF NOT EXISTS doc_keys (
     rel_path TEXT,
     digest TEXT,
     origin TEXT NOT NULL DEFAULT 'live',
-    ts INTEGER NOT NULL DEFAULT 0
+    ts INTEGER NOT NULL DEFAULT 0,
+    kind TEXT NOT NULL DEFAULT '',
+    message_type TEXT NOT NULL DEFAULT '',
+    part_type TEXT NOT NULL DEFAULT '',
+    part_ordinal INTEGER NOT NULL DEFAULT -1,
+    message_seq INTEGER NOT NULL DEFAULT 0,
+    agent TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    tool_name TEXT NOT NULL DEFAULT '',
+    call_id TEXT NOT NULL DEFAULT '',
+    index_sha256 TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS doc_keys_message ON doc_keys(session_id, message_id);
 CREATE INDEX IF NOT EXISTS doc_keys_rel_path ON doc_keys(rel_path);
@@ -683,10 +722,12 @@ pub const NARROW_FINGERPRINT_KEY: &str = "narrow_fingerprint";
 
 /// Layout generation of the **narrow** bookkeeping columns, stored in the
 /// database's `user_version` (not in `meta`, which every build rewrites):
-/// `0` = an index written before them, `1` = current. The version is written in
-/// the same transaction as the backfill, so a crash rolls both back and the next
-/// open migrates again instead of trusting half-filled columns.
-const NARROW_LAYOUT_VERSION: i64 = 1;
+/// `0` = an index written before them, `1` = timestamp/title only, `2` =
+/// part identity metadata (`kind`/`part_type`/`part_ordinal`/`message_*`/
+/// `agent`/`model`/`tool_name`/`call_id`/`index_sha256`). The version is
+/// written in the same transaction as the backfill, so a crash rolls both back
+/// and the next open migrates again instead of trusting half-filled columns.
+const NARROW_LAYOUT_VERSION: i64 = 2;
 
 /// Widen the two **narrow** tables (`doc_keys`, `conversation_units`) with the
 /// columns a refresh needs without reading the FTS5 body, and backfill them once.
@@ -708,29 +749,50 @@ fn migrate_narrow_columns(conn: &Connection) -> rusqlite::Result<()> {
     if version >= NARROW_LAYOUT_VERSION {
         return Ok(());
     }
-    let add_ts = !table_columns(conn, "doc_keys")
-        .iter()
-        .any(|name| name == "ts");
-    let add_title = !table_columns(conn, "conversation_units")
-        .iter()
-        .any(|name| name == "title");
     let _phase = crate::cost::phase("index_migration");
     let reads_before = pages_read(conn);
     let tx = conn.unchecked_transaction()?;
-    if add_ts {
-        add_column(&tx, "doc_keys", "ts INTEGER NOT NULL DEFAULT 0")?;
+    if version < 1 {
+        let add_ts = !table_columns(&tx, "doc_keys")
+            .iter()
+            .any(|name| name == "ts");
+        let add_title = !table_columns(&tx, "conversation_units")
+            .iter()
+            .any(|name| name == "title");
+        if add_ts {
+            add_column(&tx, "doc_keys", "ts INTEGER NOT NULL DEFAULT 0")?;
+        }
+        if add_title {
+            add_column(&tx, "conversation_units", "title TEXT NOT NULL DEFAULT ''")?;
+        }
+        // Both columns, even when only one was missing: the file is being
+        // migrated anyway, and a partial layout says nothing about the column
+        // it already had. No relabel detection: a column that did not exist a
+        // moment ago is all defaults.
+        let outcome = backfill_narrow_columns(&tx, true, true, false)?;
+        crate::cost::counter("index.narrow_backfill_rows", outcome.rows);
     }
-    if add_title {
-        add_column(&tx, "conversation_units", "title TEXT NOT NULL DEFAULT ''")?;
+    // v1 -> v2: part identity metadata. The columns are added to every older
+    // file; `kind`/`part_ordinal`/`part_type` are derived from the existing
+    // `doc_key`/`locator`, never from `units` (no FTS5 scan here).
+    for declaration in PART_METADATA_COLUMNS {
+        let name = declaration
+            .split_whitespace()
+            .next()
+            .expect("column declaration");
+        if !table_columns(&tx, "doc_keys")
+            .iter()
+            .any(|existing| existing == name)
+        {
+            add_column(&tx, "doc_keys", declaration)?;
+        }
     }
-    // Both columns, even when only one was missing: the file is being migrated
-    // anyway, and a partial layout says nothing about the column it already had.
-    // No relabel detection: a column that did not exist a moment ago is all
-    // defaults, and a rename needs both columns to be visible.
-    let outcome = backfill_narrow_columns(&tx, true, true, false)?;
-    crate::cost::counter("index.narrow_backfill_rows", outcome.rows);
+    if version < 2 && needs_part_metadata_backfill(&tx)? {
+        let rows = backfill_part_metadata(&tx)?;
+        crate::cost::counter("index.part_metadata_backfill_rows", rows);
+    }
     // The file is consistent now, so record it: the repair after this function
-    // would otherwise restage the same rows a second time on every pre-004a file.
+    // would otherwise restage the same rows a second time.
     record_narrow_fingerprint(&tx)?;
     tx.execute_batch(&format!("PRAGMA user_version = {NARROW_LAYOUT_VERSION}"))?;
     tx.commit()?;
@@ -739,6 +801,114 @@ fn migrate_narrow_columns(conn: &Connection) -> rusqlite::Result<()> {
         pages_read(conn).saturating_sub(reads_before),
     );
     Ok(())
+}
+
+/// The v2 narrow columns, in declaration order. `ts`/`title` are v1 and handled
+/// above; these are additive only.
+const PART_METADATA_COLUMNS: [&str; 10] = [
+    "kind TEXT NOT NULL DEFAULT ''",
+    "message_type TEXT NOT NULL DEFAULT ''",
+    "part_type TEXT NOT NULL DEFAULT ''",
+    "part_ordinal INTEGER NOT NULL DEFAULT -1",
+    "message_seq INTEGER NOT NULL DEFAULT 0",
+    "agent TEXT NOT NULL DEFAULT ''",
+    "model TEXT NOT NULL DEFAULT ''",
+    "tool_name TEXT NOT NULL DEFAULT ''",
+    "call_id TEXT NOT NULL DEFAULT ''",
+    "index_sha256 TEXT NOT NULL DEFAULT ''",
+];
+
+/// Derive `kind`/`part_ordinal`/`part_type` from each row's own key and locator.
+///
+/// This is a narrow-table-only pass (one PK lookup per row); it never touches
+/// the FTS5 body. `index_sha256` is left empty for old rows: only the projector
+/// that owns the channel body can compute it, and the next rebuild writes it.
+/// True when at least one row still carries the default `kind`. An index
+/// migrated from v1 has the column added all-defaults; a fixture that only
+/// dropped `ts` already has the derived columns and needs no second pass.
+fn needs_part_metadata_backfill(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM doc_keys WHERE kind = '' LIMIT 1)",
+        [],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|value| value != 0)
+}
+
+fn backfill_part_metadata(conn: &Connection) -> rusqlite::Result<u64> {
+    // Stage the derived values (one narrow scan) and apply them with one
+    // set-based UPDATE. A per-row `UPDATE ... WHERE doc_key = ?` touches the
+    // primary key, the new metadata indexes and the narrow pages once per row;
+    // at 300k rows that is a multiple of the file in page reads for a value
+    // that is derivable in one pass.
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS temp.part_metadata_fill;
+         CREATE TEMP TABLE part_metadata_fill (
+             doc_key TEXT PRIMARY KEY,
+             kind TEXT NOT NULL,
+             part_ordinal INTEGER NOT NULL,
+             part_type TEXT NOT NULL
+         );",
+    )?;
+    let mut select = conn.prepare("SELECT doc_key FROM doc_keys")?;
+    let mut insert = conn.prepare(
+        "INSERT INTO part_metadata_fill(doc_key, kind, part_ordinal, part_type) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    let rows = select.query_map([], |row| row.get::<_, String>(0))?;
+    let mut count = 0u64;
+    for row in rows {
+        let doc_key = row?;
+        let (kind, ordinal, part_type) = part_metadata(&doc_key);
+        insert.execute(params![doc_key, kind, ordinal, part_type])?;
+        count += 1;
+    }
+    conn.execute_batch(
+        "UPDATE doc_keys SET
+             kind = fill.kind,
+             part_ordinal = fill.part_ordinal,
+             part_type = fill.part_type
+           FROM part_metadata_fill AS fill
+          WHERE fill.doc_key = doc_keys.doc_key;
+         DROP TABLE part_metadata_fill;",
+    )?;
+    Ok(count)
+}
+
+/// `(kind, part_ordinal, part_type)` a pre-v2 row can recover on its own.
+fn part_metadata(doc_key: &str) -> (String, i64, String) {
+    let mut segments = doc_key.split('\u{1f}');
+    let _source = segments.next();
+    let _rel_path = segments.next();
+    let locator = segments.next().unwrap_or_default();
+    let kind = segments.next().unwrap_or_default().to_string();
+    let locator: serde_json::Value =
+        serde_json::from_str(locator).unwrap_or(serde_json::Value::Null);
+    let pointer = locator
+        .get("pointer")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let part_type = locator
+        .get("part_type")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| match kind.as_str() {
+            "text" => "text".to_string(),
+            "tool_input" | "tool_output" => "tool".to_string(),
+            "reasoning" => "reasoning".to_string(),
+            _ => String::new(),
+        });
+    let ordinal = locator
+        .get("part_id")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|value| value.parse::<i64>().ok())
+        .or_else(|| {
+            pointer
+                .strip_prefix("/content/")
+                .and_then(|index| index.parse::<i64>().ok())
+        })
+        .unwrap_or(if pointer == "/text" { 0 } else { -1 });
+    (kind, ordinal, part_type)
 }
 
 /// The index the narrow columns need. It is created here (not in `SCHEMA_SQL`)
@@ -750,7 +920,13 @@ fn migrate_narrow_columns(conn: &Connection) -> rusqlite::Result<()> {
 /// the full restage needs no candidate lookup, and the leftovers are harmless
 /// (they only hold rows that still carry a default value).
 fn ensure_narrow_indexes(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch("CREATE INDEX IF NOT EXISTS doc_keys_ts ON doc_keys(ts);")
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS doc_keys_ts ON doc_keys(ts);
+         CREATE INDEX IF NOT EXISTS doc_keys_kind_ts ON doc_keys(kind, ts);
+         CREATE INDEX IF NOT EXISTS doc_keys_session_kind ON doc_keys(session_id, kind);
+         CREATE INDEX IF NOT EXISTS doc_keys_export
+             ON doc_keys(session_id, message_seq, part_ordinal);",
+    )
 }
 
 /// `(row count, max rowid)` of the narrow key table.
@@ -828,6 +1004,12 @@ fn repair_narrow_columns(conn: &Connection) -> rusqlite::Result<()> {
     let reads_before = pages_read(conn);
     let tx = conn.unchecked_transaction()?;
     let outcome = backfill_narrow_columns(&tx, true, true, true)?;
+    // A writer that predates the v2 columns leaves them at their defaults.
+    // They are derivable from the row's own key/locator, so restage them here
+    // instead of waiting for a rebuild.
+    if needs_part_metadata_backfill(&tx)? {
+        backfill_part_metadata(&tx)?;
+    }
     if !outcome.relabelled.is_empty() {
         record_narrow_relabel_sessions(&tx, &outcome.relabelled)?;
     }
@@ -1685,6 +1867,16 @@ pub mod watermark {
         /// `skipped_oversize` stays a current count (see [`OversizeRow`]).
         #[serde(default)]
         pub oversize_rows: Vec<OversizeRow>,
+        /// Highest `session_part.rowid` observed. A part appended to an old
+        /// message does not move `session_message`'s rowid, so the message tail
+        /// alone would wait for the rolling slice; this tail sees it next round.
+        #[serde(default)]
+        pub part_max_rowid: Option<i64>,
+        /// Highest `session_part.time_updated` observed. A tool part that turns
+        /// from running to completed updates in place (same rowid); this clock
+        /// is the only cheap signal for it.
+        #[serde(default)]
+        pub part_max_updated: i64,
     }
 
     impl JsonlWatermark {

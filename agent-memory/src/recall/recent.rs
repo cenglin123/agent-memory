@@ -28,7 +28,7 @@ use crate::recall::contract::{
 };
 use crate::recall::fulltext::build::{
     claude_record_units, codex_files, codex_marker_from_reader, codex_record_units,
-    dsh_record_units, opencode_part_unit, opencode_units, truncate_chars, BuildError, CodexMarker,
+    dsh_record_units, opencode_part_units, opencode_units, truncate_chars, BuildError, CodexMarker,
 };
 use crate::recall::fulltext::{
     claude_session_kind_with_entrypoint, codex_session_kind, opencode_session_kind, rfc3339,
@@ -1052,8 +1052,16 @@ fn opencode_tail(
             message_type.as_deref().unwrap_or(""),
             &sha256_hex(data.as_bytes()),
             &value,
+            0,
+            None,
+            None,
         );
         for unit in units.iter().rev() {
+            // Reasoning never becomes a recent turn; inline tool units keep
+            // their existing `tail_roles:["tool"]` behavior.
+            if unit.kind == crate::recall::contract::UNIT_KIND_REASONING {
+                continue;
+            }
             let role = if unit.kind == UNIT_KIND_TEXT {
                 unit.role
             } else {
@@ -1098,8 +1106,15 @@ fn opencode_part_turn(
 ) -> Option<RawTurn> {
     let mut turn: Option<RawTurn> = None;
     let mut remaining = max_chars;
-    session_parts::visit_message(conn, session_id, message_id, |part| {
-        let Some(unit) = opencode_part_unit(
+    let cols = session_parts::columns(conn).unwrap_or_default();
+    session_parts::visit_message(
+        conn,
+        cols,
+        session_id,
+        message_id,
+        session_parts::Policy::TextOnly,
+        |part| {
+        let Some(unit) = opencode_part_units(
             session_id,
             message_id,
             title,
@@ -1107,7 +1122,14 @@ fn opencode_part_turn(
             rel_path,
             time_created,
             &part,
-        ) else {
+            "assistant",
+            0,
+            None,
+            None,
+        )
+        .into_iter()
+        .find(|unit| unit.kind == crate::recall::contract::UNIT_KIND_TEXT)
+        else {
             return true;
         };
         // Use the same blank-line separator as SessionMessage's text projection.
@@ -1145,7 +1167,8 @@ fn opencode_part_turn(
             turn = Some(first);
             keep_reading
         }
-    })
+        },
+    )
     .ok()?;
     turn
 }

@@ -201,6 +201,37 @@ pub struct RecallConfig {
     /// ignored: it still fails as `unknown_key` so a typo is never silent.
     /// Version 1 keeps the original strict behavior (this list stays empty).
     pub unsupported_keys: Vec<String>,
+    /// Optional freshness thresholds; every field has a default, so a
+    /// configuration without this object behaves exactly as before.
+    pub freshness: FreshnessConfig,
+}
+
+/// `freshness` thresholds (plan §0.6.3 / §2.1). Durations are seconds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FreshnessConfig {
+    pub enabled: bool,
+    pub kind_lag_seconds: i64,
+    pub min_kind_rows: u64,
+    pub established_days: u64,
+    pub activity_window_seconds: i64,
+    pub probe_window_days: u64,
+    pub probe_max_rows: u64,
+    pub probe_max_ms: u64,
+}
+
+impl Default for FreshnessConfig {
+    fn default() -> Self {
+        FreshnessConfig {
+            enabled: true,
+            kind_lag_seconds: 259_200,
+            min_kind_rows: 50,
+            established_days: 3,
+            activity_window_seconds: 604_800,
+            probe_window_days: 30,
+            probe_max_rows: 200_000,
+            probe_max_ms: 2_000,
+        }
+    }
 }
 
 /// A configured source this binary cannot serve: its `kind` is unknown here.
@@ -342,7 +373,7 @@ impl RecallConfig {
         // by a newer installer). A spelling variant of a known key is still an
         // error, and v1 stays strict.
         const V1_TOP_KEYS: [&str; 4] = ["version", "sources", "source_order", "interpreter"];
-        const V2_TOP_KEYS: [&str; 7] = [
+        const V2_TOP_KEYS: [&str; 8] = [
             "version",
             "sources",
             "source_order",
@@ -350,6 +381,7 @@ impl RecallConfig {
             "domain",
             "telemetry",
             "cache_root",
+            "freshness",
         ];
         let mut unsupported_keys: Vec<String> = Vec::new();
         if v2 {
@@ -548,6 +580,12 @@ impl RecallConfig {
             }
         }
 
+        let freshness = if v2 {
+            parse_freshness(top.get("freshness"))?
+        } else {
+            FreshnessConfig::default()
+        };
+
         Ok(RecallConfig {
             version,
             sources,
@@ -558,8 +596,78 @@ impl RecallConfig {
             cache_root,
             unsupported_sources,
             unsupported_keys,
+            freshness,
         })
     }
+}
+
+fn parse_freshness(value: Option<&Value>) -> Result<FreshnessConfig, RecallError> {
+    let Some(value) = value else {
+        return Ok(FreshnessConfig::default());
+    };
+    let map = as_object(value, "freshness")?;
+    for key in map.keys() {
+        if ![
+            "enabled",
+            "kind_lag_seconds",
+            "min_kind_rows",
+            "established_days",
+            "activity_window_seconds",
+            "probe_window_days",
+            "probe_max_rows",
+            "probe_max_ms",
+        ]
+        .contains(&key.as_str())
+        {
+            return Err(RecallError::invalid(
+                "freshness",
+                "unknown_key",
+                format!("unknown request key: freshness.{key}"),
+            ));
+        }
+    }
+    let mut config = FreshnessConfig::default();
+    if let Some(flag) = map.get("enabled") {
+        config.enabled = flag.as_bool().ok_or_else(|| {
+            RecallError::invalid("freshness.enabled", "invalid_type", "must be a boolean")
+        })?;
+    }
+    for (key, field) in [
+        ("kind_lag_seconds", &mut config.kind_lag_seconds),
+        (
+            "activity_window_seconds",
+            &mut config.activity_window_seconds,
+        ),
+    ] {
+        if let Some(raw) = map.get(key) {
+            let value = raw.as_i64().ok_or_else(|| {
+                RecallError::invalid("freshness", "invalid_type", "must be an integer")
+            })?;
+            if value <= 0 {
+                return Err(RecallError::invalid(
+                    "freshness",
+                    "invalid_value",
+                    "durations must be positive",
+                ));
+            }
+            *field = value;
+        }
+    }
+    for (key, field) in [
+        ("min_kind_rows", &mut config.min_kind_rows),
+        ("established_days", &mut config.established_days),
+        ("probe_window_days", &mut config.probe_window_days),
+        ("probe_max_rows", &mut config.probe_max_rows),
+        ("probe_max_ms", &mut config.probe_max_ms),
+    ] {
+        if let Some(raw) = map.get(key) {
+            let value = raw.as_u64().ok_or_else(|| {
+                RecallError::invalid("freshness", "invalid_type", "must be an integer")
+            })?;
+            *field = value;
+        }
+    }
+    Ok(config)
 }
 
 /// `Some` for an object with a non-empty string `source_id` and a string

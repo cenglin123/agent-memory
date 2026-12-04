@@ -18,13 +18,14 @@ use std::path::Path;
 #[path = "sqlite_v2_parts.rs"]
 pub(crate) mod session_parts;
 
-use self::session_parts::TextPart;
+use self::session_parts::PartRow;
 
 pub struct V2Reader {
     conn: Connection,
     db_rel_path: String,
     parent_id_available: bool,
     has_session_parts: bool,
+    part_columns: Option<session_parts::Columns>,
 }
 
 /// Hard safety cap for one `session_message` row. Budget-level oversize is
@@ -41,11 +42,17 @@ impl V2Reader {
         let conn = open_readonly(path)?;
         require_v2(&conn)?;
         let has_session_parts = session_parts::available(&conn).map_err(map_sqlite_error)?;
+        let part_columns = if has_session_parts {
+            Some(session_parts::columns(&conn).map_err(map_sqlite_error)?)
+        } else {
+            None
+        };
         Ok(V2Reader {
             conn,
             db_rel_path: db_rel_path.to_string(),
             parent_id_available,
             has_session_parts,
+            part_columns,
         })
     }
 
@@ -142,21 +149,36 @@ impl V2Reader {
                 }
             };
             if self.has_session_parts && session_parts::is_fallback(&message_type, &value) {
-                session_parts::visit_message(&self.conn, session_id, &message_id, |part| {
-                    if let Some(value) = part.value() {
-                        health.record(part.bytes.len() as u64);
-                        parts.push(self.session_part_record(
-                            Locator::v2_part(session_id, &message_id, &part.id),
-                            &part,
-                            seq,
-                            time_created,
-                            value,
-                        ));
-                    } else {
-                        health.skip(part.bytes.len() as u64);
-                    }
-                    true
-                })
+                let cols = self.part_columns.unwrap_or_default();
+                session_parts::visit_message(
+                    &self.conn,
+                    cols,
+                    session_id,
+                    &message_id,
+                    session_parts::Policy::TextOnly,
+                    |part| {
+                        if part.has_usable_text() {
+                            health.record(part.bytes.len() as u64);
+                            let value = part.value().unwrap_or(Value::Null);
+                            parts.push(self.session_part_record(
+                                Locator::v2_part(
+                                    session_id,
+                                    &message_id,
+                                    &part.id(),
+                                    "text",
+                                    "/text",
+                                ),
+                                &part,
+                                seq,
+                                time_created,
+                                value,
+                            ));
+                        } else {
+                            health.skip(part.bytes.len() as u64);
+                        }
+                        true
+                    },
+                )
                 .map_err(map_sqlite_error)?;
                 health.record(raw_len);
                 continue;
@@ -220,17 +242,27 @@ impl V2Reader {
             return Err(PortError::NotFound("incomplete v2 locator".into()));
         }
         if let Some(part_id) = locator.part_id.as_deref() {
-            if !self.has_session_parts || pointer != "/text" {
+            let expected = locator
+                .part_type
+                .as_deref()
+                .or_else(|| session_parts::type_from_pointer(pointer));
+            let Some(expected) = expected else {
+                return Err(PortError::NotFound(
+                    "unavailable session_part locator".into(),
+                ));
+            };
+            if !self.has_session_parts {
                 return Err(PortError::NotFound(
                     "unavailable session_part locator".into(),
                 ));
             }
+            let cols = self.part_columns.unwrap_or_default();
             let (part, seq, time_created) =
-                session_parts::load_part(&self.conn, session_id, message_id, part_id)
+                session_parts::load_part(&self.conn, cols, session_id, message_id, part_id, expected)
                     .map_err(map_sqlite_error)?
                     .ok_or_else(|| {
                         PortError::NotFound(format!(
-                            "session_part {part_id} of message {message_id} in session {session_id}"
+                            "session_part {part_id} ({expected}) of message {message_id} in session {session_id}"
                         ))
                     })?;
             // Even malformed or oversized rewrites must reach the raw row
@@ -304,7 +336,7 @@ impl V2Reader {
     fn session_part_record(
         &self,
         locator: Locator,
-        part: &TextPart,
+        part: &PartRow,
         seq: i64,
         time_created: i64,
         value: Value,
@@ -316,7 +348,12 @@ impl V2Reader {
             data: PartData::Block(value),
             row_sha256: crate::recall::hash::sha256_hex(&part.bytes),
             time_created,
-            sort_id: format!("{seq:020}:{:020}:{}", part.ordinal, part.id),
+            sort_id: format!(
+                "{seq:020}:{:020}:{}:{}",
+                part.ordinal,
+                part.part_type,
+                part.id()
+            ),
             raw_bytes: part.bytes.len() as u64,
         }
     }

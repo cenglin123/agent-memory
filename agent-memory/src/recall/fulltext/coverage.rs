@@ -100,12 +100,33 @@ fn coverage_block(
         );
         block.insert("archive_root".into(), json!(fallback.archive_root));
     }
-    if let Some(stale_since) = stale_since(source, meta) {
-        if let Some(label) = rfc3339(stale_since) {
+    let stale_since = stale_since(source, meta);
+    if let Some(stale) = stale_since {
+        if let Some(label) = rfc3339(stale) {
             block.insert("stale_since".into(), Value::String(label));
         }
     }
+    // Per-kind freshness snapshot from the last build. The query path only
+    // reads `meta`; a source-side probe is paid by the build / `index-health`.
+    if !meta.kind_stats.is_empty() {
+        let mut stats = meta.kind_stats.clone();
+        super::freshness::apply_source_stale(&mut stats, stale_since);
+        let kinds = super::freshness::kinds_value(&stats);
+        block.insert(
+            "kinds".into(),
+            kinds.get("kinds").cloned().unwrap_or(Value::Null),
+        );
+        block.insert(
+            "stale_kinds".into(),
+            kinds.get("stale_kinds").cloned().unwrap_or(Value::Null),
+        );
+    }
     Value::Object(block)
+}
+
+/// The whole-chain file-stamp signal, shared with `index-health`.
+pub fn source_stale_since_for(source: &SourceConfig, meta: &IndexMeta) -> Option<i64> {
+    stale_since(source, meta)
 }
 
 /// Newest source change not covered by the index, in milliseconds. `None` means
@@ -148,8 +169,9 @@ fn jsonl_stale_since(source: &SourceConfig, meta: &IndexMeta) -> Option<i64> {
         serde_json::from_value::<super::watermark::JsonlWatermark>(meta.watermark.clone()).ok()?;
     let files: Vec<(String, PathBuf)> = match source.kind {
         SourceKind::Codex => super::build::codex_files(source).ok()?,
-        _ => crate::recall::providers::claude_code::transcript_files(Path::new(&source.root))
-            .ok()?,
+        _ => {
+            crate::recall::providers::claude_code::transcript_files(Path::new(&source.root)).ok()?
+        }
     };
     let mut newest: Option<i64> = None;
     let mut seen: Vec<String> = Vec::new();

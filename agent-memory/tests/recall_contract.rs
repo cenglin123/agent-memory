@@ -111,7 +111,7 @@ fn frozen_tables_have_no_duplicates_and_consistent_sets() {
     assert!(DEGRADED_STATUSES.contains(&status::ERROR));
     assert!(!DEGRADED_STATUSES.contains(&status::UNCONFIGURED));
 
-    assert_eq!(SEARCH_WARNING_CODES.len(), 5);
+    assert_eq!(SEARCH_WARNING_CODES.len(), 6);
     assert_eq!(RECENT_WARNING_CODES.len(), 4);
     assert_eq!(READ_WARNING_CODES.len(), 1);
     assert!(SEARCH_WARNING_CODES.contains(&WARN_CONFIG_KEY_UNSUPPORTED));

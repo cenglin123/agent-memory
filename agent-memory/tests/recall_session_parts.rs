@@ -57,16 +57,16 @@ impl Fixture {
             ("ses_parts", 0, "reasoning", "hiddenneedle"),
             ("other-session", 0, "text", "foreignneedle"),
         ] {
+            let body = if kind == "reasoning" {
+                json!({"type": "reasoning", "text": text})
+            } else {
+                json!({"type": "text", "text": text})
+            };
             conn.execute(
                 "INSERT INTO session_part
                      (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data)
                  VALUES ('sm-assistant', ?1, ?2, ?3, NULL, 2000, 2000, ?4)",
-                params![
-                    session,
-                    ordinal,
-                    kind,
-                    json!({"type": "text", "text": text}).to_string()
-                ],
+                params![session, ordinal, kind, body.to_string()],
             )
             .unwrap();
         }
@@ -87,7 +87,7 @@ impl Fixture {
             .unwrap();
         assert!(reply.status.success(), "{:?}", reply);
         let envelope: Value = serde_json::from_slice(&reply.stdout).unwrap();
-        assert_eq!(envelope["contract_version"], 3);
+        assert_eq!(envelope["contract_version"], 4);
         envelope["sessions"][0]["tail"].as_array().unwrap().clone()
     }
 }
@@ -157,7 +157,7 @@ fn part_ref_reads_one_row_and_detects_raw_data_changes() {
         assert_eq!(
             reference["locator"],
             json!({"session_id":"ses_parts", "session_message_id":"sm-assistant",
-                   "part_id":ordinal, "pointer":"/text"})
+                   "part_id":ordinal, "part_type":"text", "pointer":"/text"})
         );
         let data: String = conn
             .query_row(
@@ -272,7 +272,7 @@ fn session_part_units_survive_full_and_part_only_incremental_indexing() {
 
     let report = index_all(&config, None, false).unwrap();
     assert_eq!(report[0].status, "built", "{report:?}");
-    assert_eq!(report[0].rows, 3);
+    assert_eq!(report[0].rows, 4);
     for mode in ["exact", "legacy"] {
         let first = check_hit("partfirstneedle", mode, "0", FIRST);
         let second = check_hit(SECOND, mode, "1", SECOND);
@@ -285,6 +285,19 @@ fn session_part_units_survive_full_and_part_only_incremental_indexing() {
     }
     assert!(search("hiddenneedle", "exact").is_empty());
     assert!(search("foreignneedle", "exact").is_empty());
+    // Explicitly requesting reasoning is the only way to see it.
+    let request = SearchRequest::parse(&json!({
+        "query": "hiddenneedle", "mode": "exact", "sources": ["oc"], "limit": 10,
+        "kinds": ["reasoning"],
+    }))
+    .unwrap();
+    let hidden = memory_search(&config, &request).results;
+    assert_eq!(hidden.len(), 1, "{hidden:?}");
+    let read = ReadRequest::parse(&json!({"ref": hidden[0].reference})).unwrap();
+    assert_eq!(
+        memory_read(&config, &read).text.as_deref(),
+        Some("hiddenneedle")
+    );
 
     // Only session_part changes; the parent rows and their timestamps do not.
     let conn = Connection::open(&fixture.db).unwrap();
@@ -307,7 +320,7 @@ fn session_part_units_survive_full_and_part_only_incremental_indexing() {
         report[0].detail.as_ref().unwrap()["opencode"]["mode"],
         "incremental"
     );
-    assert_eq!(report[0].rows, 3);
+    assert_eq!(report[0].rows, 4);
     assert!(search("partfirstneedle", "exact").is_empty());
     assert!(search(SECOND, "exact").is_empty());
     check_hit("parteditedneedle", "exact", "1", "parteditedneedle");
@@ -325,10 +338,323 @@ fn session_part_units_survive_full_and_part_only_incremental_indexing() {
     drop(conn);
     let report = index_all(&config, None, false).unwrap();
     assert_eq!(report[0].status, "updated", "{report:?}");
-    assert_eq!(report[0].rows, 2);
+    // user text + inline assistant text + the still-present reasoning part
+    assert_eq!(report[0].rows, 3);
     assert!(search("parteditedneedle", "exact").is_empty());
     assert!(search("partaddedneedle", "exact").is_empty());
     let hits = search("inlineindexedneedle", "exact");
     assert_eq!(hits.len(), 1);
     assert!(hits[0].reference.locator.part_id.is_none());
+}
+
+#[test]
+fn sidecar_tool_yields_input_and_output_refs_that_read_the_whole_part() {
+    use agent_memory::recall::config::load_config;
+    use agent_memory::recall::fulltext::build::index_all;
+    use agent_memory::recall::read::{memory_read, ReadRequest};
+    use agent_memory::recall::search::{memory_search, SearchRequest};
+
+    let env = TestEnv::new();
+    let root = env.root("opencode-tool-part");
+    let db = root.join("opencode.db");
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(support::V2_SCHEMA).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE session_part (
+             message_id TEXT NOT NULL, session_id TEXT NOT NULL,
+             ordinal INTEGER NOT NULL, type TEXT NOT NULL, call_id TEXT,
+             time_created INTEGER, time_updated INTEGER, data TEXT,
+             PRIMARY KEY (message_id, session_id, ordinal, type)
+         );
+         INSERT INTO session_v2 (id, title, directory, time_created, time_updated)
+             VALUES ('ses_tool', 'Tool session', 'C:/work', 1000, 3000);",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO session_message (id, session_id, seq, type, time_created, data)
+         VALUES ('sm-a', 'ses_tool', 1, 'assistant', 1100, '{\"content\":[]}')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data)
+         VALUES ('sm-a', 'ses_tool', 0, 'tool', 'call_9', 1200, 1300, ?1)",
+        params![json!({
+            "type":"tool","id":"call_9","name":"shell",
+            "state":{"status":"completed","input":{"command":"echo toolneedle"},
+                     "output":"toolresultneedle"}
+        })
+        .to_string()],
+    )
+    .unwrap();
+    drop(conn);
+    let config_path = env.write_json(
+        "tool-part.json",
+        &json!({
+            "version": 2,
+            "sources": [env.opencode_source("oc", &root)],
+            "source_order": ["oc"],
+            "interpreter": {"kb": {"command": "C:/python/python.exe"}},
+            "domain": "default",
+            "cache_root": env.root("tool-part-cache").to_string_lossy(),
+            "telemetry": {"enabled": false},
+        }),
+    );
+    let config = load_config(&config_path).unwrap();
+    let report = index_all(&config, Some("oc"), false).unwrap();
+    assert_eq!(report[0].status, "built", "{report:?}");
+
+    let search = |query: &str| {
+        let request = SearchRequest::parse(&json!({
+            "query": query, "mode": "exact", "sources": ["oc"], "limit": 10,
+        }))
+        .unwrap();
+        memory_search(&config, &request).results
+    };
+    let input_hits = search("toolneedle");
+    assert_eq!(input_hits.len(), 1, "{input_hits:?}");
+    let output_hits = search("toolresultneedle");
+    assert_eq!(output_hits.len(), 1, "{output_hits:?}");
+    let input_ref = &input_hits[0].reference;
+    let output_ref = &output_hits[0].reference;
+    assert_eq!(input_ref.locator.part_type.as_deref(), Some("tool"));
+    assert_eq!(input_ref.locator.pointer.as_deref(), Some("/state/input"));
+    assert_eq!(output_ref.locator.pointer.as_deref(), Some("/state/output"));
+    assert_eq!(input_ref.locator.part_id, output_ref.locator.part_id);
+
+    for (reference, expected) in [
+        (
+            input_ref,
+            "shell\n{\"command\":\"echo toolneedle\"}\ntoolresultneedle",
+        ),
+        (
+            output_ref,
+            "shell\n{\"command\":\"echo toolneedle\"}\ntoolresultneedle",
+        ),
+    ] {
+        let request = ReadRequest::parse(&json!({"ref": reference})).unwrap();
+        let reply = memory_read(&config, &request);
+        assert_eq!(reply.text.as_deref(), Some(expected), "{reply:?}");
+    }
+}
+
+#[test]
+fn legacy_four_key_sidecar_ref_still_reads() {
+    use agent_memory::recall::config::load_config;
+    use agent_memory::recall::read::{memory_read, ReadRequest};
+
+    let env = TestEnv::new();
+    let fixture = Fixture::new(&env, json!({"content": []}));
+    let tail = fixture.tail();
+    let mut legacy = tail[1]["ref"].clone();
+    legacy["locator"]
+        .as_object_mut()
+        .unwrap()
+        .remove("part_type");
+    let request = ReadRequest::parse(&json!({"ref": legacy})).unwrap();
+    let config = load_config(&fixture.config).unwrap();
+    let reply = memory_read(&config, &request);
+    assert_eq!(reply.text.as_deref(), Some(FIRST), "{reply:?}");
+}
+
+#[test]
+fn duplicate_part_identity_fails_closed() {
+    use agent_memory::recall::config::load_config;
+    use agent_memory::recall::fulltext::build::index_all;
+    use agent_memory::recall::search::{memory_search, SearchRequest};
+
+    let env = TestEnv::new();
+    let root = env.root("opencode-duplicate-part");
+    let db = root.join("opencode.db");
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(support::V2_SCHEMA).unwrap();
+    // Deliberately no primary key: the same identity can appear twice.
+    conn.execute_batch(
+        "CREATE TABLE session_part (
+             message_id TEXT NOT NULL, session_id TEXT NOT NULL,
+             ordinal INTEGER NOT NULL, type TEXT NOT NULL, call_id TEXT,
+             time_created INTEGER, time_updated INTEGER, data TEXT
+         );
+         INSERT INTO session_v2 (id, title, directory, time_created, time_updated)
+             VALUES ('ses_dup', 'Dup session', 'C:/work', 1000, 3000);
+         INSERT INTO session_message (id, session_id, seq, type, time_created, data)
+             VALUES ('sm-a', 'ses_dup', 1, 'assistant', 1100, '{\"content\":[]}');",
+    )
+    .unwrap();
+    for text in ["dupealpha", "dupebeta"] {
+        conn.execute(
+            "INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data)
+             VALUES ('sm-a', 'ses_dup', 0, 'text', NULL, 1200, 1200, ?1)",
+            params![json!({"type":"text","text":text}).to_string()],
+        )
+        .unwrap();
+    }
+    drop(conn);
+    let config_path = env.write_json(
+        "duplicate-part.json",
+        &json!({
+            "version": 2,
+            "sources": [env.opencode_source("oc", &root)],
+            "source_order": ["oc"],
+            "interpreter": {"kb": {"command": "C:/python/python.exe"}},
+            "domain": "default",
+            "cache_root": env.root("duplicate-part-cache").to_string_lossy(),
+            "telemetry": {"enabled": false},
+        }),
+    );
+    let config = load_config(&config_path).unwrap();
+    index_all(&config, Some("oc"), false).unwrap();
+    let search = |query: &str| {
+        let request = SearchRequest::parse(&json!({
+            "query": query, "mode": "exact", "sources": ["oc"], "limit": 10,
+        }))
+        .unwrap();
+        memory_search(&config, &request).results
+    };
+    assert!(search("dupealpha").is_empty());
+    assert!(search("dupebeta").is_empty());
+}
+
+#[test]
+fn system_and_synthetic_text_keep_their_role() {
+    use agent_memory::recall::config::load_config;
+    use agent_memory::recall::fulltext::build::index_all;
+    use agent_memory::recall::search::{memory_search, SearchRequest};
+
+    let env = TestEnv::new();
+    let root = env.root("opencode-system-role");
+    let db = root.join("opencode.db");
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(support::V2_SCHEMA).unwrap();
+    conn.execute_batch(
+        "INSERT INTO session_v2 (id, title, directory, time_created, time_updated)
+             VALUES ('ses_role', 'Role session', 'C:/work', 1000, 3000);
+         INSERT INTO session_message (id, session_id, seq, type, time_created, data)
+             VALUES ('sm-sys', 'ses_role', 1, 'system', 1100, '{\"text\":\"systemneedle\"}');
+         INSERT INTO session_message (id, session_id, seq, type, time_created, data)
+             VALUES ('sm-syn', 'ses_role', 2, 'synthetic', 1200, '{\"text\":\"syntheticneedle\"}');",
+    )
+    .unwrap();
+    drop(conn);
+    let config_path = env.write_json(
+        "system-role.json",
+        &json!({
+            "version": 2,
+            "sources": [env.opencode_source("oc", &root)],
+            "source_order": ["oc"],
+            "interpreter": {"kb": {"command": "C:/python/python.exe"}},
+            "domain": "default",
+            "cache_root": env.root("system-role-cache").to_string_lossy(),
+            "telemetry": {"enabled": false},
+        }),
+    );
+    let config = load_config(&config_path).unwrap();
+    index_all(&config, Some("oc"), false).unwrap();
+    for (query, role) in [("systemneedle", "system"), ("syntheticneedle", "synthetic")] {
+        let request = SearchRequest::parse(&json!({
+            "query": query, "mode": "exact", "sources": ["oc"], "limit": 10,
+            "roles": [role],
+        }))
+        .unwrap();
+        let hits = memory_search(&config, &request).results;
+        assert_eq!(hits.len(), 1, "{query}: {hits:?}");
+        assert_eq!(hits[0].role.as_deref(), Some(role));
+    }
+}
+
+#[test]
+fn part_watermark_sees_appended_and_updated_parts_outside_the_slice() {
+    use agent_memory::recall::config::load_config;
+    use agent_memory::recall::fulltext::build::index_all;
+    use agent_memory::recall::search::{memory_search, SearchRequest};
+
+    let env = TestEnv::new();
+    let root = env.root("opencode-part-watermark");
+    let db = root.join("opencode.db");
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(support::V2_SCHEMA).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE session_part (
+             message_id TEXT NOT NULL, session_id TEXT NOT NULL,
+             ordinal INTEGER NOT NULL, type TEXT NOT NULL, call_id TEXT,
+             time_created INTEGER, time_updated INTEGER, data TEXT,
+             PRIMARY KEY (message_id, session_id, ordinal, type)
+         );",
+    )
+    .unwrap();
+    // More sessions than the rolling slice: `ses_000` sorts first and is read
+    // by the next slice; `ses_049` is not, so only the part watermark can see
+    // a write there.
+    for index in 0..50 {
+        let session = format!("ses_{index:03}");
+        conn.execute(
+            "INSERT INTO session_v2 (id, title, directory, time_created, time_updated)
+             VALUES (?1, ?1, 'C:/work', 1000, 3000)",
+            [&session],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_message (id, session_id, seq, type, time_created, data)
+             VALUES (?1, ?2, 1, 'assistant', 1100, '{\"content\":[]}')",
+            params![format!("sm-{session}"), session],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data)
+             VALUES (?1, ?2, 0, 'text', NULL, 1200, 1200, ?3)",
+            params![
+                format!("sm-{session}"),
+                session,
+                json!({"type":"text","text":format!("base{index}needle")}).to_string()
+            ],
+        )
+        .unwrap();
+    }
+    drop(conn);
+    let config_path = env.write_json(
+        "part-watermark.json",
+        &json!({
+            "version": 2,
+            "sources": [env.opencode_source("oc", &root)],
+            "source_order": ["oc"],
+            "interpreter": {"kb": {"command": "C:/python/python.exe"}},
+            "domain": "default",
+            "cache_root": env.root("part-watermark-cache").to_string_lossy(),
+            "telemetry": {"enabled": false},
+        }),
+    );
+    let config = load_config(&config_path).unwrap();
+    index_all(&config, Some("oc"), false).unwrap();
+    let search = |query: &str| {
+        let request = SearchRequest::parse(&json!({
+            "query": query, "mode": "exact", "sources": ["oc"], "limit": 10,
+        }))
+        .unwrap();
+        memory_search(&config, &request).results
+    };
+    assert_eq!(search("base49needle").len(), 1);
+
+    let conn = Connection::open(&db).unwrap();
+    conn.execute(
+        "INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data)
+         VALUES ('sm-ses_049', 'ses_049', 1, 'text', NULL, 5000, 5000, ?1)",
+        params![json!({"type":"text","text":"appendedneedle"}).to_string()],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE session_part SET data = ?1, time_updated = 6000
+         WHERE message_id = 'sm-ses_049' AND ordinal = 0 AND type = 'text'",
+        params![json!({"type":"text","text":"updatedneedle"}).to_string()],
+    )
+    .unwrap();
+    drop(conn);
+    let report = index_all(&config, Some("oc"), false).unwrap();
+    assert_eq!(report[0].status, "updated", "{report:?}");
+    assert_eq!(
+        report[0].detail.as_ref().unwrap()["opencode"]["mode"],
+        "incremental"
+    );
+    assert_eq!(search("appendedneedle").len(), 1, "part tail");
+    assert_eq!(search("updatedneedle").len(), 1, "part time_updated");
+    assert!(search("base49needle").is_empty());
 }

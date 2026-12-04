@@ -45,8 +45,8 @@ use std::process::ExitCode;
 
 use agent_memory::archive::{hex_sha256, Archive, ArchiveError};
 use agent_memory::attachment::{capture_attachment, AttachmentRequest};
-use agent_memory::cost::{self, Cost};
 use agent_memory::capture::{capture_source_with_options, CaptureOptions, CaptureReport};
+use agent_memory::cost::{self, Cost};
 use agent_memory::learning::{
     LearningError, LearningErrorKind, LearningStore, TASK_NOT_ROUTEABLE, TASK_TARGET_KIND,
 };
@@ -80,7 +80,10 @@ fn main() -> ExitCode {
     match run(&args) {
         Ok(code) => ExitCode::from(code),
         Err((code, msg)) => {
-            eprintln!("{}", with_background(serde_json::json!({"ok": false, "error": msg})));
+            eprintln!(
+                "{}",
+                with_background(serde_json::json!({"ok": false, "error": msg}))
+            );
             ExitCode::from(code)
         }
     }
@@ -105,6 +108,60 @@ fn with_background(mut value: serde_json::Value) -> serde_json::Value {
         }
     }
     value
+}
+
+/// One writable `index` process per cache root. The lock is a PID file created
+/// with `create_new`; a lock older than six hours is considered stale (a crash
+/// cannot run `Drop`), so an unattended machine recovers without manual cleanup.
+struct IndexWriteLock {
+    path: Option<PathBuf>,
+}
+
+impl IndexWriteLock {
+    fn acquire(config: &agent_memory::recall::config::RecallConfig) -> CliResult<Self> {
+        let Some(root) = config.cache_root.as_deref() else {
+            // `index` itself reports the missing cache_root with its own detail
+            // shape; the lock must not pre-empt that error.
+            return Ok(IndexWriteLock { path: None });
+        };
+        let path = PathBuf::from(root).join("index.lock");
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| (EX_IO, format!("index.lock: {error}")))?;
+        }
+        let stale = std::fs::metadata(&path)
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age.as_secs() > 6 * 60 * 60);
+        if stale {
+            let _ = std::fs::remove_file(&path);
+        }
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                use std::io::Write;
+                let _ = writeln!(file, "{}", std::process::id());
+                Ok(IndexWriteLock { path: Some(path) })
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err((
+                EX_LOCK,
+                "INDEX_WRITER_BUSY: another index process holds the cache write lock".to_string(),
+            )),
+            Err(error) => Err((EX_IO, format!("index.lock: {error}"))),
+        }
+    }
+}
+
+impl Drop for IndexWriteLock {
+    fn drop(&mut self) {
+        if let Some(path) = &self.path {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 type CliResult<T> = Result<T, (u8, String)>;
@@ -1331,7 +1388,10 @@ fn positive_usize_opt(args: &[String], name: &str) -> CliResult<Option<usize>> {
     match opt_value(args, name)? {
         Some(raw) => {
             let value = raw.trim().parse::<usize>().map_err(|error| {
-                (EX_USAGE, format!("{name} must be a positive integer ({error})"))
+                (
+                    EX_USAGE,
+                    format!("{name} must be a positive integer ({error})"),
+                )
             })?;
             if value == 0 {
                 return Err((EX_USAGE, format!("{name} must be at least 1")));
@@ -1394,9 +1454,10 @@ fn run_tasks(args: &[String]) -> CliResult<u8> {
             Some(path) => {
                 let text = std::fs::read_to_string(Path::new(&path))
                     .map_err(|error| (2, format!("--opencode-active-json: {error}")))?;
-                Some(serde_json::from_str(&strip_bom(text)).map_err(|error| {
-                    (2, format!("--opencode-active-json: {error}"))
-                })?)
+                Some(
+                    serde_json::from_str(&strip_bom(text))
+                        .map_err(|error| (2, format!("--opencode-active-json: {error}")))?,
+                )
             }
             None => None,
         },
@@ -1404,9 +1465,8 @@ fn run_tasks(args: &[String]) -> CliResult<u8> {
             Some(path) => {
                 let text = std::fs::read_to_string(Path::new(&path))
                     .map_err(|error| (2, format!("--opencode-bindings-json: {error}")))?;
-                serde_json::from_str(&strip_bom(text)).map_err(|error| {
-                    (2, format!("--opencode-bindings-json: {error}"))
-                })?
+                serde_json::from_str(&strip_bom(text))
+                    .map_err(|error| (2, format!("--opencode-bindings-json: {error}")))?
             }
             None => std::collections::BTreeMap::new(),
         },
@@ -1498,14 +1558,20 @@ fn run_audit_grounding(args: &[String]) -> CliResult<u8> {
     let since = match opt_value(args, "--since")? {
         Some(raw) => Some(
             chrono::DateTime::parse_from_rfc3339(raw.trim()).map_err(|error| {
-                (EX_USAGE, format!("--since must be an RFC 3339 timestamp ({error})"))
+                (
+                    EX_USAGE,
+                    format!("--since must be an RFC 3339 timestamp ({error})"),
+                )
             })?,
         ),
         None => None,
     };
     let seed = match opt_value(args, "--seed")? {
         Some(raw) => Some(raw.trim().parse::<u64>().map_err(|error| {
-            (EX_USAGE, format!("--seed must be a non-negative integer ({error})"))
+            (
+                EX_USAGE,
+                format!("--seed must be a non-negative integer ({error})"),
+            )
         })?),
         None => None,
     };
@@ -1591,10 +1657,7 @@ fn run_eval_recall(args: &[String]) -> CliResult<u8> {
                 let group = Group::parse(name).ok_or_else(|| {
                     (
                         EX_USAGE,
-                        format!(
-                            "--groups must list {}; got {name:?}",
-                            EVAL_GROUPS.join(",")
-                        ),
+                        format!("--groups must list {}; got {name:?}", EVAL_GROUPS.join(",")),
                     )
                 })?;
                 if parsed.contains(&group) {
@@ -1610,8 +1673,8 @@ fn run_eval_recall(args: &[String]) -> CliResult<u8> {
     };
     let against = opt_value(args, "--against")?.map(PathBuf::from);
     let out = opt_value(args, "--out")?;
-    let config = load_config(Path::new(&config_path))
-        .map_err(|error| (EX_USAGE, error.to_string()))?;
+    let config =
+        load_config(Path::new(&config_path)).map_err(|error| (EX_USAGE, error.to_string()))?;
     let options = EvalOptions {
         queries_path: PathBuf::from(&queries),
         repeat,
@@ -1830,14 +1893,12 @@ fn run(args: &[String]) -> CliResult<u8> {
             // to the SessionStart hook only; anywhere else they are a usage
             // error.
             if cmd == "memory_recent"
-                && args
-                    .iter()
-                    .any(|arg| {
-                        arg == "--brief"
-                            || arg == "--log"
-                            || arg == "--host"
-                            || arg.starts_with("--host=")
-                    })
+                && args.iter().any(|arg| {
+                    arg == "--brief"
+                        || arg == "--log"
+                        || arg == "--host"
+                        || arg.starts_with("--host=")
+                })
             {
                 return Err(usage());
             }
@@ -1944,6 +2005,7 @@ fn run(args: &[String]) -> CliResult<u8> {
             let rebuild = args.iter().any(|arg| arg == "--rebuild");
             let config = load_config(Path::new(&config_path))
                 .map_err(|error| (EX_USAGE, error.to_string()))?;
+            let _write_lock = IndexWriteLock::acquire(&config)?;
             let started = std::time::Instant::now();
             let start_io = cost::sample_io().ok();
             // Stage 7 §C rework: disclose the eval pause marker (active: every
@@ -1952,10 +2014,7 @@ fn run(args: &[String]) -> CliResult<u8> {
             let pause_state = pause_root
                 .as_deref()
                 .map(|root| {
-                    agent_memory::eval_pause::inspect(
-                        root,
-                        agent_memory::eval_pause::now_unix_ms(),
-                    )
+                    agent_memory::eval_pause::inspect(root, agent_memory::eval_pause::now_unix_ms())
                 })
                 .unwrap_or(agent_memory::eval_pause::PauseState::Absent);
             let mut warnings: Vec<&str> = Vec::new();
@@ -1965,16 +2024,24 @@ fn run(args: &[String]) -> CliResult<u8> {
             ) {
                 warnings.push("stale_eval_pause");
             }
-            let pause_report = agent_memory::eval_pause::report(
-                pause_root.as_deref(),
-                &pause_state,
-            );
+            let pause_report =
+                agent_memory::eval_pause::report(pause_root.as_deref(), &pause_state);
             match agent_memory::recall::fulltext::build::index_all(
                 &config,
                 source.as_deref(),
                 rebuild,
             ) {
                 Ok(reports) => {
+                    if reports.iter().any(|report| {
+                        report
+                            .detail
+                            .as_ref()
+                            .and_then(|detail| detail.get("stale_kinds"))
+                            .and_then(serde_json::Value::as_array)
+                            .is_some_and(|kinds| !kinds.is_empty())
+                    }) {
+                        warnings.push("index_kind_stale");
+                    }
                     let total_rows: u64 = reports.iter().map(|report| report.rows).sum();
                     let ok = reports.iter().all(|report| {
                         matches!(
@@ -2019,6 +2086,182 @@ fn run(args: &[String]) -> CliResult<u8> {
                 }
             }
         }
+        "session" => {
+            // Session-level export and restore. Export is read-only; restore
+            // only writes a copy and refuses every configured live source.
+            use agent_memory::session_export::{
+                ExportFormat, ExportMode, ExportOptions, RestoreOptions,
+            };
+            let subcommand = args
+                .get(1)
+                .map(String::as_str)
+                .ok_or_else(|| (EX_USAGE, "usage: session <export|restore> ...".to_string()))?;
+            let config_path = required_opt(args, "--config")?;
+            let config = load_config(Path::new(&config_path))
+                .map_err(|error| (EX_USAGE, error.to_string()))?;
+            let source_id = opt_value(args, "--source")?;
+            let source =
+                agent_memory::session_export::resolve_source(&config, source_id.as_deref())
+                    .map_err(|error| (EX_USAGE, error.message))?;
+            match subcommand {
+                "export" => {
+                    let session_id = required_opt(args, "--session")?;
+                    let mode = match opt_value(args, "--mode")?.as_deref() {
+                        None | Some("auto") => ExportMode::Auto,
+                        Some(value) => ExportMode::parse(value).ok_or_else(|| {
+                            (EX_USAGE, "--mode must be auto, live or index".to_string())
+                        })?,
+                    };
+                    let format = match opt_value(args, "--format")?.as_deref() {
+                        None | Some("am") => ExportFormat::Am,
+                        Some(value) => ExportFormat::parse(value).ok_or_else(|| {
+                            (EX_USAGE, "--format must be am or opencode-json".to_string())
+                        })?,
+                    };
+                    let max_part_bytes = match opt_value(args, "--max-part-bytes")? {
+                        Some(raw) => raw.parse::<u64>().map_err(|_| {
+                            (EX_USAGE, "--max-part-bytes must be an integer".to_string())
+                        })?,
+                        None => agent_memory::session_export::DEFAULT_MAX_PART_BYTES,
+                    };
+                    let options = ExportOptions {
+                        mode,
+                        format,
+                        out: opt_value(args, "--out")?.map(PathBuf::from),
+                        stream: args.iter().any(|arg| arg == "--stream"),
+                        raw_parts: args.iter().any(|arg| arg == "--raw-parts"),
+                        max_part_bytes,
+                        include_blobs: args.iter().any(|arg| arg == "--include-blobs"),
+                        allow_lossy_import: args.iter().any(|arg| arg == "--allow-lossy-import"),
+                    };
+                    match agent_memory::session_export::export_session(
+                        &config,
+                        source,
+                        &session_id,
+                        &options,
+                    ) {
+                        Ok(report) => {
+                            print_json(&serde_json::to_value(&report).unwrap_or_default());
+                            Ok(0)
+                        }
+                        Err(error) => {
+                            print_json(&serde_json::json!({
+                                "ok": false,
+                                "code": error.code,
+                                "message": error.message,
+                            }));
+                            Ok(match error.code {
+                                "NOT_FOUND" => EX_NOTFOUND,
+                                "USAGE" => EX_USAGE,
+                                "METADATA_UNAVAILABLE" | "INDEX_UNAVAILABLE" => EX_COVERAGE,
+                                _ => EX_IO,
+                            })
+                        }
+                    }
+                }
+                "restore" => {
+                    let from = required_opt(args, "--from")?;
+                    let target = required_opt(args, "--target")?;
+                    let options = RestoreOptions {
+                        from: PathBuf::from(from),
+                        target: PathBuf::from(target),
+                        session_id: opt_value(args, "--session-id")?,
+                        project_id: opt_value(args, "--project-id")?,
+                        replace: args.iter().any(|arg| arg == "--replace"),
+                        allow_live: args.iter().any(|arg| arg == "--allow-live"),
+                        understand_live: args.iter().any(|arg| arg == "--i-understand-live-write"),
+                        verify: args.iter().any(|arg| arg == "--verify"),
+                        repair_parts: args.iter().any(|arg| arg == "--repair-parts"),
+                    };
+                    match agent_memory::session_export::restore_session(&config, source, &options) {
+                        Ok(report) => {
+                            print_json(&serde_json::to_value(&report).unwrap_or_default());
+                            Ok(0)
+                        }
+                        Err(error) => {
+                            print_json(&serde_json::json!({
+                                "ok": false,
+                                "code": error.code,
+                                "message": error.message,
+                            }));
+                            Ok(match error.code {
+                                "USAGE" => EX_USAGE,
+                                "NOT_FOUND" | "INVALID_EXPORT" | "INCOMPLETE_EXPORT" => EX_NOTFOUND,
+                                "TARGET_IS_CONFIGURED_SOURCE" | "TARGET_BUSY" => EX_DENIED,
+                                _ => EX_IO,
+                            })
+                        }
+                    }
+                }
+                other => Err((EX_USAGE, format!("unknown session subcommand {other:?}"))),
+            }
+        }
+        "index-health" => {
+            // Read-only freshness report. Recomputes source-side evidence on
+            // demand (never trusts the build snapshot) and never writes.
+            let config_path = required_opt(args, "--config")?;
+            let source_id = opt_value(args, "--source")?;
+            let as_json = args.iter().any(|arg| arg == "--json");
+            let mut config = load_config(Path::new(&config_path))
+                .map_err(|error| (EX_USAGE, error.to_string()))?;
+            if let Some(hours) = opt_value(args, "--threshold-hours")? {
+                let hours: i64 = hours.parse().map_err(|_| {
+                    (
+                        EX_USAGE,
+                        "--threshold-hours must be a positive integer".to_string(),
+                    )
+                })?;
+                if hours <= 0 {
+                    return Err((
+                        EX_USAGE,
+                        "--threshold-hours must be a positive integer".to_string(),
+                    ));
+                }
+                config.freshness.kind_lag_seconds = hours.saturating_mul(3600);
+            }
+            let cache_root = agent_memory::recall::fulltext::configured_cache_root(&config)
+                .map_err(|error| (EX_USAGE, error.to_string()))?;
+            let source = match source_id.as_deref() {
+                Some(id) => config
+                    .sources
+                    .iter()
+                    .find(|source| source.source_id == id)
+                    .ok_or_else(|| (EX_USAGE, format!("unknown source {id:?}")))?,
+                None => config
+                    .sources
+                    .iter()
+                    .find(|source| {
+                        matches!(
+                            source.kind,
+                            agent_memory::recall::config::SourceKind::Opencode
+                        )
+                    })
+                    .ok_or_else(|| (EX_USAGE, "no opencode source is configured".to_string()))?,
+            };
+            let path = agent_memory::recall::fulltext::index_path(&cache_root, &source.source_id);
+            let (status, code, value) =
+                agent_memory::recall::fulltext::freshness::health_report(&config, source, &path);
+            if as_json {
+                print_json(&value);
+            } else {
+                let stale = value
+                    .get("stale_kinds")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(serde_json::Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .unwrap_or_default();
+                println!(
+                    "{}\tstatus={status}\tstale_kinds={stale}\texit={code}",
+                    source.source_id
+                );
+            }
+            Ok(code)
+        }
         "index-digest" => {
             // §G.1 read-only oracle: normalised digests of the live index, for
             // comparing an incrementally maintained cache against a rebuild.
@@ -2033,10 +2276,8 @@ fn run(args: &[String]) -> CliResult<u8> {
                     return Err((EX_USAGE, format!("unknown source {id:?}")));
                 }
             }
-            let digests = agent_memory::recall::fulltext::digest::digest_sources(
-                &config,
-                source.as_deref(),
-            );
+            let digests =
+                agent_memory::recall::fulltext::digest::digest_sources(&config, source.as_deref());
             // Sources without a live index (kb, archive, disabled) report `not_indexable`;
             // they are not a failure. Missing, stale or corrupt indexes still are.
             let ok = digests
@@ -2438,7 +2679,8 @@ fn run(args: &[String]) -> CliResult<u8> {
                 idle_min_ms: idle_minutes.saturating_mul(60_000),
                 max_defer_ms: max_defer_hours.saturating_mul(3_600_000),
             };
-            let decision = agent_memory::gate::assess_job(&observation, &policy, &state, decision_now);
+            let decision =
+                agent_memory::gate::assess_job(&observation, &policy, &state, decision_now);
             state.record(&decision, &agent_memory::gate::stamp(decision_now));
             if let Some(parent) = state_path.parent() {
                 let _ = std::fs::create_dir_all(parent);

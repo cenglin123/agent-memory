@@ -2688,6 +2688,9 @@ fn downgrade_narrow_layout(config: &RecallConfig, source_id: &str) {
     conn.execute_batch(
         "DROP INDEX IF EXISTS doc_keys_unset;
          DROP INDEX IF EXISTS doc_keys_ts;
+         DROP INDEX IF EXISTS doc_keys_kind_ts;
+         DROP INDEX IF EXISTS doc_keys_session_kind;
+         DROP INDEX IF EXISTS doc_keys_export;
          DROP INDEX IF EXISTS conversation_units_unset;
          ALTER TABLE doc_keys DROP COLUMN ts;
          ALTER TABLE conversation_units DROP COLUMN title;

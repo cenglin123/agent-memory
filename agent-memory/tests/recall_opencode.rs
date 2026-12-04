@@ -265,10 +265,13 @@ fn v2_content_and_text_pointer_branches() {
         assert!(result.reference.locator.part_id.is_none());
         assert!(result.reference.locator.session_message_id.is_some());
     }
-    assert_eq!(
-        detail_value(&response, "oc", "ignored_types").unwrap(),
-        &json!({"reasoning": 1})
-    );
+    // Reasoning is a first-class indexed channel now; it is hidden by default
+    // rather than counted as an ignored type.
+    assert!(detail_value(&response, "oc", "ignored_types").is_none());
+    assert!(response
+        .results
+        .iter()
+        .all(|result| !result.snippet.contains("reasoningneedle")));
     let coverage = detail_value(&response, "oc", "coverage").unwrap();
     assert_eq!(coverage["total_sessions"], 1, "child session excluded");
 }
@@ -487,8 +490,10 @@ fn damaged_rows_are_partial_and_visible() {
     );
     assert_eq!(response.results.len(), 4, "good hits are still returned");
     assert_eq!(
+        // The broken tool output no longer takes its input down: only the
+        // broken text row is CONTENT_UNRESOLVED.
         detail_value(&response, "oc", "CONTENT_UNRESOLVED").unwrap(),
-        &json!(2)
+        &json!(1)
     );
     assert_eq!(response.exit_code, 10);
     assert_eq!(response.errors.len(), 1);

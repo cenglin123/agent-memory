@@ -99,7 +99,14 @@ pub fn search_at(
     } else {
         None
     };
-    let mut outcome = scan(source, terms, budget, snippet_bytes, session_filter, read_root);
+    let mut outcome = scan(
+        source,
+        terms,
+        budget,
+        snippet_bytes,
+        session_filter,
+        read_root,
+    );
     if let Some(window) = window {
         let (side_effects, violations) = window.close();
         outcome.side_effects = side_effects;
@@ -151,12 +158,7 @@ fn scan(
     ) {
         Ok(resolved) => resolved,
         Err(err) => {
-            return SourceOutcome::from_port_error(
-                &source.source_id,
-                &err,
-                Vec::new(),
-                Vec::new(),
-            )
+            return SourceOutcome::from_port_error(&source.source_id, &err, Vec::new(), Vec::new())
         }
     };
 
@@ -164,12 +166,7 @@ fn scan(
     let sessions = match resolved.reader.sessions(&mut health) {
         Ok(sessions) => sessions,
         Err(err) => {
-            return SourceOutcome::from_port_error(
-                &source.source_id,
-                &err,
-                Vec::new(),
-                Vec::new(),
-            )
+            return SourceOutcome::from_port_error(&source.source_id, &err, Vec::new(), Vec::new())
         }
     };
     let searchable = searchable_sessions(&sessions);
@@ -202,10 +199,11 @@ fn scan(
             break;
         }
         scanned_sessions += 1;
-        let parts = match resolved
-            .reader
-            .parts_for_session(&session.session_id, budget.max_bytes_per_source, &mut health)
-        {
+        let parts = match resolved.reader.parts_for_session(
+            &session.session_id,
+            budget.max_bytes_per_source,
+            &mut health,
+        ) {
             Ok(parts) => parts,
             Err(err) => {
                 // A single unreadable session is a partial read, never an
@@ -241,6 +239,9 @@ fn scan(
                     unresolved += 1;
                     continue;
                 }
+                // The legacy scan is text-only: reasoning is indexed but only
+                // reachable through an explicit exact request.
+                PartOutcome::Thinking { .. } => continue,
                 PartOutcome::Text { projection, .. } => {
                     if projection.is_empty() {
                         // Legal empty block: no unit, no segment, no error.

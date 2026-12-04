@@ -1,0 +1,476 @@
+//! P1 session export / restore and source-confirmed freshness, on synthetic
+//! OpenCode V2 fixtures only.
+
+mod support;
+
+use agent_memory::recall::config::load_config;
+use agent_memory::recall::fulltext::freshness;
+use agent_memory::recall::fulltext::index_path;
+#[allow(unused_imports)]
+use agent_memory::recall::fulltext::IndexMeta;
+use agent_memory::session_export::{
+    export_session, resolve_source, restore_session, ExportFormat, ExportMode, ExportOptions,
+    RestoreOptions,
+};
+use rusqlite::{params, Connection};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use support::TestEnv;
+
+struct Fixture {
+    db: PathBuf,
+    config: PathBuf,
+    cache: PathBuf,
+}
+
+impl Fixture {
+    fn new(env: &TestEnv, with_tool: bool) -> Self {
+        let root = env.root(if with_tool {
+            "session-export-tool"
+        } else {
+            "session-export-chat"
+        });
+        let db = root.join("opencode.db");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(support::V2_SCHEMA).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_part (
+                 message_id TEXT NOT NULL, session_id TEXT NOT NULL,
+                 ordinal INTEGER NOT NULL, type TEXT NOT NULL, call_id TEXT,
+                 time_created INTEGER, time_updated INTEGER, data TEXT,
+                 PRIMARY KEY (message_id, session_id, ordinal, type)
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_v2 (id, title, directory, time_created, time_updated)
+             VALUES ('ses_x', 'Export session', 'C:/work', 1000, 5000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_message (id, session_id, seq, type, time_created, data)
+             VALUES ('sm-u', 'ses_x', 1, 'user', 1100, ?1)",
+            params![json!({"text": "questionneedle"}).to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_message (id, session_id, seq, type, time_created, data)
+             VALUES ('sm-a', 'ses_x', 2, 'assistant', 1200, ?1)",
+            params![json!({"content": []}).to_string()],
+        )
+        .unwrap();
+        for (ordinal, kind, call_id, created, data) in [
+            (
+                0,
+                "text",
+                None::<&str>,
+                1300,
+                json!({"type":"text","text":"answerneedle"}),
+            ),
+            (
+                1,
+                "reasoning",
+                None::<&str>,
+                1400,
+                json!({"type":"reasoning","text":"thinkneedle"}),
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data)
+                 VALUES ('sm-a', 'ses_x', ?1, ?2, ?3, ?4, ?4, ?5)",
+                params![ordinal, kind, call_id, created, data.to_string()],
+            )
+            .unwrap();
+        }
+        if with_tool {
+            conn.execute(
+                "INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data)
+                 VALUES ('sm-a', 'ses_x', 2, 'tool', 'call_1', 1500, 1500, ?1)",
+                params![json!({
+                    "type":"tool","id":"call_1","name":"shell",
+                    "state":{"status":"completed","input":{"command":"echo toolneedle"},
+                             "output":"tooloutputneedle"}
+                })
+                .to_string()],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        let cache = env.root(if with_tool {
+            "session-export-cache-tool"
+        } else {
+            "session-export-cache-chat"
+        });
+        let config = env.write_json(
+            if with_tool {
+                "session-export-tool.json"
+            } else {
+                "session-export-chat.json"
+            },
+            &json!({
+                "version": 2,
+                "sources": [env.opencode_source("oc", &root)],
+                "source_order": ["oc"],
+                "interpreter": {"kb": {"command": "C:/python/python.exe"}},
+                "domain": "default",
+                "cache_root": cache.to_string_lossy(),
+                "telemetry": {"enabled": false},
+                "freshness": {"min_kind_rows": 1, "established_days": 0},
+            }),
+        );
+        Fixture { db, config, cache }
+    }
+}
+
+fn options(out: &Path, live: bool) -> ExportOptions {
+    ExportOptions {
+        mode: if live {
+            ExportMode::Live
+        } else {
+            ExportMode::Index
+        },
+        format: ExportFormat::Am,
+        out: Some(out.to_path_buf()),
+        stream: false,
+        raw_parts: true,
+        max_part_bytes: 64 * 1024 * 1024,
+        include_blobs: false,
+        allow_lossy_import: false,
+    }
+}
+
+#[test]
+fn live_export_merges_sidecar_parts_and_hashes_every_row() {
+    let env = TestEnv::new();
+    let fixture = Fixture::new(&env, true);
+    let config = load_config(&fixture.config).unwrap();
+    let source = resolve_source(&config, Some("oc")).unwrap();
+    let out = env.root("out-live").join("session.json");
+    let report = export_session(&config, source, "ses_x", &options(&out, true)).unwrap();
+    assert_eq!(report.mode, "live");
+    assert_eq!(report.messages, 2);
+    assert_eq!(report.parts, 3, "{report:?}");
+
+    let value: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    assert_eq!(value["schema"], "agent-memory/session-export@1");
+    assert_eq!(value["completeness"]["mode"], "live");
+    assert_eq!(value["completeness"]["byte_exact"], true);
+    assert_eq!(value["integrity"]["complete"], true);
+    assert_eq!(value["counts"]["messages"], 2);
+    assert_eq!(value["counts"]["parts"], 3);
+    let messages = value["messages"].as_array().unwrap();
+    let assistant = messages
+        .iter()
+        .find(|message| message["id"] == "sm-a")
+        .unwrap();
+    let parts = assistant["parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 3);
+    let tool = parts.iter().find(|part| part["type"] == "tool").unwrap();
+    assert_eq!(tool["data"]["state"]["output"], "tooloutputneedle");
+    assert!(tool["data_raw"].is_string());
+    // The sidecar row hash is over the original bytes.
+    let conn = Connection::open(&fixture.db).unwrap();
+    let raw: String = conn
+        .query_row(
+            "SELECT data FROM session_part WHERE message_id='sm-a' AND ordinal=2 AND type='tool'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        tool["data_sha256"],
+        agent_memory::recall::hash::sha256_hex(raw.as_bytes())
+    );
+}
+
+#[test]
+fn index_export_is_lossy_and_keeps_all_three_channels() {
+    let env = TestEnv::new();
+    let fixture = Fixture::new(&env, true);
+    let config = load_config(&fixture.config).unwrap();
+    let source = resolve_source(&config, Some("oc")).unwrap();
+    let report =
+        agent_memory::recall::fulltext::build::index_all(&config, Some("oc"), false).unwrap();
+    assert_eq!(report[0].status, "built", "{report:?}");
+    let out = env.root("out-index").join("session.json");
+    let report = export_session(&config, source, "ses_x", &options(&out, false)).unwrap();
+    assert_eq!(report.mode, "index");
+    let value: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    assert_eq!(value["completeness"]["mode"], "index");
+    assert_eq!(value["completeness"]["level"], "lossy");
+    let kinds: Vec<&str> = value["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["parts"].as_array().unwrap())
+        .filter_map(|part| part["type"].as_str())
+        .collect();
+    assert!(kinds.contains(&"text"));
+    assert!(kinds.contains(&"tool"));
+    assert!(kinds.contains(&"reasoning"));
+    // The two tool units merge into one exported part.
+    let tool_parts: Vec<&Value> = value["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["parts"].as_array().unwrap())
+        .filter(|part| part["type"] == "tool")
+        .collect();
+    assert_eq!(tool_parts.len(), 1);
+}
+
+#[test]
+fn restore_to_a_copy_is_byte_exact_and_refuses_the_live_source() {
+    let env = TestEnv::new();
+    let fixture = Fixture::new(&env, true);
+    let config = load_config(&fixture.config).unwrap();
+    let source = resolve_source(&config, Some("oc")).unwrap();
+    let out = env.root("out-restore").join("session.json");
+    export_session(&config, source, "ses_x", &options(&out, true)).unwrap();
+
+    let target = env.root("restore-copy").join("copy.db");
+    std::fs::copy(&fixture.db, &target).unwrap();
+    let restore = RestoreOptions {
+        from: out.clone(),
+        target: target.clone(),
+        session_id: Some("ses_x".into()),
+        project_id: None,
+        replace: true,
+        allow_live: false,
+        understand_live: false,
+        verify: true,
+        repair_parts: false,
+    };
+    let report = restore_session(&config, source, &restore).unwrap();
+    assert!(report.byte_exact, "{report:?}");
+    assert_eq!(report.parts, 3);
+    let conn = Connection::open(&target).unwrap();
+    let parts: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM session_part WHERE message_id='sm-a' AND session_id='ses_x'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(parts, 3);
+    let text: String = conn
+        .query_row(
+            "SELECT data FROM session_part WHERE message_id='sm-a' AND ordinal=0 AND type='text'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(text.contains("answerneedle"));
+
+    // A configured live source (and its canonical path) is always refused.
+    let blocked = RestoreOptions {
+        target: fixture.db.clone(),
+        ..restore.clone()
+    };
+    let error = restore_session(&config, source, &blocked).unwrap_err();
+    assert_eq!(error.code, "TARGET_IS_CONFIGURED_SOURCE", "{error}");
+}
+
+#[test]
+fn freshness_confirms_source_rows_missing_from_the_index() {
+    let env = TestEnv::new();
+    let fixture = Fixture::new(&env, true);
+    let config = load_config(&fixture.config).unwrap();
+    let source = resolve_source(&config, Some("oc")).unwrap();
+    agent_memory::recall::fulltext::build::index_all(&config, Some("oc"), false).unwrap();
+    let cache_root = fixture.cache.clone();
+    let path = index_path(&cache_root, "oc");
+    // Simulate the carrier-switch bug: text is indexed, tool rows are gone.
+    let conn = Connection::open(&path).unwrap();
+    conn.execute(
+        "DELETE FROM doc_keys WHERE kind IN ('tool_input','tool_output')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let (status, code, value) = freshness::health_report(&config, source, &path);
+    assert_eq!(status, "stale", "{value}");
+    assert_eq!(code, 8);
+    assert!(value["stale_kinds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|kind| kind == "tool_input"));
+    assert!(
+        value["kinds"]["tool_input"]["affected_sessions"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "{value}"
+    );
+    assert_eq!(value["kinds"]["tool_input"]["confirmed"], true);
+
+    // A pure-chat corpus has no source tool rows and must not be confirmed.
+    let chat = Fixture::new(&env, false);
+    let config = load_config(&chat.config).unwrap();
+    let source = resolve_source(&config, Some("oc")).unwrap();
+    agent_memory::recall::fulltext::build::index_all(&config, Some("oc"), false).unwrap();
+    let path = index_path(&chat.cache, "oc");
+    let (status, code, value) = freshness::health_report(&config, source, &path);
+    assert_eq!(status, "ok", "{value}");
+    assert_eq!(code, 0);
+    assert!(
+        value["stale_kinds"].as_array().unwrap().is_empty(),
+        "{value}"
+    );
+}
+
+#[test]
+fn ndjson_export_has_header_footer_and_is_complete() {
+    let env = TestEnv::new();
+    let fixture = Fixture::new(&env, true);
+    let config = load_config(&fixture.config).unwrap();
+    let source = resolve_source(&config, Some("oc")).unwrap();
+    let out = env.root("out-stream").join("session.ndjson");
+    let mut opts = options(&out, true);
+    opts.stream = true;
+    export_session(&config, source, "ses_x", &opts).unwrap();
+    let text = std::fs::read_to_string(&out).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines.len() >= 3, "{text}");
+    let header: Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(header["record"], "header");
+    let footer: Value = serde_json::from_str(lines.last().unwrap()).unwrap();
+    assert_eq!(footer["record"], "footer");
+    assert_eq!(footer["complete"], true);
+    assert_eq!(footer["integrity"]["complete"], true);
+}
+
+#[test]
+fn index_health_cli_reports_confirmed_stale_with_exit_8() {
+    use std::process::Command;
+    let env = TestEnv::new();
+    let fixture = Fixture::new(&env, true);
+    let config = load_config(&fixture.config).unwrap();
+    agent_memory::recall::fulltext::build::index_all(&config, Some("oc"), false).unwrap();
+    let conn = Connection::open(index_path(&fixture.cache, "oc")).unwrap();
+    conn.execute(
+        "DELETE FROM doc_keys WHERE kind IN ('tool_input','tool_output')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let output = Command::new(env!("CARGO_BIN_EXE_agent-memory"))
+        .args(["index-health", "--config"])
+        .arg(&fixture.config)
+        .args(["--source", "oc", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(8), "{output:?}");
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["status"], "stale", "{value}");
+    assert_eq!(value["projector"]["matches"], true);
+}
+
+#[test]
+fn session_cli_exports_and_refuses_the_live_target() {
+    use std::process::Command;
+    let env = TestEnv::new();
+    let fixture = Fixture::new(&env, true);
+    let out = env.root("cli-export").join("session.json");
+    let export = Command::new(env!("CARGO_BIN_EXE_agent-memory"))
+        .args(["session", "export", "--config"])
+        .arg(&fixture.config)
+        .args([
+            "--source",
+            "oc",
+            "--session",
+            "ses_x",
+            "--raw-parts",
+            "--out",
+        ])
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert_eq!(export.status.code(), Some(0), "{export:?}");
+    assert!(out.is_file());
+    let value: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    assert_eq!(value["completeness"]["byte_exact"], true);
+
+    let target = env.root("cli-copy").join("copy.db");
+    std::fs::copy(&fixture.db, &target).unwrap();
+    let restore = Command::new(env!("CARGO_BIN_EXE_agent-memory"))
+        .args(["session", "restore", "--config"])
+        .arg(&fixture.config)
+        .args(["--source", "oc", "--from"])
+        .arg(&out)
+        .arg("--target")
+        .arg(&target)
+        .args(["--replace", "--verify"])
+        .output()
+        .unwrap();
+    assert_eq!(restore.status.code(), Some(0), "{restore:?}");
+    let value: Value = serde_json::from_slice(&restore.stdout).unwrap();
+    assert_eq!(value["ok"], true);
+    assert_eq!(value["verified"], true);
+
+    let blocked = Command::new(env!("CARGO_BIN_EXE_agent-memory"))
+        .args(["session", "restore", "--config"])
+        .arg(&fixture.config)
+        .args(["--source", "oc", "--from"])
+        .arg(&out)
+        .arg("--target")
+        .arg(&fixture.db)
+        .args(["--replace"])
+        .output()
+        .unwrap();
+    assert_eq!(blocked.status.code(), Some(5), "{blocked:?}");
+    let value: Value = serde_json::from_slice(&blocked.stdout).unwrap();
+    assert_eq!(value["code"], "TARGET_IS_CONFIGURED_SOURCE");
+}
+
+#[test]
+fn rebuild_on_a_frozen_fixture_is_idempotent() {
+    let env = TestEnv::new();
+    let fixture = Fixture::new(&env, true);
+    let config = load_config(&fixture.config).unwrap();
+    let digest = || {
+        serde_json::to_value(
+            agent_memory::recall::fulltext::digest::digest_sources(&config, Some("oc"))
+                .into_iter()
+                .next()
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let first =
+        agent_memory::recall::fulltext::build::index_all(&config, Some("oc"), true).unwrap();
+    let d1 = digest();
+    let second =
+        agent_memory::recall::fulltext::build::index_all(&config, Some("oc"), true).unwrap();
+    let d2 = digest();
+    assert_eq!(first[0].rows, second[0].rows);
+    assert_eq!(d1, d2, "frozen fixture rebuild must be deterministic");
+    assert_eq!(d1["status"], "ready");
+}
+
+#[test]
+fn opencode_json_export_carries_agent_model_time_and_content() {
+    let env = TestEnv::new();
+    let fixture = Fixture::new(&env, true);
+    let config = load_config(&fixture.config).unwrap();
+    let source = resolve_source(&config, Some("oc")).unwrap();
+    let out = env.root("out-opencode").join("session.json");
+    let mut opts = options(&out, true);
+    opts.format = ExportFormat::OpencodeJson;
+    opts.allow_lossy_import = true;
+    export_session(&config, source, "ses_x", &opts).unwrap();
+    let value: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    assert_eq!(value["info"]["id"], "ses_x");
+    assert!(value["info"]["agent"].is_string());
+    assert!(value["info"]["model"]["providerID"].is_string());
+    let messages = value["messages"].as_array().unwrap();
+    let assistant = messages.iter().find(|m| m["type"] == "assistant").unwrap();
+    assert!(assistant["agent"].is_string());
+    assert!(assistant["model"]["id"].is_string());
+    for key in ["created", "firstToken", "streamed", "completed"] {
+        assert!(assistant["time"].get(key).is_some(), "missing {key}");
+    }
+    assert_eq!(assistant["content"].as_array().unwrap().len(), 3);
+}

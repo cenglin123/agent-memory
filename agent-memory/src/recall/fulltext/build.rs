@@ -45,9 +45,10 @@ use crate::providers::claude::{QueuedDedup, QueuedVerdict};
 use crate::providers::utils::parse_timestamp_to_ms;
 use crate::recall::config::{RecallConfig, SourceConfig, SourceKind};
 use crate::recall::contract::{
-    RecallError, DEVICE_FILE_PATTERN, ROLE_ASSISTANT, ROLE_DOC, ROLE_TOOL, ROLE_USER,
-    SCHEMA_HERMES_SQLITE_V1, SCHEMA_SQLITE_V2, SESSION_KIND_INTERACTIVE, SESSION_KIND_UNKNOWN,
-    UNIT_KIND_TEXT, UNIT_KIND_TOOL_INPUT, UNIT_KIND_TOOL_OUTPUT,
+    RecallError, DEVICE_FILE_PATTERN, ROLE_ASSISTANT, ROLE_DOC, ROLE_SYNTHETIC, ROLE_SYSTEM,
+    ROLE_TOOL, ROLE_USER, SCHEMA_HERMES_SQLITE_V1, SCHEMA_SQLITE_V2, SESSION_KIND_INTERACTIVE,
+    SESSION_KIND_UNKNOWN, UNIT_KIND_REASONING, UNIT_KIND_TEXT, UNIT_KIND_TOOL_INPUT,
+    UNIT_KIND_TOOL_OUTPUT,
 };
 use crate::recall::hash::{sha256_hex, TextRange};
 use crate::recall::port::model::PartData;
@@ -264,7 +265,7 @@ pub fn index_source(
         }
     };
     let result = match source.kind {
-        SourceKind::Opencode => build_opencode(source, &path, rebuild, fallback.as_ref()),
+        SourceKind::Opencode => build_opencode(config, source, &path, rebuild, fallback.as_ref()),
         SourceKind::Codex | SourceKind::ClaudeCode => {
             build_jsonl(source, &path, rebuild, fallback.as_ref())
         }
@@ -567,8 +568,10 @@ impl<'a> Writer<'a> {
         )?;
         let rowid = self.conn.last_insert_rowid();
         self.conn.execute(
-            "INSERT INTO doc_keys(doc_key, rowid, session_id, message_id, rel_path, digest, origin, ts) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO doc_keys(doc_key, rowid, session_id, message_id, rel_path, digest, origin, ts, \
+             kind, message_type, part_type, part_ordinal, message_seq, agent, model, tool_name, call_id, \
+             index_sha256) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             params![
                 key,
                 rowid,
@@ -578,6 +581,16 @@ impl<'a> Writer<'a> {
                 digest,
                 unit.origin,
                 unit.timestamp_ms,
+                unit.kind,
+                unit.message_type,
+                unit.part_type,
+                unit.part_ordinal,
+                unit.message_seq,
+                unit.agent.as_deref().unwrap_or(""),
+                unit.model.as_deref().unwrap_or(""),
+                unit.tool_name.as_deref().unwrap_or(""),
+                unit.call_id.as_deref().unwrap_or(""),
+                sha256_hex(unit.text.as_bytes()),
             ],
         )?;
         if is_conversation_unit(unit) {
@@ -884,9 +897,16 @@ struct SessionRow {
     session_kind: &'static str,
 }
 
+/// The side table plus the optional columns it actually carries.
+#[derive(Clone, Copy)]
+struct PartsSource<'a> {
+    db: &'a Connection,
+    columns: session_parts::Columns,
+}
+
 /// One buffered `session_message` row: `(id, session_id, time_created, data,
-/// type)`.
-type OpencodeRow = (String, String, i64, Vec<u8>, String);
+/// type, seq)`. `seq` is `0` when the host schema has no such column.
+type OpencodeRow = (String, String, i64, Vec<u8>, String, i64);
 
 /// A host row that is still there but cannot project into units — NULL `data`,
 /// above the per-record ceiling, or a body the projector turns into nothing
@@ -923,6 +943,78 @@ type SessionRead = (BTreeSet<String>, Vec<OpencodeRow>, Vec<SkippedRow>);
 /// round (`detail.opencode.window_rounds`).
 pub const OPENCODE_RECONCILE_ROUNDS: u64 = 48;
 
+/// The channel a unit occupies inside its part. `text` and `reasoning` share
+/// the FTS text column but are different part types; tool input/output share
+/// the part and differ here.
+fn unit_channel(unit: &Unit) -> &'static str {
+    match unit.kind {
+        UNIT_KIND_TOOL_INPUT => "tool_input",
+        UNIT_KIND_TOOL_OUTPUT => "tool_output",
+        UNIT_KIND_REASONING => "text",
+        _ => "text",
+    }
+}
+
+/// Projection identity, used to merge inline and side-table views of the same
+/// part without ever collapsing a text part and a reasoning part that share an
+/// ordinal.
+fn unit_identity(unit: &Unit) -> (i64, &'static str, &'static str) {
+    (unit.part_ordinal, unit.part_type, unit_channel(unit))
+}
+
+fn opencode_message_role(message_type: &str) -> &'static str {
+    match message_type {
+        "user" => ROLE_USER,
+        "assistant" => ROLE_ASSISTANT,
+        "synthetic" => ROLE_SYNTHETIC,
+        _ => ROLE_SYSTEM,
+    }
+}
+
+fn inline_part_type(item: &Value, outcome: &PartOutcome) -> &'static str {
+    match outcome {
+        PartOutcome::Thinking { .. } => "reasoning",
+        PartOutcome::Text { is_tool: true, .. } => "tool",
+        PartOutcome::Text { .. } => "text",
+        _ => match item.get("type").and_then(Value::as_str) {
+            Some("tool") => "tool",
+            Some("reasoning") => "reasoning",
+            _ => "text",
+        },
+    }
+}
+
+fn static_part_type(value: &str) -> &'static str {
+    match value {
+        "tool" => "tool",
+        "reasoning" => "reasoning",
+        _ => "text",
+    }
+}
+
+fn message_agent_model(value: &Value) -> (Option<String>, Option<String>) {
+    let agent = value
+        .get("agent")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let model = value.get("model").map(|model| match model {
+        Value::String(text) => text.clone(),
+        other => crate::recall::port::project::compact_json(other),
+    });
+    (agent, model)
+}
+
+fn tool_call_id(block: &Value) -> Option<String> {
+    block
+        .get("callID")
+        .or_else(|| block.get("call_id"))
+        .or_else(|| block.get("id"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
 /// Project buffered `session_message` rows into live units (the shared body
 /// of the watermark scan and the stage-2 S5 rework-2 targeted rescan).
 ///
@@ -931,15 +1023,21 @@ pub const OPENCODE_RECONCILE_ROUNDS: u64 = 48;
 /// live units the index still holds for that message. The host still holds the
 /// row, so the id-set reconcile ([`Writer::remove_stale_session_rows`]) cannot
 /// see it; without this prune an in-place emptying would leave units forever.
+///
+/// Inline `content[]` wins per `(ordinal, part_type, channel)`; the side table
+/// fills only the identities inline does not produce. This keeps the historic
+/// text projection stable while adding the tool/reasoning parts the sidecar
+/// holds for the same messages.
+#[allow(clippy::too_many_arguments)]
 fn project_opencode_buffer(
-    parts_db: Option<&Connection>,
+    parts_db: Option<PartsSource<'_>>,
     source: &SourceConfig,
     sessions: &BTreeMap<String, SessionRow>,
     rel_path: &str,
     buffered: Vec<OpencodeRow>,
     writer: &mut Writer<'_>,
 ) -> Result<(), BuildError> {
-    for (message_id, session_id, time_created, data, message_type) in buffered {
+    for (message_id, session_id, time_created, data, message_type, message_seq) in buffered {
         let parsed = serde_json::from_slice::<Value>(&data).ok();
         let value = match parsed {
             Some(value) if value.is_object() => value,
@@ -958,31 +1056,84 @@ fn project_opencode_buffer(
             .map(|session| session.session_kind)
             .unwrap_or(SESSION_KIND_INTERACTIVE);
         let row_sha256 = sha256_hex(&data);
+        let (agent, model) = message_agent_model(&value);
         let mut units = opencode_units(
             &session_id,
             &message_id,
             &title,
             session_kind,
-            &rel_path,
+            rel_path,
             time_created,
             &message_type,
             &row_sha256,
             &value,
+            message_seq,
+            agent.as_deref(),
+            model.as_deref(),
         );
-        if let Some(db) = parts_db.filter(|_| session_parts::is_fallback(&message_type, &value)) {
-            session_parts::visit_message(db, &session_id, &message_id, |part| {
-                units.extend(opencode_part_unit(
-                    &session_id,
-                    &message_id,
-                    &title,
-                    session_kind,
-                    rel_path,
-                    time_created,
-                    &part,
-                ));
-                true
-            })
+        let mut identities: BTreeSet<(i64, &'static str, &'static str)> =
+            units.iter().map(unit_identity).collect();
+        if let Some(parts) = parts_db {
+            let db = parts.db;
+            let cols = parts.columns;
+            let fallback = session_parts::is_fallback(&message_type, &value);
+            let mut sidecar_seen: BTreeSet<(i64, String)> = BTreeSet::new();
+            let mut duplicates: BTreeSet<(i64, String)> = BTreeSet::new();
+            session_parts::visit_message(
+                db,
+                cols,
+                &session_id,
+                &message_id,
+                session_parts::Policy::All,
+                |part| {
+                    let identity = (part.ordinal, part.part_type.clone());
+                    if !sidecar_seen.insert(identity.clone()) {
+                        // The live schema's primary key makes this impossible;
+                        // a variant/corrupt schema fails closed instead of
+                        // letting `row_sha256` depend on row order.
+                        duplicates.insert(identity);
+                        return true;
+                    }
+                    let part_units = opencode_part_units(
+                        &session_id,
+                        &message_id,
+                        &title,
+                        session_kind,
+                        rel_path,
+                        time_created,
+                        &part,
+                        &message_type,
+                        message_seq,
+                        agent.as_deref(),
+                        model.as_deref(),
+                    );
+                    for unit in part_units {
+                        // Text produced inline is authoritative; the sidecar
+                        // still contributes tool/reasoning of the same message.
+                        if !fallback && unit.kind == UNIT_KIND_TEXT {
+                            continue;
+                        }
+                        let key = unit_identity(&unit);
+                        if identities.contains(&key) {
+                            cost::counter("index.opencode_inline_side_conflicts", 1);
+                            continue;
+                        }
+                        identities.insert(key);
+                        units.push(unit);
+                    }
+                    true
+                },
+            )
             .map_err(|error| BuildError::Failed(error.to_string()))?;
+            if !duplicates.is_empty() {
+                cost::counter(
+                    "index.opencode_duplicate_part_identity",
+                    duplicates.len() as u64,
+                );
+                units.retain(|unit| {
+                    !duplicates.contains(&(unit.part_ordinal, unit.part_type.to_string()))
+                });
+            }
         }
         if units.is_empty() {
             drop_units(writer, &session_id, &message_id)?;
@@ -1061,6 +1212,7 @@ fn drop_unprojectable(writer: &mut Writer<'_>, rows: &[SkippedRow]) -> Result<()
 /// pre-004b index runs the old conservative rule once (clock watermark plus the
 /// full key-set reconcile) so no change is lost, then switches to the tail.
 fn build_opencode(
+    config: &RecallConfig,
     source: &SourceConfig,
     index_path: &Path,
     rebuild: bool,
@@ -1091,7 +1243,15 @@ fn build_opencode(
     }
     let has_parts =
         session_parts::available(&db).map_err(|error| BuildError::Failed(error.to_string()))?;
-    let parts_db = has_parts.then_some(&db);
+    let parts_db = if has_parts {
+        Some(PartsSource {
+            db: &db,
+            columns: session_parts::columns(&db)
+                .map_err(|error| BuildError::Failed(error.to_string()))?,
+        })
+    } else {
+        None
+    };
     let columns = table_columns(&db, "session_message")
         .map_err(|error| BuildError::Failed(error.message()))?
         .unwrap_or_default();
@@ -1176,6 +1336,13 @@ fn build_opencode(
             .map(|current| current.matches(watermark))
             .unwrap_or(false)
     };
+    let part_max_rowid = previous_watermark
+        .as_ref()
+        .and_then(|watermark| watermark.part_max_rowid);
+    let part_max_updated = previous_watermark
+        .as_ref()
+        .map(|watermark| watermark.part_max_updated)
+        .unwrap_or(0);
     let unchanged = !full
         && !legacy
         && relabel.is_empty()
@@ -1189,6 +1356,34 @@ fn build_opencode(
         .as_ref()
         .map(|watermark| !stamp_matches(watermark))
         .unwrap_or(true);
+
+    // Part-side watermarks. The queries are O(log n) (rowid) / one small column
+    // scan (`time_updated`) and never read `data`; they run only when the round
+    // is actually doing work. An unchanged round must not touch the table.
+    let (host_part_rowid, host_part_updated) = if unchanged {
+        (part_max_rowid, part_max_updated)
+    } else if let Some(parts) = parts_db {
+        let rowid: i64 = db
+            .query_row(
+                "SELECT COALESCE(MAX(rowid), 0) FROM session_part",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| BuildError::Failed(error.to_string()))?;
+        let updated: i64 = if parts.columns.times {
+            db.query_row(
+                "SELECT COALESCE(MAX(time_updated), 0) FROM session_part",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| BuildError::Failed(error.to_string()))?
+        } else {
+            0
+        };
+        (Some(rowid), updated)
+    } else {
+        (None, 0)
+    };
 
     // `skipped_oversize` is a current count, so the rows it names are kept in
     // the watermark and maintained per session: a session read in full replaces
@@ -1221,6 +1416,7 @@ fn build_opencode(
     let mut reconcile_rows = 0u64;
     let mut stale_removed = 0u64;
     let mut slice_len = 0u64;
+    let mut part_sessions: BTreeSet<String> = BTreeSet::new();
     let mut quiet_rounds = previous_watermark
         .as_ref()
         .map(|watermark| watermark.quiet_rounds)
@@ -1384,6 +1580,55 @@ fn build_opencode(
                 .unwrap_or(-1);
             let (tail, changed_sessions, skipped) =
                 read_opencode_tail(&db, ts_column, tail_from, &mut max_ts)?;
+            // (A2) The part tail: rows appended to `session_part` whose parent
+            // message did not move. The rolling slice would eventually see
+            // them, but not within a bounded latency.
+            if let Some(host) = host_part_rowid {
+                let regression = part_max_rowid.map(|stored| host < stored).unwrap_or(false);
+                let from = if regression {
+                    -1
+                } else {
+                    part_max_rowid.unwrap_or(-1)
+                };
+                if host > from {
+                    let mut statement = db
+                        .prepare("SELECT DISTINCT session_id FROM session_part WHERE rowid > ?1")
+                        .map_err(|error| BuildError::Failed(error.to_string()))?;
+                    let rows = statement
+                        .query_map([from], |row| row.get::<_, String>(0))
+                        .map_err(|error| BuildError::Failed(error.to_string()))?;
+                    for session in rows {
+                        part_sessions.insert(
+                            session.map_err(|error| BuildError::Failed(error.to_string()))?,
+                        );
+                    }
+                    cost::counter(
+                        "index.opencode_part_tail_sessions",
+                        part_sessions.len() as u64,
+                    );
+                }
+            }
+            // (A3) In-place updates: a part whose `time_updated` advanced but
+            // whose rowid did not (streaming text/reasoning, tool output
+            // completion). Only supported when the host carries the column.
+            if parts_db.is_some_and(|parts| parts.columns.times)
+                && host_part_updated > part_max_updated
+            {
+                let from = part_max_updated.max(0);
+                let mut statement = db
+                    .prepare("SELECT DISTINCT session_id FROM session_part WHERE time_updated > ?1")
+                    .map_err(|error| BuildError::Failed(error.to_string()))?;
+                let rows = statement
+                    .query_map([from], |row| row.get::<_, String>(0))
+                    .map_err(|error| BuildError::Failed(error.to_string()))?;
+                let mut updated_rows = 0u64;
+                for session in rows {
+                    part_sessions
+                        .insert(session.map_err(|error| BuildError::Failed(error.to_string()))?);
+                    updated_rows += 1;
+                }
+                cost::counter("index.opencode_part_updated_sessions", updated_rows);
+            }
             drop_unprojectable(&mut writer, &skipped)?;
             // A tail witness is authoritative for its own row; it adds to the
             // current set (the row is new, so nothing of it was counted before).
@@ -1431,6 +1676,7 @@ fn build_opencode(
             work.extend(removed_sessions.iter().cloned());
             work.extend(renamed.iter().cloned());
             work.extend(slice.iter().cloned());
+            work.extend(part_sessions.iter().cloned());
             // A tail row of a session the host's session table does not know (a
             // dangling row) is reconciled here so its stale rows cannot stay.
             work.extend(
@@ -1589,6 +1835,16 @@ fn build_opencode(
     meta.built_at_ms = super::now_ms();
     meta.newest_unit_ts = counts.newest_unit_ts;
     meta.skipped_oversize = skipped_oversize;
+    // Freshness snapshot: index-side counts plus bounded source-side evidence.
+    // A probe that exceeds its budget reports `unknown`, never a false stale.
+    meta.kind_stats =
+        super::freshness::compute_opencode(&tx, &db, &config.freshness, max_ts, super::now_ms());
+    let stale_kinds: Vec<String> = meta
+        .kind_stats
+        .iter()
+        .filter(|(_, stat)| stat.confirmed && stat.state == super::freshness::STATE_STALE)
+        .map(|(kind, _)| kind.clone())
+        .collect();
     meta.watermark = serde_json::to_value(SqliteWatermark {
         kind: "sqlite-v2".to_string(),
         ts_column: ts_column.to_string(),
@@ -1611,6 +1867,16 @@ fn build_opencode(
             .unwrap_or_default(),
         quiet_rounds,
         oversize_rows: oversize.into_iter().collect(),
+        part_max_rowid: if unchanged {
+            part_max_rowid
+        } else {
+            host_part_rowid
+        },
+        part_max_updated: if unchanged {
+            part_max_updated
+        } else {
+            host_part_updated
+        },
     })
     .unwrap_or(Value::Null);
     if let Some(context) = fallback {
@@ -1656,6 +1922,9 @@ fn build_opencode(
     });
     if skipped_oversize > 0 {
         detail["skipped_oversize"] = json!(skipped_oversize);
+    }
+    if !stale_kinds.is_empty() {
+        detail["stale_kinds"] = json!(stale_kinds);
     }
     if let Some(context) = fallback {
         detail["archive"] = context.detail(&archive_report, identity_reason);
@@ -1832,7 +2101,8 @@ fn scan_opencode_rows(
     changed_since: i64,
 ) -> Result<(Vec<OpencodeRow>, Vec<SkippedRow>, i64), BuildError> {
     let query = format!(
-        "SELECT id, session_id, time_created, length(data), data, type, {ts_column} \
+        "SELECT id, session_id, time_created, length(data), data, type, {ts_column}, \
+                COALESCE(seq, 0) \
          FROM session_message WHERE {ts_column} >= ?1 ORDER BY {ts_column}, id"
     );
     let mut statement = db
@@ -1856,6 +2126,7 @@ fn scan_opencode_rows(
         let data: Option<String> = row.get(4).map_err(failed)?;
         let message_type: Option<String> = row.get(5).map_err(failed)?;
         let ts: i64 = row.get::<_, Option<i64>>(6).map_err(failed)?.unwrap_or(0);
+        let seq: i64 = row.get::<_, Option<i64>>(7).map_err(failed)?.unwrap_or(0);
         if ts > max_ts {
             max_ts = ts;
         }
@@ -1881,6 +2152,7 @@ fn scan_opencode_rows(
             time_created,
             data.into_bytes(),
             message_type.unwrap_or_default(),
+            seq,
         ));
     }
     Ok((buffered, skipped, max_ts))
@@ -1902,7 +2174,8 @@ fn read_opencode_tail(
     max_ts: &mut i64,
 ) -> Result<TailRead, BuildError> {
     let query = format!(
-        "SELECT id, session_id, time_created, length(data), data, type, {ts_column} \
+        "SELECT id, session_id, time_created, length(data), data, type, {ts_column}, \
+                COALESCE(seq, 0) \
          FROM session_message WHERE rowid > ?1 ORDER BY rowid"
     );
     let mut statement = db
@@ -1926,6 +2199,7 @@ fn read_opencode_tail(
         let data: Option<String> = row.get(4).map_err(failed)?;
         let message_type: Option<String> = row.get(5).map_err(failed)?;
         let ts: i64 = row.get::<_, Option<i64>>(6).map_err(failed)?.unwrap_or(0);
+        let seq: i64 = row.get::<_, Option<i64>>(7).map_err(failed)?.unwrap_or(0);
         if ts > *max_ts {
             *max_ts = ts;
         }
@@ -1952,6 +2226,7 @@ fn read_opencode_tail(
             time_created,
             data.into_bytes(),
             message_type.unwrap_or_default(),
+            seq,
         ));
     }
     Ok((buffered, sessions, skipped))
@@ -1968,11 +2243,11 @@ fn read_opencode_session(
 ) -> Result<SessionRead, BuildError> {
     let query = if with_data {
         format!(
-            "SELECT id, session_id, time_created, length(data), data, type FROM session_message \
-             WHERE session_id = ?1 ORDER BY {ts_column}, id"
+            "SELECT id, session_id, time_created, length(data), data, type, COALESCE(seq, 0) \
+             FROM session_message WHERE session_id = ?1 ORDER BY {ts_column}, id"
         )
     } else {
-        "SELECT id, session_id, 0, 0, NULL, type FROM session_message WHERE session_id = ?1"
+        "SELECT id, session_id, 0, 0, NULL, type, 0 FROM session_message WHERE session_id = ?1"
             .to_string()
     };
     let mut statement = db
@@ -1995,6 +2270,7 @@ fn read_opencode_session(
         let data_len: i64 = row.get::<_, Option<i64>>(3).map_err(failed)?.unwrap_or(0);
         let data: Option<String> = row.get(4).map_err(failed)?;
         let message_type: Option<String> = row.get(5).map_err(failed)?;
+        let seq: i64 = row.get::<_, Option<i64>>(6).map_err(failed)?.unwrap_or(0);
         ids.insert(message_id.clone());
         if !with_data {
             // The id-only read (a session the tail touched) cannot judge a row
@@ -2023,6 +2299,7 @@ fn read_opencode_session(
             time_created,
             data.into_bytes(),
             message_type.unwrap_or_default(),
+            seq,
         ));
     }
     Ok((ids, buffered, skipped))
@@ -2132,7 +2409,7 @@ fn update_session_columns(
 /// database), so the cost is proportional to the session, not to the source.
 fn reproject_opencode_session(
     db: &Connection,
-    parts_db: Option<&Connection>,
+    parts_db: Option<PartsSource<'_>>,
     ts_column: &str,
     source: &SourceConfig,
     sessions: &BTreeMap<String, SessionRow>,
@@ -2141,13 +2418,13 @@ fn reproject_opencode_session(
     writer: &mut Writer<'_>,
 ) -> Result<Vec<SkippedRow>, BuildError> {
     let query = format!(
-        "SELECT id, session_id, time_created, length(data), data, type FROM session_message \
-         WHERE session_id = ?1 ORDER BY {ts_column}, id"
+        "SELECT id, session_id, time_created, length(data), data, type, COALESCE(seq, 0) \
+         FROM session_message WHERE session_id = ?1 ORDER BY {ts_column}, id"
     );
     let mut statement = db
         .prepare(&query)
         .map_err(|error| BuildError::Failed(error.to_string()))?;
-    let mut buffered: Vec<(String, String, i64, Vec<u8>, String)> = Vec::new();
+    let mut buffered: Vec<OpencodeRow> = Vec::new();
     let rows = statement
         .query_map([session_id], |row| {
             Ok((
@@ -2157,12 +2434,13 @@ fn reproject_opencode_session(
                 row.get::<_, Option<i64>>(3)?.unwrap_or(0),
                 row.get::<_, Option<String>>(4)?,
                 row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<i64>>(6)?.unwrap_or(0),
             ))
         })
         .map_err(|error| BuildError::Failed(error.to_string()))?;
     let mut skipped: Vec<SkippedRow> = Vec::new();
     for row in rows {
-        let (message_id, session_id, time_created, data_len, data, message_type) =
+        let (message_id, session_id, time_created, data_len, data, message_type, seq) =
             row.map_err(|error| BuildError::Failed(error.to_string()))?;
         let Some(data) = data else {
             skipped.push(SkippedRow {
@@ -2186,6 +2464,7 @@ fn reproject_opencode_session(
             time_created,
             data.into_bytes(),
             message_type.unwrap_or_default(),
+            seq,
         ));
     }
     if !buffered.is_empty() {
@@ -2208,33 +2487,50 @@ pub(crate) fn opencode_units(
     message_type: &str,
     row_sha256: &str,
     value: &Value,
+    message_seq: i64,
+    agent: Option<&str>,
+    model: Option<&str>,
 ) -> Vec<Unit> {
     let mut units = Vec::new();
-    let message_role = if message_type == "user" {
-        ROLE_USER
-    } else {
-        ROLE_ASSISTANT
-    };
+    let message_role = opencode_message_role(message_type);
 
-    if let Some(Value::Array(items)) = value.get("content") {
-        for (index, item) in items.iter().enumerate() {
-            let pointer = format!("/content/{index}");
-            let outcome = classify_part(&PartData::Block(item.clone()));
-            let locator = Locator::v2(session_id, message_id, &pointer);
-            units.extend(opencode_block_units(
-                session_id,
-                title,
-                session_kind,
-                rel_path,
-                time_created,
-                message_role,
-                row_sha256,
-                locator,
-                item,
-                outcome,
-            ));
+    // Assistant and user messages carry their blocks in `content[]`. A user
+    // message only contributes text (attachments/quotes never become tool or
+    // reasoning units); system/synthetic text is message-level below.
+    if matches!(message_type, "assistant" | "user") {
+        if let Some(Value::Array(items)) = value.get("content") {
+            for (index, item) in items.iter().enumerate() {
+                let pointer = format!("/content/{index}");
+                let outcome = classify_part(&PartData::Block(item.clone()));
+                if message_type == "user"
+                    && !matches!(outcome, PartOutcome::Text { is_tool: false, .. })
+                {
+                    continue;
+                }
+                let part_type = inline_part_type(item, &outcome);
+                let locator = Locator::v2(session_id, message_id, &pointer);
+                units.extend(opencode_block_units(
+                    session_id,
+                    title,
+                    session_kind,
+                    rel_path,
+                    time_created,
+                    message_role,
+                    row_sha256,
+                    locator,
+                    item,
+                    outcome,
+                    part_type,
+                    index as i64,
+                    message_type,
+                    message_seq,
+                    agent,
+                    model,
+                    None,
+                ));
+            }
+            return units;
         }
-        return units;
     }
 
     if let Some(Value::String(text)) = value.get("text") {
@@ -2252,29 +2548,60 @@ pub(crate) fn opencode_units(
             kind: UNIT_KIND_TEXT,
             text: text.clone(),
             range_len: text.len() as u64,
-            range_lines: super::projection_line_end(&text),
+            range_lines: super::projection_line_end(text),
             range_sha256: sha256_hex(text.as_bytes()),
             row_sha256: Some(row_sha256.to_string()),
             truncated: false,
             origin: ORIGIN_LIVE,
+            message_type: message_type.to_string(),
+            part_type: "message_text",
+            part_ordinal: 0,
+            message_seq,
+            agent: agent.map(str::to_string),
+            model: model.map(str::to_string),
+            tool_name: None,
+            call_id: None,
         });
     }
     units
 }
 
-/// Project one side-table text row using the same block path and unit shape
-/// as an inline text item, but fingerprint the actual carrier row.
-pub(crate) fn opencode_part_unit(
+/// Project one side-table part using the same block path and unit shape as an
+/// inline item, but fingerprint the actual carrier row. A tool part yields up
+/// to two units (input/output); text/reasoning yield at most one.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn opencode_part_units(
     session_id: &str,
     message_id: &str,
     title: &str,
     session_kind: &'static str,
     rel_path: &str,
     time_created: i64,
-    part: &session_parts::TextPart,
-) -> Option<Unit> {
-    let value = part.value()?;
+    part: &session_parts::PartRow,
+    message_type: &str,
+    message_seq: i64,
+    agent: Option<&str>,
+    model: Option<&str>,
+) -> Vec<Unit> {
+    let Some(value) = part.value() else {
+        cost::counter("index.opencode_part_not_object", 1);
+        return Vec::new();
+    };
+    let data_type = value.get("type").and_then(Value::as_str).unwrap_or("");
+    if data_type != part.part_type {
+        // `type` in the row is the identity; a body of another type is a
+        // different part and must not be projected under this coordinate.
+        cost::counter("index.opencode_part_type_mismatch", 1);
+        return Vec::new();
+    }
+    let pointer = match part.part_type.as_str() {
+        "text" => "/text",
+        "reasoning" => "/reasoning",
+        "tool" => "/state/input",
+        _ => return Vec::new(),
+    };
     let outcome = classify_part(&PartData::Block(value.clone()));
+    let locator = Locator::v2_part(session_id, message_id, &part.id(), &part.part_type, pointer);
     opencode_block_units(
         session_id,
         title,
@@ -2283,20 +2610,25 @@ pub(crate) fn opencode_part_unit(
         time_created,
         ROLE_ASSISTANT,
         &sha256_hex(&part.bytes),
-        Locator::v2_part(session_id, message_id, &part.id),
+        locator,
         &value,
         outcome,
+        static_part_type(&part.part_type),
+        part.ordinal,
+        message_type,
+        message_seq,
+        agent,
+        model,
+        part.call_id.as_deref(),
     )
-    .into_iter()
-    .next()
 }
 
 /// The block-level OpenCode projector shared by the V2 row builder
 /// ([`opencode_units`]) and the stage-2 S5 archive fallback (V1 `part` blocks):
-/// one `text` block becomes one text unit, one `tool` block becomes separate
-/// input and output units. The channel bodies differ per unit while `range_*`
-/// always describe the whole block projection, so a ref of either channel
-/// readback-verifies against the re-projected block.
+/// one `text` block becomes one text unit, one `reasoning` block one reasoning
+/// unit, one `tool` block separate input and output units. The channel bodies
+/// differ per unit while `range_*` always describe the whole block projection,
+/// so a ref of either channel readback-verifies against the re-projected block.
 ///
 /// Block parsing lives here (and in `classify_part`) only - no caller
 /// re-parses blocks.
@@ -2312,7 +2644,15 @@ pub(crate) fn opencode_block_units(
     locator: Locator,
     block: &Value,
     outcome: PartOutcome,
+    part_type: &'static str,
+    part_ordinal: i64,
+    message_type: &str,
+    message_seq: i64,
+    agent: Option<&str>,
+    model: Option<&str>,
+    part_call_id: Option<&str>,
 ) -> Vec<Unit> {
+    const PART_MAX_CHARS: usize = 20_000;
     let mut units = Vec::new();
     match outcome {
         PartOutcome::Text {
@@ -2338,6 +2678,45 @@ pub(crate) fn opencode_block_units(
                 row_sha256: Some(row_sha256.to_string()),
                 truncated: false,
                 origin: ORIGIN_LIVE,
+                message_type: message_type.to_string(),
+                part_type,
+                part_ordinal,
+                message_seq,
+                agent: agent.map(str::to_string),
+                model: model.map(str::to_string),
+                tool_name: None,
+                call_id: None,
+            });
+        }
+        PartOutcome::Thinking { projection } => {
+            if projection.is_empty() {
+                return units;
+            }
+            let (text, truncated) = truncate_chars(&projection, PART_MAX_CHARS);
+            units.push(Unit {
+                session_id: session_id.to_string(),
+                session_kind,
+                title: title.to_string(),
+                rel_path: rel_path.to_string(),
+                locator,
+                timestamp_ms: time_created,
+                role: ROLE_ASSISTANT,
+                kind: UNIT_KIND_REASONING,
+                text,
+                range_len: projection.len() as u64,
+                range_lines: super::projection_line_end(&projection),
+                range_sha256: sha256_hex(projection.as_bytes()),
+                row_sha256: Some(row_sha256.to_string()),
+                truncated,
+                origin: ORIGIN_LIVE,
+                message_type: message_type.to_string(),
+                part_type,
+                part_ordinal,
+                message_seq,
+                agent: agent.map(str::to_string),
+                model: model.map(str::to_string),
+                tool_name: None,
+                call_id: None,
             });
         }
         PartOutcome::Text {
@@ -2350,18 +2729,21 @@ pub(crate) fn opencode_block_units(
             let range_len = projection.len() as u64;
             let range_lines = super::projection_line_end(&projection);
             let range_sha256 = sha256_hex(projection.as_bytes());
-            let name = crate::recall::port::project::tool_part_name(block).unwrap_or_default();
+            let name = crate::recall::port::project::tool_part_name(block);
             let state = block.get("state");
             let input = state
                 .and_then(|state| state.get("input"))
                 .cloned()
                 .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
-            let output = crate::recall::port::project::tool_part_output(state).unwrap_or_default();
-            let input_text = format!(
-                "{name}
-{}",
+            let input_full = format!(
+                "{}\n{}",
+                name.clone().unwrap_or_default(),
                 compact_json(&input)
             );
+            let (input_text, input_truncated) = truncate_chars(&input_full, PART_MAX_CHARS);
+            let call_id = part_call_id
+                .map(str::to_string)
+                .or_else(|| tool_call_id(block));
             if !input_text.trim().is_empty() {
                 units.push(Unit {
                     session_id: session_id.to_string(),
@@ -2377,29 +2759,59 @@ pub(crate) fn opencode_block_units(
                     range_lines,
                     range_sha256: range_sha256.clone(),
                     row_sha256: Some(row_sha256.to_string()),
-                    truncated: false,
+                    truncated: input_truncated,
                     origin: ORIGIN_LIVE,
+                    message_type: message_type.to_string(),
+                    part_type,
+                    part_ordinal,
+                    message_seq,
+                    agent: agent.map(str::to_string),
+                    model: model.map(str::to_string),
+                    tool_name: name.clone(),
+                    call_id: call_id.clone(),
                 });
             }
-            let (output_text, truncated) = truncate_chars(&output, TOOL_OUTPUT_MAX_CHARS);
-            if !output_text.trim().is_empty() {
-                units.push(Unit {
-                    session_id: session_id.to_string(),
-                    session_kind,
-                    title: title.to_string(),
-                    rel_path: rel_path.to_string(),
-                    locator,
-                    timestamp_ms: time_created,
-                    role: ROLE_TOOL,
-                    kind: UNIT_KIND_TOOL_OUTPUT,
-                    text: output_text,
-                    range_len,
-                    range_lines,
-                    range_sha256,
-                    row_sha256: Some(row_sha256.to_string()),
-                    truncated,
-                    origin: ORIGIN_LIVE,
-                });
+            match crate::recall::port::project::tool_part_output(state) {
+                Ok(output) => {
+                    let (output_text, truncated) = truncate_chars(&output, PART_MAX_CHARS);
+                    if !output_text.trim().is_empty() {
+                        let mut output_locator = locator;
+                        // A side-table tool part is addressed by its channel,
+                        // so input and output refs are different pointers over
+                        // the same part row.
+                        if output_locator.part_id.is_some()
+                            && output_locator.session_message_id.is_some()
+                        {
+                            output_locator.pointer = Some("/state/output".to_string());
+                        }
+                        units.push(Unit {
+                            session_id: session_id.to_string(),
+                            session_kind,
+                            title: title.to_string(),
+                            rel_path: rel_path.to_string(),
+                            locator: output_locator,
+                            timestamp_ms: time_created,
+                            role: ROLE_TOOL,
+                            kind: UNIT_KIND_TOOL_OUTPUT,
+                            text: output_text,
+                            range_len,
+                            range_lines,
+                            range_sha256,
+                            row_sha256: Some(row_sha256.to_string()),
+                            truncated,
+                            origin: ORIGIN_LIVE,
+                            message_type: message_type.to_string(),
+                            part_type,
+                            part_ordinal,
+                            message_seq,
+                            agent: agent.map(str::to_string),
+                            model: model.map(str::to_string),
+                            tool_name: name,
+                            call_id,
+                        });
+                    }
+                }
+                Err(_) => cost::counter("index.opencode_tool_output_unresolved", 1),
             }
         }
         _ => {}
@@ -2470,6 +2882,7 @@ pub(crate) fn dsh_record_units(
             row_sha256: Some(row_sha256.to_string()),
             truncated,
             origin: ORIGIN_LIVE,
+            ..Unit::default()
         });
     }
     out
@@ -3536,10 +3949,7 @@ fn collect_files(root: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
 
 /// Newest file-set change the index has not seen: a changed file, a file that
 /// disappeared (its rows must be dropped) or an unreadable one.
-fn files_stale_since(
-    files: &[(String, PathBuf)],
-    meta: &IndexMeta,
-) -> Option<i64> {
+fn files_stale_since(files: &[(String, PathBuf)], meta: &IndexMeta) -> Option<i64> {
     let watermark = serde_json::from_value::<FilesWatermark>(meta.watermark.clone()).ok()?;
     let current: Vec<&String> = files.iter().map(|(rel, _)| rel).collect();
     let mut newest: Option<i64> = if watermark
@@ -3587,9 +3997,7 @@ pub(crate) fn host_instr_stale_since(source: &SourceConfig, meta: &IndexMeta) ->
 /// indexed `exact`/`hybrid` answer could name a file the configuration no
 /// longer imports, so the caller must answer from the live scan instead.
 pub(crate) fn host_instr_files_match(source: &SourceConfig, meta: &IndexMeta) -> bool {
-    let Ok(watermark) =
-        serde_json::from_value::<FilesWatermark>(meta.watermark.clone())
-    else {
+    let Ok(watermark) = serde_json::from_value::<FilesWatermark>(meta.watermark.clone()) else {
         return false;
     };
     let Ok(resolution) = crate::recall::host_instr::resolve(source) else {
@@ -3643,9 +4051,8 @@ fn build_host_instr(
     index_path: &Path,
     rebuild: bool,
 ) -> Result<Stats, BuildError> {
-    let resolution = crate::recall::host_instr::resolve(source).map_err(|error| {
-        BuildError::Unavailable(format!("{}: {}", error.code, error.message))
-    })?;
+    let resolution = crate::recall::host_instr::resolve(source)
+        .map_err(|error| BuildError::Unavailable(format!("{}: {}", error.code, error.message)))?;
     let expansion = Value::Object(resolution.detail());
     // An empty resolved set is still a successful build: it clears rows left
     // by files that disappeared. A missing key or an unreadable configuration
@@ -3781,6 +4188,7 @@ fn build_file_set(
                 row_sha256: None,
                 truncated: false,
                 origin: ORIGIN_LIVE,
+                ..Unit::default()
             };
             writer
                 .insert(&unit)
@@ -3902,6 +4310,7 @@ pub(crate) fn codex_record_units(
         row_sha256: Some(row_sha256.to_string()),
         truncated,
         origin: ORIGIN_LIVE,
+        ..Unit::default()
     }]
 }
 
@@ -3994,6 +4403,7 @@ pub(crate) fn claude_record_units(
             row_sha256: Some(row_sha256.to_string()),
             truncated,
             origin: ORIGIN_LIVE,
+            ..Unit::default()
         });
     }
     out
@@ -4118,6 +4528,7 @@ fn build_files(
             row_sha256: None,
             truncated: false,
             origin: ORIGIN_LIVE,
+            ..Unit::default()
         };
         writer
             .insert(&unit)
@@ -4281,6 +4692,7 @@ fn build_hermes(
                 row_sha256: Some(sha256_hex(format!("{}:{}", id, content).as_bytes())),
                 truncated: false,
                 origin: ORIGIN_LIVE,
+                ..Unit::default()
             };
             writer
                 .insert(&unit)
@@ -4315,6 +4727,8 @@ fn build_hermes(
         wal_salt: stamp.salt,
         quiet_rounds: 0,
         oversize_rows: Vec::new(),
+        part_max_rowid: None,
+        part_max_updated: 0,
     })
     .unwrap_or(Value::Null);
     meta.watermark["db_path_sha256"] = json!(sha256_hex(db_path.replace('\\', "/").as_bytes()));
