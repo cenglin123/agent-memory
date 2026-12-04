@@ -11,7 +11,7 @@ use crate::recall::hash::sha256_hex;
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
@@ -115,29 +115,7 @@ pub struct RestoreReport {
 
 /// The four index states the switch gate recognizes.
 pub fn index_state(conn: &Connection, expected_projector: &str) -> &'static str {
-    let columns = table_columns(conn, "doc_keys");
-    if ![
-        "kind",
-        "part_ordinal",
-        "part_type",
-        "index_sha256",
-        "message_seq",
-    ]
-    .iter()
-    .all(|needed| columns.iter().any(|name| name == needed))
-    {
-        return "old";
-    }
-    let Ok(Some(meta)) = crate::recall::fulltext::IndexMeta::load(conn) else {
-        return "migrated_only";
-    };
-    if meta.projector_version != expected_projector || meta.kind_stats.is_empty() {
-        return "migrated_only";
-    }
-    if meta.rows == 0 && !meta.watermark.is_null() {
-        return "rebuild_failed";
-    }
-    "ready"
+    crate::recall::fulltext::index_state(conn, expected_projector)
 }
 
 fn table_columns(conn: &Connection, table: &str) -> Vec<String> {
@@ -180,10 +158,11 @@ fn part_payload(
     raw_parts: bool,
 ) -> (Value, bool, Vec<String>) {
     let canonical = data.to_string();
+    let digest_source = raw.unwrap_or(&canonical);
     let mut missing = Vec::new();
     let mut truncated = false;
     let mut data_value = data.clone();
-    if canonical.len() as u64 > max_bytes {
+    if digest_source.len() as u64 > max_bytes {
         truncated = true;
         data_value = Value::Null;
         missing.push("part_body_exceeded".to_string());
@@ -191,7 +170,7 @@ fn part_payload(
     let mut out = Map::new();
     out.insert(
         "data_sha256".into(),
-        json!(sha256_hex(canonical.as_bytes())),
+        json!(sha256_hex(digest_source.as_bytes())),
     );
     out.insert("data".into(), data_value);
     if raw_parts {
@@ -306,6 +285,50 @@ fn message_time(value: &Value, fallback_created: i64) -> Value {
     })
 }
 
+/// OpenCode import requires four timestamp fields. Missing `created` is an
+/// error unless the caller explicitly accepts lossy import; the derived fields
+/// fall back to `created` and are listed in `time_inferred`.
+fn message_time_import(
+    value: &Value,
+    fallback_created: i64,
+    lossy: bool,
+) -> Result<(Value, Vec<&'static str>), ExportError> {
+    let time = value.get("time");
+    let explicit_created = time
+        .and_then(|time| time.get("created"))
+        .and_then(Value::as_i64);
+    let created = explicit_created.unwrap_or(fallback_created);
+    if created <= 0 && !lossy {
+        return Err(ExportError::new(
+            "EXPORT_REQUIRED_FIELD_MISSING",
+            "time.created is missing; pass --allow-lossy-import to substitute",
+        ));
+    }
+    let mut inferred = Vec::new();
+    let field = |name: &'static str, inferred: &mut Vec<&'static str>| {
+        let value = time
+            .and_then(|time| time.get(name))
+            .and_then(Value::as_i64)
+            .unwrap_or_else(|| {
+                inferred.push(name);
+                created
+            });
+        json!(value)
+    };
+    let first_token = field("firstToken", &mut inferred);
+    let streamed = field("streamed", &mut inferred);
+    let completed = field("completed", &mut inferred);
+    Ok((
+        json!({
+            "created": created,
+            "firstToken": first_token,
+            "streamed": streamed,
+            "completed": completed,
+        }),
+        inferred,
+    ))
+}
+
 fn sidecar_parts(
     conn: &Connection,
     session_id: &str,
@@ -327,12 +350,19 @@ fn sidecar_parts(
         .query([message_id, session_id])
         .map_err(|error| ExportError::new("SOURCE_UNAVAILABLE", error.to_string()))?;
     let mut out = Vec::new();
+    let mut seen: std::collections::BTreeSet<(i64, String)> = std::collections::BTreeSet::new();
     while let Some(row) = rows
         .next()
         .map_err(|error| ExportError::new("SOURCE_UNAVAILABLE", error.to_string()))?
     {
         let ordinal: i64 = row.get(0).unwrap_or(0);
         let part_type: String = row.get(1).unwrap_or_default();
+        if !seen.insert((ordinal, part_type.clone())) {
+            return Err(ExportError::new(
+                "DUPLICATE_PART_IDENTITY",
+                format!("session_part identity ({ordinal}, {part_type}) appears twice"),
+            ));
+        }
         let call_id: Option<String> = row.get(2).ok().flatten();
         let time_created: Option<i64> = row.get(3).ok().flatten();
         let time_updated: Option<i64> = row.get(4).ok().flatten();
@@ -340,7 +370,12 @@ fn sidecar_parts(
         let Some(raw) = data else {
             continue;
         };
-        let parsed: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        let parsed: Value = serde_json::from_str(&raw).map_err(|error| {
+            ExportError::new(
+                "INVALID_PART",
+                format!("session_part ({ordinal}, {part_type}) is not JSON: {error}"),
+            )
+        })?;
         let (payload, truncated, missing) = part_payload(&parsed, Some(&raw), max_bytes, raw_parts);
         let mut part = Map::new();
         part.insert("ordinal".into(), json!(ordinal));
@@ -419,6 +454,35 @@ fn factor_call_id(item: &Value) -> Value {
         .unwrap_or(Value::Null)
 }
 
+/// Merge inline and side-table views by part identity. The sidecar is the
+/// current carrier, so it wins when both carry the same `(ordinal, type)`;
+/// inline-only parts are preserved instead of being dropped wholesale.
+fn merge_parts(inline: Vec<Value>, sidecar: Vec<Value>) -> Vec<Value> {
+    let mut merged: Vec<Value> = Vec::new();
+    let key = |part: &Value| {
+        (
+            part.get("ordinal").and_then(Value::as_i64).unwrap_or(-1),
+            part.get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("text")
+                .to_string(),
+        )
+    };
+    for part in inline {
+        merged.push(part);
+    }
+    for part in sidecar {
+        let identity = key(&part);
+        if let Some(index) = merged.iter().position(|existing| key(existing) == identity) {
+            merged[index] = part;
+        } else {
+            merged.push(part);
+        }
+    }
+    merged.sort_by(|left, right| key(left).cmp(&key(right)));
+    merged
+}
+
 /// One live message (all fields the AM contract carries).
 fn live_message(
     conn: &Connection,
@@ -431,18 +495,15 @@ fn live_message(
     options: &ExportOptions,
 ) -> Result<Value, ExportError> {
     let value: Value = serde_json::from_str(raw).unwrap_or(json!({}));
-    let parts = sidecar_parts(
+    let sidecar = sidecar_parts(
         conn,
         session_id,
         message_id,
         options.max_part_bytes,
         options.raw_parts,
     )?;
-    let parts = if parts.is_empty() {
-        inline_parts(&value, options.max_part_bytes, options.raw_parts)
-    } else {
-        parts
-    };
+    let inline = inline_parts(&value, options.max_part_bytes, options.raw_parts);
+    let parts = merge_parts(inline, sidecar);
     let text = match message_type {
         "user" | "system" | "synthetic" => value.get("text").cloned().unwrap_or(Value::Null),
         _ => Value::Null,
@@ -533,12 +594,13 @@ fn am_prefix(
     })
 }
 
-fn completeness_live(truncated: u64, raw: bool) -> Value {
+fn completeness_live(truncated: u64, raw: bool, byte_exact: bool) -> Value {
+    let level = if truncated > 0 { "truncated" } else { "exact" };
     json!({
         "mode": "live",
-        "level": "exact",
-        "byte_exact": raw,
-        "missing": [],
+        "level": level,
+        "byte_exact": byte_exact && raw && truncated == 0,
+        "missing": if truncated > 0 { vec!["truncated_parts"] } else { Vec::<&str>::new() },
         "truncated_parts": truncated,
         "index_built_at": Value::Null,
         "notes": [],
@@ -546,9 +608,10 @@ fn completeness_live(truncated: u64, raw: bool) -> Value {
 }
 
 fn completeness_index(truncated: u64) -> Value {
+    let level = if truncated > 0 { "truncated" } else { "lossy" };
     json!({
         "mode": "index",
-        "level": "lossy",
+        "level": level,
         "byte_exact": false,
         "missing": ["tool.state.metadata", "tool.state.status", "part.time", "non_conversation_parts"],
         "truncated_parts": truncated,
@@ -586,7 +649,7 @@ fn export_live(
             "schema": EXPORT_SCHEMA,
             "exported_at": exported_at,
             "source": {"source_id": source.source_id, "kind": source.kind.as_str(), "schema_gen": "sqlite-v2"},
-            "completeness": completeness_live(0, options.raw_parts),
+            "completeness": completeness_live(0, options.raw_parts, false),
             "session": session,
         });
         writeln!(writer, "{}", header)
@@ -595,7 +658,7 @@ fn export_live(
         let mut prefix = am_prefix(
             exported_at,
             source,
-            &completeness_live(0, options.raw_parts),
+            &completeness_live(0, options.raw_parts, false),
             &session,
         );
         // Placeholder: the real completeness comes with the footer.
@@ -618,6 +681,7 @@ fn export_live(
     let mut messages = 0u64;
     let mut parts = 0u64;
     let mut truncated = 0u64;
+    let mut byte_exact = options.raw_parts;
     let mut by_type = Map::new();
     let mut message_hash = Sha256::new();
     let mut part_hash = Sha256::new();
@@ -644,6 +708,19 @@ fn export_live(
             options,
         )?;
         count_message(&message, &mut parts, &mut by_type, &mut truncated);
+        if options.raw_parts {
+            if let Some(items) = message.get("parts").and_then(Value::as_array) {
+                for part in items {
+                    if part.get("data_raw").and_then(Value::as_str).is_none()
+                        || part.get("carrier").and_then(Value::as_str) == Some("session_message")
+                    {
+                        byte_exact = false;
+                    }
+                }
+            }
+        } else {
+            byte_exact = false;
+        }
         update_hash(&mut message_hash, &message);
         if let Some(items) = message.get("parts").and_then(Value::as_array) {
             for part in items {
@@ -674,6 +751,8 @@ fn export_live(
         }
         messages += 1;
     }
+    drop(rows);
+    drop(statement);
     conn.execute_batch("COMMIT")
         .map_err(|error| ExportError::new("SOURCE_UNAVAILABLE", error.to_string()))?;
 
@@ -688,7 +767,7 @@ fn export_live(
             writer,
             "{}",
             json!({"record": "footer", "complete": true, "counts": counts, "integrity": integrity,
-                   "completeness": completeness_live(truncated, options.raw_parts)})
+                   "completeness": completeness_live(truncated, options.raw_parts, byte_exact)})
         )
         .map_err(|error| ExportError::new("IO", error.to_string()))?;
     } else {
@@ -700,7 +779,7 @@ fn export_live(
                     "\"counts\":{},\"integrity\":{},\"completeness\":{}",
                     counts,
                     integrity,
-                    completeness_live(truncated, options.raw_parts)
+                    completeness_live(truncated, options.raw_parts, byte_exact)
                 )
                 .map(|_| ())
             })
@@ -771,11 +850,14 @@ fn export_opencode_json(
         let data: Option<String> = row.get(3).ok();
         let Some(raw) = data else { continue };
         let value: Value = serde_json::from_str(&raw).unwrap_or(json!({}));
-        let time = message_time(&value, created);
+        let (time, inferred) = message_time_import(&value, created, options.allow_lossy_import)?;
         let mut message = Map::new();
         message.insert("id".into(), json!(id));
         message.insert("type".into(), json!(message_type));
         message.insert("time".into(), time.clone());
+        if !inferred.is_empty() {
+            message.insert("time_inferred".into(), json!(inferred));
+        }
         let message_agent = value.get("agent").cloned().unwrap_or(Value::Null);
         let message_model = value.get("model").map(parse_model).unwrap_or(Value::Null);
         if message_type == "assistant"
@@ -811,7 +893,7 @@ fn export_opencode_json(
             options.raw_parts,
         )?;
         let inline = inline_parts(&value, options.max_part_bytes, options.raw_parts);
-        let source_parts = if side.is_empty() { inline } else { side };
+        let source_parts = merge_parts(inline, side);
         if message_type == "assistant" {
             let content: Vec<Value> = source_parts
                 .iter()
@@ -837,6 +919,8 @@ fn export_opencode_json(
             .map_err(|error| ExportError::new("IO", error.to_string()))?;
         messages += 1;
     }
+    drop(rows);
+    drop(statement);
     conn.execute_batch("COMMIT")
         .map_err(|error| ExportError::new("SOURCE_UNAVAILABLE", error.to_string()))?;
     writer
@@ -870,6 +954,16 @@ fn export_index(
             "index predates the part metadata; run agent-memory index first",
         ));
     }
+    if state == "rebuild_failed" {
+        return Err(ExportError::new(
+            "INDEX_NOT_READY",
+            "the last rebuild produced no rows while the source has data; keep the old snapshot and rebuild",
+        ));
+    }
+    // One read transaction: title, session existence and every doc_keys/units
+    // row come from the same snapshot even when a build runs concurrently.
+    conn.execute_batch("BEGIN")
+        .map_err(|error| ExportError::new("INDEX_UNAVAILABLE", error.to_string()))?;
     let title: Option<String> = conn
         .query_row(
             "SELECT title FROM sessions WHERE session_id = ?1",
@@ -880,6 +974,7 @@ fn export_index(
         .ok()
         .flatten();
     if title.is_none() && !session_exists(conn, session_id)? {
+        let _ = conn.execute_batch("ROLLBACK");
         return Err(ExportError::new(
             "NOT_FOUND",
             "session is not in the index; it was deleted from the source and the next build removed it",
@@ -905,7 +1000,7 @@ fn export_index(
         .prepare(
             "SELECT d.message_id, d.message_seq, d.part_ordinal, d.part_type, d.kind, d.ts, \
                     d.agent, d.model, d.call_id, d.index_sha256, u.range_sha256, \
-                    u.text, u.tool_input, u.tool_output \
+                    u.text, u.tool_input, u.tool_output, d.message_type, d.truncated \
              FROM doc_keys d JOIN units u ON u.rowid = d.rowid \
              WHERE d.session_id = ?1 AND d.origin = 'live' AND d.message_id IS NOT NULL \
              ORDER BY d.message_seq, d.message_id, d.part_ordinal, d.part_type, d.kind",
@@ -915,78 +1010,139 @@ fn export_index(
         .query([session_id])
         .map_err(|error| ExportError::new("INDEX_UNAVAILABLE", error.to_string()))?;
 
-    // Group by message in order; one message is held at a time.
     struct Pending {
         id: String,
         seq: i64,
+        message_type: String,
         agent: Option<String>,
         model: Option<String>,
-        parts: Vec<(i64, String, Value)>,
+        text: Value,
+        parts: Vec<(i64, String, Value, bool)>,
     }
-    let mut truncated_count = 0u64;
     let mut pending: Option<Pending> = None;
-    let mut ordered: Vec<Pending> = Vec::new();
-    while let Some(row) = rows
-        .next()
-        .map_err(|error| ExportError::new("INDEX_UNAVAILABLE", error.to_string()))?
-    {
-        let Some(message_id) = row.get::<_, Option<String>>(0).ok().flatten() else {
-            continue;
-        };
-        if pending.as_ref().map(|item| item.id.as_str()) != Some(message_id.as_str()) {
-            if let Some(item) = pending.take() {
-                ordered.push(item);
-            }
-            pending = Some(Pending {
-                id: message_id.clone(),
-                seq: row.get(1).unwrap_or(0),
-                agent: row.get::<_, Option<String>>(6).ok().flatten(),
-                model: row.get::<_, Option<String>>(7).ok().flatten(),
-                parts: Vec::new(),
+    let mut messages = 0u64;
+    let mut parts_written = 0u64;
+    let mut truncated_count = 0u64;
+    let mut by_type = Map::new();
+    let mut message_hash = Sha256::new();
+    let mut part_hash = Sha256::new();
+
+    fn flush(
+        writer: &mut dyn Write,
+        pending: Pending,
+        stream: bool,
+        messages: &mut u64,
+        parts_written: &mut u64,
+        truncated_count: &mut u64,
+        by_type: &mut Map<String, Value>,
+        message_hash: &mut Sha256,
+        part_hash: &mut Sha256,
+    ) -> Result<(), ExportError> {
+        let mut merged: Vec<Value> = Vec::new();
+        for (ordinal, part_type, data, truncated) in pending.parts {
+            let position = merged.iter().position(|part| {
+                part["ordinal"] == json!(ordinal) && part["type"] == json!(part_type)
             });
-        }
-        let part_type: String = row.get(3).unwrap_or_default();
-        let kind: String = row.get(4).unwrap_or_default();
-        let ordinal: i64 = row.get(2).unwrap_or(-1);
-        let ts: i64 = row.get(5).unwrap_or(0);
-        let text: String = match kind.as_str() {
-            "tool_input" => row.get::<_, String>(12).unwrap_or_default(),
-            "tool_output" => row.get::<_, String>(13).unwrap_or_default(),
-            _ => row.get::<_, String>(11).unwrap_or_default(),
-        };
-        let data = match part_type.as_str() {
-            "tool" => {
-                let (name, input) = split_tool_input(&text);
-                if kind == "tool_output" {
-                    json!({"type":"tool","name":name.unwrap_or_default(),
-                           "state":{"input": Value::Null, "output": text, "status": Value::Null}})
-                } else {
-                    json!({"type":"tool","name":name.unwrap_or_default(),
-                           "state":{"input": input, "output": Value::Null, "status": Value::Null}})
+            if let Some(index) = position {
+                if part_type == "tool" {
+                    let base = &mut merged[index];
+                    if base["data"]["state"]["input"].is_null() {
+                        base["data"]["state"]["input"] = data["state"]["input"].clone();
+                    }
+                    if base["data"]["state"]["output"].is_null() {
+                        base["data"]["state"]["output"] = data["state"]["output"].clone();
+                    }
+                    if truncated {
+                        base["truncated"] = json!(true);
+                        base["data"] = Value::Null;
+                    }
                 }
+                continue;
             }
-            "reasoning" => json!({"type":"reasoning","text":text}),
-            _ => json!({"type":"text","text":text}),
-        };
-        let canonical = data.to_string();
-        let index_sha: String = row.get(9).unwrap_or_default();
-        let range_sha: String = row.get(10).unwrap_or_default();
-        let truncated = !index_sha.is_empty()
-            && !range_sha.is_empty()
-            && index_sha != range_sha
-            && canonical.len() as u64 > options.max_part_bytes;
-        pending
-            .as_mut()
-            .expect("pending")
-            .parts
-            .push((ordinal, part_type, data));
-        if truncated {
-            truncated_count += 1;
+            let canonical = if truncated {
+                String::new()
+            } else {
+                data.to_string()
+            };
+            merged.push(json!({
+                "ordinal": ordinal,
+                "type": part_type,
+                "call_id": Value::Null,
+                "time": Value::Null,
+                "carrier": "index",
+                "data_sha256": sha256_hex(canonical.as_bytes()),
+                "data": if truncated { Value::Null } else { data },
+                "truncated": truncated,
+                "part_time_inferred": Value::Null,
+            }));
         }
-        let _ = ts;
-    }
-    if let Some(item) = pending.take() {
-        ordered.push(item);
+        merged.sort_by(|left, right| {
+            (
+                left["ordinal"].as_i64().unwrap_or(-1),
+                left["type"].as_str().unwrap_or(""),
+            )
+                .cmp(&(
+                    right["ordinal"].as_i64().unwrap_or(-1),
+                    right["type"].as_str().unwrap_or(""),
+                ))
+        });
+        let data = if pending.message_type == "assistant" {
+            json!({
+                "content": merged
+                    .iter()
+                    .map(|part| part["data"].clone())
+                    .filter(|part| !part.is_null())
+                    .collect::<Vec<_>>(),
+            })
+        } else if !pending.text.is_null() {
+            json!({ "text": pending.text })
+        } else {
+            Value::Null
+        };
+        let message = json!({
+            "id": pending.id,
+            "type": pending.message_type,
+            "seq": pending.seq,
+            "time": Value::Null,
+            "agent": pending.agent,
+            "model": pending.model,
+            "text": pending.text,
+            "data_sha256": Value::Null,
+            "data": data,
+            "parts": merged,
+        });
+        *parts_written += merged.len() as u64;
+        for part in message["parts"].as_array().into_iter().flatten() {
+            if let Some(kind) = part.get("type").and_then(Value::as_str) {
+                let entry = by_type.entry(kind.to_string()).or_insert_with(|| json!(0));
+                *entry = json!(entry.as_u64().unwrap_or(0) + 1);
+            }
+            if part.get("truncated").and_then(Value::as_bool) == Some(true) {
+                *truncated_count += 1;
+            }
+        }
+        if stream {
+            writeln!(
+                writer,
+                "{}",
+                json!({"record": "message", "message": message})
+            )
+            .map_err(|error| ExportError::new("IO", error.to_string()))?;
+        } else {
+            if *messages > 0 {
+                writer
+                    .write_all(b",")
+                    .map_err(|error| ExportError::new("IO", error.to_string()))?;
+            }
+            write!(writer, "{}", message)
+                .map_err(|error| ExportError::new("IO", error.to_string()))?;
+        }
+        update_hash(message_hash, &message);
+        for part in message["parts"].as_array().into_iter().flatten() {
+            update_hash(part_hash, part);
+        }
+        *messages += 1;
+        Ok(())
     }
 
     if options.stream {
@@ -1016,85 +1172,90 @@ fn export_index(
             .map_err(|error| ExportError::new("IO", error.to_string()))?;
     }
 
-    let mut messages = 0u64;
-    let mut parts = 0u64;
-    let mut by_type = Map::new();
-    let mut message_hash = Sha256::new();
-    let mut part_hash = Sha256::new();
-    for pending in ordered {
-        let mut merged: Vec<Value> = Vec::new();
-        for (ordinal, part_type, data) in pending.parts {
-            let position = merged.iter().position(|part| {
-                part["ordinal"] == json!(ordinal) && part["type"] == json!(part_type)
+    while let Some(row) = rows
+        .next()
+        .map_err(|error| ExportError::new("INDEX_UNAVAILABLE", error.to_string()))?
+    {
+        let Some(message_id) = row.get::<_, Option<String>>(0).ok().flatten() else {
+            continue;
+        };
+        if pending.as_ref().map(|item| item.id.as_str()) != Some(message_id.as_str()) {
+            if let Some(item) = pending.take() {
+                flush(
+                    writer,
+                    item,
+                    options.stream,
+                    &mut messages,
+                    &mut parts_written,
+                    &mut truncated_count,
+                    &mut by_type,
+                    &mut message_hash,
+                    &mut part_hash,
+                )?;
+            }
+            pending = Some(Pending {
+                id: message_id.clone(),
+                seq: row.get(1).unwrap_or(0),
+                message_type: row
+                    .get::<_, Option<String>>(14)
+                    .ok()
+                    .flatten()
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or_else(|| "assistant".to_string()),
+                agent: row.get::<_, Option<String>>(6).ok().flatten(),
+                model: row.get::<_, Option<String>>(7).ok().flatten(),
+                text: Value::Null,
+                parts: Vec::new(),
             });
-            if let Some(index) = position {
-                if part_type == "tool" {
-                    let base = &mut merged[index];
-                    if base["data"]["state"]["input"].is_null() {
-                        base["data"]["state"]["input"] = data["state"]["input"].clone();
-                    }
-                    if base["data"]["state"]["output"].is_null() {
-                        base["data"]["state"]["output"] = data["state"]["output"].clone();
-                    }
+        }
+        let part_type: String = row.get(3).unwrap_or_default();
+        let kind: String = row.get(4).unwrap_or_default();
+        let ordinal: i64 = row.get(2).unwrap_or(-1);
+        let text: String = match kind.as_str() {
+            "tool_input" => row.get::<_, String>(12).unwrap_or_default(),
+            "tool_output" => row.get::<_, String>(13).unwrap_or_default(),
+            _ => row.get::<_, String>(11).unwrap_or_default(),
+        };
+        let truncated: bool = row.get::<_, i64>(15).unwrap_or(0) != 0;
+        if part_type == "message_text" {
+            pending.as_mut().expect("pending").text = json!(text);
+            continue;
+        }
+        let data = match part_type.as_str() {
+            "tool" => {
+                let (name, input) = split_tool_input(&text);
+                if kind == "tool_output" {
+                    json!({"type":"tool","name":name.unwrap_or_default(),
+                           "state":{"input": Value::Null, "output": text, "status": Value::Null}})
+                } else {
+                    json!({"type":"tool","name":name.unwrap_or_default(),
+                           "state":{"input": input, "output": Value::Null, "status": Value::Null}})
                 }
-                continue;
             }
-            let canonical = data.to_string();
-            let made = json!({
-                "ordinal": ordinal,
-                "type": part_type,
-                "call_id": Value::Null,
-                "time": Value::Null,
-                "carrier": "index",
-                "data_sha256": sha256_hex(canonical.as_bytes()),
-                "data": data,
-                "part_time_inferred": Value::Null,
-            });
-            merged.push(made);
-        }
-        let message = json!({
-            "id": pending.id,
-            "type": "assistant",
-            "seq": pending.seq,
-            "time": Value::Null,
-            "agent": pending.agent,
-            "model": pending.model,
-            "text": Value::Null,
-            "data_sha256": Value::Null,
-            "data": Value::Null,
-            "parts": merged,
-        });
-        parts += merged.len() as u64;
-        for part in message["parts"].as_array().into_iter().flatten() {
-            if let Some(kind) = part.get("type").and_then(Value::as_str) {
-                let entry = by_type.entry(kind.to_string()).or_insert_with(|| json!(0));
-                *entry = json!(entry.as_u64().unwrap_or(0) + 1);
-            }
-        }
-        if messages > 0 {
-            writer
-                .write_all(b",")
-                .map_err(|error| ExportError::new("IO", error.to_string()))?;
-        }
-        if options.stream {
-            writeln!(
-                writer,
-                "{}",
-                json!({"record": "message", "message": message})
-            )
-            .map_err(|error| ExportError::new("IO", error.to_string()))?;
-        } else {
-            write!(writer, "{}", message)
-                .map_err(|error| ExportError::new("IO", error.to_string()))?;
-        }
-        update_hash(&mut message_hash, &message);
-        for part in message["parts"].as_array().into_iter().flatten() {
-            update_hash(&mut part_hash, part);
-        }
-        messages += 1;
+            "reasoning" => json!({"type":"reasoning","text":text}),
+            _ => json!({"type":"text","text":text}),
+        };
+        pending
+            .as_mut()
+            .expect("pending")
+            .parts
+            .push((ordinal, part_type, data, truncated));
     }
-    let counts = json!({"messages": messages, "parts": parts, "by_type": by_type});
-    let integrity_value = integrity(messages, parts, hex(&message_hash), hex(&part_hash));
+    if let Some(item) = pending.take() {
+        flush(
+            writer,
+            item,
+            options.stream,
+            &mut messages,
+            &mut parts_written,
+            &mut truncated_count,
+            &mut by_type,
+            &mut message_hash,
+            &mut part_hash,
+        )?;
+    }
+    let counts = json!({"messages": messages, "parts": parts_written, "by_type": by_type});
+    let integrity_value = integrity(messages, parts_written, hex(&message_hash), hex(&part_hash));
     if options.stream {
         writeln!(
             writer,
@@ -1116,9 +1277,13 @@ fn export_index(
             )
             .map_err(|error| ExportError::new("IO", error.to_string()))?;
     }
+    drop(rows);
+    drop(statement);
+    conn.execute_batch("COMMIT")
+        .map_err(|error| ExportError::new("INDEX_UNAVAILABLE", error.to_string()))?;
     Ok(json!({
         "messages": messages,
-        "parts": parts,
+        "parts": parts_written,
         "complete": true,
         "truncated_parts": truncated_count,
         "missing": ["tool.state.metadata", "tool.state.status", "part.time", "non_conversation_parts"],
@@ -1175,26 +1340,65 @@ fn export_path(
         .join(format!("{session_id}-{stamp}.json")))
 }
 
+struct DigestWriter<W: Write> {
+    inner: W,
+    hasher: Sha256,
+    bytes: u64,
+}
+
+impl<W: Write> Write for DigestWriter<W> {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(buffer)?;
+        self.hasher.update(&buffer[..written]);
+        self.bytes += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl<W: Write> DigestWriter<W> {
+    fn finish(self) -> (String, u64) {
+        (hex(&self.hasher), self.bytes)
+    }
+}
+
 fn write_output(
+    config: &RecallConfig,
     path: &Path,
     write: impl FnOnce(&mut dyn Write) -> Result<Value, ExportError>,
 ) -> Result<(Value, String, u64), ExportError> {
+    validate_output_path(config, path)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| ExportError::new("IO", error.to_string()))?;
     }
-    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
-    let file = File::create(&tmp).map_err(|error| ExportError::new("IO", error.to_string()))?;
-    let mut writer = BufWriter::new(file);
+    let stamp = format!(
+        "{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+    );
+    let tmp = PathBuf::from(format!("{}.tmp-{stamp}", path.display()));
+    validate_output_path(config, &tmp)?;
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|error| ExportError::new("IO", error.to_string()))?;
+    let mut writer = DigestWriter {
+        inner: BufWriter::new(file),
+        hasher: Sha256::new(),
+        bytes: 0,
+    };
     let result = write(&mut writer)?;
     writer
         .flush()
         .map_err(|error| ExportError::new("IO", error.to_string()))?;
-    drop(writer);
-    let bytes = fs::metadata(&tmp)
-        .map(|meta| meta.len())
-        .map_err(|error| ExportError::new("IO", error.to_string()))?;
-    let contents = fs::read(&tmp).map_err(|error| ExportError::new("IO", error.to_string()))?;
-    let digest = sha256_hex(&contents);
+    let (digest, bytes) = writer.finish();
+    // Re-check immediately before replacing: the target could have been
+    // swapped for a source alias between the first check and this point.
+    validate_output_path(config, path)?;
     if path.exists() {
         fs::remove_file(path).map_err(|error| ExportError::new("IO", error.to_string()))?;
     }
@@ -1205,7 +1409,16 @@ fn write_output(
         let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     }
     let sidecar = PathBuf::from(format!("{}.sha256", path.display()));
-    fs::write(&sidecar, format!("{digest}  {}\n", path.display()))
+    validate_output_path(config, &sidecar)?;
+    if sidecar.exists() {
+        fs::remove_file(&sidecar).map_err(|error| ExportError::new("IO", error.to_string()))?;
+    }
+    let mut side = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&sidecar)
+        .map_err(|error| ExportError::new("IO", error.to_string()))?;
+    writeln!(side, "{digest}  {}", path.display())
         .map_err(|error| ExportError::new("IO", error.to_string()))?;
     Ok((result, digest, bytes))
 }
@@ -1216,17 +1429,11 @@ pub fn export_session(
     session_id: &str,
     options: &ExportOptions,
 ) -> Result<ExportReport, ExportError> {
-    if let Some(out) = options.out.as_deref() {
-        let out_text = out.to_string_lossy().to_lowercase();
-        for configured in &config.sources {
-            let root = Path::new(&configured.root);
-            if out_text.starts_with(&*root.to_string_lossy().to_lowercase()) {
-                return Err(ExportError::new(
-                    "EXPORT_PATH_IN_SOURCE",
-                    "the export file must not be written inside a configured source root",
-                ));
-            }
-        }
+    if options.include_blobs {
+        return Err(ExportError::new(
+            "UNSUPPORTED_OPTION",
+            "--include-blobs is reserved but not implemented; the export omits binary payloads",
+        ));
     }
     let db_path = source_db(source);
     let cache_root = config
@@ -1259,7 +1466,7 @@ pub fn export_session(
     if mode == ExportMode::Live && options.format == ExportFormat::OpencodeJson {
         let conn = open_read(&db_path)?;
         let path = export_path(config, session_id, options.out.as_deref())?;
-        let (result, digest, bytes) = write_output(&path, |writer| {
+        let (result, digest, bytes) = write_output(config, &path, |writer| {
             export_opencode_json(&conn, session_id, options, writer)
         })?;
         return Ok(ExportReport {
@@ -1290,14 +1497,14 @@ pub fn export_session(
     let (result, digest, bytes) = match mode {
         ExportMode::Live => {
             let conn = open_read(&db_path)?;
-            write_output(&path, |writer| {
+            write_output(config, &path, |writer| {
                 export_live(&conn, source, session_id, options, &exported_at, writer)
             })?
         }
         ExportMode::Index => {
             let conn = open_read(&index_path)
                 .map_err(|error| ExportError::new("INDEX_UNAVAILABLE", error.message))?;
-            write_output(&path, |writer| {
+            write_output(config, &path, |writer| {
                 export_index(&conn, source, session_id, options, &exported_at, writer)
             })?
         }
@@ -1364,10 +1571,138 @@ pub struct RestoreOptions {
     pub repair_parts: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileId {
+    volume: u64,
+    index: u64,
+}
+
+#[cfg(windows)]
+fn file_id(path: &Path) -> Option<FileId> {
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    #[repr(C)]
+    struct Info {
+        attributes: u32,
+        creation: FileTime,
+        access: FileTime,
+        write: FileTime,
+        volume: u32,
+        size_high: u32,
+        size_low: u32,
+        links: u32,
+        index_high: u32,
+        index_low: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandle(handle: *mut std::ffi::c_void, info: *mut Info) -> i32;
+    }
+    let file = fs::File::open(path).ok()?;
+    let mut info = Info {
+        attributes: 0,
+        creation: FileTime { low: 0, high: 0 },
+        access: FileTime { low: 0, high: 0 },
+        write: FileTime { low: 0, high: 0 },
+        volume: 0,
+        size_high: 0,
+        size_low: 0,
+        links: 0,
+        index_high: 0,
+        index_low: 0,
+    };
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) };
+    (ok != 0).then_some(FileId {
+        volume: u64::from(info.volume),
+        index: (u64::from(info.index_high) << 32) | u64::from(info.index_low),
+    })
+}
+
+#[cfg(unix)]
+fn file_id(path: &Path) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = fs::metadata(path).ok()?;
+    Some(FileId {
+        volume: metadata.dev(),
+        index: metadata.ino(),
+    })
+}
+
+#[cfg(not(any(windows, unix)))]
+fn file_id(_path: &Path) -> Option<FileId> {
+    None
+}
+
+/// Absolute path with the nearest existing ancestor canonicalized, so a file
+/// that does not exist yet is compared by its real parent directory.
+fn normalized(path: &Path) -> Option<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut current = absolute.as_path();
+    loop {
+        if let Ok(canonical) = fs::canonicalize(current) {
+            let mut out = canonical;
+            for part in tail.iter().rev() {
+                out.push(part);
+            }
+            return Some(out);
+        }
+        let name = current.file_name()?.to_os_string();
+        tail.push(name);
+        current = current.parent()?;
+    }
+}
+
 fn same_file(left: &Path, right: &Path) -> bool {
-    let left = fs::canonicalize(left).ok();
-    let right = fs::canonicalize(right).ok();
-    left.is_some() && left == right
+    if normalized(left).is_some() && normalized(left) == normalized(right) {
+        return true;
+    }
+    match (file_id(left), file_id(right)) {
+        (Some(left), Some(right)) => left == right,
+        _ => false,
+    }
+}
+
+fn inside_source_root(config: &RecallConfig, path: &Path) -> bool {
+    let Some(path) = normalized(path) else {
+        return false;
+    };
+    config.sources.iter().any(|source| {
+        normalized(Path::new(&source.root))
+            .map(|root| path.starts_with(root))
+            .unwrap_or(false)
+    })
+}
+
+fn conflicts_with_configured_source(config: &RecallConfig, path: &Path) -> bool {
+    if inside_source_root(config, path) {
+        return true;
+    }
+    config
+        .sources
+        .iter()
+        .any(|source| same_file(&source_db(source), path))
+}
+
+fn validate_output_path(config: &RecallConfig, path: &Path) -> Result<(), ExportError> {
+    if conflicts_with_configured_source(config, path) {
+        return Err(ExportError::new(
+            "EXPORT_PATH_IN_SOURCE",
+            "the export file must not be written inside or onto a configured source",
+        ));
+    }
+    if path.is_dir() {
+        return Err(ExportError::new("IO", "the export path is a directory"));
+    }
+    Ok(())
 }
 
 fn target_guard(
@@ -1375,67 +1710,212 @@ fn target_guard(
     target: &Path,
     options: &RestoreOptions,
 ) -> Result<(), ExportError> {
-    let target_canon = fs::canonicalize(target)
-        .map_err(|error| ExportError::new("IO", format!("target: {error}")))?;
-    for source in &config.sources {
-        let db = source_db(source);
-        if same_file(&db, target) || same_file(Path::new(&source.root), target) {
+    if conflicts_with_configured_source(config, target) {
+        return Err(ExportError::new(
+            "TARGET_IS_CONFIGURED_SOURCE",
+            "the target is a configured live source (or an alias of it); restore never writes it",
+        ));
+    }
+    if !target.is_file() {
+        return Err(ExportError::new(
+            "IO",
+            "the restore target must already exist",
+        ));
+    }
+    if !options.allow_live && !options.understand_live {
+        // Default mode still refuses an active database: a non-empty WAL or a
+        // live SHM file means another process may be writing it.
+        let wal = PathBuf::from(format!("{}-wal", target.display()));
+        let shm = PathBuf::from(format!("{}-shm", target.display()));
+        if fs::metadata(&wal)
+            .map(|meta| meta.len() > 0)
+            .unwrap_or(false)
+            || shm.exists()
+        {
             return Err(ExportError::new(
-                "TARGET_IS_CONFIGURED_SOURCE",
-                "the target is a configured live source (or an alias of it); restore never writes it",
-            ));
-        }
-        let target_string = target_canon.to_string_lossy();
-        let root = Path::new(&source.root);
-        if target_string.starts_with(&*root.to_string_lossy()) {
-            return Err(ExportError::new(
-                "TARGET_IS_CONFIGURED_SOURCE",
-                "the target is inside a configured source root",
+                "TARGET_BUSY",
+                "the target has an active WAL/SHM; stop the writer before restoring",
             ));
         }
     }
-    if !options.allow_live {
-        return Ok(());
-    }
-    if !options.understand_live {
+    if options.allow_live && !options.understand_live {
         return Err(ExportError::new(
             "LIVE_WRITE_NOT_CONFIRMED",
             "--allow-live also requires --i-understand-live-write",
         ));
     }
     let wal = PathBuf::from(format!("{}-wal", target.display()));
+    let shm = PathBuf::from(format!("{}-shm", target.display()));
     if fs::metadata(&wal)
         .map(|meta| meta.len() > 0)
         .unwrap_or(false)
+        || shm.exists()
     {
         return Err(ExportError::new(
             "TARGET_BUSY",
-            "the target has an active WAL; stop the writer before restoring",
+            "the target has an active WAL/SHM; stop the writer before restoring",
         ));
     }
     Ok(())
 }
 
-fn load_export(path: &Path) -> Result<Value, ExportError> {
-    let raw = fs::read_to_string(path)
-        .map_err(|error| ExportError::new("IO", format!("{}: {error}", path.display())))?;
-    let value: Value = serde_json::from_str(&raw)
-        .map_err(|error| ExportError::new("INVALID_EXPORT", error.to_string()))?;
+fn export_hashes(messages: &[Value]) -> (String, String) {
+    let mut message_hash = Sha256::new();
+    let mut part_hash = Sha256::new();
+    for message in messages {
+        update_hash(&mut message_hash, message);
+        if let Some(parts) = message.get("parts").and_then(Value::as_array) {
+            for part in parts {
+                update_hash(&mut part_hash, part);
+            }
+        }
+    }
+    (hex(&message_hash), hex(&part_hash))
+}
+
+fn validate_export(value: Value) -> Result<Value, ExportError> {
     if value.get("schema").and_then(Value::as_str) != Some(EXPORT_SCHEMA) {
         return Err(ExportError::new("INVALID_EXPORT", "unknown export schema"));
     }
-    let complete = value
+    let session_id = value
+        .get("session")
+        .and_then(|session| session.get("id"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| ExportError::new("INVALID_EXPORT", "session.id is missing"))?;
+    if session_id.is_empty() {
+        return Err(ExportError::new("INVALID_EXPORT", "session.id is empty"));
+    }
+    let messages = value
+        .get("messages")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ExportError::new("INVALID_EXPORT", "messages[] is missing"))?;
+    let parts: u64 = messages
+        .iter()
+        .map(|message| {
+            message
+                .get("parts")
+                .and_then(Value::as_array)
+                .map(|items| items.len() as u64)
+                .unwrap_or(0)
+        })
+        .sum();
+    let counts = value
+        .get("counts")
+        .ok_or_else(|| ExportError::new("INVALID_EXPORT", "counts is missing"))?;
+    if counts.get("messages").and_then(Value::as_u64) != Some(messages.len() as u64) {
+        return Err(ExportError::new(
+            "INVALID_EXPORT",
+            "counts.messages does not match messages[]",
+        ));
+    }
+    if counts.get("parts").and_then(Value::as_u64) != Some(parts) {
+        return Err(ExportError::new(
+            "INVALID_EXPORT",
+            "counts.parts does not match parts[]",
+        ));
+    }
+    let integrity = value
         .get("integrity")
-        .and_then(|integrity| integrity.get("complete"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if !complete {
+        .ok_or_else(|| ExportError::new("INCOMPLETE_EXPORT", "integrity is missing"))?;
+    if integrity.get("complete").and_then(Value::as_bool) != Some(true) {
         return Err(ExportError::new(
             "INCOMPLETE_EXPORT",
             "the export has no complete footer",
         ));
     }
+    if integrity.get("message_count").and_then(Value::as_u64) != Some(messages.len() as u64)
+        || integrity.get("part_count").and_then(Value::as_u64) != Some(parts)
+    {
+        return Err(ExportError::new(
+            "INVALID_EXPORT",
+            "integrity counts do not match the payload",
+        ));
+    }
+    let (message_sha, part_sha) = export_hashes(messages);
+    if integrity.get("messages_sha256").and_then(Value::as_str) != Some(message_sha.as_str())
+        || integrity.get("parts_sha256").and_then(Value::as_str) != Some(part_sha.as_str())
+    {
+        return Err(ExportError::new(
+            "INVALID_EXPORT",
+            "export rolling digests do not match the payload",
+        ));
+    }
     Ok(value)
+}
+
+fn load_export(path: &Path) -> Result<Value, ExportError> {
+    let raw = fs::read_to_string(path)
+        .map_err(|error| ExportError::new("IO", format!("{}: {error}", path.display())))?;
+    if let Ok(value) = serde_json::from_str::<Value>(&raw) {
+        return validate_export(value);
+    }
+    // NDJSON: header + message lines + footer. No footer means the writer was
+    // interrupted; the stream is not a complete export.
+    let mut header: Option<Value> = None;
+    let mut messages = Vec::new();
+    let mut footer: Option<Value> = None;
+    for (index, line) in raw
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .enumerate()
+    {
+        let record: Value = serde_json::from_str(line).map_err(|error| {
+            ExportError::new("INVALID_EXPORT", format!("line {}: {error}", index + 1))
+        })?;
+        match record.get("record").and_then(Value::as_str) {
+            Some("header") if index == 0 => header = Some(record),
+            Some("message") => {
+                let message = record.get("message").cloned().ok_or_else(|| {
+                    ExportError::new("INVALID_EXPORT", "message record has no message")
+                })?;
+                messages.push(message);
+            }
+            Some("footer") => {
+                footer = Some(record);
+                break;
+            }
+            Some(other) => {
+                return Err(ExportError::new(
+                    "INVALID_EXPORT",
+                    format!("unknown NDJSON record {other:?}"),
+                ))
+            }
+            None => {
+                return Err(ExportError::new(
+                    "INVALID_EXPORT",
+                    "NDJSON record has no record discriminator",
+                ))
+            }
+        }
+    }
+    let Some(header) = header else {
+        return Err(ExportError::new(
+            "INVALID_EXPORT",
+            "NDJSON header is missing",
+        ));
+    };
+    let Some(footer) = footer else {
+        return Err(ExportError::new(
+            "INCOMPLETE_EXPORT",
+            "NDJSON footer is missing (interrupted export)",
+        ));
+    };
+    if footer.get("complete").and_then(Value::as_bool) != Some(true) {
+        return Err(ExportError::new(
+            "INCOMPLETE_EXPORT",
+            "NDJSON footer is not complete",
+        ));
+    }
+    let value = json!({
+        "schema": header["schema"],
+        "session": header["session"],
+        "source": header["source"],
+        "completeness": header.get("completeness").cloned().unwrap_or(Value::Null),
+        "messages": messages,
+        "counts": footer.get("counts").cloned().unwrap_or(Value::Null),
+        "integrity": footer.get("integrity").cloned().unwrap_or(Value::Null),
+    });
+    validate_export(value)
 }
 
 pub fn restore_session(
@@ -1486,13 +1966,13 @@ pub fn restore_session(
             messages: messages.len() as u64,
             parts,
             byte_exact,
-            verified: options.verify,
+            verified: true,
             missing: if byte_exact {
                 Vec::new()
             } else {
                 vec!["byte_exact_carrier".into()]
             },
-            index_state: "ready".into(),
+            index_state: read_index_state(config, source),
         });
     }
     let _ = source;
@@ -1633,13 +2113,14 @@ pub fn restore_session(
             parts_written += 1;
         }
     }
+    if !verify_restore(&tx, &session_id, &messages)? {
+        return Err(ExportError::new(
+            "RESTORE_VERIFY_FAILED",
+            "the restored rows do not match the export; transaction rolled back",
+        ));
+    }
     tx.commit()
         .map_err(|error| ExportError::new("IO", error.to_string()))?;
-    let verified = if options.verify {
-        verify_restore(&conn, &session_id, &messages)?
-    } else {
-        false
-    };
     Ok(RestoreReport {
         ok: true,
         target: options.target.to_string_lossy().to_string(),
@@ -1647,24 +2128,51 @@ pub fn restore_session(
         messages: messages.len() as u64,
         parts: parts_written,
         byte_exact,
-        verified,
+        verified: true,
         missing: if byte_exact {
             Vec::new()
         } else {
             vec!["byte_exact_carrier".into()]
         },
-        index_state: "ready".into(),
+        index_state: read_index_state(config, source),
     })
 }
 
-/// Semantic (non-raw) verification: every message and part stored in the
-/// target parses back to the export's object. Raw-byte equality is already
-/// enforced during the write; this catches a lost row or a different ordinal.
+/// Read the restored rows back and compare them with the export before the
+/// caller commits. Raw exports are compared byte for byte; semantic exports are
+/// compared as parsed objects. A missing/extra row is a failure.
 fn verify_restore(
     conn: &Connection,
     session_id: &str,
     messages: &[Value],
 ) -> Result<bool, ExportError> {
+    let message_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM session_message WHERE session_id = ?1",
+            [session_id],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    let expected_parts: u64 = messages
+        .iter()
+        .map(|message| {
+            message
+                .get("parts")
+                .and_then(Value::as_array)
+                .map(|parts| parts.len() as u64)
+                .unwrap_or(0)
+        })
+        .sum();
+    let part_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM session_part WHERE session_id = ?1",
+            [session_id],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    if message_count as usize != messages.len() || part_count as u64 != expected_parts {
+        return Ok(false);
+    }
     for message in messages {
         let message_id = message
             .get("id")
@@ -1681,10 +2189,16 @@ fn verify_restore(
         let Some(stored) = stored else {
             return Ok(false);
         };
-        let stored_value: Value = serde_json::from_str(&stored).unwrap_or(Value::Null);
-        let expected = message.get("data").cloned().unwrap_or(Value::Null);
-        if !stored_value.is_null() && !expected.is_null() && stored_value != expected {
-            return Ok(false);
+        if let Some(raw) = message.get("data_raw").and_then(Value::as_str) {
+            if stored != raw {
+                return Ok(false);
+            }
+        } else {
+            let stored_value: Value = serde_json::from_str(&stored).unwrap_or(Value::Null);
+            let expected = message.get("data").cloned().unwrap_or(Value::Null);
+            if !stored_value.is_null() && !expected.is_null() && stored_value != expected {
+                return Ok(false);
+            }
         }
         for part in message
             .get("parts")
@@ -1692,9 +2206,6 @@ fn verify_restore(
             .cloned()
             .unwrap_or_default()
         {
-            if part.get("data").map(Value::is_null).unwrap_or(true) {
-                continue;
-            }
             let ordinal = part.get("ordinal").and_then(Value::as_i64).unwrap_or(0);
             let part_type = part.get("type").and_then(Value::as_str).unwrap_or("text");
             let stored: Option<String> = conn
@@ -1709,9 +2220,15 @@ fn verify_restore(
             let Some(stored) = stored else {
                 return Ok(false);
             };
-            let stored_value: Value = serde_json::from_str(&stored).unwrap_or(Value::Null);
-            if stored_value != part["data"] {
-                return Ok(false);
+            if let Some(raw) = part.get("data_raw").and_then(Value::as_str) {
+                if stored != raw {
+                    return Ok(false);
+                }
+            } else if !part.get("data").map(Value::is_null).unwrap_or(true) {
+                let stored_value: Value = serde_json::from_str(&stored).unwrap_or(Value::Null);
+                if stored_value != part["data"] {
+                    return Ok(false);
+                }
             }
         }
     }
@@ -1888,11 +2405,18 @@ fn repair_parts(
     conn: &Connection,
     session_id: &str,
     messages: &[Value],
-    options: &RestoreOptions,
+    _options: &RestoreOptions,
 ) -> Result<(u64, bool), ExportError> {
     let tx = conn
         .unchecked_transaction()
         .map_err(|error| ExportError::new("IO", error.to_string()))?;
+    // The repair owns the session's part rows: remove any partial set from an
+    // earlier import so the verification below sees exactly the export.
+    tx.execute(
+        "DELETE FROM session_part WHERE session_id = ?1",
+        [session_id],
+    )
+    .map_err(|error| ExportError::new("IO", error.to_string()))?;
     let mut written = 0u64;
     let mut byte_exact = true;
     for message in messages {
@@ -1908,7 +2432,10 @@ fn repair_parts(
             )
             .unwrap_or(0);
         if exists == 0 {
-            continue;
+            return Err(ExportError::new(
+                "REPAIR_TARGET_MESSAGE_MISSING",
+                format!("target has no message {message_id}; run the official import first"),
+            ));
         }
         let created = message
             .get("time")
@@ -1949,9 +2476,14 @@ fn repair_parts(
             written += 1;
         }
     }
+    if !verify_restore(&tx, session_id, messages)? {
+        return Err(ExportError::new(
+            "REPAIR_VERIFY_FAILED",
+            "restored parts do not match the export; transaction rolled back",
+        ));
+    }
     tx.commit()
         .map_err(|error| ExportError::new("IO", error.to_string()))?;
-    let _ = options;
     Ok((written, byte_exact))
 }
 

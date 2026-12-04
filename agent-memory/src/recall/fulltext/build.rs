@@ -229,6 +229,10 @@ pub fn index_source(
     if !source.index {
         return BuildReport::skipped(source, "skipped_index_opt_out", "index_false");
     }
+    let _index_lock = match crate::index_lock::acquire_index_lock(cache_root) {
+        Ok(lock) => lock,
+        Err(reason) => return BuildReport::skipped(source, "failed", &reason),
+    };
     let cache_component = |id: &str| {
         let component = super::sanitize_source_id(id);
         if cfg!(windows) {
@@ -329,7 +333,9 @@ pub fn index_source(
                 },
             }
         }
-        Err(error) => BuildReport {
+        Err(error) => {
+            mark_index_build_failed(&path);
+            BuildReport {
             source_id: source.source_id.clone(),
             source_kind: source.kind.as_str().to_string(),
             path: Some(path.to_string_lossy().to_string()),
@@ -350,7 +356,19 @@ pub fn index_source(
                 );
                 cost::finish_recording().unwrap_or_default()
             },
-        },
+        }
+        }
+    }
+}
+
+/// Record a failed build in the index meta without touching the units. A
+/// successful build rewrites meta and clears the flag.
+fn mark_index_build_failed(path: &Path) {
+    if let Ok(conn) = open_writable(path) {
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('last_build_failed', '1')",
+            [],
+        );
     }
 }
 
@@ -570,8 +588,8 @@ impl<'a> Writer<'a> {
         self.conn.execute(
             "INSERT INTO doc_keys(doc_key, rowid, session_id, message_id, rel_path, digest, origin, ts, \
              kind, message_type, part_type, part_ordinal, message_seq, agent, model, tool_name, call_id, \
-             index_sha256) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+             index_sha256, truncated) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
             params![
                 key,
                 rowid,
@@ -591,6 +609,7 @@ impl<'a> Writer<'a> {
                 unit.tool_name.as_deref().unwrap_or(""),
                 unit.call_id.as_deref().unwrap_or(""),
                 sha256_hex(unit.text.as_bytes()),
+                if unit.truncated { 1i64 } else { 0i64 },
             ],
         )?;
         if is_conversation_unit(unit) {
@@ -1076,7 +1095,6 @@ fn project_opencode_buffer(
         if let Some(parts) = parts_db {
             let db = parts.db;
             let cols = parts.columns;
-            let fallback = session_parts::is_fallback(&message_type, &value);
             let mut sidecar_seen: BTreeSet<(i64, String)> = BTreeSet::new();
             let mut duplicates: BTreeSet<(i64, String)> = BTreeSet::new();
             session_parts::visit_message(
@@ -1108,11 +1126,9 @@ fn project_opencode_buffer(
                         model.as_deref(),
                     );
                     for unit in part_units {
-                        // Text produced inline is authoritative; the sidecar
-                        // still contributes tool/reasoning of the same message.
-                        if !fallback && unit.kind == UNIT_KIND_TEXT {
-                            continue;
-                        }
+                        // Inline text is authoritative only for the same
+                        // identity. A sidecar text part at an ordinal the
+                        // inline array does not have is still a distinct part.
                         let key = unit_identity(&unit);
                         if identities.contains(&key) {
                             cost::counter("index.opencode_inline_side_conflicts", 1);
@@ -1370,7 +1386,7 @@ fn build_opencode(
                 |row| row.get(0),
             )
             .map_err(|error| BuildError::Failed(error.to_string()))?;
-        let updated: i64 = if parts.columns.times {
+        let updated: i64 = if parts.columns.time_updated {
             db.query_row(
                 "SELECT COALESCE(MAX(time_updated), 0) FROM session_part",
                 [],
@@ -1611,7 +1627,7 @@ fn build_opencode(
             // (A3) In-place updates: a part whose `time_updated` advanced but
             // whose rowid did not (streaming text/reasoning, tool output
             // completion). Only supported when the host carries the column.
-            if parts_db.is_some_and(|parts| parts.columns.times)
+            if parts_db.is_some_and(|parts| parts.columns.time_updated)
                 && host_part_updated > part_max_updated
             {
                 let from = part_max_updated.max(0);
@@ -2095,14 +2111,28 @@ fn opencode_message_ids(db: &Connection) -> Result<BTreeSet<String>, BuildError>
 /// A NULL body or a body above the ceiling is returned in the skipped list: the
 /// caller drops the live units the index still holds for it (the host still has
 /// the row, so an id-set reconcile would never do it).
+/// `seq` is optional in older V2 variants; a missing column reads as 0.
+fn seq_expr(db: &Connection) -> String {
+    if table_columns(db, "session_message")
+        .ok()
+        .flatten()
+        .map(|columns| columns.contains("seq"))
+        .unwrap_or(false)
+    {
+        "COALESCE(seq, 0)".to_string()
+    } else {
+        "0".to_string()
+    }
+}
+
 fn scan_opencode_rows(
     db: &Connection,
     ts_column: &str,
     changed_since: i64,
 ) -> Result<(Vec<OpencodeRow>, Vec<SkippedRow>, i64), BuildError> {
+    let seq = seq_expr(db);
     let query = format!(
-        "SELECT id, session_id, time_created, length(data), data, type, {ts_column}, \
-                COALESCE(seq, 0) \
+        "SELECT id, session_id, time_created, length(data), data, type, {ts_column}, {seq} \
          FROM session_message WHERE {ts_column} >= ?1 ORDER BY {ts_column}, id"
     );
     let mut statement = db
@@ -2173,9 +2203,9 @@ fn read_opencode_tail(
     tail_from: i64,
     max_ts: &mut i64,
 ) -> Result<TailRead, BuildError> {
+    let seq = seq_expr(db);
     let query = format!(
-        "SELECT id, session_id, time_created, length(data), data, type, {ts_column}, \
-                COALESCE(seq, 0) \
+        "SELECT id, session_id, time_created, length(data), data, type, {ts_column}, {seq} \
          FROM session_message WHERE rowid > ?1 ORDER BY rowid"
     );
     let mut statement = db
@@ -2242,8 +2272,9 @@ fn read_opencode_session(
     with_data: bool,
 ) -> Result<SessionRead, BuildError> {
     let query = if with_data {
+        let seq = seq_expr(db);
         format!(
-            "SELECT id, session_id, time_created, length(data), data, type, COALESCE(seq, 0) \
+            "SELECT id, session_id, time_created, length(data), data, type, {seq} \
              FROM session_message WHERE session_id = ?1 ORDER BY {ts_column}, id"
         )
     } else {
@@ -2417,8 +2448,9 @@ fn reproject_opencode_session(
     session_id: &str,
     writer: &mut Writer<'_>,
 ) -> Result<Vec<SkippedRow>, BuildError> {
+    let seq = seq_expr(db);
     let query = format!(
-        "SELECT id, session_id, time_created, length(data), data, type, COALESCE(seq, 0) \
+        "SELECT id, session_id, time_created, length(data), data, type, {seq} \
          FROM session_message WHERE session_id = ?1 ORDER BY {ts_column}, id"
     );
     let mut statement = db
@@ -2608,7 +2640,7 @@ pub(crate) fn opencode_part_units(
         session_kind,
         rel_path,
         time_created,
-        ROLE_ASSISTANT,
+        opencode_message_role(message_type),
         &sha256_hex(&part.bytes),
         locator,
         &value,

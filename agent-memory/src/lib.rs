@@ -72,6 +72,7 @@ pub mod replay;
 pub mod report;
 pub mod scrub;
 pub mod session_export;
+mod index_lock;
 pub mod tasks;
 
 #[cfg(any(test, feature = "test-hooks"))]

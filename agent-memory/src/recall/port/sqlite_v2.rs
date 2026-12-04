@@ -8,7 +8,7 @@ use crate::recall::contract::SCHEMA_SQLITE_V2;
 use crate::recall::port::model::{
     map_sqlite_error, Health, PartData, PartRecord, PortError, SessionMeta,
 };
-use crate::recall::port::probe::{open_readonly, require_v2};
+use crate::recall::port::probe::{open_readonly, require_v2, table_columns};
 use crate::recall::refs::{parse_content_pointer, Locator};
 use rusqlite::types::ValueRef;
 use rusqlite::Connection;
@@ -26,6 +26,7 @@ pub struct V2Reader {
     parent_id_available: bool,
     has_session_parts: bool,
     part_columns: Option<session_parts::Columns>,
+    has_seq: bool,
 }
 
 /// Hard safety cap for one `session_message` row. Budget-level oversize is
@@ -47,12 +48,18 @@ impl V2Reader {
         } else {
             None
         };
+        let has_seq = table_columns(&conn, "session_message")
+            .ok()
+            .flatten()
+            .map(|columns| columns.contains("seq"))
+            .unwrap_or(false);
         Ok(V2Reader {
             conn,
             db_rel_path: db_rel_path.to_string(),
             parent_id_available,
             has_session_parts,
             part_columns,
+            has_seq,
         })
     }
 
@@ -117,13 +124,15 @@ impl V2Reader {
             health.note_oversize();
         }
 
+        let seq = if self.has_seq { "seq" } else { "0" };
+        let order = if self.has_seq { "seq, id" } else { "id" };
         let mut statement = self
             .conn
-            .prepare(
-                "SELECT id, seq, time_created, data, type FROM session_message \
+            .prepare(&format!(
+                "SELECT id, {seq}, time_created, data, type FROM session_message \
                  WHERE session_id = ?1 AND (data IS NULL OR length(data) <= ?2) \
-                 ORDER BY seq, id",
-            )
+                 ORDER BY {order}"
+            ))
             .map_err(map_sqlite_error)?;
         let rows = statement
             .query_map(rusqlite::params![session_id, MAX_ROW_BYTES], |row| {
@@ -257,8 +266,15 @@ impl V2Reader {
                 ));
             }
             let cols = self.part_columns.unwrap_or_default();
-            let (part, seq, time_created) =
-                session_parts::load_part(&self.conn, cols, session_id, message_id, part_id, expected)
+            let (part, seq, time_created) = session_parts::load_part(
+                &self.conn,
+                cols,
+                self.has_seq,
+                session_id,
+                message_id,
+                part_id,
+                expected,
+            )
                     .map_err(map_sqlite_error)?
                     .ok_or_else(|| {
                         PortError::NotFound(format!(
@@ -272,12 +288,13 @@ impl V2Reader {
         }
         let index = parse_content_pointer(pointer)
             .ok_or_else(|| PortError::NotFound(format!("unsupported pointer {pointer}")))?;
+        let seq = if self.has_seq { "seq" } else { "0" };
         let mut statement = self
             .conn
-            .prepare(
-                "SELECT seq, time_created, data FROM session_message \
-                 WHERE id = ?1 AND session_id = ?2",
-            )
+            .prepare(&format!(
+                "SELECT {seq}, time_created, data FROM session_message \
+                 WHERE id = ?1 AND session_id = ?2"
+            ))
             .map_err(map_sqlite_error)?;
         let mut rows = statement
             .query_map([message_id, session_id], |row| {

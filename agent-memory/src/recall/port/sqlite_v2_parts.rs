@@ -16,7 +16,8 @@ pub(crate) const MAX_DATA_BYTES: u64 = 64 * 1024 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct Columns {
     pub call_id: bool,
-    pub times: bool,
+    pub time_created: bool,
+    pub time_updated: bool,
 }
 
 /// Which part types a read asks for.
@@ -49,7 +50,8 @@ pub(crate) fn columns(conn: &Connection) -> rusqlite::Result<Columns> {
     for row in rows {
         match row?.as_str() {
             "call_id" => found.call_id = true,
-            "time_created" | "time_updated" => found.times = true,
+            "time_created" => found.time_created = true,
+            "time_updated" => found.time_updated = true,
             _ => {}
         }
     }
@@ -127,28 +129,25 @@ impl PartRow {
     }
 }
 
-fn select_columns(cols: Columns) -> &'static str {
-    match (cols.call_id, cols.times) {
-        (true, true) => "ordinal, type, call_id, time_created, time_updated, CAST(data AS BLOB)",
-        (true, false) => "ordinal, type, call_id, NULL, NULL, CAST(data AS BLOB)",
-        (false, true) => "ordinal, type, NULL, time_created, time_updated, CAST(data AS BLOB)",
-        (false, false) => "ordinal, type, NULL, NULL, NULL, CAST(data AS BLOB)",
-    }
-}
-
-/// The same projection, qualified for the join with `session_message`
-/// (`type` exists in both tables).
-fn joined_columns(cols: Columns) -> &'static str {
-    match (cols.call_id, cols.times) {
-        (true, true) => {
-            "p.ordinal, p.type, p.call_id, p.time_created, p.time_updated, CAST(p.data AS BLOB)"
-        }
-        (true, false) => "p.ordinal, p.type, p.call_id, NULL, NULL, CAST(p.data AS BLOB)",
-        (false, true) => {
-            "p.ordinal, p.type, NULL, p.time_created, p.time_updated, CAST(p.data AS BLOB)"
-        }
-        (false, false) => "p.ordinal, p.type, NULL, NULL, NULL, CAST(p.data AS BLOB)",
-    }
+fn select_columns(cols: Columns, prefix: &str) -> String {
+    let mut out = vec![format!("{prefix}ordinal"), format!("{prefix}type")];
+    out.push(if cols.call_id {
+        format!("{prefix}call_id")
+    } else {
+        "NULL".to_string()
+    });
+    out.push(if cols.time_created {
+        format!("{prefix}time_created")
+    } else {
+        "NULL".to_string()
+    });
+    out.push(if cols.time_updated {
+        format!("{prefix}time_updated")
+    } else {
+        "NULL".to_string()
+    });
+    out.push(format!("CAST({prefix}data AS BLOB)"));
+    out.join(", ")
 }
 
 /// Visit one parent's bounded part rows in identity order
@@ -168,9 +167,12 @@ pub(crate) fn visit_message(
     let sql = format!(
         "SELECT {} FROM session_part
          WHERE message_id = ?1 AND session_id = ?2 AND {types}
-             AND length(CAST(data AS BLOB)) <= ?3
          ORDER BY ordinal, type",
-        select_columns(cols)
+        select_columns(cols, "")
+    );
+    let sql = sql.replace(
+        "CAST(data AS BLOB)",
+        "CASE WHEN length(CAST(data AS BLOB)) <= ?3 THEN CAST(data AS BLOB) END",
     );
     let mut statement = conn.prepare_cached(&sql)?;
     let rows = statement.query_map(
@@ -195,6 +197,7 @@ pub(crate) fn visit_message(
 pub(crate) fn load_part(
     conn: &Connection,
     cols: Columns,
+    has_seq: bool,
     session_id: &str,
     message_id: &str,
     part_id: &str,
@@ -203,15 +206,16 @@ pub(crate) fn load_part(
     let Ok(ordinal) = part_id.parse::<i64>() else {
         return Ok(None);
     };
+    let seq = if has_seq { "m.seq" } else { "0" };
     let sql = format!(
-        "SELECT {}, m.seq, m.time_created
+        "SELECT {}, {seq}, m.time_created
          FROM session_part p JOIN session_message m
            ON m.id = p.message_id AND m.session_id = p.session_id
          WHERE p.ordinal = ?1 AND p.message_id = ?2 AND p.session_id = ?3
-               AND p.type = ?4 AND m.type = 'assistant'
+               AND p.type = ?4
          ORDER BY p.type
          LIMIT 2",
-        joined_columns(cols)
+        select_columns(cols, "p.")
     );
     let mut statement = conn.prepare_cached(&sql)?;
     let mut rows = statement.query(params![ordinal, message_id, session_id, expected_type])?;

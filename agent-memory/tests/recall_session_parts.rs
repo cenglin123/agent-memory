@@ -338,10 +338,12 @@ fn session_part_units_survive_full_and_part_only_incremental_indexing() {
     drop(conn);
     let report = index_all(&config, None, false).unwrap();
     assert_eq!(report[0].status, "updated", "{report:?}");
-    // user text + inline assistant text + the still-present reasoning part
-    assert_eq!(report[0].rows, 3);
-    assert!(search("parteditedneedle", "exact").is_empty());
-    assert!(search("partaddedneedle", "exact").is_empty());
+    // user text + inline assistant text + reasoning + the two sidecar text
+    // parts the inline array does not contain (per-identity merge, §0.7.5).
+    assert_eq!(report[0].rows, 5);
+    // Sidecar-only text identities survive the inline merge.
+    assert_eq!(search("parteditedneedle", "exact").len(), 1);
+    assert_eq!(search("partaddedneedle", "exact").len(), 1);
     let hits = search("inlineindexedneedle", "exact");
     assert_eq!(hits.len(), 1);
     assert!(hits[0].reference.locator.part_id.is_none());

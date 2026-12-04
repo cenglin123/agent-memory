@@ -230,6 +230,59 @@ LIMIT :limit;   -- 计数用 COUNT(DISTINCT)，样本 LIMIT 5
 **验收**：演练 `old → migrated_only → rebuild_failed → ready` 四态，只有 `ready` 放量；`old`/`migrated_only` 下查询/导出行为符合上表；S9 对配置活库与别名都拒绝写入；锁被占用时 `index` 不并发写。
 
 
+### 0.7 第四轮审计修订（2026-12-04，开工前冻结）
+
+本轮审计（`178e7f4` vs `0ebfede`）判定 FAIL。以下 7 条为新的冻结口径，与 §0.6 冲突时以本节为准；实现与验收同步按本节执行。
+
+#### 0.7.1 路径与文件身份（替代 §0.6.5 的“别名”表述）
+
+导出与恢复的**所有**落盘路径都必须校验：最终 `--out`、临时文件、`.sha256` 旁文件、恢复 `--target`。校验对象是“规范化父目录 + 文件名”与已存在文件的**文件身份**：
+
+- Windows：卷序列号 + FileId（`GetFileInformationByHandle`）；
+- Unix：`dev` + `ino`。
+
+任一落盘路径与**任何**配置源的 `source.db` 或源根目录同身份/同路径 → `TARGET_IS_CONFIGURED_SOURCE` / `EXPORT_PATH_IN_SOURCE`，在删除、创建临时文件或 rename 之前拒绝。导出临时文件必须用 `create_new` 在同目录创建；rename 前再次校验目标身份，防止校验到打开的替换窗口。恢复在打开目标前后各做一次身份校验；目标存在非空 `-wal` 或 `-shm` 时，即使未给 `--allow-live` 也视为活动库并拒绝。配置活库及其硬链接/符号链接/相对路径别名永远拒写。
+
+#### 0.7.2 恢复的导入契约
+
+`load_export` 在写库前必须校验：schema、`session.id`、`messages` 数组存在、`counts` 与实际集合一致、`integrity.complete=true`、`message_count`/`part_count` 与集合一致、两套滚动 SHA-256（消息/part）逐条重算相等。任一不符 → `INCOMPLETE_EXPORT`/`INVALID_EXPORT`，不得进入 `--replace`。
+
+恢复在**同一事务内**完成写入与逐条核对（消息 id/type/data、part identity/data、raw 档从目标读回原始字节比对 SHA），核对通过才 commit；失败整事务回滚。`--repair-parts` 遇到目标缺消息、缺 part 或内容不匹配时整事务失败，不跳过、不报告 `verified:true`。`--verify` 不再决定是否核对；它只决定报告是否附带额外的读回明细。
+
+#### 0.7.3 导出保真
+
+- live 的每个 part 按**源行字节**计算 `data_sha256`；`data_raw` 保留原串。无 `data_raw` 时 `data_sha256` 才是重序列化字节，且 `byte_exact=false`。
+- 内联与侧表按 `(ordinal, part_type)` 合并：同名身份侧表优先；内联独有的 part 必须保留；同一载体重复身份 → `DUPLICATE_PART_IDENTITY`，终止导出。
+- 任一 part 被截断、缺正文、缺 `data_raw` 或载体不可投影时，`completeness.level` 不得为 `exact`，`byte_exact=false`，并列出 `truncated`/`missing`。
+- `opencode-json` 的 assistant 四时间字段：`created` 缺失默认失败；`--allow-lossy-import` 时用最小 part 时间或 0。`firstToken`/`streamed`/`completed` 缺失用 `created` 填充并记 `time_inferred[]`；`agent`/`model` 缺失规则不变。
+
+#### 0.7.4 索引导出的快照与语义
+
+索引模式在**单一只读事务**中读取会话元数据、`doc_keys` 与 `units`，并按消息流式写出；不聚合整会话。摘要随写随算（不读回整个文件）。保留 `doc_keys.message_type` 与消息级 `text`：user/system/synthetic 写 `text`，assistant 写 `content[]`；未知类型按原值保留并在 lossy 中可恢复为 `data`。tool 两通道合并后再算 part/message 摘要。截断必须写 `truncated=true` 且正文置 null。NDJSON 消息行不带 JSON 逗号，逐行可独立解析；恢复端必须能读完整 NDJSON 流（header/footer、逐行 message），缺 footer 或摘要不符在写库前拒绝。
+
+#### 0.7.5 投影/读回一致性
+
+投影、读回、导出共用同一身份与角色规则：part 身份 `(session_id,message_id,ordinal,part_type)`；混合载体逐通道补缺（内联 text 优先，侧表补内联没有的 text/tool/reasoning）；重复身份先判重再读有界载荷；读回 SQL 不限定父消息必须是 assistant；sidecar 按父消息类型给 role。内联 reasoning 的非零 context 也走单段读回。缺 `seq` 视为 0；`time_created`/`time_updated` 分别探测，不能因缺一列查询另一列。
+
+#### 0.7.6 新鲜度按通道证据
+
+- `tool_input` 证据 = 所有可投影 tool 行；`tool_output` 证据 = `tool_part_output` 非空的行；`reasoning` 证据 = 非空 `text` 的行。空/加密 reasoning 不算源侧行。
+- 源侧时钟与索引 `doc_keys.ts` 同口径：用消息/part 的 `time_created`，不用 `time_updated`。
+- 逐 part 身份比较：源侧存在而索引缺失的 `(session,message,ordinal,part_type)` 计为受影响；长会话已有一条旧 unit 也不能掩盖后续缺失。
+- 探测受 `probe_window_days` 与 `probe_max_ms` 约束；超时/超预算 → `unknown`，不确认，不误报。
+- 文件戳变化只作整链提示（`coverage.stale_since` / `source_changed`），不再把每个 kind 标成 `confirmed=true`；kind 告警只依赖对应通道证据。`index-health` 在 projector 不匹配、`kind_stats` 缺失或重建失败时必须非 0。
+
+#### 0.7.7 四态门禁与单一写入者
+
+`index-health`、查询入口、`session export --mode index`、`session restore` 报告共用同一状态判定：`old` / `migrated_only` / `rebuild_failed` / `ready`。判据必须消费真实构建结果与健康证据，不能用 `rows==0 && watermark 非空` 单独推断失败；`rebuild_failed` 至少要求“源侧有可投影数据但索引零行”或投影器/契约不匹配。`index-health` 在非 `ready` 时退出 8。`old` 禁止索引导出；`migrated_only` 仅允许标 `lossy` 的索引导出并提示重建；`rebuild_failed` 禁止放量并保留旧快照。
+
+所有写索引入口（CLI 与库函数）共用同一把进程持有的独占锁：锁文件不因时间自动删除（运行中的写者不能失去锁），进程退出由 `Drop` 释放；崩溃遗留的锁由人工确认后删除。重复写者返回 `INDEX_WRITER_BUSY`。
+
+**窄表补充**：doc_keys.truncated 记录通道是否截断，NARROW_LAYOUT_VERSION=3（v2 文件升级时补列，默认 0）；index_state 的 old 判定包含该列。
+
+**验收**：配置库本体、相对路径、符号链接、硬链接、活动目标均拒写；删除 `messages`/改摘要/改计数/raw 字节不符均拒绝；混合载体、同 ordinal 异类型、重复行、非规范 JSON、截断都有往返用例；索引导出在并发写入下只对应一个快照且 NDJSON 多消息可解析；真实回补按 S7/§10 执行并保存数据。
+
+
 ---
 
 ## 1. P0-1：工具与思考索引

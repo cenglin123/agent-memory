@@ -110,60 +110,6 @@ fn with_background(mut value: serde_json::Value) -> serde_json::Value {
     value
 }
 
-/// One writable `index` process per cache root. The lock is a PID file created
-/// with `create_new`; a lock older than six hours is considered stale (a crash
-/// cannot run `Drop`), so an unattended machine recovers without manual cleanup.
-struct IndexWriteLock {
-    path: Option<PathBuf>,
-}
-
-impl IndexWriteLock {
-    fn acquire(config: &agent_memory::recall::config::RecallConfig) -> CliResult<Self> {
-        let Some(root) = config.cache_root.as_deref() else {
-            // `index` itself reports the missing cache_root with its own detail
-            // shape; the lock must not pre-empt that error.
-            return Ok(IndexWriteLock { path: None });
-        };
-        let path = PathBuf::from(root).join("index.lock");
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| (EX_IO, format!("index.lock: {error}")))?;
-        }
-        let stale = std::fs::metadata(&path)
-            .and_then(|meta| meta.modified())
-            .ok()
-            .and_then(|modified| modified.elapsed().ok())
-            .is_some_and(|age| age.as_secs() > 6 * 60 * 60);
-        if stale {
-            let _ = std::fs::remove_file(&path);
-        }
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(mut file) => {
-                use std::io::Write;
-                let _ = writeln!(file, "{}", std::process::id());
-                Ok(IndexWriteLock { path: Some(path) })
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err((
-                EX_LOCK,
-                "INDEX_WRITER_BUSY: another index process holds the cache write lock".to_string(),
-            )),
-            Err(error) => Err((EX_IO, format!("index.lock: {error}"))),
-        }
-    }
-}
-
-impl Drop for IndexWriteLock {
-    fn drop(&mut self) {
-        if let Some(path) = &self.path {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-}
-
 type CliResult<T> = Result<T, (u8, String)>;
 
 fn usage_text() -> String {
@@ -2005,7 +1951,6 @@ fn run(args: &[String]) -> CliResult<u8> {
             let rebuild = args.iter().any(|arg| arg == "--rebuild");
             let config = load_config(Path::new(&config_path))
                 .map_err(|error| (EX_USAGE, error.to_string()))?;
-            let _write_lock = IndexWriteLock::acquire(&config)?;
             let started = std::time::Instant::now();
             let start_io = cost::sample_io().ok();
             // Stage 7 §C rework: disclose the eval pause marker (active: every

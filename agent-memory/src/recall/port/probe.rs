@@ -35,7 +35,8 @@ pub const V2_COLUMNS: [(&str, &[&str]); 2] = [
     ),
     (
         "session_message",
-        &["id", "session_id", "seq", "type", "time_created", "data"],
+        // `seq` is optional: a variant without it reads seq as 0.
+        &["id", "session_id", "type", "time_created", "data"],
     ),
 ];
 

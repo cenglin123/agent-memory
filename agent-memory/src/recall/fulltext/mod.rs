@@ -492,6 +492,9 @@ pub struct IndexMeta {
     /// Per-kind freshness snapshot computed at build finalize. Empty on an
     /// index written before this field or by a non-OpenCode source.
     pub kind_stats: std::collections::BTreeMap<String, freshness::KindStat>,
+    /// Set by `index` when a build failed; a successful build clears it by
+    /// rewriting meta. Used by the shared four-state gate.
+    pub last_build_failed: bool,
 }
 
 impl IndexMeta {
@@ -510,6 +513,7 @@ impl IndexMeta {
             watermark,
             fallback: None,
             kind_stats: std::collections::BTreeMap::new(),
+            last_build_failed: false,
         }
     }
 }
@@ -578,6 +582,7 @@ impl IndexMeta {
             kind_stats: get("kind_stats")
                 .and_then(|raw| serde_json::from_str(&raw).ok())
                 .unwrap_or_default(),
+            last_build_failed: get("last_build_failed").as_deref() == Some("1"),
         }))
     }
 
@@ -610,6 +615,9 @@ impl IndexMeta {
                 "kind_stats",
                 serde_json::to_string(&self.kind_stats).unwrap_or_else(|_| "{}".into()),
             ));
+        }
+        if self.last_build_failed {
+            entries.push(("last_build_failed", "1".to_string()));
         }
         let mut statement = conn.prepare("INSERT INTO meta(key, value) VALUES (?1, ?2)")?;
         for (key, value) in entries {
@@ -646,7 +654,8 @@ CREATE TABLE IF NOT EXISTS doc_keys (
     model TEXT NOT NULL DEFAULT '',
     tool_name TEXT NOT NULL DEFAULT '',
     call_id TEXT NOT NULL DEFAULT '',
-    index_sha256 TEXT NOT NULL DEFAULT ''
+    index_sha256 TEXT NOT NULL DEFAULT '',
+    truncated INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS doc_keys_message ON doc_keys(session_id, message_id);
 CREATE INDEX IF NOT EXISTS doc_keys_rel_path ON doc_keys(rel_path);
@@ -727,7 +736,7 @@ pub const NARROW_FINGERPRINT_KEY: &str = "narrow_fingerprint";
 /// `agent`/`model`/`tool_name`/`call_id`/`index_sha256`). The version is
 /// written in the same transaction as the backfill, so a crash rolls both back
 /// and the next open migrates again instead of trusting half-filled columns.
-const NARROW_LAYOUT_VERSION: i64 = 2;
+const NARROW_LAYOUT_VERSION: i64 = 3;
 
 /// Widen the two **narrow** tables (`doc_keys`, `conversation_units`) with the
 /// columns a refresh needs without reading the FTS5 body, and backfill them once.
@@ -805,7 +814,7 @@ fn migrate_narrow_columns(conn: &Connection) -> rusqlite::Result<()> {
 
 /// The v2 narrow columns, in declaration order. `ts`/`title` are v1 and handled
 /// above; these are additive only.
-const PART_METADATA_COLUMNS: [&str; 10] = [
+const PART_METADATA_COLUMNS: [&str; 11] = [
     "kind TEXT NOT NULL DEFAULT ''",
     "message_type TEXT NOT NULL DEFAULT ''",
     "part_type TEXT NOT NULL DEFAULT ''",
@@ -816,6 +825,7 @@ const PART_METADATA_COLUMNS: [&str; 10] = [
     "tool_name TEXT NOT NULL DEFAULT ''",
     "call_id TEXT NOT NULL DEFAULT ''",
     "index_sha256 TEXT NOT NULL DEFAULT ''",
+    "truncated INTEGER NOT NULL DEFAULT 0",
 ];
 
 /// Derive `kind`/`part_ordinal`/`part_type` from each row's own key and locator.
@@ -1332,6 +1342,52 @@ pub fn open_writable(path: &Path) -> rusqlite::Result<Connection> {
 }
 
 // ---------------------------------------------------------------------------
+// Index state (shared by queries, export, restore and index-health)
+// ---------------------------------------------------------------------------
+
+/// The frozen switch state (plan §0.7.7). `old` = metadata columns missing;
+/// `migrated_only` = columns but projector/kind_stats not current;
+/// `rebuild_failed` = stored freshness says the source has projectable data but
+/// the index has no rows; `ready` = all of the above hold.
+pub fn index_state(conn: &Connection, expected_projector: &str) -> &'static str {
+    let columns = crate::recall::port::probe::table_columns(conn, "doc_keys")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    if ![
+        "kind",
+        "part_ordinal",
+        "part_type",
+        "index_sha256",
+        "message_seq",
+        "truncated",
+    ]
+    .iter()
+    .all(|needed| columns.iter().any(|name| name.as_str() == *needed))
+    {
+        return "old";
+    }
+    let Ok(Some(meta)) = IndexMeta::load(conn) else {
+        return "migrated_only";
+    };
+    if meta.last_build_failed {
+        return "rebuild_failed";
+    }
+    if meta.projector_version != expected_projector || meta.kind_stats.is_empty() {
+        return "migrated_only";
+    }
+    let source_rows: u64 = meta
+        .kind_stats
+        .values()
+        .filter_map(|stat| stat.source_rows)
+        .sum();
+    if meta.rows == 0 && source_rows > 0 {
+        return "rebuild_failed";
+    }
+    "ready"
+}
+
+// ---------------------------------------------------------------------------
 // Query-time opening
 // ---------------------------------------------------------------------------
 
@@ -1426,6 +1482,18 @@ pub fn open_for_query(
         // channels). Rebuild instead of answering from it. Checked last so an
         // identity mismatch keeps its more fundamental cause.
         return (conn, path, IndexState::Stale("projector_version_changed"));
+    }
+    if source.kind == SourceKind::Opencode {
+        let state = index_state(&conn, projector_version(source.kind));
+        if state == "old" {
+            return (conn, path, IndexState::Stale("metadata_columns_missing"));
+        }
+        if state == "migrated_only" {
+            return (conn, path, IndexState::Stale("kind_stats_missing"));
+        }
+        if state == "rebuild_failed" {
+            return (conn, path, IndexState::Stale("rebuild_failed"));
+        }
     }
     if source.kind == SourceKind::Hermes && !hermes_index_matches_db(&conn, source, &meta) {
         return (conn, path, IndexState::Stale("source_db_mismatch"));

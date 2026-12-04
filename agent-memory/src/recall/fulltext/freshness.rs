@@ -114,6 +114,16 @@ pub fn metadata_columns(conn: &Connection) -> bool {
     .all(|needed| columns.iter().any(|name| name.as_str() == *needed))
 }
 
+/// One channel presence at a source part identity.
+#[derive(Debug, Clone)]
+struct SourceIdentity {
+    session_id: String,
+    message_id: String,
+    ordinal: i64,
+    part_type: String,
+    kind: String,
+}
+
 /// Bounded source evidence for one non-text kind.
 #[derive(Debug, Clone)]
 struct Evidence {
@@ -121,6 +131,7 @@ struct Evidence {
     rows: Option<u64>,
     newest: i64,
     sessions: Vec<String>,
+    identities: Vec<SourceIdentity>,
 }
 
 fn no_evidence(probe: &'static str) -> Evidence {
@@ -129,12 +140,44 @@ fn no_evidence(probe: &'static str) -> Evidence {
         rows: None,
         newest: 0,
         sessions: Vec::new(),
+        identities: Vec::new(),
     }
 }
 
-fn part_evidence(db: &Connection, kind: &str, config: &FreshnessConfig) -> Evidence {
-    // The index splits one tool part into two channels; the source stores one
-    // row of type `tool`. Reasoning is its own part type.
+fn interrupted(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(inner, _)
+            if inner.code == rusqlite::ErrorCode::OperationInterrupted
+    )
+}
+
+/// Project the source row for one channel. `None` means the channel would not
+/// produce a unit under the same rules the index projector uses.
+fn channel_present(kind: &str, value: &serde_json::Value) -> bool {
+    use crate::recall::port::project::{tool_part_name, tool_part_output};
+    match kind {
+        "tool_input" => tool_part_name(value).is_some(),
+        "tool_output" => {
+            let state = value.get("state");
+            tool_part_output(state)
+                .map(|output| !output.trim().is_empty())
+                .unwrap_or(false)
+        }
+        "reasoning" => {
+            matches!(
+                crate::recall::port::project::classify_part(
+                    &crate::recall::port::model::PartData::Block(value.clone())
+                ),
+                crate::recall::port::project::PartOutcome::Thinking { projection }
+                    if !projection.is_empty()
+            )
+        }
+        _ => false,
+    }
+}
+
+fn part_evidence(db: &Connection, kind: &str, config: &FreshnessConfig, now_ms: i64) -> Evidence {
     let source_type = match kind {
         "tool_input" | "tool_output" => "tool",
         other => other,
@@ -150,112 +193,171 @@ fn part_evidence(db: &Connection, kind: &str, config: &FreshnessConfig) -> Evide
     {
         return no_evidence("none");
     }
+    let has_created = columns.iter().any(|name| name.as_str() == "time_created");
+    let created = if has_created { "time_created" } else { "0" };
+    let window_start = now_ms.saturating_sub(
+        config
+            .probe_window_days
+            .saturating_mul(86_400_000)
+            .min(i64::MAX as u64) as i64,
+    );
     let budget = config.probe_max_rows.max(1) as i64;
-    let count: Option<i64> = db
-        .query_row(
-            "SELECT COUNT(*) FROM (SELECT 1 FROM session_part WHERE type = ?1 LIMIT ?2)",
-            rusqlite::params![source_type, budget.saturating_add(1)],
-            |row| row.get(0),
-        )
-        .ok();
-    let Some(count) = count else {
-        return no_evidence("none");
+    let start = std::time::Instant::now();
+    let limit_ms = config.probe_max_ms.max(1);
+    let _ = db.progress_handler(
+        10_000,
+        Some(move || start.elapsed().as_millis() < u128::from(limit_ms)),
+    );
+    let sql = format!(
+        "SELECT session_id, message_id, ordinal, {created}, data FROM session_part \
+         WHERE type = ?1 AND ({created} = 0 OR {created} >= ?2) LIMIT ?3"
+    );
+    let mut statement = match db.prepare(&sql) {
+        Ok(statement) => statement,
+        Err(_) => {
+            let _ = db.progress_handler(0, None::<fn() -> bool>);
+            return no_evidence("none");
+        }
     };
-    if count > budget {
-        return Evidence {
-            probe: "budget_exceeded",
-            rows: Some(count.max(0) as u64),
-            newest: 0,
-            sessions: Vec::new(),
-        };
-    }
-    let newest: i64 = if columns.iter().any(|name| name.as_str() == "time_updated") {
-        db.query_row(
-            "SELECT COALESCE(MAX(time_updated), 0) FROM session_part WHERE type = ?1",
-            [source_type],
-            |row| row.get(0),
-        )
-        .unwrap_or(0)
-    } else {
-        0
+    let mut rows = match statement.query(rusqlite::params![source_type, window_start, budget + 1]) {
+        Ok(rows) => rows,
+        Err(error) => {
+            let _ = db.progress_handler(0, None::<fn() -> bool>);
+            return if interrupted(&error) {
+                no_evidence("budget_exceeded")
+            } else {
+                no_evidence("none")
+            };
+        }
     };
-    let mut sessions = Vec::new();
-    if let Ok(mut statement) =
-        db.prepare("SELECT DISTINCT session_id FROM session_part WHERE type = ?1 LIMIT ?2")
-    {
-        if let Ok(rows) = statement.query_map(rusqlite::params![source_type, budget], |row| {
-            row.get::<_, String>(0)
-        }) {
-            for session in rows.flatten() {
-                sessions.push(session);
+    let mut evidence = Evidence {
+        probe: "source_probe",
+        rows: Some(0),
+        newest: 0,
+        sessions: Vec::new(),
+        identities: Vec::new(),
+    };
+    let mut count = 0u64;
+    let mut budget_hit = false;
+    loop {
+        match rows.next() {
+            Ok(None) => break,
+            Ok(Some(row)) => {
+                count += 1;
+                if count > budget as u64 {
+                    budget_hit = true;
+                    break;
+                }
+                let session_id: String = row.get(0).unwrap_or_default();
+                let message_id: String = row.get(1).unwrap_or_default();
+                let ordinal: i64 = row.get(2).unwrap_or(-1);
+                let created: i64 = row.get(3).unwrap_or(0);
+                let data: Option<String> = row.get(4).ok();
+                let Some(data) = data else { continue };
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(&data) else {
+                    continue;
+                };
+                if !channel_present(kind, &value) {
+                    continue;
+                }
+                evidence.rows = Some(evidence.rows.unwrap_or(0) + 1);
+                evidence.newest = evidence.newest.max(created);
+                if !evidence.sessions.iter().any(|seen| seen == &session_id) {
+                    evidence.sessions.push(session_id.clone());
+                }
+                evidence.identities.push(SourceIdentity {
+                    session_id,
+                    message_id,
+                    ordinal,
+                    part_type: source_type.to_string(),
+                    kind: kind.to_string(),
+                });
+            }
+            Err(error) => {
+                let _ = db.progress_handler(0, None::<fn() -> bool>);
+                return if interrupted(&error) {
+                    no_evidence("budget_exceeded")
+                } else {
+                    no_evidence("none")
+                };
             }
         }
     }
-    Evidence {
-        probe: "source_probe",
-        rows: Some(count.max(0) as u64),
-        newest,
-        sessions,
+    let _ = db.progress_handler(0, None::<fn() -> bool>);
+    if budget_hit {
+        return Evidence {
+            probe: "budget_exceeded",
+            rows: Some(count),
+            newest: 0,
+            sessions: Vec::new(),
+            identities: Vec::new(),
+        };
     }
+    evidence
 }
 
-/// Sessions that have indexed text but no row of `kind`, intersected with the
-/// source sessions that do have that kind. This is what catches a long session
-/// that used tools before the carrier switch and has not written text since.
+/// Source identities that the index does not hold. This catches a long session
+/// that already has one old unit but missed later parts of the same channel.
 fn affected_sessions(
     conn: &Connection,
-    kind: &str,
-    source_sessions: &[String],
+    identities: &[SourceIdentity],
     limit: usize,
 ) -> (u64, Vec<String>) {
-    if source_sessions.is_empty() {
+    if identities.is_empty() {
         return (0, Vec::new());
     }
     let created = conn.execute_batch(
-        "DROP TABLE IF EXISTS temp.kind_source_sessions;
-         CREATE TEMP TABLE kind_source_sessions (session_id TEXT PRIMARY KEY);",
+        "DROP TABLE IF EXISTS temp.kind_source_ids;
+         CREATE TEMP TABLE kind_source_ids (
+             session_id TEXT NOT NULL,
+             message_id TEXT NOT NULL,
+             ordinal INTEGER NOT NULL,
+             part_type TEXT NOT NULL,
+             kind TEXT NOT NULL
+         );",
     );
     if created.is_err() {
         return (0, Vec::new());
     }
-    if let Ok(mut insert) =
-        conn.prepare("INSERT OR IGNORE INTO kind_source_sessions(session_id) VALUES (?1)")
-    {
-        for session in source_sessions {
-            let _ = insert.execute([session]);
+    if let Ok(mut insert) = conn.prepare(
+        "INSERT INTO kind_source_ids(session_id, message_id, ordinal, part_type, kind) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    ) {
+        for identity in identities {
+            let _ = insert.execute(rusqlite::params![
+                identity.session_id,
+                identity.message_id,
+                identity.ordinal,
+                identity.part_type,
+                identity.kind
+            ]);
         }
     }
     let count: i64 = conn
         .query_row(
-            "SELECT COUNT(DISTINCT d.session_id) FROM doc_keys d
-             WHERE d.kind = 'text' AND d.origin = 'live'
-               AND EXISTS (SELECT 1 FROM kind_source_sessions s
-                           WHERE s.session_id = d.session_id)
-               AND NOT EXISTS (
-                   SELECT 1 FROM doc_keys k
-                   WHERE k.session_id = d.session_id AND k.kind = ?1 AND k.origin = 'live'
-               )",
-            [kind],
+            "SELECT COUNT(DISTINCT s.session_id) FROM kind_source_ids s
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM doc_keys d
+                 WHERE d.session_id = s.session_id AND d.message_id = s.message_id
+                   AND d.part_ordinal = s.ordinal AND d.part_type = s.part_type
+                   AND d.kind = s.kind AND d.origin = 'live'
+             )",
+            [],
             |row| row.get(0),
         )
         .unwrap_or(0);
     let mut samples = Vec::new();
     if let Ok(mut statement) = conn.prepare(
-        "SELECT d.session_id, MAX(d.ts) AS newest FROM doc_keys d
-         WHERE d.kind = 'text' AND d.origin = 'live'
-           AND EXISTS (SELECT 1 FROM kind_source_sessions s
-                       WHERE s.session_id = d.session_id)
-           AND NOT EXISTS (
-               SELECT 1 FROM doc_keys k
-               WHERE k.session_id = d.session_id AND k.kind = ?1 AND k.origin = 'live'
-           )
-         GROUP BY d.session_id
-         ORDER BY newest DESC
-         LIMIT ?2",
+        "SELECT s.session_id FROM kind_source_ids s
+         WHERE NOT EXISTS (
+             SELECT 1 FROM doc_keys d
+             WHERE d.session_id = s.session_id AND d.message_id = s.message_id
+               AND d.part_ordinal = s.ordinal AND d.part_type = s.part_type
+               AND d.kind = s.kind AND d.origin = 'live'
+         )
+         GROUP BY s.session_id LIMIT ?1",
     ) {
-        if let Ok(rows) = statement.query_map(rusqlite::params![kind, limit as i64], |row| {
-            row.get::<_, String>(0)
-        }) {
+        if let Ok(rows) = statement.query_map([limit as i64], |row| row.get::<_, String>(0)) {
             for session in rows.flatten() {
                 samples.push(session);
             }
@@ -333,19 +435,26 @@ fn compute_one(
     }
     let lag_seconds = index_newest.saturating_sub(newest_ts).max(0) / 1000;
     stat.lag_seconds = lag_seconds;
-    let (probe, source_rows, source_newest, source_sessions) = match kind {
+    let (probe, source_rows, source_newest, source_sessions, source_ids) = match kind {
         UNIT_KIND_TEXT => {
             // The build round read the messages; its observed clock is the
             // source side evidence, with no extra table pass.
-            ("round_max".to_string(), None, source_max_ts, Vec::new())
+            (
+                "round_max".to_string(),
+                None,
+                source_max_ts,
+                Vec::new(),
+                Vec::new(),
+            )
         }
         _ => {
-            let evidence = part_evidence(source_db, kind, config);
+            let evidence = part_evidence(source_db, kind, config, now_ms);
             (
                 evidence.probe.to_string(),
                 evidence.rows,
                 evidence.newest,
                 evidence.sessions,
+                evidence.identities,
             )
         }
     };
@@ -365,7 +474,7 @@ fn compute_one(
     let (affected, samples) = if kind == UNIT_KIND_TEXT || source_sessions.is_empty() {
         (0, Vec::new())
     } else {
-        affected_sessions(index, kind, &source_sessions, 5)
+        affected_sessions(index, &source_ids, 5)
     };
     stat.affected_sessions = (affected > 0).then_some(affected);
     stat.sample_sessions = samples;
@@ -433,7 +542,8 @@ pub fn apply_source_stale(stats: &mut BTreeMap<String, KindStat>, stale_since: O
     for stat in stats.values_mut() {
         stat.state = STATE_STALE.to_string();
         stat.reason = "source_changed".to_string();
-        stat.confirmed = true;
+        stat.confirmed = false;
+        stat.lag_only = true;
         stat.evidence = "file_stamp".to_string();
     }
 }
@@ -537,6 +647,16 @@ pub fn health_report(
         "projector".into(),
         json!({"expected": expected, "stored": meta.projector_version, "matches": meta.projector_version == expected}),
     );
+    if meta.projector_version != expected || meta.kind_stats.is_empty() {
+        out.insert("status".into(), json!("migrated_only"));
+        out.insert("hint".into(), json!("run agent-memory index --rebuild"));
+        return ("migrated_only".into(), 8, Value::Object(out));
+    }
+    let state = super::index_state(&index, expected);
+    if state == "rebuild_failed" {
+        out.insert("status".into(), json!("rebuild_failed"));
+        return ("rebuild_failed".into(), 8, Value::Object(out));
+    }
     if !metadata_columns(&index) {
         out.insert("status".into(), json!("metadata_unavailable"));
         out.insert("hint".into(), json!("run agent-memory index"));

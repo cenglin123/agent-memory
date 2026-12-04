@@ -83,6 +83,22 @@ impl Fixture {
             )
             .unwrap();
         }
+        let base = chrono::Utc::now().timestamp_millis() - 5_000;
+        conn.execute(
+            "UPDATE session_v2 SET time_created=time_created+?1, time_updated=time_updated+?1",
+            [base],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE session_message SET time_created=time_created+?1",
+            [base],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE session_part SET time_created=time_created+?1, time_updated=time_updated+?1",
+            [base],
+        )
+        .unwrap();
         if with_tool {
             conn.execute(
                 "INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data)
@@ -93,6 +109,12 @@ impl Fixture {
                              "output":"tooloutputneedle"}
                 })
                 .to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE session_part SET time_created=time_created+?1, time_updated=time_updated+?1 \
+                 WHERE message_id='sm-a' AND ordinal=2 AND type='tool'",
+                [base],
             )
             .unwrap();
         }
@@ -473,4 +495,464 @@ fn opencode_json_export_carries_agent_model_time_and_content() {
         assert!(assistant["time"].get(key).is_some(), "missing {key}");
     }
     assert_eq!(assistant["content"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn export_refuses_the_live_source_and_hardlink_aliases() {
+    let env = TestEnv::new();
+    let fixture = Fixture::new(&env, true);
+    let config = load_config(&fixture.config).unwrap();
+    let source = resolve_source(&config, Some("oc")).unwrap();
+    let conn = Connection::open(&fixture.db).unwrap();
+    let before: i64 = conn
+        .query_row("SELECT COUNT(*) FROM session_message", [], |row| row.get(0))
+        .unwrap();
+    drop(conn);
+
+    let mut opts = options(&fixture.db, true);
+    let error = export_session(&config, source, "ses_x", &opts).unwrap_err();
+    assert_eq!(error.code, "EXPORT_PATH_IN_SOURCE", "{error}");
+
+    let alias = env.root("alias").join("opencode-alias.db");
+    std::fs::hard_link(&fixture.db, &alias).unwrap();
+    opts.out = Some(alias.clone());
+    let error = export_session(&config, source, "ses_x", &opts).unwrap_err();
+    assert_eq!(error.code, "EXPORT_PATH_IN_SOURCE", "{error}");
+    assert!(fixture.db.is_file());
+    let conn = Connection::open(&fixture.db).unwrap();
+    let after: i64 = conn
+        .query_row("SELECT COUNT(*) FROM session_message", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(before, after);
+
+    // A relative path is resolved before comparison; an existing file there is
+    // rejected by identity, not by a string prefix.
+    let out = env.root("out-relative").join("session.json");
+    export_session(&config, source, "ses_x", &options(&out, true)).unwrap();
+    let alias_target = env.root("restore-alias").join("copy.db");
+    std::fs::copy(&fixture.db, &alias_target).unwrap();
+    let hard = env.root("restore-alias").join("hard.db");
+    std::fs::hard_link(&fixture.db, &hard).unwrap();
+    let restore = RestoreOptions {
+        from: out,
+        target: hard,
+        session_id: Some("ses_x".into()),
+        project_id: None,
+        replace: true,
+        allow_live: false,
+        understand_live: false,
+        verify: false,
+        repair_parts: false,
+    };
+    let error = restore_session(&config, source, &restore).unwrap_err();
+    assert_eq!(error.code, "TARGET_IS_CONFIGURED_SOURCE", "{error}");
+}
+
+#[test]
+fn restore_rejects_tampered_payloads_before_writing() {
+    let env = TestEnv::new();
+    let fixture = Fixture::new(&env, true);
+    let config = load_config(&fixture.config).unwrap();
+    let source = resolve_source(&config, Some("oc")).unwrap();
+    let out = env.root("tamper-export").join("session.json");
+    export_session(&config, source, "ses_x", &options(&out, true)).unwrap();
+    let original: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    let target = env.root("tamper-copy").join("copy.db");
+    std::fs::copy(&fixture.db, &target).unwrap();
+    let conn = Connection::open(&target).unwrap();
+    let before: i64 = conn
+        .query_row("SELECT COUNT(*) FROM session_message", [], |row| row.get(0))
+        .unwrap();
+    drop(conn);
+
+    for mutate in [
+        |value: &mut Value| {
+            value.as_object_mut().unwrap().remove("messages");
+        },
+        |value: &mut Value| {
+            value["integrity"]["messages_sha256"] = json!("0");
+        },
+        |value: &mut Value| {
+            value["counts"]["messages"] = json!(0);
+        },
+    ] {
+        let mut tampered = original.clone();
+        mutate(&mut tampered);
+        let path = env.root("tamper-export").join("tampered.json");
+        std::fs::write(&path, tampered.to_string()).unwrap();
+        let restore = RestoreOptions {
+            from: path,
+            target: target.clone(),
+            session_id: Some("ses_x".into()),
+            project_id: None,
+            replace: true,
+            allow_live: false,
+            understand_live: false,
+            verify: true,
+            repair_parts: false,
+        };
+        let error = restore_session(&config, source, &restore).unwrap_err();
+        assert!(
+            matches!(error.code, "INVALID_EXPORT" | "INCOMPLETE_EXPORT"),
+            "{error}"
+        );
+        let conn = Connection::open(&target).unwrap();
+        let after: i64 = conn
+            .query_row("SELECT COUNT(*) FROM session_message", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(before, after, "tampered restore must not commit");
+    }
+}
+
+#[test]
+fn ndjson_multi_message_round_trip_uses_one_line_per_message() {
+    let env = TestEnv::new();
+    let fixture = Fixture::new(&env, true);
+    let config = load_config(&fixture.config).unwrap();
+    let source = resolve_source(&config, Some("oc")).unwrap();
+    let out = env.root("ndjson-round").join("session.ndjson");
+    let mut opts = options(&out, true);
+    opts.stream = true;
+    export_session(&config, source, "ses_x", &opts).unwrap();
+    let text = std::fs::read_to_string(&out).unwrap();
+    let message_lines: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("\"record\":\"message\""))
+        .collect();
+    assert_eq!(message_lines.len(), 2);
+    for line in &message_lines {
+        let _: Value = serde_json::from_str(line).unwrap();
+    }
+
+    let target = env.root("ndjson-copy").join("copy.db");
+    std::fs::copy(&fixture.db, &target).unwrap();
+    let restore = RestoreOptions {
+        from: out,
+        target,
+        session_id: Some("ses_x".into()),
+        project_id: None,
+        replace: true,
+        allow_live: false,
+        understand_live: false,
+        verify: true,
+        repair_parts: false,
+    };
+    let report = restore_session(&config, source, &restore).unwrap();
+    assert!(report.verified, "{report:?}");
+    assert_eq!(report.messages, 2);
+}
+
+#[test]
+fn index_export_preserves_type_text_and_truncation_marker() {
+    let env = TestEnv::new();
+    let fixture = Fixture::new(&env, true);
+    let config = load_config(&fixture.config).unwrap();
+    let source = resolve_source(&config, Some("oc")).unwrap();
+    agent_memory::recall::fulltext::build::index_all(&config, Some("oc"), false).unwrap();
+    let conn = Connection::open(index_path(&fixture.cache, "oc")).unwrap();
+    conn.execute(
+        "UPDATE doc_keys SET truncated = 1 WHERE kind = 'tool_output'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let out = env.root("index-trunc").join("session.json");
+    export_session(&config, source, "ses_x", &options(&out, false)).unwrap();
+    let value: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    assert_eq!(value["completeness"]["level"], "truncated");
+    let messages = value["messages"].as_array().unwrap();
+    let user = messages
+        .iter()
+        .find(|message| message["type"] == "user")
+        .unwrap();
+    assert_eq!(user["text"], "questionneedle");
+    let tool = messages
+        .iter()
+        .flat_map(|message| message["parts"].as_array().unwrap())
+        .find(|part| part["type"] == "tool")
+        .unwrap();
+    assert_eq!(tool["truncated"], true);
+    assert!(tool["data"].is_null());
+}
+
+#[test]
+fn a_tool_with_only_input_does_not_confirm_output_stale() {
+    let env = TestEnv::new();
+    let fixture = Fixture::new(&env, false);
+    let conn = Connection::open(&fixture.db).unwrap();
+    conn.execute(
+        "INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data)
+         VALUES ('sm-a', 'ses_x', 2, 'tool', 'call_1', ?1, ?1, ?2)",
+        rusqlite::params![
+            chrono::Utc::now().timestamp_millis() - 1_000,
+            json!({"type":"tool","id":"call_1","name":"read",
+                   "state":{"status":"completed","input":{"path":"a.md"}}})
+            .to_string()
+        ],
+    )
+    .unwrap();
+    drop(conn);
+    let config = load_config(&fixture.config).unwrap();
+    let source = resolve_source(&config, Some("oc")).unwrap();
+    agent_memory::recall::fulltext::build::index_all(&config, Some("oc"), false).unwrap();
+    let path = index_path(&fixture.cache, "oc");
+    let conn = Connection::open(&path).unwrap();
+    conn.execute("DELETE FROM doc_keys WHERE kind='tool_input'", [])
+        .unwrap();
+    drop(conn);
+    let (status, _, value) = freshness::health_report(&config, source, &path);
+    assert_eq!(status, "stale", "{value}");
+    assert_eq!(value["kinds"]["tool_input"]["confirmed"], true);
+    assert_ne!(value["kinds"]["tool_output"]["source_rows"], 1, "{value}");
+    assert_ne!(value["kinds"]["tool_output"]["confirmed"], true, "{value}");
+}
+
+#[test]
+fn index_health_refuses_a_projector_mismatch() {
+    use std::process::Command;
+    let env = TestEnv::new();
+    let fixture = Fixture::new(&env, true);
+    let config = load_config(&fixture.config).unwrap();
+    agent_memory::recall::fulltext::build::index_all(&config, Some("oc"), false).unwrap();
+    let conn = Connection::open(index_path(&fixture.cache, "oc")).unwrap();
+    conn.execute(
+        "UPDATE meta SET value='projector-old' WHERE key='projector_version'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let output = Command::new(env!("CARGO_BIN_EXE_agent-memory"))
+        .args(["index-health", "--config"])
+        .arg(&fixture.config)
+        .args(["--source", "oc", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(8), "{output:?}");
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["status"], "migrated_only");
+}
+
+#[test]
+fn the_library_index_entry_is_locked_against_a_second_writer() {
+    let env = TestEnv::new();
+    let fixture = Fixture::new(&env, true);
+    let config = load_config(&fixture.config).unwrap();
+    std::fs::create_dir_all(&fixture.cache).unwrap();
+    let lock = fixture.cache.join("index.lock");
+    std::fs::write(&lock, b"other").unwrap();
+    let reports =
+        agent_memory::recall::fulltext::build::index_all(&config, Some("oc"), false).unwrap();
+    assert_eq!(reports[0].status, "failed", "{reports:?}");
+    assert_eq!(reports[0].reason.as_deref(), Some("INDEX_WRITER_BUSY"));
+    std::fs::remove_file(&lock).unwrap();
+}
+
+#[test]
+fn raw_export_hashes_the_source_bytes_and_merges_mixed_carriers() {
+    let env = TestEnv::new();
+    let fixture = Fixture::new(&env, true);
+    let conn = Connection::open(&fixture.db).unwrap();
+    // Non-canonical JSON: whitespace and reverse key order. The raw bytes are
+    // what `data_sha256` must cover and what a raw restore must reproduce.
+    let raw = "{ \"state\": {\"output\": \"rawoutputneedle\", \"input\": {\"command\": \"echo toolneedle\"}, \"status\": \"completed\"}, \"name\": \"shell\", \"type\": \"tool\", \"id\": \"call_1\" }";
+    conn.execute(
+        "UPDATE session_part SET data = ?1 WHERE message_id='sm-a' AND ordinal=2 AND type='tool'",
+        [raw],
+    )
+    .unwrap();
+    // Mixed carrier: inline has one text, sidecar has a different ordinal.
+    conn.execute(
+        "DELETE FROM session_part WHERE message_id='sm-a' AND ordinal=0 AND type='text'",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE session_message SET data = '{\"content\":[{\"type\":\"text\",\"text\":\"inlineonlyneedle\"}]}' WHERE id='sm-a'",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data)
+         VALUES ('sm-a', 'ses_x', 5, 'text', NULL, ?1, ?1, ?2)",
+        rusqlite::params![
+            chrono::Utc::now().timestamp_millis() - 1_000,
+            json!({"type":"text","text":"sideonlyneedle"}).to_string()
+        ],
+    )
+    .unwrap();
+    drop(conn);
+    let config = load_config(&fixture.config).unwrap();
+    let source = resolve_source(&config, Some("oc")).unwrap();
+    let out = env.root("raw-mixed").join("session.json");
+    export_session(&config, source, "ses_x", &options(&out, true)).unwrap();
+    let value: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    let assistant = value["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["id"] == "sm-a")
+        .unwrap();
+    let texts: Vec<&str> = assistant["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|part| part["data"]["text"].as_str())
+        .collect();
+    assert!(texts.contains(&"inlineonlyneedle"), "{assistant}");
+    assert!(texts.contains(&"sideonlyneedle"), "{assistant}");
+    let tool = assistant["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|part| part["type"] == "tool")
+        .unwrap();
+    assert_eq!(tool["data_raw"], raw);
+    assert_eq!(
+        tool["data_sha256"],
+        agent_memory::recall::hash::sha256_hex(raw.as_bytes())
+    );
+
+    let target = env.root("raw-mixed-copy").join("copy.db");
+    std::fs::copy(&fixture.db, &target).unwrap();
+    let restore = RestoreOptions {
+        from: out,
+        target,
+        session_id: Some("ses_x".into()),
+        project_id: None,
+        replace: true,
+        allow_live: false,
+        understand_live: false,
+        verify: true,
+        repair_parts: false,
+    };
+    let report = restore_session(&config, source, &restore).unwrap();
+    assert!(report.verified);
+    // The inline part is re-encoded, so the export is not byte-exact overall;
+    // the raw carrier rows themselves still round-trip byte for byte.
+    assert_eq!(value["completeness"]["byte_exact"], false);
+    assert!(report.byte_exact);
+}
+
+#[test]
+fn duplicate_part_identity_aborts_the_export() {
+    let env = TestEnv::new();
+    let root = env.root("export-duplicate");
+    let db = root.join("opencode.db");
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(support::V2_SCHEMA).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE session_part (
+             message_id TEXT NOT NULL, session_id TEXT NOT NULL,
+             ordinal INTEGER NOT NULL, type TEXT NOT NULL, call_id TEXT,
+             time_created INTEGER, time_updated INTEGER, data TEXT
+         );
+         INSERT INTO session_v2 (id, title, directory, time_created, time_updated)
+             VALUES ('ses_dup', 'Dup', 'C:/work', 1000, 3000);
+         INSERT INTO session_message (id, session_id, seq, type, time_created, data)
+             VALUES ('sm-a', 'ses_dup', 1, 'assistant', 1100, '{\"content\":[]}');",
+    )
+    .unwrap();
+    for text in ["dupone", "duptwo"] {
+        conn.execute(
+            "INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data)
+             VALUES ('sm-a', 'ses_dup', 0, 'text', NULL, 1200, 1200, ?1)",
+            rusqlite::params![json!({"type":"text","text":text}).to_string()],
+        )
+        .unwrap();
+    }
+    drop(conn);
+    let cache = env.root("export-duplicate-cache");
+    let config_path = env.write_json(
+        "export-duplicate.json",
+        &json!({
+            "version": 2,
+            "sources": [env.opencode_source("oc", &root)],
+            "source_order": ["oc"],
+            "interpreter": {"kb": {"command": "C:/python/python.exe"}},
+            "domain": "default",
+            "cache_root": cache.to_string_lossy(),
+            "telemetry": {"enabled": false},
+        }),
+    );
+    let config = load_config(&config_path).unwrap();
+    let source = resolve_source(&config, Some("oc")).unwrap();
+    let out = env.root("export-duplicate-out").join("session.json");
+    let error = export_session(&config, source, "ses_dup", &options(&out, true)).unwrap_err();
+    assert_eq!(error.code, "DUPLICATE_PART_IDENTITY", "{error}");
+    assert!(!out.exists());
+}
+
+#[test]
+fn repair_parts_fills_imported_messages_and_fails_on_missing_messages() {
+    let env = TestEnv::new();
+    let fixture = Fixture::new(&env, true);
+    let config = load_config(&fixture.config).unwrap();
+    let source = resolve_source(&config, Some("oc")).unwrap();
+    let out = env.root("repair-export").join("session.json");
+    export_session(&config, source, "ses_x", &options(&out, true)).unwrap();
+    let target = env.root("repair-copy").join("copy.db");
+    std::fs::copy(&fixture.db, &target).unwrap();
+    let conn = Connection::open(&target).unwrap();
+    conn.execute("DELETE FROM session_part", []).unwrap();
+    drop(conn);
+    let repair = RestoreOptions {
+        from: out.clone(),
+        target: target.clone(),
+        session_id: Some("ses_x".into()),
+        project_id: None,
+        replace: false,
+        allow_live: false,
+        understand_live: false,
+        verify: true,
+        repair_parts: true,
+    };
+    let report = restore_session(&config, source, &repair).unwrap();
+    assert!(report.verified);
+    assert_eq!(report.parts, 3);
+    let conn = Connection::open(&target).unwrap();
+    let parts: i64 = conn
+        .query_row("SELECT COUNT(*) FROM session_part", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(parts, 3);
+    conn.execute("DELETE FROM session_message WHERE id='sm-a'", [])
+        .unwrap();
+    drop(conn);
+    let error = restore_session(&config, source, &repair).unwrap_err();
+    assert_eq!(error.code, "REPAIR_TARGET_MESSAGE_MISSING");
+    let conn = Connection::open(&target).unwrap();
+    let parts_after: i64 = conn
+        .query_row("SELECT COUNT(*) FROM session_part", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(parts_after, 3, "failed repair must roll back");
+}
+
+#[test]
+fn ndjson_without_a_footer_is_rejected() {
+    let env = TestEnv::new();
+    let fixture = Fixture::new(&env, true);
+    let config = load_config(&fixture.config).unwrap();
+    let source = resolve_source(&config, Some("oc")).unwrap();
+    let out = env.root("ndjson-cut").join("session.ndjson");
+    let mut opts = options(&out, true);
+    opts.stream = true;
+    export_session(&config, source, "ses_x", &opts).unwrap();
+    let text = std::fs::read_to_string(&out).unwrap();
+    let mut lines: Vec<&str> = text.lines().collect();
+    lines.pop();
+    std::fs::write(&out, lines.join("\n") + "\n").unwrap();
+    let target = env.root("ndjson-cut-copy").join("copy.db");
+    std::fs::copy(&fixture.db, &target).unwrap();
+    let restore = RestoreOptions {
+        from: out,
+        target,
+        session_id: Some("ses_x".into()),
+        project_id: None,
+        replace: true,
+        allow_live: false,
+        understand_live: false,
+        verify: true,
+        repair_parts: false,
+    };
+    let error = restore_session(&config, source, &restore).unwrap_err();
+    assert_eq!(error.code, "INCOMPLETE_EXPORT", "{error}");
 }
