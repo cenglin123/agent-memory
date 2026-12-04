@@ -497,16 +497,9 @@ fn compute_one(
         stat.reason = "no_index_clock".to_string();
         return stat;
     }
-    if rows < config.min_kind_rows {
-        stat.state = STATE_UNESTABLISHED.to_string();
-        stat.reason = "min_kind_rows".to_string();
-        return stat;
-    }
-    if active_days(index, kind, index_newest - 14 * 86_400_000) < config.established_days as i64 {
-        stat.state = STATE_UNESTABLISHED.to_string();
-        stat.reason = "established_days".to_string();
-        return stat;
-    }
+    // A source-side confirmed gap outranks the sampled thresholds. Low row
+    // counts or a short established history must not turn "source has a part
+    // identity the index lacks" back into a harmless unestablished state.
     if confirmed {
         stat.state = STATE_STALE.to_string();
         stat.reason = if confirmed_missing {
@@ -516,6 +509,16 @@ fn compute_one(
         } else {
             "source_lag".to_string()
         };
+        return stat;
+    }
+    if rows < config.min_kind_rows {
+        stat.state = STATE_UNESTABLISHED.to_string();
+        stat.reason = "min_kind_rows".to_string();
+        return stat;
+    }
+    if active_days(index, kind, index_newest - 14 * 86_400_000) < config.established_days as i64 {
+        stat.state = STATE_UNESTABLISHED.to_string();
+        stat.reason = "established_days".to_string();
         return stat;
     }
     let index_idle =

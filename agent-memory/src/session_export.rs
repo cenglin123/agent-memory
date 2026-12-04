@@ -128,6 +128,25 @@ fn table_columns(conn: &Connection, table: &str) -> Vec<String> {
     rows.flatten().collect()
 }
 
+/// Distinguish "table does not exist" from "schema probe failed". A failed
+/// probe is unknown, never "no sidecar"; callers must degrade completeness.
+fn probe_table_columns(conn: &Connection, table: &str) -> Result<Option<Vec<String>>, ExportError> {
+    let mut statement = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|error| ExportError::new("PROBE_FAILED", error.to_string()))?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|error| ExportError::new("PROBE_FAILED", error.to_string()))?;
+    let columns: Vec<String> = rows
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|error| ExportError::new("PROBE_FAILED", error.to_string()))?;
+    Ok(if columns.is_empty() {
+        None
+    } else {
+        Some(columns)
+    })
+}
+
 fn open_read(path: &Path) -> Result<Connection, ExportError> {
     let flags =
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
@@ -335,10 +354,11 @@ fn sidecar_parts(
     message_id: &str,
     max_bytes: u64,
     raw_parts: bool,
-) -> Result<Vec<Value>, ExportError> {
-    let columns = table_columns(conn, "session_part");
-    if columns.is_empty() {
-        return Ok(Vec::new());
+) -> Result<(Vec<Value>, bool), ExportError> {
+    match probe_table_columns(conn, "session_part") {
+        Ok(Some(_)) => {}
+        Ok(None) => return Ok((Vec::new(), false)),
+        Err(_) => return Ok((Vec::new(), true)),
     }
     let sql = "SELECT ordinal, type, call_id, time_created, time_updated, data \
                FROM session_part WHERE message_id = ?1 AND session_id = ?2 \
@@ -405,7 +425,7 @@ fn sidecar_parts(
         }
         out.push(Value::Object(part));
     }
-    Ok(out)
+    Ok((out, false))
 }
 
 fn inline_parts(value: &Value, max_bytes: u64, raw_parts: bool) -> Vec<Value> {
@@ -496,14 +516,14 @@ fn live_message(
     time_created: i64,
     raw: &str,
     options: &ExportOptions,
-) -> Result<Value, ExportError> {
+) -> Result<(Value, bool), ExportError> {
     let value: Value = serde_json::from_str(raw).map_err(|error| {
         ExportError::new(
             "INVALID_MESSAGE",
             format!("session_message {message_id} is not JSON: {error}"),
         )
     })?;
-    let sidecar = sidecar_parts(
+    let (sidecar, probe_failed) = sidecar_parts(
         conn,
         session_id,
         message_id,
@@ -536,7 +556,10 @@ fn live_message(
         message.insert("data_raw".into(), json!(raw));
     }
     message.insert("parts".into(), Value::Array(parts));
-    Ok(Value::Object(message))
+    if probe_failed {
+        message.insert("sidecar_probe_failed".into(), json!(true));
+    }
+    Ok((Value::Object(message), probe_failed))
 }
 
 fn write_separator(writer: &mut dyn Write, index: u64) -> std::io::Result<()> {
@@ -602,8 +625,8 @@ fn am_prefix(
     })
 }
 
-fn completeness_live(truncated: u64, raw: bool, byte_exact: bool) -> Value {
-    let exact = byte_exact && raw && truncated == 0;
+fn completeness_live(truncated: u64, raw: bool, byte_exact: bool, probe_failed: bool) -> Value {
+    let exact = byte_exact && raw && truncated == 0 && !probe_failed;
     let level = if truncated > 0 {
         "truncated"
     } else if exact {
@@ -617,6 +640,9 @@ fn completeness_live(truncated: u64, raw: bool, byte_exact: bool) -> Value {
     }
     if !raw || !byte_exact {
         missing.push("part_data_raw");
+    }
+    if probe_failed {
+        missing.push("sidecar_probe_failed");
     }
     json!({
         "mode": "live",
@@ -671,7 +697,7 @@ fn export_live(
             "schema": EXPORT_SCHEMA,
             "exported_at": exported_at,
             "source": {"source_id": source.source_id, "kind": source.kind.as_str(), "schema_gen": "sqlite-v2"},
-            "completeness": completeness_live(0, options.raw_parts, false),
+            "completeness": completeness_live(0, options.raw_parts, false, false),
             "session": session,
         });
         writeln!(writer, "{}", header)
@@ -680,7 +706,7 @@ fn export_live(
         let mut prefix = am_prefix(
             exported_at,
             source,
-            &completeness_live(0, options.raw_parts, false),
+            &completeness_live(0, options.raw_parts, false, false),
             &session,
         );
         // Placeholder: the real completeness comes with the footer.
@@ -704,6 +730,7 @@ fn export_live(
     let mut parts = 0u64;
     let mut truncated = 0u64;
     let mut byte_exact = options.raw_parts;
+    let mut messages_probe_failed = false;
     let mut by_type = Map::new();
     let mut message_hash = Sha256::new();
     let mut part_hash = Sha256::new();
@@ -722,7 +749,7 @@ fn export_live(
                 format!("session_message {id} has no data"),
             ));
         };
-        let message = live_message(
+        let (message, probe_failed) = live_message(
             conn,
             session_id,
             &id,
@@ -732,6 +759,10 @@ fn export_live(
             &raw,
             options,
         )?;
+        if probe_failed {
+            byte_exact = false;
+            messages_probe_failed = true;
+        }
         count_message(&message, &mut parts, &mut by_type, &mut truncated);
         if options.raw_parts {
             if let Some(items) = message.get("parts").and_then(Value::as_array) {
@@ -792,7 +823,7 @@ fn export_live(
             writer,
             "{}",
             json!({"record": "footer", "complete": true, "counts": counts, "integrity": integrity,
-                   "completeness": completeness_live(truncated, options.raw_parts, byte_exact)})
+                   "completeness": completeness_live(truncated, options.raw_parts, byte_exact, messages_probe_failed)})
         )
         .map_err(|error| ExportError::new("IO", error.to_string()))?;
     } else {
@@ -804,7 +835,12 @@ fn export_live(
                     "\"counts\":{},\"integrity\":{},\"completeness\":{}",
                     counts,
                     integrity,
-                    completeness_live(truncated, options.raw_parts, byte_exact)
+                    completeness_live(
+                        truncated,
+                        options.raw_parts,
+                        byte_exact,
+                        messages_probe_failed
+                    )
                 )
                 .map(|_| ())
             })
@@ -865,6 +901,7 @@ fn export_opencode_json(
     let mut messages = 0u64;
     let mut parts = 0u64;
     let mut truncated = 0u64;
+    let mut probe_failed_any = false;
     while let Some(row) = rows
         .next()
         .map_err(|error| ExportError::new("SOURCE_UNAVAILABLE", error.to_string()))?
@@ -920,13 +957,16 @@ fn export_opencode_json(
                 message_model
             },
         );
-        let side = sidecar_parts(
+        let (side, probe_failed) = sidecar_parts(
             conn,
             session_id,
             &id,
             options.max_part_bytes,
             options.raw_parts,
         )?;
+        if probe_failed {
+            probe_failed_any = true;
+        }
         let inline = inline_parts(&value, options.max_part_bytes, options.raw_parts);
         let source_parts = merge_parts(inline, side);
         if message_type == "assistant" {
@@ -966,7 +1006,13 @@ fn export_opencode_json(
         "parts": parts,
         "complete": true,
         "truncated_parts": truncated,
-        "missing": if options.allow_lossy_import { json!(["agent_or_model_substituted"]) } else { json!([]) },
+        "missing": if probe_failed_any {
+            json!(["sidecar_probe_failed"])
+        } else if options.allow_lossy_import {
+            json!(["agent_or_model_substituted"])
+        } else {
+            json!([])
+        },
     }))
 }
 
@@ -1633,6 +1679,12 @@ struct FileId {
 #[cfg(windows)]
 fn file_id(path: &Path) -> Option<FileId> {
     use std::os::windows::io::AsRawHandle;
+    let file = fs::File::open(path).ok()?;
+    file_id_from_windows_handle(file.as_raw_handle() as _)
+}
+
+#[cfg(windows)]
+fn file_id_from_windows_handle(handle: *mut std::ffi::c_void) -> Option<FileId> {
     #[repr(C)]
     struct FileTime {
         low: u32,
@@ -1655,7 +1707,6 @@ fn file_id(path: &Path) -> Option<FileId> {
     extern "system" {
         fn GetFileInformationByHandle(handle: *mut std::ffi::c_void, info: *mut Info) -> i32;
     }
-    let file = fs::File::open(path).ok()?;
     let mut info = Info {
         attributes: 0,
         creation: FileTime { low: 0, high: 0 },
@@ -1668,7 +1719,7 @@ fn file_id(path: &Path) -> Option<FileId> {
         index_high: 0,
         index_low: 0,
     };
-    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) };
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
     (ok != 0).then_some(FileId {
         volume: u64::from(info.volume),
         index: (u64::from(info.index_high) << 32) | u64::from(info.index_low),
@@ -1688,6 +1739,66 @@ fn file_id(path: &Path) -> Option<FileId> {
 #[cfg(not(any(windows, unix)))]
 fn file_id(_path: &Path) -> Option<FileId> {
     None
+}
+
+/// File identity of the physical main database the SQLite connection holds.
+/// Windows obtains the actual HANDLE from `SQLITE_FCNTL_WIN32_GET_HANDLE` and
+/// calls `GetFileInformationByHandle`; Unix first asks SQLite whether the open
+/// file has been renamed/unlinked (`SQLITE_FCNTL_HAS_MOVED`, implemented with
+/// fstat on the open descriptor), then resolves the reported path.
+fn connection_file_id(conn: &Connection) -> Option<FileId> {
+    #[cfg(windows)]
+    {
+        use rusqlite::ffi::{sqlite3_file_control, SQLITE_FCNTL_WIN32_GET_HANDLE};
+        let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
+        let rc = unsafe {
+            sqlite3_file_control(
+                conn.handle(),
+                b"main\0".as_ptr() as *const std::ffi::c_char,
+                SQLITE_FCNTL_WIN32_GET_HANDLE,
+                &mut raw as *mut _ as *mut std::ffi::c_void,
+            )
+        };
+        if rc != rusqlite::ffi::SQLITE_OK || raw.is_null() {
+            return None;
+        }
+        return file_id_from_windows_handle(raw);
+    }
+    #[cfg(unix)]
+    {
+        use rusqlite::ffi::{sqlite3_file_control, SQLITE_FCNTL_HAS_MOVED};
+        let mut moved: std::ffi::c_int = 0;
+        let rc = unsafe {
+            sqlite3_file_control(
+                conn.handle(),
+                b"main\0".as_ptr() as *const std::ffi::c_char,
+                SQLITE_FCNTL_HAS_MOVED,
+                &mut moved as *mut _ as *mut std::ffi::c_void,
+            )
+        };
+        if rc != rusqlite::ffi::SQLITE_OK || moved != 0 {
+            return None;
+        }
+        let path: String = conn
+            .query_row(
+                "SELECT file FROM pragma_database_list WHERE name = 'main'",
+                [],
+                |row| row.get(0),
+            )
+            .ok()?;
+        file_id(Path::new(&path))
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let path: String = conn
+            .query_row(
+                "SELECT file FROM pragma_database_list WHERE name = 'main'",
+                [],
+                |row| row.get(0),
+            )
+            .ok()?;
+        file_id(Path::new(&path))
+    }
 }
 
 /// Absolute path with the nearest existing ancestor canonicalized, so a file
@@ -1840,16 +1951,16 @@ fn ensure_opened_target(
             "the opened main database is a configured source (or an alias)",
         ));
     }
-    let Some(opened_id) = file_id(opened) else {
+    let Some(opened_id) = connection_file_id(conn) else {
         return Err(ExportError::new(
             "TARGET_IDENTITY_UNAVAILABLE",
-            "the opened main database file identity is unavailable",
+            "the connection does not expose a physical main database identity",
         ));
     };
     if opened_id != expected {
         return Err(ExportError::new(
             "TARGET_CHANGED",
-            "the target path changed into another file between the guard and the SQLite open",
+            "the SQLite connection opened a different file than the approved target",
         ));
     }
     let Some(target_id) = file_id(target) else {
@@ -2072,6 +2183,8 @@ pub fn restore_session(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    // The repair branch writes before the main transaction check below.
+    ensure_opened_target(config, &options.target, &conn, expected_identity)?;
     if options.repair_parts {
         let (parts, byte_exact) = repair_parts(&conn, &session_id, &messages, options)?;
         return Ok(RestoreReport {
@@ -2692,4 +2805,27 @@ pub fn export_dir(config: &RecallConfig, source: &SourceConfig) -> Option<PathBu
             .join("exports")
             .join(sanitize_source_id(&source.source_id)),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_file_identity_is_the_physical_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("target.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE t(x INTEGER);").unwrap();
+        let by_path = file_id(&path).expect("path identity");
+        let by_conn = connection_file_id(&conn).expect("connection identity");
+        assert_eq!(by_conn, by_path);
+    }
+
+    #[test]
+    fn probe_errors_are_not_reported_as_missing_tables() {
+        let conn = Connection::open_in_memory().unwrap();
+        assert!(probe_table_columns(&conn, "missing").unwrap().is_none());
+        assert!(probe_table_columns(&conn, "session_part; broken").is_err());
+    }
 }

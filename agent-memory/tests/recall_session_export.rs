@@ -1171,3 +1171,66 @@ fn live_export_refuses_missing_message_or_part_bodies() {
         assert!(!out.exists());
     }
 }
+
+#[test]
+fn confirmed_missing_identity_outranks_low_row_thresholds() {
+    use std::process::Command;
+    let env = TestEnv::new();
+    let fixture = Fixture::new(&env, true);
+    let config = load_config(&fixture.config).unwrap();
+    agent_memory::recall::fulltext::build::index_all(&config, Some("oc"), false).unwrap();
+    // Keep a tool row in the index, but at the wrong source identity so the
+    // source identity is missing. The row count stays below min_kind_rows=50
+    // and established_days=3; the confirmed gap must still win.
+    let conn = Connection::open(index_path(&fixture.cache, "oc")).unwrap();
+    conn.execute(
+        "UPDATE doc_keys SET part_ordinal = 99 WHERE kind IN ('tool_input','tool_output')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    // Use the default thresholds (50 rows / 3 established days), not the
+    // small test values, so the confirmed gap must outrank them.
+    let mut defaults: Value =
+        serde_json::from_slice(&std::fs::read(&fixture.config).unwrap()).unwrap();
+    defaults.as_object_mut().unwrap().remove("freshness");
+    let config_path = env.write_json("confirmed-default-config.json", &defaults);
+    let output = Command::new(env!("CARGO_BIN_EXE_agent-memory"))
+        .args(["index-health", "--config"])
+        .arg(&config_path)
+        .args(["--source", "oc", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(8), "{output:?}");
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["status"], "stale", "{value}");
+    assert_eq!(value["kinds"]["tool_input"]["confirmed"], true, "{value}");
+    assert!(
+        value["kinds"]["tool_input"]["affected_sessions"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "{value}"
+    );
+}
+
+#[test]
+fn sidecar_shape_probe_failure_never_exports_exact() {
+    let env = TestEnv::new();
+    let fixture = Fixture::new(&env, true);
+    let conn = Connection::open(&fixture.db).unwrap();
+    // The table still exists but no longer has the body column: the projected
+    // export cannot treat this as "no sidecar" and claim exact.
+    conn.execute("ALTER TABLE session_part DROP COLUMN data", [])
+        .unwrap();
+    drop(conn);
+    let config = load_config(&fixture.config).unwrap();
+    let source = resolve_source(&config, Some("oc")).unwrap();
+    let out = env.root("probe-fail").join("session.json");
+    let result = export_session(&config, source, "ses_x", &options(&out, true));
+    assert!(result.is_err(), "{result:?}");
+    assert!(
+        !out.exists(),
+        "a probe failure must not publish a complete file"
+    );
+}

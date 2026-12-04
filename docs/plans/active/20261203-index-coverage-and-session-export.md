@@ -291,7 +291,7 @@ LIMIT :limit;   -- 计数用 COUNT(DISTINCT)，样本 LIMIT 5
 2. **恢复的 NULL、类型与正文校验。** `data:null` 必须恢复为 SQL NULL，不得写成字符串 `"null"`；缺失 `data` 与显式 `null` 必须区分。读回校验消息的 `type` 与 `data`、part 的 `type`/identity/正文；`part.data` 为 null 时目标也必须是 NULL；任何不一致整事务回滚。`--repair-parts` 的目标消息 `type` 与导出不一致即失败，不报告 `verified:true`。
 3. **live 完整性标记。** 消息/part 的 `data` 读取失败（NULL/非 JSON/侧表 NULL）不得跳过：要么失败关闭，要么计入 `missing` 并降级；不允许仍输出 `exact`。默认无 `data_raw` 的导出 `level` 不得为 `exact`（`semantic`/`truncated`），`byte_exact=false`，并在 `missing` 列出 `part_data_raw`。
 4. **索引 tool 两通道合并。** 先合并 input/output，再定最终 `truncated`、data 与 `data_sha256`；任一通道截断则最终 part `truncated=true,data:null`；都未截断则 data 为合并对象且哈希按最终对象重算。外层消息/part 滚动摘要必须覆盖最终对象。
-5. **`index-health` 非 ready 出口与证据保留。** `metadata_columns` 与 `index_state` 的列集一致（含 `truncated`）；`index_state=="old"` 必须 `metadata_unavailable`/退出 8。`apply_source_stale` 只追加整链提示，不覆盖已确认的缺 part 或 `probe_budget_exceeded`。rusqlite progress 回调返回 `true` 表示**中断**，预算内必须返回 `false`，超时/超预算才返回 `true`。
+5. **`index-health` 非 ready 出口与证据保留。** `metadata_columns` 与 `index_state` 的列集一致（含 `truncated`）；`index_state=="old"` 必须 `metadata_unavailable`/退出 8。`apply_source_stale` 只追加整链提示，不覆盖已确认的缺 part 或 `probe_budget_exceeded`。rusqlite progress 回调返回 `true` 表示**中断**，预算内必须返回 `false`，超时/超预算才返回 `true`。 已确认的源侧 missing identity 必须优先于 `min_kind_rows`/`established_days`，直接 `stale` 并退出 8。
 
 **验收**：链接/父目录切换后目标仍拒写；截断 `data:null` 往返为 SQL NULL；角色不同的同 ID 消息被 repair 拒绝；live 无 raw/漏行不标 exact；索引 tool 双通道截断与哈希夹具；`old` 状态与文件戳变化保留已确认证据；预算内探测完整执行、超预算中断。
 
