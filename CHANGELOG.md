@@ -1,5 +1,68 @@
 # Changelog
 
+## 0.2.6 — 2026-12-04
+
+OpenCode V2 `session_part` tool/reasoning index coverage, source-side channel
+freshness (`index-health`), single-writer `index.lock`, and streaming session
+export/restore.
+
+- **OpenCode V2 `session_part` indexing (`projector-4-opencode-parts`).**
+  `build_opencode` indexes `session_part` rows (`tool` input/output and
+  `reasoning`, in addition to `text`) alongside inline `session_message`
+  `content[]` blocks, merging by `(part_ordinal, part_type, channel)` so inline
+  text stays authoritative without collapsing distinct parts. Incremental rounds
+  track `part_max_rowid` and `part_max_updated` to pick up appended or updated
+  parts without waiting for a full rotation. Bumping
+  `OPENCODE_PROJECTOR_VERSION` to `projector-4-opencode-parts` automatically
+  triggers an in-place full rebuild of pre-0.2.6 OpenCode `fts.sqlite` indexes
+  on the next `index` run.
+- **Contract v4 & reasoning default exclusion.** `CONTRACT_VERSION` 3→4.
+  `UNIT_KIND_REASONING` (`"reasoning"`) is indexed and accepted in `kinds`
+  (and MCP `tools/list` expands `roles`/`kinds` enums accordingly), but exact
+  and hybrid lexical queries exclude `kind = 'reasoning'` by default unless
+  `kinds` is specified explicitly (`detail.exact.reasoning_excluded: true`).
+  Added `WARN_INDEX_KIND_STALE` to the closed search warning set (6 codes) and
+  top-level `freshness` config block in v2 `recall.json`.
+- **Narrow `doc_keys` layout v3 (`NARROW_LAYOUT_VERSION = 3`).** Widened
+  `doc_keys` in place with 11 part-identity metadata columns (`kind`,
+  `message_type`, `part_type`, `part_ordinal`, `message_seq`, `agent`, `model`,
+  `tool_name`, `call_id`, `index_sha256`, `truncated`) and narrow indexes
+  (`doc_keys_kind_ts`, `doc_keys_session_kind`, `doc_keys_export`) without
+  scanning the FTS5 body on steady-state refreshes or freshness checks.
+- **Source-side channel freshness & four-state gate (`index-health`).** Added
+  read-only `agent-memory index-health --config <file> [--source <id>]
+  [--threshold-hours <n>] [--json]` and persisted `meta.kind_stats` snapshots.
+  Per-kind staleness is confirmed against bounded source-side probes of
+  `session_part` (`probe_window_days`, `probe_max_rows`, `probe_max_ms`),
+  prioritizing confirmed channel gaps over missing index clocks while refusing
+  to claim stale when probe budgets are exceeded. Shared four-state index
+  model (`old`, `migrated_only`, `rebuild_failed`, `ready`) gates
+  `open_for_query` (non-ready falls back as stale), `index-health` (non-ready
+  exits 8), and index-mode `session export` (`old` → `METADATA_UNAVAILABLE`,
+  exit 8; `rebuild_failed` → `INDEX_NOT_READY`, exit 3), while `session
+  restore` reports `index_state` in its result without gating restore; failed
+  builds record `last_build_failed` in `meta`.
+- **Single-writer index lock (`src/index_lock.rs`).** `index` acquires a
+  process-held exclusive `<cache_root>/index.lock` (`create_new`), failing
+  concurrent writers with `INDEX_WRITER_BUSY` instead of racing on `fts.sqlite`.
+- **Streaming `session export` and connection-bound `session restore`.** Added
+  `agent-memory session export` (`--mode auto|live|index`, `--format
+  am|opencode-json`, `--stream`, `--raw-parts`, `--max-part-bytes`,
+  `--allow-lossy-import`, schema `agent-memory/session-export@1`;
+  `--include-blobs` is reserved/unimplemented and always returns
+  `UNSUPPORTED_OPTION`, CLI exit 3) and `agent-memory session restore`
+  (`--from`, `--target`, `--session-id`, `--project-id`, `--replace`,
+  `--verify`, `--repair-parts`; `--allow-live` requires
+  `--i-understand-live-write`, and targets with a non-empty `-wal` or present
+  `-shm` are still refused with `TARGET_BUSY`, CLI exit 5 — stop the writer
+  before restoring). Live export runs in a single read
+  transaction and degrades completeness if the `session_part` schema probe
+  fails. Restore binds the opened SQLite connection's file identity
+  (`SQLITE_FCNTL_WIN32_GET_HANDLE` + `GetFileInformationByHandle` on Windows;
+  `SQLITE_FCNTL_HAS_MOVED` + path `dev`/`ino` on Unix) against configured live
+  sources and always refuses writes to any configured live source database or
+  alias of it (`TARGET_IS_CONFIGURED_SOURCE`, CLI exit 5; never overridable).
+
 ## 0.2.5 — 2026-12-02
 
 Hermes carrier-level observation (D-1..D-4). The observed object is the SQLite

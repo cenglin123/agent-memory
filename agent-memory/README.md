@@ -48,6 +48,45 @@ cargo test --release --test recall_opencode scale_fixture_full_scan_within_laten
 cargo tree          # no tauri / GUI dependency anywhere in the tree
 ```
 
+## Release 0.2.6 — OpenCode parts coverage, channel freshness & session export
+
+OpenCode V2 live indexing now covers `session_part` (`tool` input/output and
+`reasoning`), with source-side freshness confirmation and streaming session
+export/restore. `contract_version` is 4.
+
+- **OpenCode V2 `session_part` indexing (`projector-4-opencode-parts`).**
+  `build_opencode` merges inline `session_message` blocks with `session_part`
+  rows by `(part_ordinal, part_type, channel)` and tracks `part_max_rowid` /
+  `part_max_updated` incrementally. Pre-0.2.6 OpenCode indexes automatically
+  upgrade `doc_keys` in place and trigger a full rebuild on the next `index`
+  run due to `projector_version_changed`.
+- **Contract v4 & reasoning visibility.** `contract_version` 3→4; `reasoning`
+  units are indexed and queryable via explicit `kinds`, but excluded from
+  default exact/hybrid lexical queries (`detail.exact.reasoning_excluded: true`).
+  Added `WARN_INDEX_KIND_STALE` and optional v2 `freshness` config thresholds.
+- **Narrow `doc_keys` v3 (`NARROW_LAYOUT_VERSION = 3`).** Eleven additive part
+  metadata columns (`kind`, `message_type`, `part_type`, `part_ordinal`,
+  `message_seq`, `agent`, `model`, `tool_name`, `call_id`, `index_sha256`,
+  `truncated`) plus narrow indexes avoid FTS5 body scans during refresh,
+  freshness checks, and index-mode export.
+- **Channel freshness & four-state gate (`index-health`).** Bounded source-side
+  probes confirm missing channels against `session_part` without false positives
+  on budget exhaustion; `old` / `migrated_only` / `rebuild_failed` / `ready`
+  gates queries, `index-health`, and index-mode `session export` (while
+  `session restore` reports `index_state` in its result without gating restore).
+- **Single-writer `index.lock` (`src/index_lock.rs`).** Exclusive `create_new`
+  lock under `<cache_root>/index.lock` fails concurrent `index` writers with
+  `INDEX_WRITER_BUSY`.
+- **Session export & restore (`src/session_export.rs`).** Streaming
+  `session export` (`agent-memory/session-export@1`, `am` / `opencode-json`,
+  `auto|live|index`; `--include-blobs` is reserved/unimplemented and always
+  returns `UNSUPPORTED_OPTION`, exit 3) and `session restore` (`--verify`,
+  `--repair-parts`) with connection-handle identity checks that always refuse
+  configured live database targets or aliases (`TARGET_IS_CONFIGURED_SOURCE`,
+  exit 5, never overridable) and refuse targets with a non-empty `-wal` or
+  present `-shm` (`TARGET_BUSY`, exit 5; stop the writer before restoring;
+  `--allow-live` still requires `--i-understand-live-write`).
+
 ## Release 0.2.5 — Hermes carrier observation (`src/recall/carrier.rs`)
 
 The Hermes live source is observed at the **SQLite carrier**, not at the whole

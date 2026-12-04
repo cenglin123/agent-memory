@@ -23,7 +23,9 @@ if (-not (Test-Path -LiteralPath (Join-Path $crateRoot 'Cargo.toml') -PathType L
 
 $target = 'x86_64-pc-windows-msvc'
 # /Brepro：链接器用内容哈希代替时间戳与随机 PDB GUID，使不同目录、不同时间的构建字节一致。
-$rustflags = '-C target-feature=+crt-static -C link-arg=/Brepro'
+$baseRustflags = '-C target-feature=+crt-static -C link-arg=/Brepro'
+# 清单与日志仅记录占位符形式，严禁写入本机真实用户/仓库绝对路径。
+$rustflags = "$baseRustflags --remap-path-prefix=<cargo-home>=/cargo --remap-path-prefix=<rustup-home>=/rustup --remap-path-prefix=<user-home>=/user --remap-path-prefix=<repo-root>=/src"
 $manifestPath = Join-Path $DistDir 'build-manifest.json'
 
 # --- 1. 来源谱系：只统计"构建输入"的未提交改动（tree 哈希是身份，commit 只在确实包含构建输入时记录） ---
@@ -157,10 +159,47 @@ $installedTargets = @((& cmd /c "rustup target list --installed 2>&1") -split "`
 if ($installedTargets -notcontains $target) { throw "target 未安装：$target（rustup target add $target --toolchain $pinnedChannel）" }
 Write-Host "工具链：$rustcVersion（钉定 $pinnedChannel / $target；RUSTFLAGS=$rustflags）"
 
+function Get-RemapRustflags([string]$TargetDir) {
+    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+    $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE '.rustup' }
+    $userProfile = $env:USERPROFILE
+    # rustc 按逆序匹配 --remap-path-prefix（后声明的更具体前缀优先生效），因此泛化前缀在前、具体前缀在后。
+    $pairs = @(
+        @{ Path = $userProfile; Prefix = '/user' },
+        @{ Path = $cargoHome; Prefix = '/cargo' },
+        @{ Path = $rustupHome; Prefix = '/rustup' },
+        @{ Path = $SuiteRoot; Prefix = '/src' }
+    )
+    if ($TargetDir) {
+        $pairs += @{ Path = $TargetDir; Prefix = '/target' }
+    }
+    $flags = [System.Collections.Generic.List[string]]::new()
+    $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    foreach ($pair in $pairs) {
+        if (-not $pair.Path) { continue }
+        $candidates = @($pair.Path, (Resolve-AgentMemoryLongPath -Path $pair.Path))
+        foreach ($cand in $candidates) {
+            if (-not $cand) { continue }
+            $trimmed = $cand.TrimEnd('\', '/')
+            if (-not $trimmed) { continue }
+            foreach ($variant in @($trimmed, ($trimmed -replace '\\', '/'))) {
+                if ($variant -match '\s') {
+                    throw "路径含空白字符，无法安全通过 RUSTFLAGS 传递 --remap-path-prefix：$variant"
+                }
+                $arg = "--remap-path-prefix=$variant=$($pair.Prefix)"
+                if ($seen.Add($arg)) { $flags.Add($arg) }
+            }
+        }
+    }
+    return ($flags -join ' ')
+}
+
 function Invoke-CargoBuild([string]$TargetDir) {
-    # 静态 CRT 只作用于本次构建：临时设置 RUSTFLAGS，构建后还原调用方环境
+    # 静态 CRT 与路径重映射只作用于本次构建：临时设置 RUSTFLAGS，构建后还原调用方环境
     $savedRustflags = $env:RUSTFLAGS
-    $env:RUSTFLAGS = if ($savedRustflags) { "$savedRustflags $rustflags" } else { $rustflags }
+    $remapFlags = Get-RemapRustflags -TargetDir $TargetDir
+    $effectiveRustflags = if ($remapFlags) { "$baseRustflags $remapFlags" } else { $baseRustflags }
+    $env:RUSTFLAGS = if ($savedRustflags) { "$savedRustflags $effectiveRustflags" } else { $effectiveRustflags }
     try {
         Push-Location $crateRoot
         try {

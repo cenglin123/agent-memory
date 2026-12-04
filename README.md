@@ -56,6 +56,13 @@ powershell -ExecutionPolicy Bypass -File assets/scripts/61-install-agent-memory.
 
 设计稿：`docs/plans/active/20261202-hermes-carrier-observation.md`（v3）。本期只在 **Windows** 上承诺 `identity:"verified"`；**Unix 明确为 `unknown`**，只保留 O1/O3 能确认的 `replaced`/`missing`/`outside_root`，不阻断实现，Unix 身份绑定另立设计。
 
+### 响应契约 v4（OpenCode 索引覆盖、新鲜度与会话导出）
+
+- `contract_version` 由 3 升到 4；旧客户端忽略未知键。
+- OpenCode V2 索引纳入 `session_part` 的 `tool`（input/output）与 `reasoning` 通道（`projector-4-opencode-parts`），`doc_keys` 窄表升至 v3 并保留 11 个 part 元数据列；`reasoning` 默认在 `memory_search` 词法/混合通道中隐藏（`detail.exact.reasoning_excluded: true`），仅显式指定 `kinds` 时返回。
+- 搜索告警闭集新增 `WARN_INDEX_KIND_STALE`（需源侧探针证实通道缺口）；v2 `recall.json` 新增可选顶层 `freshness` 阈值块。
+- 新增只读 `agent-memory index-health`（四态状态机：`old` / `migrated_only` / `rebuild_failed` / `ready`，用于查询、`index-health` 与索引模式 `session export` 门禁，`session restore` 仅在结果中报告 `index_state`）、`<cache_root>/index.lock` 单写者锁，以及流式 `agent-memory session export`（`--include-blobs` 为保留未实现参数，恒返回 `UNSUPPORTED_OPTION` 退出 3）与连接身份绑定的 `session restore`（含 `--repair-parts`，配置源库及其别名恒拒写 `TARGET_IS_CONFIGURED_SOURCE` 退出 5）。
+
 ### 响应契约 v3（Hermes 载体级观测）
 
 - `contract_version` 由 2 升到 3；旧客户端忽略未知键。
