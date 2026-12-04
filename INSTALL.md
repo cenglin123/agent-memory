@@ -10,10 +10,19 @@
 - `assets/dist/agent-memory/agent-memory.exe` 必须本地就位。**exe 不入 Git**
   （.gitignore 排除），fresh clone 只有 build-manifest.json、LICENSE、NOTICE。
   获取方式二选一：
-  1. 从 [GitHub Release v0.2.5](https://github.com/cenglin123/agent-memory/releases/tag/v0.2.5)
+  1. 从 [GitHub Release v0.2.6](https://github.com/cenglin123/agent-memory/releases/tag/v0.2.6)
      下载 `agent-memory.exe`，SHA-256 必须为
-     `1ec0a799498be14b7ef7a07a1d211898e55ef7b8a39d72b16ab45099cc3c53d7`（15,888,896 字节）；
+     `b9f808e6c8eb2ce0064e890e60001af16cb1f5ee159c62bf53451621d96d9706`（16,920,064 字节）；
   2. 从完整套件 `assets/dist/agent-memory/` 复制（哈希须与 build-manifest.json 一致）。
+
+## 升级与回滚注意（0.2.6）
+
+- 0.2.6 首次运行普通增量 `agent-memory index`（含后台定时任务）会对旧版 OpenCode V2
+  `fts.sqlite` 原位迁移 `doc_keys` 至 v3，并因 `projector_version_changed`
+  自动触发全量重建、写入 `reasoning` 单元（不会拒绝或提示 `--rebuild`）。
+- 如需保留降级回 0.2.5 的能力，**必须在换装或首次运行 0.2.6 `index` 之前**，先用 SQLite
+  `VACUUM INTO` 留存 P0 之前的 OpenCode 一致性索引快照 `fts-pre-p0.sqlite`。
+- 降级回 0.2.5 时须**同时恢复旧二进制与 `fts-pre-p0.sqlite` 快照**（不能只换回旧二进制）。
 
 ## 安装与校验
 

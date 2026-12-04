@@ -1,12 +1,12 @@
 {
   "schema": "agent-memory/dist-manifest@1",
   "component": "agent-memory",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "target": "x86_64-pc-windows-msvc",
   "profile": "release",
   "binary": "agent-memory.exe",
-  "binarySha256": "1ec0a799498be14b7ef7a07a1d211898e55ef7b8a39d72b16ab45099cc3c53d7",
-  "binaryBytes": 15888896,
+  "binarySha256": "b9f808e6c8eb2ce0064e890e60001af16cb1f5ee159c62bf53451621d96d9706",
+  "binaryBytes": 16920064,
   "peHeader": "MZ",
   "toolchain": {
     "pinnedChannel": "1.99.0",
@@ -18,17 +18,17 @@
   },
   "build": {
     "script": "agent-memory/build/build-release.ps1",
-    "builtAtUtc": "2026-12-02T01:19:32Z",
-    "rustflags": "-C target-feature=+crt-static -C link-arg=/Brepro",
+    "builtAtUtc": "2026-12-04T14:09:23Z",
+    "rustflags": "-C target-feature=+crt-static -C link-arg=/Brepro --remap-path-prefix=<cargo-home>=/cargo --remap-path-prefix=<rustup-home>=/rustup --remap-path-prefix=<user-home>=/user --remap-path-prefix=<repo-root>=/src",
     "reproducibleDoubleBuild": true
   },
   "source": {
-    "commit": "5d70840932dd2a12b28a1cf8337ec67e7932fcfa",
-    "baseCommit": "5d70840932dd2a12b28a1cf8337ec67e7932fcfa",
+    "commit": "0bd4aa352b4413b123379c587ed7a74566402303",
+    "baseCommit": "0bd4aa352b4413b123379c587ed7a74566402303",
     "treeDirty": false,
     "treeDirtyFiles": 0,
-    "treeSha256": "8505727fd9a3b3b475f4c7991eb683853980c71c24c0220e5e988101f5184572",
-    "treeFiles": 124,
+    "treeSha256": "61cfda759447236bde35f019b8b439e5f644303bd4cd45d3ae8ab0d483c53fe8",
+    "treeFiles": 127,
     "scope": [
       "agent-memory/Cargo.toml",
       "agent-memory/Cargo.lock",
