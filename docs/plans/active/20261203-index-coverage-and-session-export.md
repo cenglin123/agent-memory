@@ -283,6 +283,19 @@ LIMIT :limit;   -- 计数用 COUNT(DISTINCT)，样本 LIMIT 5
 **验收**：配置库本体、相对路径、符号链接、硬链接、活动目标均拒写；删除 `messages`/改摘要/改计数/raw 字节不符均拒绝；混合载体、同 ordinal 异类型、重复行、非规范 JSON、截断都有往返用例；索引导出在并发写入下只对应一个快照且 NDJSON 多消息可解析；真实回补按 S7/§10 执行并保存数据。
 
 
+### 0.8 第二轮审计修订（2026-12-04，放量前冻结）
+
+第二轮审计（`83b8530`，基线 `178e7f4`）仍判 FAIL，剩余 5 条放量前必修。以下为冻结口径，覆盖 §0.7 对应表述：
+
+1. **恢复目标绑定实际打开的 SQLite 文件。** 仅校验路径/预先 `file_id` 不够。打开后必须读取 SQLite 实际使用的 main 数据库路径（`PRAGMA database_list`），对其做文件身份校验：不得等于任何配置源；必须等于打开前 guard 捕获的 `FileId`；无法取得身份则失败关闭。事务开始前再次校验。连接持有的物理文件与 guard 必须是同一个。
+2. **恢复的 NULL、类型与正文校验。** `data:null` 必须恢复为 SQL NULL，不得写成字符串 `"null"`；缺失 `data` 与显式 `null` 必须区分。读回校验消息的 `type` 与 `data`、part 的 `type`/identity/正文；`part.data` 为 null 时目标也必须是 NULL；任何不一致整事务回滚。`--repair-parts` 的目标消息 `type` 与导出不一致即失败，不报告 `verified:true`。
+3. **live 完整性标记。** 消息/part 的 `data` 读取失败（NULL/非 JSON/侧表 NULL）不得跳过：要么失败关闭，要么计入 `missing` 并降级；不允许仍输出 `exact`。默认无 `data_raw` 的导出 `level` 不得为 `exact`（`semantic`/`truncated`），`byte_exact=false`，并在 `missing` 列出 `part_data_raw`。
+4. **索引 tool 两通道合并。** 先合并 input/output，再定最终 `truncated`、data 与 `data_sha256`；任一通道截断则最终 part `truncated=true,data:null`；都未截断则 data 为合并对象且哈希按最终对象重算。外层消息/part 滚动摘要必须覆盖最终对象。
+5. **`index-health` 非 ready 出口与证据保留。** `metadata_columns` 与 `index_state` 的列集一致（含 `truncated`）；`index_state=="old"` 必须 `metadata_unavailable`/退出 8。`apply_source_stale` 只追加整链提示，不覆盖已确认的缺 part 或 `probe_budget_exceeded`。rusqlite progress 回调返回 `true` 表示**中断**，预算内必须返回 `false`，超时/超预算才返回 `true`。
+
+**验收**：链接/父目录切换后目标仍拒写；截断 `data:null` 往返为 SQL NULL；角色不同的同 ID 消息被 repair 拒绝；live 无 raw/漏行不标 exact；索引 tool 双通道截断与哈希夹具；`old` 状态与文件戳变化保留已确认证据；预算内探测完整执行、超预算中断。
+
+
 ---
 
 ## 1. P0-1：工具与思考索引

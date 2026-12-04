@@ -956,3 +956,218 @@ fn ndjson_without_a_footer_is_rejected() {
     let error = restore_session(&config, source, &restore).unwrap_err();
     assert_eq!(error.code, "INCOMPLETE_EXPORT", "{error}");
 }
+
+#[test]
+fn live_export_without_raw_is_semantic_not_exact() {
+    let env = TestEnv::new();
+    let fixture = Fixture::new(&env, true);
+    let config = load_config(&fixture.config).unwrap();
+    let source = resolve_source(&config, Some("oc")).unwrap();
+    let out = env.root("live-noraw").join("session.json");
+    let mut opts = options(&out, true);
+    opts.raw_parts = false;
+    export_session(&config, source, "ses_x", &opts).unwrap();
+    let value: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    assert_eq!(value["completeness"]["level"], "semantic");
+    assert_eq!(value["completeness"]["byte_exact"], false);
+    assert!(value["completeness"]["missing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item == "part_data_raw"));
+}
+
+#[test]
+fn index_tool_merge_keeps_truncated_null_and_recomputes_sha() {
+    let env = TestEnv::new();
+    let fixture = Fixture::new(&env, true);
+    let config = load_config(&fixture.config).unwrap();
+    let source = resolve_source(&config, Some("oc")).unwrap();
+    agent_memory::recall::fulltext::build::index_all(&config, Some("oc"), false).unwrap();
+    let conn = Connection::open(index_path(&fixture.cache, "oc")).unwrap();
+    conn.execute(
+        "UPDATE doc_keys SET truncated = 1 WHERE kind = 'tool_input'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let out = env.root("index-tool-trunc").join("session.json");
+    export_session(&config, source, "ses_x", &options(&out, false)).unwrap();
+    let value: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    let tool = value["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["parts"].as_array().unwrap())
+        .find(|part| part["type"] == "tool")
+        .unwrap();
+    assert_eq!(tool["truncated"], true);
+    assert!(tool["data"].is_null());
+    assert_eq!(
+        tool["data_sha256"],
+        agent_memory::recall::hash::sha256_hex(b"null")
+    );
+}
+
+#[test]
+fn index_truncated_restores_as_sql_null() {
+    let env = TestEnv::new();
+    let fixture = Fixture::new(&env, true);
+    let config = load_config(&fixture.config).unwrap();
+    let source = resolve_source(&config, Some("oc")).unwrap();
+    agent_memory::recall::fulltext::build::index_all(&config, Some("oc"), false).unwrap();
+    let conn = Connection::open(index_path(&fixture.cache, "oc")).unwrap();
+    conn.execute(
+        "UPDATE doc_keys SET truncated=1 WHERE kind='tool_output'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let out = env.root("index-null-restore").join("session.json");
+    export_session(&config, source, "ses_x", &options(&out, false)).unwrap();
+    let target = env.root("index-null-copy").join("copy.db");
+    std::fs::copy(&fixture.db, &target).unwrap();
+    let restore = RestoreOptions {
+        from: out,
+        target: target.clone(),
+        session_id: Some("ses_x".into()),
+        project_id: None,
+        replace: true,
+        allow_live: false,
+        understand_live: false,
+        verify: true,
+        repair_parts: false,
+    };
+    let report = restore_session(&config, source, &restore).unwrap();
+    assert!(report.verified, "{report:?}");
+    let conn = Connection::open(&target).unwrap();
+    let is_null: i64 = conn
+        .query_row(
+            "SELECT data IS NULL FROM session_part WHERE message_id='sm-a' AND ordinal=2 AND type='tool'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(is_null, 1, "truncated body must be SQL NULL, not 'null'");
+}
+
+#[test]
+fn repair_rejects_a_target_with_a_different_message_type() {
+    let env = TestEnv::new();
+    let fixture = Fixture::new(&env, true);
+    let config = load_config(&fixture.config).unwrap();
+    let source = resolve_source(&config, Some("oc")).unwrap();
+    let out = env.root("repair-type-export").join("session.json");
+    export_session(&config, source, "ses_x", &options(&out, true)).unwrap();
+    let target = env.root("repair-type-copy").join("copy.db");
+    std::fs::copy(&fixture.db, &target).unwrap();
+    let conn = Connection::open(&target).unwrap();
+    conn.execute("UPDATE session_message SET type='user' WHERE id='sm-a'", [])
+        .unwrap();
+    drop(conn);
+    let repair = RestoreOptions {
+        from: out,
+        target,
+        session_id: Some("ses_x".into()),
+        project_id: None,
+        replace: false,
+        allow_live: false,
+        understand_live: false,
+        verify: true,
+        repair_parts: true,
+    };
+    let error = restore_session(&config, source, &repair).unwrap_err();
+    assert_eq!(error.code, "REPAIR_TARGET_MESSAGE_MISMATCH", "{error}");
+}
+
+#[test]
+fn index_health_treats_old_metadata_as_unavailable() {
+    use std::process::Command;
+    let env = TestEnv::new();
+    let fixture = Fixture::new(&env, true);
+    let config = load_config(&fixture.config).unwrap();
+    agent_memory::recall::fulltext::build::index_all(&config, Some("oc"), false).unwrap();
+    let conn = Connection::open(index_path(&fixture.cache, "oc")).unwrap();
+    conn.execute_batch("ALTER TABLE doc_keys DROP COLUMN truncated;")
+        .unwrap();
+    drop(conn);
+    let output = Command::new(env!("CARGO_BIN_EXE_agent-memory"))
+        .args(["index-health", "--config"])
+        .arg(&fixture.config)
+        .args(["--source", "oc", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(8), "{output:?}");
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["status"], "metadata_unavailable");
+}
+
+#[test]
+fn file_stamp_does_not_erase_confirmed_channel_evidence() {
+    use agent_memory::recall::fulltext::freshness::{self, KindStat};
+    let mut stats = std::collections::BTreeMap::new();
+    stats.insert(
+        "tool_input".to_string(),
+        KindStat {
+            rows: 1,
+            newest_ts: 1,
+            lag_seconds: 0,
+            state: "stale".into(),
+            reason: "source_sessions_missing_kind".into(),
+            confirmed: true,
+            evidence: "source_probe".into(),
+            source_rows: Some(1),
+            source_newest_ts: 1,
+            affected_sessions: Some(1),
+            sample_sessions: vec!["ses_x".into()],
+            lag_only: false,
+        },
+    );
+    stats.insert(
+        "reasoning".to_string(),
+        KindStat {
+            rows: 1,
+            newest_ts: 1,
+            lag_seconds: 0,
+            state: "unknown".into(),
+            reason: "probe_budget_exceeded".into(),
+            confirmed: false,
+            evidence: "budget_exceeded".into(),
+            source_rows: None,
+            source_newest_ts: 0,
+            affected_sessions: None,
+            sample_sessions: Vec::new(),
+            lag_only: false,
+        },
+    );
+    freshness::apply_source_stale(&mut stats, Some(123));
+    assert_eq!(stats["tool_input"].confirmed, true);
+    assert_eq!(stats["tool_input"].reason, "source_sessions_missing_kind");
+    assert_eq!(stats["reasoning"].reason, "probe_budget_exceeded");
+}
+
+#[test]
+fn live_export_refuses_missing_message_or_part_bodies() {
+    for (sql, code) in [
+        (
+            "UPDATE session_part SET data = NULL WHERE message_id='sm-a' AND ordinal=2 AND type='tool'",
+            "PART_DATA_MISSING",
+        ),
+        (
+            "UPDATE session_message SET data = NULL WHERE id='sm-a'",
+            "MESSAGE_DATA_MISSING",
+        ),
+    ] {
+        let env = TestEnv::new();
+        let fixture = Fixture::new(&env, true);
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute(sql, []).unwrap();
+        drop(conn);
+        let config = load_config(&fixture.config).unwrap();
+        let source = resolve_source(&config, Some("oc")).unwrap();
+        let out = env.root("live-missing").join("session.json");
+        let error = export_session(&config, source, "ses_x", &options(&out, true)).unwrap_err();
+        assert_eq!(error.code, code, "{error}");
+        assert!(!out.exists());
+    }
+}

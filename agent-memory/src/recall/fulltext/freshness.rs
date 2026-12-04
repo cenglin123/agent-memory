@@ -109,6 +109,7 @@ pub fn metadata_columns(conn: &Connection) -> bool {
         "part_type",
         "index_sha256",
         "message_seq",
+        "truncated",
     ]
     .iter()
     .all(|needed| columns.iter().any(|name| name.as_str() == *needed))
@@ -206,7 +207,7 @@ fn part_evidence(db: &Connection, kind: &str, config: &FreshnessConfig, now_ms: 
     let limit_ms = config.probe_max_ms.max(1);
     let _ = db.progress_handler(
         10_000,
-        Some(move || start.elapsed().as_millis() < u128::from(limit_ms)),
+        Some(move || start.elapsed().as_millis() >= u128::from(limit_ms)),
     );
     let sql = format!(
         "SELECT session_id, message_id, ordinal, {created}, data FROM session_part \
@@ -540,6 +541,11 @@ pub fn apply_source_stale(stats: &mut BTreeMap<String, KindStat>, stale_since: O
         return;
     };
     for stat in stats.values_mut() {
+        // Never erase a stronger channel proof. A confirmed missing kind or a
+        // budget status stays visible when the whole-chain stamp also moved.
+        if stat.confirmed || stat.reason == "probe_budget_exceeded" {
+            continue;
+        }
         stat.state = STATE_STALE.to_string();
         stat.reason = "source_changed".to_string();
         stat.confirmed = false;
@@ -653,6 +659,11 @@ pub fn health_report(
         return ("migrated_only".into(), 8, Value::Object(out));
     }
     let state = super::index_state(&index, expected);
+    if state == "old" {
+        out.insert("status".into(), json!("metadata_unavailable"));
+        out.insert("hint".into(), json!("run agent-memory index"));
+        return ("metadata_unavailable".into(), 8, Value::Object(out));
+    }
     if state == "rebuild_failed" {
         out.insert("status".into(), json!("rebuild_failed"));
         return ("rebuild_failed".into(), 8, Value::Object(out));
@@ -669,7 +680,7 @@ pub fn health_report(
     };
     let source_max_ts: i64 = db
         .query_row(
-            "SELECT COALESCE(MAX(COALESCE(time_updated, time_created)), 0) FROM session_message",
+            "SELECT COALESCE(MAX(time_created), 0) FROM session_message",
             [],
             |row| row.get(0),
         )

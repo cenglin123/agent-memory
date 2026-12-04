@@ -368,7 +368,10 @@ fn sidecar_parts(
         let time_updated: Option<i64> = row.get(4).ok().flatten();
         let data: Option<String> = row.get(5).ok();
         let Some(raw) = data else {
-            continue;
+            return Err(ExportError::new(
+                "PART_DATA_MISSING",
+                format!("session_part ({ordinal}, {part_type}) has no data"),
+            ));
         };
         let parsed: Value = serde_json::from_str(&raw).map_err(|error| {
             ExportError::new(
@@ -494,7 +497,12 @@ fn live_message(
     raw: &str,
     options: &ExportOptions,
 ) -> Result<Value, ExportError> {
-    let value: Value = serde_json::from_str(raw).unwrap_or(json!({}));
+    let value: Value = serde_json::from_str(raw).map_err(|error| {
+        ExportError::new(
+            "INVALID_MESSAGE",
+            format!("session_message {message_id} is not JSON: {error}"),
+        )
+    })?;
     let sidecar = sidecar_parts(
         conn,
         session_id,
@@ -595,12 +603,26 @@ fn am_prefix(
 }
 
 fn completeness_live(truncated: u64, raw: bool, byte_exact: bool) -> Value {
-    let level = if truncated > 0 { "truncated" } else { "exact" };
+    let exact = byte_exact && raw && truncated == 0;
+    let level = if truncated > 0 {
+        "truncated"
+    } else if exact {
+        "exact"
+    } else {
+        "semantic"
+    };
+    let mut missing: Vec<&str> = Vec::new();
+    if truncated > 0 {
+        missing.push("truncated_parts");
+    }
+    if !raw || !byte_exact {
+        missing.push("part_data_raw");
+    }
     json!({
         "mode": "live",
         "level": level,
-        "byte_exact": byte_exact && raw && truncated == 0,
-        "missing": if truncated > 0 { vec!["truncated_parts"] } else { Vec::<&str>::new() },
+        "byte_exact": exact,
+        "missing": missing,
         "truncated_parts": truncated,
         "index_built_at": Value::Null,
         "notes": [],
@@ -695,7 +717,10 @@ fn export_live(
         let time_created: i64 = row.get(3).unwrap_or(0);
         let data: Option<String> = row.get(4).ok();
         let Some(raw) = data else {
-            continue;
+            return Err(ExportError::new(
+                "MESSAGE_DATA_MISSING",
+                format!("session_message {id} has no data"),
+            ));
         };
         let message = live_message(
             conn,
@@ -848,8 +873,18 @@ fn export_opencode_json(
         let message_type: String = row.get(1).unwrap_or_default();
         let created: i64 = row.get(2).unwrap_or(0);
         let data: Option<String> = row.get(3).ok();
-        let Some(raw) = data else { continue };
-        let value: Value = serde_json::from_str(&raw).unwrap_or(json!({}));
+        let Some(raw) = data else {
+            return Err(ExportError::new(
+                "MESSAGE_DATA_MISSING",
+                format!("session_message {id} has no data"),
+            ));
+        };
+        let value: Value = serde_json::from_str(&raw).map_err(|error| {
+            ExportError::new(
+                "INVALID_MESSAGE",
+                format!("session_message {id} is not JSON: {error}"),
+            )
+        })?;
         let (time, inferred) = message_time_import(&value, created, options.allow_lossy_import)?;
         let mut message = Map::new();
         message.insert("id".into(), json!(id));
@@ -1046,15 +1081,24 @@ fn export_index(
             if let Some(index) = position {
                 if part_type == "tool" {
                     let base = &mut merged[index];
-                    if base["data"]["state"]["input"].is_null() {
-                        base["data"]["state"]["input"] = data["state"]["input"].clone();
-                    }
-                    if base["data"]["state"]["output"].is_null() {
-                        base["data"]["state"]["output"] = data["state"]["output"].clone();
-                    }
-                    if truncated {
+                    let was_truncated =
+                        base.get("truncated").and_then(Value::as_bool) == Some(true);
+                    if was_truncated || truncated {
+                        // Any truncated channel makes the whole tool body
+                        // unreadable; never let the other channel turn
+                        // `data:null` back into an object.
                         base["truncated"] = json!(true);
                         base["data"] = Value::Null;
+                    } else {
+                        if base["data"]["state"].is_null() {
+                            base["data"]["state"] = json!({});
+                        }
+                        if base["data"]["state"]["input"].is_null() {
+                            base["data"]["state"]["input"] = data["state"]["input"].clone();
+                        }
+                        if base["data"]["state"]["output"].is_null() {
+                            base["data"]["state"]["output"] = data["state"]["output"].clone();
+                        }
                     }
                 }
                 continue;
@@ -1086,6 +1130,15 @@ fn export_index(
                     right["type"].as_str().unwrap_or(""),
                 ))
         });
+        // The final merged object is the hash input; the per-channel value
+        // computed when the part was first seen is stale after merging.
+        for part in &mut merged {
+            if part.get("truncated").and_then(Value::as_bool) == Some(true) {
+                part["data"] = Value::Null;
+            }
+            let canonical = part["data"].to_string();
+            part["data_sha256"] = json!(sha256_hex(canonical.as_bytes()));
+        }
         let data = if pending.message_type == "assistant" {
             json!({
                 "content": merged
@@ -1759,6 +1812,61 @@ fn target_guard(
     Ok(())
 }
 
+/// The physical main database file SQLite actually opened. It is checked by
+/// identity, not by string, and must be the same file captured before open.
+fn ensure_opened_target(
+    config: &RecallConfig,
+    target: &Path,
+    conn: &Connection,
+    expected: FileId,
+) -> Result<(), ExportError> {
+    let opened_path: String = conn
+        .query_row(
+            "SELECT file FROM pragma_database_list WHERE name = 'main'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or_default();
+    if opened_path.trim().is_empty() {
+        return Err(ExportError::new(
+            "TARGET_IDENTITY_UNAVAILABLE",
+            "SQLite did not report a main database file",
+        ));
+    }
+    let opened = Path::new(&opened_path);
+    if conflicts_with_configured_source(config, opened) {
+        return Err(ExportError::new(
+            "TARGET_IS_CONFIGURED_SOURCE",
+            "the opened main database is a configured source (or an alias)",
+        ));
+    }
+    let Some(opened_id) = file_id(opened) else {
+        return Err(ExportError::new(
+            "TARGET_IDENTITY_UNAVAILABLE",
+            "the opened main database file identity is unavailable",
+        ));
+    };
+    if opened_id != expected {
+        return Err(ExportError::new(
+            "TARGET_CHANGED",
+            "the target path changed into another file between the guard and the SQLite open",
+        ));
+    }
+    let Some(target_id) = file_id(target) else {
+        return Err(ExportError::new(
+            "TARGET_IDENTITY_UNAVAILABLE",
+            "the target file disappeared after the SQLite open",
+        ));
+    };
+    if target_id != opened_id {
+        return Err(ExportError::new(
+            "TARGET_CHANGED",
+            "the target path no longer names the file SQLite opened",
+        ));
+    }
+    Ok(())
+}
+
 fn export_hashes(messages: &[Value]) -> (String, String) {
     let mut message_hash = Sha256::new();
     let mut part_hash = Sha256::new();
@@ -1924,9 +2032,16 @@ pub fn restore_session(
     options: &RestoreOptions,
 ) -> Result<RestoreReport, ExportError> {
     let export = load_export(&options.from)?;
+    let expected_identity = file_id(&options.target).ok_or_else(|| {
+        ExportError::new(
+            "TARGET_IDENTITY_UNAVAILABLE",
+            "the target file identity is unavailable before opening",
+        )
+    })?;
     target_guard(config, &options.target, options)?;
     let conn = Connection::open(&options.target)
         .map_err(|error| ExportError::new("IO", error.to_string()))?;
+    ensure_opened_target(config, &options.target, &conn, expected_identity)?;
     conn.execute_batch("PRAGMA foreign_keys = ON;")
         .map_err(|error| ExportError::new("IO", error.to_string()))?;
     let integrity_check: String = conn
@@ -1976,6 +2091,8 @@ pub fn restore_session(
         });
     }
     let _ = source;
+    // Final binding check immediately before the write transaction.
+    ensure_opened_target(config, &options.target, &conn, expected_identity)?;
     let tx = conn
         .unchecked_transaction()
         .map_err(|error| ExportError::new("IO", error.to_string()))?;
@@ -2070,7 +2187,11 @@ pub fn restore_session(
                 ),
             ),
             ("seq", rusqlite::types::Value::Integer(seq)),
-            ("data", rusqlite::types::Value::Text(data)),
+            (
+                "data",
+                data.map(rusqlite::types::Value::Text)
+                    .unwrap_or(rusqlite::types::Value::Null),
+            ),
         ];
         let columns = table_columns(&tx, "session_message");
         if columns.iter().any(|column| column == "time_created") {
@@ -2178,26 +2299,44 @@ fn verify_restore(
             .get("id")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let stored: Option<String> = conn
+        let stored: Option<(Option<String>, Option<String>)> = conn
             .query_row(
-                "SELECT data FROM session_message WHERE id = ?1 AND session_id = ?2",
+                "SELECT type, data FROM session_message WHERE id = ?1 AND session_id = ?2",
                 rusqlite::params![message_id, session_id],
-                |row| row.get(0),
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0).ok().flatten(),
+                        row.get::<_, Option<String>>(1).ok().flatten(),
+                    ))
+                },
             )
             .optional()
             .map_err(|error| ExportError::new("IO", error.to_string()))?;
-        let Some(stored) = stored else {
+        let Some((stored_type, stored_data)) = stored else {
             return Ok(false);
         };
+        let expected_type = message.get("type").and_then(Value::as_str).unwrap_or("");
+        if stored_type.as_deref() != Some(expected_type) {
+            return Ok(false);
+        }
         if let Some(raw) = message.get("data_raw").and_then(Value::as_str) {
-            if stored != raw {
+            if stored_data.as_deref() != Some(raw) {
                 return Ok(false);
             }
         } else {
-            let stored_value: Value = serde_json::from_str(&stored).unwrap_or(Value::Null);
             let expected = message.get("data").cloned().unwrap_or(Value::Null);
-            if !stored_value.is_null() && !expected.is_null() && stored_value != expected {
-                return Ok(false);
+            match stored_data {
+                Some(stored) => {
+                    let stored_value: Value = serde_json::from_str(&stored).unwrap_or(Value::Null);
+                    if stored_value != expected {
+                        return Ok(false);
+                    }
+                }
+                None => {
+                    if !expected.is_null() {
+                        return Ok(false);
+                    }
+                }
             }
         }
         for part in message
@@ -2208,23 +2347,33 @@ fn verify_restore(
         {
             let ordinal = part.get("ordinal").and_then(Value::as_i64).unwrap_or(0);
             let part_type = part.get("type").and_then(Value::as_str).unwrap_or("text");
-            let stored: Option<String> = conn
+            let stored_row: Option<Option<String>> = conn
                 .query_row(
                     "SELECT data FROM session_part WHERE message_id = ?1 AND session_id = ?2 \
                      AND ordinal = ?3 AND type = ?4",
                     rusqlite::params![message_id, session_id, ordinal, part_type],
-                    |row| row.get(0),
+                    |row| row.get::<_, Option<String>>(0),
                 )
                 .optional()
                 .map_err(|error| ExportError::new("IO", error.to_string()))?;
-            let Some(stored) = stored else {
+            let Some(stored) = stored_row else {
                 return Ok(false);
             };
             if let Some(raw) = part.get("data_raw").and_then(Value::as_str) {
-                if stored != raw {
+                if stored.as_deref() != Some(raw) {
                     return Ok(false);
                 }
-            } else if !part.get("data").map(Value::is_null).unwrap_or(true) {
+            } else if part.get("truncated").and_then(Value::as_bool) == Some(true)
+                || part.get("data").map(Value::is_null).unwrap_or(true)
+            {
+                // A truncated part must be SQL NULL, never the string "null".
+                if stored.is_some() {
+                    return Ok(false);
+                }
+            } else {
+                let Some(stored) = stored else {
+                    return Ok(false);
+                };
                 let stored_value: Value = serde_json::from_str(&stored).unwrap_or(Value::Null);
                 if stored_value != part["data"] {
                     return Ok(false);
@@ -2336,7 +2485,7 @@ fn insert_part(
     call_id: Option<&str>,
     created: i64,
     updated: i64,
-    data: String,
+    data: Option<String>,
 ) -> Result<(), ExportError> {
     let mut pairs: Vec<(&str, rusqlite::types::Value)> = vec![
         (
@@ -2349,7 +2498,11 @@ fn insert_part(
         ),
         ("ordinal", rusqlite::types::Value::Integer(ordinal)),
         ("type", rusqlite::types::Value::Text(part_type.to_string())),
-        ("data", rusqlite::types::Value::Text(data)),
+        (
+            "data",
+            data.map(rusqlite::types::Value::Text)
+                .unwrap_or(rusqlite::types::Value::Null),
+        ),
     ];
     let columns = table_columns(conn, "session_part");
     if columns.iter().any(|column| column == "call_id") {
@@ -2369,7 +2522,7 @@ fn insert_part(
     insert_dynamic(conn, "session_part", &pairs, true)
 }
 
-fn message_data(message: &Value) -> Result<(String, bool), ExportError> {
+fn message_data(message: &Value) -> Result<(Option<String>, bool), ExportError> {
     if let Some(raw) = message.get("data_raw").and_then(Value::as_str) {
         let actual = sha256_hex(raw.as_bytes());
         let expected = message.get("data_sha256").and_then(Value::as_str);
@@ -2379,13 +2532,18 @@ fn message_data(message: &Value) -> Result<(String, bool), ExportError> {
                 "message data_raw does not match data_sha256",
             ));
         }
-        return Ok((raw.to_string(), true));
+        return Ok((Some(raw.to_string()), true));
     }
-    let value = message.get("data").cloned().unwrap_or(json!({}));
-    Ok((value.to_string(), false))
+    match message.get("data") {
+        Some(Value::Null) | None => Err(ExportError::new(
+            "INVALID_EXPORT",
+            "message has no data object or data_raw",
+        )),
+        Some(value) => Ok((Some(value.to_string()), false)),
+    }
 }
 
-fn part_data(part: &Value) -> Result<(String, bool), ExportError> {
+fn part_data(part: &Value) -> Result<(Option<String>, bool), ExportError> {
     if let Some(raw) = part.get("data_raw").and_then(Value::as_str) {
         let actual = sha256_hex(raw.as_bytes());
         let expected = part.get("data_sha256").and_then(Value::as_str);
@@ -2395,10 +2553,18 @@ fn part_data(part: &Value) -> Result<(String, bool), ExportError> {
                 "part data_raw does not match data_sha256",
             ));
         }
-        return Ok((raw.to_string(), true));
+        return Ok((Some(raw.to_string()), true));
     }
-    let value = part.get("data").cloned().unwrap_or(json!({}));
-    Ok((value.to_string(), false))
+    match part.get("data") {
+        Some(Value::Null) if part.get("truncated").and_then(Value::as_bool) == Some(true) => {
+            Ok((None, false))
+        }
+        Some(Value::Null) | None => Err(ExportError::new(
+            "INVALID_EXPORT",
+            "part has neither data nor a truncated null body",
+        )),
+        Some(value) => Ok((Some(value.to_string()), false)),
+    }
 }
 
 fn repair_parts(
@@ -2424,17 +2590,28 @@ fn repair_parts(
             .get("id")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let exists: i64 = tx
+        let target_type: Option<String> = tx
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM session_message WHERE id = ?1 AND session_id = ?2)",
+                "SELECT type FROM session_message WHERE id = ?1 AND session_id = ?2",
                 rusqlite::params![message_id, session_id],
                 |row| row.get(0),
             )
-            .unwrap_or(0);
-        if exists == 0 {
+            .optional()
+            .map_err(|error| ExportError::new("IO", error.to_string()))?
+            .flatten();
+        let Some(target_type) = target_type else {
             return Err(ExportError::new(
                 "REPAIR_TARGET_MESSAGE_MISSING",
                 format!("target has no message {message_id}; run the official import first"),
+            ));
+        };
+        let expected_type = message.get("type").and_then(Value::as_str).unwrap_or("");
+        if target_type != expected_type {
+            return Err(ExportError::new(
+                "REPAIR_TARGET_MESSAGE_MISMATCH",
+                format!(
+                    "target message {message_id} has type {target_type}, export has {expected_type}"
+                ),
             ));
         }
         let created = message
