@@ -1,5 +1,60 @@
 # Changelog
 
+## 0.3.0 — 2026-12-05
+
+Stage 3B read-only Task Context File (TCF) verifier (`agent-memory audit-tcf`)
+and TCF working-context skill guide. Existing grounding, recall
+(`CONTRACT_VERSION = 4`), and learning (`learning.db`) schemas and contracts
+are unchanged.
+
+- **Read-only `audit-tcf` verifier (`src/grounding/tcf.rs`, `src/bin/agent-memory.rs`).**
+  Added `agent-memory audit-tcf --tcf <file> (1..=64) --tcf-root <dir>
+  [--workspace <dir>] [--learning-root <dir>] [--json]` with closed exit-code
+  contract (`0` all facts grounded with `verifies: "entity_grounding_only"`;
+  `1` fact/ref/anti-rebirth failure with full JSON report on stdout; `2`
+  parameter/layout/structure/identity/duplicate-section/unclosed-fence/DB/IO
+  error with empty stdout and single-line JSON on stderr). Strictly validates
+  the frozen TCF line grammar (5-key frontmatter matching disk-real case,
+  `## Verified Facts`, optional `## Working Ledger` with balanced fences,
+  UTF-8 no-BOM LF, 12 KiB soft budget warning).
+- **No-follow safe directory handles, identity & budget bounds.** Opens
+  `--tcf-root`, `--workspace`, TCF inputs, and `file:<rel>[#L<start>[-L<end>]]`
+  targets via parent-handle relative no-follow traversal (Windows
+  `NtCreateFile` relative to `RootDirectory` with `FILE_OPEN_REPARSE_POINT`;
+  Unix `openat` with `O_NOFOLLOW` / `O_DIRECTORY` / `O_NONBLOCK`), binding real
+  handle identity via 128-bit Windows `FileIdInfo` (`GetFileInformationByHandleEx`)
+  or Unix `(dev, ino)`, enforcing `nlink == 1` and nested `.am-context` /
+  `input_tcf_ids` self-attestation rejection. Uses a local regular-filesystem
+  whitelist to decide whether file-size metadata (`st_size`) is trusted (files
+  on untrusted filesystems are still allowed via bounded actual reads),
+  accepting at most 4 MiB per source file under a 64 MiB cumulative read budget
+  where EOF probe bytes count toward the cumulative total, with failed-identity
+  caching.
+- **Linear UAX #15 NFKC projection & O(N) entity grounding.** Dedicated
+  6-class token extraction (`Date > Version > NumberWithUnit > Count >
+  Identifier > BareNumber`) over full-string linear UAX #15 NFKC projection
+  with O(N) identifier disambiguation, evaluated independently per reference
+  (never concatenating across references; pure-Chinese unanchored facts report
+  `zero_extracted_items`).
+- **Custom read-only SQLite VFS for anti-rebirth (`tcf_ro_nocreate`,
+  `tcf_ro_locked_immutable`).** When `--learning-root` is provided, checks
+  normalized claims against active `rejected` candidates via
+  `learning::qualify::load_active_rejected_claims` inside a single
+  `PRAGMA query_only=ON` + `BEGIN DEFERRED` snapshot without modifying or
+  creating any database or sidecar files. `tcf_ro_nocreate` handles live WAL /
+  rollback-journal databases using SQLite's native `?readonly_shm=1` without
+  `O_CREAT`; `tcf_ro_locked_immutable` supports large-database shared-lock
+  consistent offline snapshots; Unix builds install non-blocking FIFO
+  protection exclusively in the isolated CLI process entry
+  (`init_unix_audit_tcf_process`) rather than a library constructor.
+- **Offline regression suite & TCF working-context skill.** Added 15
+  deterministic offline fixture classes in `tests/audit_tcf.rs` (zero real-root
+  access) and published `assets/skills/agent-memory/references/working-context.md`
+  (linked from `assets/skills/agent-memory/SKILL.md`) covering `.am-context`
+  layout, frozen line grammar, single-coordinator four-step serial handoff over
+  `learning task`, `audit-tcf` caller verification, and three-layer
+  anti-pollution rules.
+
 ## 0.2.6 — 2026-12-04
 
 OpenCode V2 `session_part` tool/reasoning index coverage, source-side channel

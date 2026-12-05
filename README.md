@@ -20,7 +20,7 @@ assets/dist/agent-memory/     发布产物（agent-memory.exe + build-manifest.j
 ```powershell
 cd agent-memory
 cargo fmt --check
-cargo test --offline --tests        # 75 个目标，离线可跑
+cargo test --offline --tests        # 79 个集成测试目标，离线可跑
 ```
 
 工具链钉定在 `agent-memory/rust-toolchain.toml`（1.99.0 / x86_64-pc-windows-msvc），发布构建使用静态 CRT：
@@ -55,6 +55,13 @@ powershell -ExecutionPolicy Bypass -File assets/scripts/61-install-agent-memory.
 ## 设计状态：Hermes 载体级观测（D 方案）
 
 设计稿：`docs/plans/active/20261202-hermes-carrier-observation.md`（v3）。本期只在 **Windows** 上承诺 `identity:"verified"`；**Unix 明确为 `unknown`**，只保留 O1/O3 能确认的 `replaced`/`missing`/`outside_root`，不阻断实现，Unix 身份绑定另立设计。
+
+### 0.3.0（Stage 3B：`audit-tcf` 只读校验器与 TCF 工作态规范）
+
+- 新增只读子命令 `agent-memory audit-tcf`（`src/grounding/tcf.rs`），不修改既有 grounding / recall（`contract_version = 4`）/ learning（`learning.db`）schema 与契约。
+- 面向 `<workspace>/.am-context/<task_id>/main.tcf.md` 与 `actors/<actor_id>.tcf.md` 执行只读机械验真：无跟随父句柄相对打开（Windows `NtCreateFile` + `FILE_OPEN_REPARSE_POINT` / Unix `openat` + `O_NOFOLLOW`）、128 位 Windows `FileIdInfo` / Unix `(dev, ino)` 身份与目录包含校验、`nlink == 1` 与 `.am-context` 自证拒绝；以本地常规文件系统白名单判断文件长度元数据（`st_size`）是否可信（元数据不可信的文件系统仍可在预算内有界实读），单个来源文件最多接受 4 MiB，累计读取上限为 64 MiB，EOF 探测计入累计读取量。
+- 采用 UAX #15 线性 NFKC 全串投影与 O(N) 标识符消歧，独立按单条 `file:<rel>[#L<start>[-L<end>]]` 引用核验 6 类机械实体（`Date > Version > NumberWithUnit > Count > Identifier > BareNumber`）；传入 `--learning-root` 时通过自定义只读 SQLite VFS（`tcf_ro_nocreate` 兼顾活 WAL `?readonly_shm=1`、`tcf_ro_locked_immutable` 兼顾大库共享锁一致快照、Unix 非阻塞 FIFO 防护及隔离 CLI 进程初始化钩子）执行单快照 `rejected` 结论精确防复燃校验。
+- 新增 15 类离线回归夹具（`tests/audit_tcf.rs`）与 Skill 指南 `assets/skills/agent-memory/references/working-context.md`（含冻结行文法、单协调者串行四步交接协议与三层防污染纪律）。
 
 ### 响应契约 v4（OpenCode 索引覆盖、新鲜度与会话导出）
 

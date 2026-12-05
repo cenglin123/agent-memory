@@ -42,11 +42,56 @@ The crate has **no entry point that resolves against real agent data**:
 
 ```sh
 cargo build
-cargo test          # 1,497 tests (5 ignored): unit + integration + 5 compile-fail doctests
+cargo test          # 1,564 passed (7 ignored; 1,626 with --features test-hooks): unit + 79 integration suites + 5 compile-fail doctests
 cargo test --release --test p3_sqlite_scale -- --ignored --nocapture   # OpenCode-scale capture budget
 cargo test --release --test recall_opencode scale_fixture_full_scan_within_latency_target -- --ignored
 cargo tree          # no tauri / GUI dependency anywhere in the tree
 ```
+
+## Release 0.3.0 — Stage 3B `audit-tcf` read-only verifier & TCF working-context skill
+
+Adds the strictly read-only Task Context File verifier (`agent-memory audit-tcf`)
+and the companion working-context skill reference. Existing grounding, recall
+(`contract_version` remains 4), and learning (`learning.db`) schemas and
+contracts are unchanged.
+
+- **Read-only CLI verifier (`src/grounding/tcf.rs`, `src/bin/agent-memory.rs`).**
+  `agent-memory audit-tcf --tcf <file> (1..=64) --tcf-root <dir>
+  [--workspace <dir>] [--learning-root <dir>] [--json]` enforces the frozen TCF
+  line grammar (5-key frontmatter matching disk-real case, `## Verified Facts`,
+  optional `## Working Ledger` with balanced code fences, UTF-8 no-BOM LF,
+  12 KiB soft budget warning) and closed exit codes (`0` all facts grounded with
+  `verifies: "entity_grounding_only"`, `1` fact/ref/anti-rebirth failure with
+  full stdout JSON report, `2` usage/layout/structure/identity/DB/IO error with
+  empty stdout and single-line stderr JSON).
+- **Safe no-follow traversal, handle identity & I/O budgets.** Traverses
+  `--tcf-root`, `--workspace`, TCF inputs, and `file:<rel>[#L<start>[-L<end>]]`
+  targets via parent-handle relative no-follow opens (Windows `NtCreateFile` +
+  `FILE_OPEN_REPARSE_POINT`; Unix `openat` + `O_NOFOLLOW` / `O_DIRECTORY` /
+  `O_NONBLOCK`), binding 128-bit Windows `FileIdInfo` / Unix `(dev, ino)`
+  identity, enforcing `nlink == 1` and nested `.am-context` / `input_tcf_ids`
+  self-attestation rejection. Uses a local regular-filesystem whitelist to
+  determine whether file-size metadata (`st_size`) is trusted (untrusted
+  filesystems remain readable via bounded actual reads), accepting at most
+  4 MiB per source file under a 64 MiB cumulative read budget (with EOF probes
+  counted toward the cumulative budget) and failed-identity caching.
+- **Linear UAX #15 NFKC projection & O(N) identifier disambiguation.** Extracts
+  6 entity classes (`Date > Version > NumberWithUnit > Count > Identifier >
+  BareNumber`) over full-string linear UAX #15 NFKC projection and verifies each
+  extracted item independently within a single referenced slice (never
+  concatenating across refs).
+- **Custom read-only SQLite VFS (`tcf_ro_nocreate`, `tcf_ro_locked_immutable`).**
+  Anti-rebirth lookup (`learning::qualify::load_active_rejected_claims`) runs in
+  a single `PRAGMA query_only=ON` + `BEGIN DEFERRED` snapshot without creating
+  or writing any database or WAL/SHM files: `tcf_ro_nocreate` reads live WAL
+  databases natively via `?readonly_shm=1`, `tcf_ro_locked_immutable` supports
+  large-database shared-lock offline consistent snapshots, and Unix non-blocking
+  FIFO protection is initialized solely in the isolated CLI process entry
+  (`init_unix_audit_tcf_process`).
+- **Offline fixtures & skill reference.** Verified by 15 deterministic offline
+  fixture classes in `tests/audit_tcf.rs` and documented for agents in
+  `assets/skills/agent-memory/references/working-context.md` (indexed from
+  `assets/skills/agent-memory/SKILL.md`).
 
 ## Release 0.2.6 — OpenCode parts coverage, channel freshness & session export
 
