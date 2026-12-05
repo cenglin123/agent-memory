@@ -44,6 +44,7 @@
 
 pub mod conflicts;
 pub mod extract;
+pub mod tcf;
 
 use std::collections::BTreeMap;
 use std::fs;

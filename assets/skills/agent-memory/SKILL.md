@@ -117,3 +117,4 @@ stdout 是 JSON 信封（`results` / `sessions` / `source_status` / `errors` / `
 - `references/recipes.md`：接上另一窗口、按会话查原话、按时间查最近讨论、空结果排查。
 - `references/tasks.md`：`learning workspace|inject|task` 的调用与纪律。
 - `references/qualify.md`：查已否决 / 暂缓（CLI 与 MCP）以及否决、暂缓、撤销的必填项与目的。
+- `references/working-context.md`：受控可编辑工作态（TCF）文法、单协调者四步交接命令与 `audit-tcf` 只读验真。

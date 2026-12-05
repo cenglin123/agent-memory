@@ -56,7 +56,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Duration as ChronoDuration, FixedOffset};
-use rusqlite::{params, Connection, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::Serialize;
 use unicode_normalization::UnicodeNormalization;
 
@@ -1201,6 +1201,68 @@ fn latest_states(conn: &Connection) -> Result<BTreeMap<String, String>, Learning
         latest.insert(row.candidate_id.clone(), row.state);
     }
     Ok(latest)
+}
+
+/// One currently `rejected` non-task knowledge candidate and its normalized
+/// rejection key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ActiveRejectedClaim {
+    pub candidate_id: String,
+    pub claim: String,
+    pub normalized: String,
+}
+
+/// Load every non-task candidate whose newest qualification row is `rejected`
+/// and whose [`normalize_for_rejection`] key is non-empty.
+///
+/// The caller should invoke this inside one `BEGIN DEFERRED` read-only
+/// transaction so `qualification_history` and `candidates` are read from one
+/// consistent snapshot. Only rows whose newest qualification state is
+/// `rejected` are fetched from `candidates`; open, deferred and cleared rows
+/// are never read or decoded.
+pub(crate) fn load_active_rejected_claims(
+    conn: &Connection,
+) -> Result<Vec<ActiveRejectedClaim>, LearningError> {
+    let latest = latest_states(conn)?;
+    let rejected_ids: Vec<&str> = latest
+        .iter()
+        .filter_map(|(id, state)| (state == STATE_REJECTED).then_some(id.as_str()))
+        .collect();
+    if rejected_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut stmt = conn
+        .prepare("SELECT candidate_id, record_json FROM candidates WHERE candidate_id = ?1")
+        .map_err(store::db_error)?;
+
+    let mut active = Vec::new();
+    for rejected_id in rejected_ids {
+        let row: Option<(String, String)> = stmt
+            .query_row(params![rejected_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .optional()
+            .map_err(store::db_error)?;
+        let Some((_, record_json)) = row else {
+            continue;
+        };
+        let record = store::parse_record(&record_json)?;
+        if record.target_kind == TASK_TARGET_KIND {
+            continue;
+        }
+        let normalized = normalize_for_rejection(&record.claim);
+        if normalized.is_empty() {
+            continue;
+        }
+        active.push(ActiveRejectedClaim {
+            candidate_id: record.candidate_id,
+            claim: record.claim,
+            normalized,
+        });
+    }
+    active.sort_by(|left, right| left.candidate_id.cmp(&right.candidate_id));
+    Ok(active)
 }
 
 /// Write one `rejection_overrides` row inside the caller's transaction.

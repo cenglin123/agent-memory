@@ -67,6 +67,10 @@ const EX_REPLAY: u8 = 9;
 const EX_SCRUB: u8 = 10;
 
 fn main() -> ExitCode {
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if raw_args.first().and_then(|arg| arg.to_str()) == Some("audit-tcf") {
+        return ExitCode::from(run_audit_tcf_os(&raw_args[1..]));
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     // `--background` lowers this process's CPU/IO/memory priority for the long
     // scheduled commands only. The guard's `Drop` pairs the mode on every exit
@@ -182,6 +186,8 @@ fn usage_text() -> String {
          [--learning-root <absolute-learning-root> [--archive <absolute-archive-root> \
          --domain <access-domain>]] [--conflicts --config <file> [--since <rfc3339>]] \
          [--json] [--limit <n>] [--sample <n> --seed <n>] [--out <file>] [--background]\n       \
+         agent-memory audit-tcf --tcf <path> [--tcf <path> ...] --tcf-root <dir> \
+         [--workspace <dir>] [--learning-root <dir>] [--json]\n       \
          agent-memory eval-recall --config <recall.json> --queries <jsonl> \
          [--repeat <n>] [--against <prior-report.json>] \
          [--groups <sessions,kb,all>] [--json] [--out <file>]\n       \
@@ -1546,6 +1552,121 @@ fn run_audit_grounding(args: &[String]) -> CliResult<u8> {
     Ok(report.exit_code())
 }
 
+/// Stage 3B: `audit-tcf` OS-argument entry point. Rejects any non-UTF-8
+/// argument with structured exit-2 JSON on stderr instead of panicking in
+/// `std::env::args()`.
+///
+/// Reached single-threaded directly from `main()` before any worker threads or
+/// SQLite connections exist; installs the Unix non-blocking SQLite `open` guard
+/// only when `--learning-root` is requested.
+fn run_audit_tcf_os(raw_args: &[std::ffi::OsString]) -> u8 {
+    use agent_memory::grounding::tcf::{parse_cli_args, COMMAND_NAME, ERR_INVALID_USAGE};
+
+    let mut utf8_args = Vec::with_capacity(raw_args.len());
+    for (index, raw) in raw_args.iter().enumerate() {
+        match raw.to_str() {
+            Some(text) => utf8_args.push(text.to_string()),
+            None => {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": false,
+                        "command": COMMAND_NAME,
+                        "code": ERR_INVALID_USAGE,
+                        "error": format!(
+                            "argument at position {} is not valid UTF-8",
+                            index + 1
+                        ),
+                    })
+                );
+                return EX_USAGE;
+            }
+        }
+    }
+    let options = match parse_cli_args(&utf8_args) {
+        Ok(options) => options,
+        Err(error) => {
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "ok": false,
+                    "command": COMMAND_NAME,
+                    "code": error.code,
+                    "error": error.message,
+                })
+            );
+            return EX_USAGE;
+        }
+    };
+    #[cfg(unix)]
+    if options.learning_root.is_some() {
+        // SAFETY: `run_audit_tcf_os` is invoked directly from the first branch
+        // of `main()` in an isolated `agent-memory audit-tcf` process while the
+        // process is strictly single-threaded and before any SQLite activity
+        // (`sqlite3_initialize`, `sqlite3_config`, or any connection) occurs.
+        if let Err(error) = unsafe { agent_memory::grounding::tcf::init_unix_audit_tcf_process() } {
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "ok": false,
+                    "command": COMMAND_NAME,
+                    "code": error.code,
+                    "error": error.message,
+                })
+            );
+            return EX_USAGE;
+        }
+    }
+    execute_audit_tcf(&options)
+}
+
+/// Stage 3B: `audit-tcf`. Strictly read-only Task Context File verifier.
+/// Exit 0 when every fact passes, 1 when any fact fails, 2 on usage/layout/
+/// structure/backend errors (single-line structured JSON on stderr, empty stdout).
+fn run_audit_tcf(args: &[String]) -> CliResult<u8> {
+    use agent_memory::grounding::tcf::{parse_cli_args, COMMAND_NAME};
+
+    let options = match parse_cli_args(args) {
+        Ok(options) => options,
+        Err(error) => {
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "ok": false,
+                    "command": COMMAND_NAME,
+                    "code": error.code,
+                    "error": error.message,
+                })
+            );
+            return Ok(EX_USAGE);
+        }
+    };
+    Ok(execute_audit_tcf(&options))
+}
+
+fn execute_audit_tcf(options: &agent_memory::grounding::tcf::TcfAuditOptions) -> u8 {
+    use agent_memory::grounding::tcf::{audit_tcf, COMMAND_NAME};
+
+    match audit_tcf(options) {
+        Ok(report) => {
+            print_json(&report);
+            report.exit_code()
+        }
+        Err(error) => {
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "ok": false,
+                    "command": COMMAND_NAME,
+                    "code": error.code,
+                    "error": error.message,
+                })
+            );
+            EX_USAGE
+        }
+    }
+}
+
 /// Stage 7 §C: `eval-recall`. Read-only; the only write is the explicit
 /// atomic `--out` report. Exit 0 completed, 2 usage / invalid question set /
 /// corpus changed / runtime failure.
@@ -2266,6 +2387,7 @@ fn run(args: &[String]) -> CliResult<u8> {
         "learning" => run_learning(&args[1..]),
         "tasks" => run_tasks(&args[1..]),
         "audit-grounding" => run_audit_grounding(&args[1..]),
+        "audit-tcf" => run_audit_tcf(&args[1..]),
         "eval-recall" => run_eval_recall(&args[1..]),
         "coverage" => {
             let root = required_opt(args, "--root")?;
