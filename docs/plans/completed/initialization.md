@@ -63,7 +63,7 @@ repository_mode: git
 | `docs/governance.md` | `0502D13F51CAE91366F3CCBF970AFE3824322039E3FED46540054FC8B8F864EB` |
 | `docs/audit-checklist.md` | `FEBFD8F1AFF701F82DA9FF3243791D300798CEA1F2C5322E4E3414AA0689AFFE` |
 
-源提交：`781173a`（0.3.0 发布记录）；交付版本：**`df5c18c`**（docs: migrate README into IAD documentation system）；源码未变。
+源提交：`781173a`（0.3.0 发布记录）；交付版本：**`7d8660c`**（docs: migrate README into IAD documentation system）；源码未变。
 
 ## 验收
 

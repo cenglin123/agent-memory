@@ -48,11 +48,11 @@
 
 首轮 `gpt-6.2-sol` 复核：**FAIL**；内容未丢失、链接可解析，但指出 6 项入口/证据问题（采集授权、跨仓数据契约、快速开始目录与安装顺序、套件命令边界、发布谱系条件、IAD 验收证据）。已按条修复：AGENTS 采集授权；governance 恢复跨仓契约；README/deployment 明确工作目录与“构建→安装→CheckOnly”；62/63 标注完整套件根；谱系改为祖先关系；补初始化基线表与 CHANGELOG 操作入口。
 
-第二轮复核：**PASS**（`check_all`/`audit`/`maintain --check` 均 0；快照哈希可从交付提交 `df5c18c` 取回）。本轮未运行构建或安装。
+第二轮复核：**PASS**（`check_all`/`audit`/`maintain --check` 均 0；快照哈希可从交付提交 `7d8660c` 取回）。本轮未运行构建或安装。
 
 ## 交付版本
 
-`df5c18c`（docs: migrate README into IAD documentation system）。初始化档案已归档到 [plans/completed/initialization.md](plans/completed/initialization.md)。
+`7d8660c`（docs: migrate README into IAD documentation system）。初始化档案已归档到 [plans/completed/initialization.md](plans/completed/initialization.md)。
 
 ## 未做项
 
