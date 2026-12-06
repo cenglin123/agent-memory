@@ -1,0 +1,42 @@
+# 文档结构与文件治理
+
+> 本文件只解决“文档在哪、为何这样分”。AI Agent 行为入口以 [../AGENTS.md](../AGENTS.md) 为准。
+
+## 索引
+
+| 要了解 | 文件 |
+|---|---|
+| 系统边界与构建 | [overview.md](overview.md) |
+| 采集 | [capture.md](capture.md) |
+| 召回与索引 | [recall.md](recall.md) |
+| 学习库/任务 | [learning.md](learning.md) |
+| Grounding | [grounding.md](grounding.md) |
+| 传输与宿主接线 | [transports.md](transports.md) |
+| 治理实现 | [governance-impl.md](governance-impl.md) |
+| CLI | [cli.md](cli.md) |
+| 存储/账本/门禁 | [storage.md](storage.md) |
+| 部署与发布 | [deployment.md](deployment.md) |
+| 治理合同 | [governance.md](governance.md) |
+| 当前状态 | [CURRENT.md](CURRENT.md) |
+| 变更记录 | [CHANGELOG.md](CHANGELOG.md) |
+| 审计清单 | [audit-checklist.md](audit-checklist.md) |
+| README 迁移映射 | [migration-map.md](migration-map.md) |
+| 文档迁移报告 | [migration.md](migration.md) |
+| 发布 0.3.0 | [releases/0.3.0.md](releases/0.3.0.md) |
+| 发布 0.2.6 | [releases/0.2.6.md](releases/0.2.6.md) |
+| 发布 0.2.5 | [releases/0.2.5.md](releases/0.2.5.md) |
+| 计划 | [plans/](plans/) |
+| Bugfix 模板 | [problems/bugfix/](problems/bugfix/) |
+
+## 文件治理
+
+- 新事实先判断归属：行为约束 → AGENTS；设计原因 → overview/专题；命令 → deployment/cli；历史 → CHANGELOG。
+- 一个事实只保留一个权威位置；重复内容合并到权威位置，其他位置留链接。
+- 专题按主题聚合（capture/recall/learning/grounding/transports/cli/storage），不按日期堆流水。
+- 删除前确认已迁移；不留“已废弃”标注；历史由 CHANGELOG 与 git log 承担。
+- 每个 docs 文件必须有明确读者问题；无法回答“为什么”的文件不保留。
+
+## 历史追溯
+
+- 文件级：`git log -- <path>`；行级：`git blame <path>`。
+- 发布/契约变化：`docs/CHANGELOG.md` 与 `docs/releases/`。

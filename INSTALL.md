@@ -31,8 +31,10 @@
 ## 安装与校验
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File assets/scripts/61-install-agent-memory.ps1 -CheckOnly
+# 先安装
 powershell -ExecutionPolicy Bypass -File assets/scripts/61-install-agent-memory.ps1
+# 再执行安装后校验
+powershell -ExecutionPolicy Bypass -File assets/scripts/61-install-agent-memory.ps1 -CheckOnly
 ```
 
 - 安装目标 `%USERPROFILE%\.agent-memory\bin\agent-memory.exe` 与语义辅助脚本
