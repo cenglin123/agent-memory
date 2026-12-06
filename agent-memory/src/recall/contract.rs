@@ -40,6 +40,9 @@ pub mod codes {
     pub const REF_LOCATOR_MISSING: &str = "REF_LOCATOR_MISSING";
     pub const REF_OUT_OF_RANGE: &str = "REF_OUT_OF_RANGE";
     pub const REF_READ_FAILED: &str = "REF_READ_FAILED";
+    /// A legacy WorkBuddy ref without a byte position cannot be located within
+    /// the bounded context scan; rebuild the index to obtain positioned refs.
+    pub const REF_LEGACY_UNBOUNDED: &str = "REF_LEGACY_UNBOUNDED";
     pub const SIDE_EFFECT_VIOLATION: &str = "SIDE_EFFECT_VIOLATION";
     pub const DOMAIN_DENIED: &str = "DOMAIN_DENIED";
     pub const DOMAIN_UNREACHABLE: &str = "DOMAIN_UNREACHABLE";
@@ -57,7 +60,7 @@ pub mod codes {
 }
 
 /// All error codes, in documentation order. Tests assert uniqueness + length.
-pub const ALL_ERROR_CODES: [&str; 36] = [
+pub const ALL_ERROR_CODES: [&str; 37] = [
     codes::INVALID_REQUEST,
     codes::INVALID_OFFSET,
     codes::SOURCE_NOT_CONFIGURED,
@@ -82,6 +85,7 @@ pub const ALL_ERROR_CODES: [&str; 36] = [
     codes::REF_LOCATOR_MISSING,
     codes::REF_OUT_OF_RANGE,
     codes::REF_READ_FAILED,
+    codes::REF_LEGACY_UNBOUNDED,
     codes::SIDE_EFFECT_VIOLATION,
     codes::DOMAIN_DENIED,
     codes::DOMAIN_UNREACHABLE,
@@ -486,7 +490,7 @@ pub const MCP_TOOL_NAMES: [&str; 4] = [
 
 /// Codes that make MCP `isError:true` (§3.3). `partial`/`truncated`/`warnings`
 /// never do.
-pub const IS_ERROR_CODES: [&str; 9] = [
+pub const IS_ERROR_CODES: [&str; 10] = [
     codes::INVALID_REQUEST,
     codes::INVALID_OFFSET,
     codes::KB_CONTRACT_UNSUPPORTED,
@@ -496,6 +500,7 @@ pub const IS_ERROR_CODES: [&str; 9] = [
     codes::REF_LOCATOR_MISSING,
     codes::REF_OUT_OF_RANGE,
     codes::REF_READ_FAILED,
+    codes::REF_LEGACY_UNBOUNDED,
 ];
 
 pub fn is_error_code(code: &str) -> bool {
@@ -716,6 +721,7 @@ impl RecallError {
             | codes::REF_LOCATOR_MISSING
             | codes::REF_OUT_OF_RANGE
             | codes::REF_READ_FAILED
+            | codes::REF_LEGACY_UNBOUNDED
             | codes::DOMAIN_DENIED
             | codes::DOMAIN_UNREACHABLE => 5,
             _ => 2,

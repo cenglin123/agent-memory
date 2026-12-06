@@ -244,8 +244,11 @@ only for `opencode` and `codex` sources, and must stay inside the source
   only bounded regions around the target are read, with an 8 MiB cumulative
   scan ceiling plus per-side `max_bytes` retention. Exceeding either sets
   `truncated` (`context_truncated`) instead of silently retaining/scanning an
-  unbounded window. A missing or unreadable root is `SOURCE_ROOT_INVALID`
-  (`unavailable`) and never breaks the other sources.
+  unbounded window. A legacy ref without `record_offset` uses the same ceiling;
+  if the target cannot be reached within it the read returns
+  `REF_LEGACY_UNBOUNDED` and requires an index rebuild. A missing or unreadable
+  root is `SOURCE_ROOT_INVALID` (`unavailable`) and never breaks the other
+  sources.
 
 ### DSH session logs (`dsh-jsonl`)
 

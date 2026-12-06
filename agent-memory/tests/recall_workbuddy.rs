@@ -1020,6 +1020,107 @@ fn context_scan_is_bounded_when_following_lines_have_no_units() {
 }
 
 #[test]
+fn legacy_ref_without_offset_is_bounded_by_context_budget() {
+    let env = support::TestEnv::new();
+    let root = env.root("workbuddy-legacy-budget");
+    let project = root.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let main = project.join(format!("{SESSION}.jsonl"));
+    let huge = "x".repeat(9 * 1024 * 1024);
+    let lines = vec![
+        line(json!({
+            "id": "prefix",
+            "timestamp": 1_796_549_400_000_i64,
+            "type": "function_call_result",
+            "output": null,
+            "sessionId": SESSION,
+            "padding": huge
+        })),
+        message(
+            SESSION,
+            "target",
+            1_796_549_400_001,
+            "user",
+            "input_text",
+            "wbunboundedneedle",
+        ),
+    ];
+    write_lines(&main, &lines, true);
+
+    let config = config(&env, &root, None);
+    let response = search(&config, json!({"query": "wbunboundedneedle"}));
+    let mut reference = response["results"][0]["ref"].clone();
+    // Simulate a pre-offset ref: the locator keeps only the old coordinates.
+    reference["locator"]
+        .as_object_mut()
+        .unwrap()
+        .remove("record_offset");
+    reference["locator"]
+        .as_object_mut()
+        .unwrap()
+        .remove("record_len");
+
+    let value = read(
+        &config,
+        json!({"ref": reference, "context_before": 1, "max_bytes": 8192}),
+    );
+    assert_eq!(value["ok"], json!(false), "{value}");
+    assert_eq!(value["code"], json!("REF_LEGACY_UNBOUNDED"), "{value}");
+    assert!(value["text"].is_null(), "{value}");
+    assert!(value["segments"].as_array().unwrap().is_empty(), "{value}");
+}
+
+#[test]
+fn legacy_ref_context_after_returns_the_target_with_context_truncated() {
+    let env = support::TestEnv::new();
+    let root = env.root("workbuddy-legacy-context");
+    let project = root.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let main = project.join(format!("{SESSION}.jsonl"));
+    let huge = "x".repeat(9 * 1024 * 1024);
+    let lines = vec![
+        message(
+            SESSION,
+            "target",
+            1_796_549_400_000,
+            "user",
+            "input_text",
+            "wbcontextneedle",
+        ),
+        line(json!({
+            "id": "following",
+            "timestamp": 1_796_549_400_001_i64,
+            "type": "message",
+            "role": "assistant",
+            "content": [],
+            "sessionId": SESSION,
+            "padding": huge
+        })),
+    ];
+    write_lines(&main, &lines, true);
+
+    let config = config(&env, &root, None);
+    let response = search(&config, json!({"query": "wbcontextneedle"}));
+    let mut reference = response["results"][0]["ref"].clone();
+    reference["locator"]
+        .as_object_mut()
+        .unwrap()
+        .remove("record_offset");
+    reference["locator"]
+        .as_object_mut()
+        .unwrap()
+        .remove("record_len");
+
+    let value = read(
+        &config,
+        json!({"ref": reference, "context_after": 1, "max_bytes": 8192}),
+    );
+    assert_eq!(value["ok"], json!(true), "{value}");
+    assert_eq!(value["truncated"], json!(true), "{value}");
+    assert!(value["text"].as_str().unwrap().contains("wbcontextneedle"));
+}
+
+#[test]
 fn readback_rejects_a_same_text_record_with_a_different_id() {
     let env = support::TestEnv::new();
     let root = env.root("workbuddy-identity");

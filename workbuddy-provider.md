@@ -112,7 +112,9 @@ with `providerData.isSubAgent: true`, `providerData.agent: "Explore"`, and a
   record. Context segments use each neighbouring record's own identity. Context
   reads only bounded regions around the target, with an 8 MiB cumulative scan
   cap and per-side `max_bytes` retention; a cut sets `truncated`
-  (`context_truncated`).
+  (`context_truncated`). A legacy ref without `record_offset` is also bounded;
+  if it cannot reach the target within the cap it returns
+  `REF_LEGACY_UNBOUNDED` and asks for an index rebuild.
 
 ## 3. Implementation list
 
@@ -167,7 +169,7 @@ Docs and skill:
 
 ## 4. Test matrix
 
-`tests/recall_workbuddy.rs` (18 tests):
+`tests/recall_workbuddy.rs` (20 tests):
 
 | case | coverage |
 |---|---|
@@ -180,6 +182,8 @@ Docs and skill:
 | `a_later_record_after_a_large_prefix_is_readable` | hit after two 33 MiB records reads via `record_offset` |
 | `context_after_is_retained_within_the_byte_budget` | 1000 following projections bounded by `max_bytes` + `truncated` |
 | `context_scan_is_bounded_when_following_lines_have_no_units` | 8 MiB cumulative context scan cap, no projectionless-line memory growth |
+| `legacy_ref_without_offset_is_bounded_by_context_budget` | old ref after a 9 MiB prefix → `REF_LEGACY_UNBOUNDED`, no full scan |
+| `legacy_ref_context_after_returns_the_target_with_context_truncated` | old ref with a 9 MiB following line returns target + `truncated` |
 | `readback_rejects_a_same_text_record_with_a_different_id` | same text, different record/session id → `REF_STALE` |
 | `readback_warns_but_reads_when_only_metadata_changed` | stable identity + row-hash drift → warning, content still readable |
 | `session_filter_uses_record_identity_not_path_substrings` | path substring cannot select another session; renamed carrier still found |
@@ -208,7 +212,7 @@ Run from `agent-memory/`:
 cargo check --offline                              OK
 cargo test --offline --lib recall::providers::workbuddy
                                                    9 passed
-cargo test --offline --test recall_workbuddy       18 passed
+cargo test --offline --test recall_workbuddy       20 passed
 cargo test --offline --test recall_contract        14 passed
 cargo test --offline --test recall_recent          34 passed
 cargo test --offline --tests                       all binaries passed

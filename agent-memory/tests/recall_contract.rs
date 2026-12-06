@@ -81,7 +81,7 @@ fn case(
 
 #[test]
 fn frozen_tables_have_no_duplicates_and_consistent_sets() {
-    assert_eq!(ALL_ERROR_CODES.len(), 36);
+    assert_eq!(ALL_ERROR_CODES.len(), 37);
     let unique: BTreeSet<&&str> = ALL_ERROR_CODES.iter().collect();
     assert_eq!(unique.len(), ALL_ERROR_CODES.len(), "error codes repeat");
 

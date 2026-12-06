@@ -13,5 +13,6 @@
 - 新增 `workbuddy` 源与 `workbuddy-jsonl-v1`：索引 message / reasoning / function_call / function_call_result，支持 lexical、full-text exact、readback、`memory_recent` 与 worker 会话分类；格式与差异见 `docs/recall.md`，实现与测试矩阵见 `workbuddy-provider.md`
 - 审计修复：统一载体校验（symlink/reparse/布局/worker 文件名），ref 增加 `record_offset`/`record_len` 并直接定位，回读校验 session/message 身份并按 `max_bytes` 限制上下文；详见 `workbuddy-rework1.md`
 - 第二次审计修复：所有读入口共用受保护 open（Windows 句柄最终路径、Unix fstat dev+ino），上下文回读增加累计扫描预算并只读取目标附近区域；详见 `workbuddy-rework2.md`
+- 第三次审计修复：旧格式 ref 的上下文回读同样受累计扫描预算约束，无法在预算内定位返回 `REF_LEGACY_UNBOUNDED`，不退回全文件扫描；详见 `workbuddy-rework3.md`
 
 ---

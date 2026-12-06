@@ -3090,21 +3090,36 @@ fn scan_workbuddy_sequential<R: std::io::BufRead + Seek>(
     let mut buffer: Vec<u8> = Vec::new();
     let mut index: u64 = 0;
     let mut scan_bytes: u64 = 0;
-    let mut post_target_scan_bytes: u64 = 0;
+    let context_bounded = request.context_before > 0 || request.context_after > 0;
+    let context_scan_limit =
+        crate::recall::providers::workbuddy::WORKBUDDY_CONTEXT_SCAN_LIMIT_BYTES;
+    let mut context_scan_bytes: u64 = 0;
     loop {
         if target.is_some()
             && (following.len() >= request.context_after || following_budget_exhausted)
         {
             break;
         }
+        let remaining_scan = if context_bounded {
+            context_scan_limit.saturating_sub(context_scan_bytes)
+        } else {
+            crate::recall::providers::workbuddy::WORKBUDDY_SCAN_LIMIT_BYTES
+        };
+        if context_bounded && remaining_scan == 0 {
+            if target.is_none() {
+                return Err(RecallError::new(
+                    codes::REF_LEGACY_UNBOUNDED,
+                    "legacy ref cannot be located within the bounded context scan; rebuild the index",
+                ));
+            }
+            context_truncated = true;
+            break;
+        }
         buffer.clear();
-        let line = read_line_bounded(
-            &mut reader,
-            &mut buffer,
-            crate::recall::providers::workbuddy::WORKBUDDY_SCAN_LIMIT_BYTES,
-            target.is_none(),
-        )
-        .map_err(|err| RecallError::new(codes::REF_READ_FAILED, format!("read failed: {err}")))?;
+        let line = read_line_bounded(&mut reader, &mut buffer, remaining_scan, !context_bounded)
+            .map_err(|err| {
+                RecallError::new(codes::REF_READ_FAILED, format!("read failed: {err}"))
+            })?;
         let (consumed, terminated, too_long) = match line {
             BoundedLine::Eof => break,
             BoundedLine::Line {
@@ -3114,23 +3129,25 @@ fn scan_workbuddy_sequential<R: std::io::BufRead + Seek>(
             } => (consumed, terminated, too_long),
         };
         scan_bytes = scan_bytes.saturating_add(consumed);
-        if target.is_some() {
-            post_target_scan_bytes = post_target_scan_bytes.saturating_add(consumed);
-            if post_target_scan_bytes
-                >= crate::recall::providers::workbuddy::WORKBUDDY_CONTEXT_SCAN_LIMIT_BYTES
-            {
+        if context_bounded {
+            context_scan_bytes = context_scan_bytes.saturating_add(consumed);
+        }
+        if too_long {
+            if context_bounded {
+                if target.is_none() {
+                    return Err(RecallError::new(
+                        codes::REF_LEGACY_UNBOUNDED,
+                        "legacy ref cannot be located within the bounded context scan; rebuild the index",
+                    ));
+                }
                 context_truncated = true;
                 break;
             }
-        }
-        if !terminated {
-            // Half-written final line of a live append: not a record.
-            break;
-        }
-        let line_start = scan_bytes.saturating_sub(consumed);
-        if too_long {
             if target.is_some() {
                 context_truncated = true;
+                break;
+            }
+            if !terminated {
                 break;
             }
             // Build skipped this line too (the index line ceiling); a later
@@ -3138,6 +3155,11 @@ fn scan_workbuddy_sequential<R: std::io::BufRead + Seek>(
             index += 1;
             continue;
         }
+        if !terminated {
+            // Half-written final line of a live append: not a record.
+            break;
+        }
+        let line_start = scan_bytes.saturating_sub(consumed);
         while matches!(buffer.last(), Some(b'\n') | Some(b'\r')) {
             buffer.pop();
         }
@@ -3265,6 +3287,12 @@ fn scan_workbuddy_sequential<R: std::io::BufRead + Seek>(
     }
 
     let Some(target) = target else {
+        if context_bounded && context_scan_bytes >= context_scan_limit {
+            return Err(RecallError::new(
+                codes::REF_LEGACY_UNBOUNDED,
+                "legacy ref cannot be located within the bounded context scan; rebuild the index",
+            ));
+        }
         return Err(RecallError::new(
             codes::REF_LOCATOR_MISSING,
             "record_index is not present in the carrier",
@@ -4954,5 +4982,110 @@ fn utf8_floor_bytes(bytes: &[u8], limit: usize) -> usize {
         width.min(bytes.len())
     } else {
         cut
+    }
+}
+
+#[cfg(test)]
+mod workbuddy_budget_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::io::{BufRead, Cursor, Read, Seek, SeekFrom};
+    use std::rc::Rc;
+
+    struct CountingReader {
+        inner: Cursor<Vec<u8>>,
+        bytes: Rc<Cell<u64>>,
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let read = self.inner.read(buffer)?;
+            self.bytes.set(self.bytes.get() + read as u64);
+            Ok(read)
+        }
+    }
+
+    impl BufRead for CountingReader {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            self.inner.fill_buf()
+        }
+
+        fn consume(&mut self, amount: usize) {
+            self.bytes.set(self.bytes.get() + amount as u64);
+            self.inner.consume(amount);
+        }
+    }
+
+    impl Seek for CountingReader {
+        fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(position)
+        }
+    }
+
+    #[test]
+    fn legacy_context_scan_stays_within_the_byte_budget() {
+        let target = "wbcountedtarget";
+        let target_line = serde_json::json!({
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": target}],
+            "sessionId": "s1",
+            "id": "u1"
+        })
+        .to_string()
+            + "\n";
+        let following = serde_json::json!({
+            "type": "message",
+            "role": "assistant",
+            "content": [],
+            "sessionId": "s1",
+            "padding": "x".repeat(9 * 1024 * 1024)
+        })
+        .to_string()
+            + "\n";
+        let mut data = target_line.into_bytes();
+        data.extend_from_slice(following.as_bytes());
+        let range = TextRange::from_span(target.as_bytes(), 0, target.len());
+        let reference = HitRef {
+            source_id: "wb".to_string(),
+            source_kind: "workbuddy".to_string(),
+            root_sha256: "root".to_string(),
+            rel_path: "proj/session.jsonl".to_string(),
+            schema_gen: crate::recall::contract::SCHEMA_WORKBUDDY_JSONL_V1.to_string(),
+            locator: Locator::codex("s1", Some("u1"), 0, "/content/0"),
+            fingerprint: Fingerprint {
+                range_sha256: sha256_hex(target.as_bytes()),
+                file_sha256: None,
+                row_sha256: None,
+            },
+            text_range: range,
+        };
+        let request = ReadRequest {
+            reference,
+            context_before: 0,
+            context_after: 1,
+            max_bytes: 1024,
+            domain: None,
+            context: ContextMode::Window,
+            session_id: None,
+        };
+        let counter = Rc::new(Cell::new(0));
+        let outcome = scan_workbuddy_sequential(
+            CountingReader {
+                inner: Cursor::new(data),
+                bytes: counter.clone(),
+            },
+            &request,
+        )
+        .expect("bounded read");
+        assert!(outcome.truncated, "the following line exceeds the budget");
+        assert!(
+            counter.get()
+                <= crate::recall::providers::workbuddy::WORKBUDDY_CONTEXT_SCAN_LIMIT_BYTES + 4096,
+            "read {} bytes",
+            counter.get()
+        );
+        assert_eq!(outcome.segments.len(), 1);
+        assert!(outcome.segments[0].text.contains(target));
     }
 }

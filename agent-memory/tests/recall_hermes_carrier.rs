@@ -3346,7 +3346,7 @@ fn a21_identity_violation_over_mcp_wire() {
 fn a21_mcp_is_error_matrix() {
     let _serial = serial();
     let _reset = ResetOnDrop;
-    assert_eq!(IS_ERROR_CODES.len(), 9);
+    assert_eq!(IS_ERROR_CODES.len(), 10);
     for code in IS_ERROR_CODES {
         assert!(is_error_code(code), "{code} must be in IS_ERROR_CODES");
     }
