@@ -362,6 +362,7 @@ fn is_session_source(source: &SourceConfig) -> bool {
         SourceKind::Opencode
             | SourceKind::Codex
             | SourceKind::ClaudeCode
+            | SourceKind::Workbuddy
             | SourceKind::Dsh
             | SourceKind::Hermes
     )

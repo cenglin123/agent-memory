@@ -241,7 +241,7 @@ Per group and per `kind` the report gives `hit_at_1`, `hit_at_5`, `hit_at_10`,
 `--groups` (default all three) runs the same questions three ways by setting
 the request `sources` field only — the configuration is never modified:
 
-- `sessions`: enabled `opencode` / `codex` / `claude_code` / `dsh` / `archive`
+- `sessions`: enabled `opencode` / `codex` / `claude_code` / `workbuddy` / `dsh` / `archive`
   sources;
 - `kb`: enabled `kb` sources;
 - `all`: every enabled source.
@@ -263,7 +263,7 @@ Before and after the run the tool fingerprints every enabled source:
 
 | source | fingerprint | judged |
 |---|---|---|
-| opencode / codex / claude_code / dsh / device | `coverage.indexed_at` + row count | yes (needs a readable index; otherwise `unavailable`) |
+| opencode / codex / claude_code / workbuddy / dsh / device | `coverage.indexed_at` + row count | yes (needs a readable index; otherwise `unavailable`) |
 | archive | derived search generation (`derived/state.json`: highest generation + status) | yes |
 | kb | none (no built-in fingerprint) | no, disclosed as `untracked` |
 

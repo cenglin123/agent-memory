@@ -106,7 +106,7 @@
 <!-- am-fields: memory_recent -->
 | 字段 | 类型 | 默认 | 取值 / 上限 |
 |---|---|---|---|
-| `sources` | string[] | 全部启用源 | 非空、不重复；取 `source_id`（默认安装 `kb` / `device` / `claude_code` / `opencode` / `codex` / `dsh`） |
+| `sources` | string[] | 全部启用源 | 非空、不重复；取 `source_id`（默认安装 `kb` / `device` / `claude_code` / `workbuddy` / `opencode` / `codex` / `dsh`） |
 | `session_id` | string | 不限 | 非空；只返回这一个会话（不受 `session_kinds` 限制，不论新旧都能取到），配 `tail_turns` 读它的尾部 |
 | `limit` | integer | 5 | 1–20 |
 | `session_kinds` | string[] | `["interactive"]` | `interactive` / `worker` / `unknown` |

@@ -19,6 +19,7 @@ pub mod dsh;
 pub mod hermes;
 pub mod kb;
 pub mod opencode;
+pub mod workbuddy;
 
 pub use archive::{ArchiveRequest, DomainSelection};
 

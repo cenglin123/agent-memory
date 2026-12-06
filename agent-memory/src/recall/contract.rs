@@ -365,6 +365,9 @@ pub const SCHEMA_CODEX_ROLLOUT_V1: &str = "codex-rollout-v1";
 /// Claude Code transcript generation: one JSONL line is one record, addressed
 /// by `record_index` + JSON pointer (same shape as `codex-rollout-v1`).
 pub const SCHEMA_CLAUDE_JSONL_V1: &str = "claude-jsonl-v1";
+/// WorkBuddy transcript generation: one JSONL line is one record, addressed by
+/// `record_index` + JSON pointer (same shape as `claude-jsonl-v1`).
+pub const SCHEMA_WORKBUDDY_JSONL_V1: &str = "workbuddy-jsonl-v1";
 /// P1 Archive record generation: one committed capture record, read from the
 /// decoded object at `record_sha256` (+ projection offset).
 pub const SCHEMA_ARCHIVE_RECORD_V1: &str = "archive-record-v1";
@@ -386,13 +389,14 @@ pub const SCHEMA_MEMFILES_MD_V1: &str = "memfiles-md-v1";
 /// `memfiles-md-v1`, but the file list comes from a host configuration key.
 pub const SCHEMA_HOST_INSTR_MD_V1: &str = "host-instr-md-v1";
 
-pub const ALL_SCHEMA_GENS: [&str; 12] = [
+pub const ALL_SCHEMA_GENS: [&str; 13] = [
     SCHEMA_MD_V1,
     SCHEMA_JSON_LEGACY_V1,
     SCHEMA_SQLITE_V1,
     SCHEMA_SQLITE_V2,
     SCHEMA_CODEX_ROLLOUT_V1,
     SCHEMA_CLAUDE_JSONL_V1,
+    SCHEMA_WORKBUDDY_JSONL_V1,
     SCHEMA_ARCHIVE_RECORD_V1,
     SCHEMA_DSH_JSONL,
     SCHEMA_HERMES_SQLITE_V1,
@@ -407,6 +411,7 @@ pub const SOURCE_KIND_OPENCODE: &str = "opencode";
 pub const SOURCE_KIND_CODEX: &str = "codex";
 pub const SOURCE_KIND_DOCS: &str = "docs";
 pub const SOURCE_KIND_CLAUDE_CODE: &str = "claude_code";
+pub const SOURCE_KIND_WORKBUDDY: &str = "workbuddy";
 pub const SOURCE_KIND_DSH: &str = "dsh";
 /// Hermes live source kind (the recall source, not the 006 brief plugin).
 pub const SOURCE_KIND_HERMES: &str = "hermes";

@@ -83,6 +83,7 @@ impl Group {
                 SourceKind::Opencode
                     | SourceKind::Codex
                     | SourceKind::ClaudeCode
+                    | SourceKind::Workbuddy
                     | SourceKind::Dsh
                     | SourceKind::Hermes
                     | SourceKind::Archive

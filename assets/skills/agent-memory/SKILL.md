@@ -91,7 +91,7 @@ stdout 是 JSON 信封（`results` / `sessions` / `source_status` / `errors` / `
 - 结果与当前问题冲突时，先用 `memory_read` 回读原文核对，不凭片段下结论。
 - 接上对话先 `memory_recent`（默认排除 worker 会话），按 `last_activity_local` 与用户确认目标会话，再带 `session_id` 调 `memory_recent` 读它的尾部；不要凭最近一条就认定。用户已点名会话（如「刚才在 Claude Code 里那个」）且候选只有一个时，可直接读尾部，转述时说明是哪个会话。
 - 向用户转述时间用本地时间 `last_activity_local`；`last_activity_at` 是 UTC。
-- 来源 id 用 `claude_code` / `opencode` / `codex` / `dsh` / `device` / `kb`，不确定就省略；查本机日常事件用 `sources: ["device"]`，查知识库用 `["kb"]`。
+- 来源 id 用 `claude_code` / `workbuddy` / `opencode` / `codex` / `dsh` / `device` / `kb`，不确定就省略；查本机日常事件用 `sources: ["device"]`，查知识库用 `["kb"]`。
 - 读 device 事件可带 `session_id`（可选，仅用于本机复用计数，不改变返回正文）；不传也能读。
 - 结果为空先看 `source_status[].detail.coverage`（索引可能滞后，见 `stale_since`）；实时需求改用 `memory_recent`。
 - 提出结论前先查已否决（`learning qualified` 或 `memory_qualified`）；发现结论错了，带依据与反例用 `learning qualify --state rejected` 否决它。

@@ -85,6 +85,11 @@ pub const PROJECTOR_VERSION: &str = "projector-2";
 /// A Claude Code index built by `projector-2` is missing those units.
 pub const CLAUDE_PROJECTOR_VERSION: &str = "projector-3-claude-qcmd";
 
+/// WorkBuddy: the first projection generation (messages, reasoning, tool
+/// input and tool output). A future projection fix for this source bumps only
+/// this value.
+pub const WORKBUDDY_PROJECTOR_VERSION: &str = "projector-1-workbuddy";
+
 /// OpenCode V2: old live indexes did not include assistant side-table text.
 pub const OPENCODE_PROJECTOR_VERSION: &str = "projector-4-opencode-parts";
 
@@ -108,6 +113,7 @@ pub const EMBEDDING_PROJECTOR_VERSION: &str = "projector-2";
 pub fn projector_version(kind: SourceKind) -> &'static str {
     match kind {
         SourceKind::ClaudeCode => CLAUDE_PROJECTOR_VERSION,
+        SourceKind::Workbuddy => WORKBUDDY_PROJECTOR_VERSION,
         SourceKind::Opencode => OPENCODE_PROJECTOR_VERSION,
         SourceKind::Device => DEVICE_PROJECTOR_VERSION,
         _ => PROJECTOR_VERSION,
@@ -182,6 +188,15 @@ pub fn opencode_session_kind(parent_id: Option<&str>, title: Option<&str>) -> &'
 /// record with `isSidechain: true` is a worker.
 pub fn claude_session_kind(rel_path: &str, is_sidechain: bool) -> &'static str {
     if is_sidechain || rel_path_has_component(rel_path, CLAUDE_WORKER_DIR) {
+        return crate::recall::contract::SESSION_KIND_WORKER;
+    }
+    crate::recall::contract::SESSION_KIND_INTERACTIVE
+}
+
+/// WorkBuddy `session_kind`: a transcript under `<session>/subagents/` is a
+/// worker; a top-level session transcript is interactive.
+pub fn workbuddy_session_kind(rel_path: &str) -> &'static str {
+    if crate::recall::providers::workbuddy::is_subagent_path(rel_path) {
         return crate::recall::contract::SESSION_KIND_WORKER;
     }
     crate::recall::contract::SESSION_KIND_INTERACTIVE

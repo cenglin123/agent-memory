@@ -594,14 +594,16 @@ fn schema_generation_table_includes_codex_rollout() {
     };
     use agent_memory::recall::refs::locator_schema;
 
-    // Full-text L2 adds the Claude Code transcript generation; the DSH source
-    // adds its frame-logical generation; the docs source adds its chunk
-    // generation; Hermes adds its SQLite generation.
-    assert_eq!(ALL_SCHEMA_GENS.len(), 12);
+    // Full-text L2 adds the Claude Code and WorkBuddy transcript generations;
+    // the DSH source adds its frame-logical generation; the docs source adds its
+    // chunk generation; Hermes adds its SQLite generation.
+    assert_eq!(ALL_SCHEMA_GENS.len(), 13);
     let unique: BTreeSet<&&str> = ALL_SCHEMA_GENS.iter().collect();
     assert_eq!(unique.len(), ALL_SCHEMA_GENS.len());
     assert!(ALL_SCHEMA_GENS.contains(&SCHEMA_CODEX_ROLLOUT_V1));
     assert!(ALL_SCHEMA_GENS.contains(&SCHEMA_ARCHIVE_RECORD_V1));
+    assert!(ALL_SCHEMA_GENS.contains(&"claude-jsonl-v1"));
+    assert!(ALL_SCHEMA_GENS.contains(&"workbuddy-jsonl-v1"));
     assert!(ALL_SCHEMA_GENS.contains(&"dsh-jsonl"));
     assert!(ALL_SCHEMA_GENS.contains(&"hermes-sqlite-v1"));
     assert!(ALL_SCHEMA_GENS.contains(&"docs-md-v1"));
@@ -625,6 +627,12 @@ fn schema_generation_table_includes_codex_rollout() {
     assert_eq!(keys, &["session_id", "carrier", "record_index", "pointer"]);
 
     let keys = locator_schema("hermes", "hermes-sqlite-v1").expect("hermes locator");
+    assert_eq!(
+        keys,
+        &["session_id", "message_id", "record_index", "pointer"]
+    );
+
+    let keys = locator_schema("workbuddy", "workbuddy-jsonl-v1").expect("workbuddy locator");
     assert_eq!(
         keys,
         &["session_id", "message_id", "record_index", "pointer"]

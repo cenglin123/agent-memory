@@ -362,6 +362,7 @@ pub fn schema_gen_for(source: &SourceConfig) -> &'static str {
         SourceKind::Opencode => crate::recall::contract::SCHEMA_SQLITE_V2,
         SourceKind::Codex => crate::recall::contract::SCHEMA_CODEX_ROLLOUT_V1,
         SourceKind::ClaudeCode => crate::recall::contract::SCHEMA_CLAUDE_JSONL_V1,
+        SourceKind::Workbuddy => crate::recall::contract::SCHEMA_WORKBUDDY_JSONL_V1,
         SourceKind::Dsh => crate::recall::contract::SCHEMA_DSH_JSONL,
         SourceKind::Hermes => crate::recall::contract::SCHEMA_HERMES_SQLITE_V1,
         SourceKind::Device => crate::recall::contract::SCHEMA_MD_V1,

@@ -17,7 +17,7 @@ use crate::recall::fulltext::{self, query::ExactFilters, Order};
 use crate::recall::host_instr;
 use crate::recall::memfiles;
 use crate::recall::providers::{
-    archive, claude_code, codex, device, docs, dsh, hermes, kb, opencode, DomainSelection,
+    archive, claude_code, codex, device, docs, dsh, hermes, kb, opencode, workbuddy, DomainSelection,
     SourceHit, SourceOutcome,
 };
 use crate::recall::refs::{hit_id, HitRef};
@@ -1515,6 +1515,25 @@ fn scan_source(
             violations: Vec::new(),
         };
     }
+    if source.kind == SourceKind::Workbuddy {
+        // WorkBuddy transcripts are live append files; copying the projects
+        // tree could freeze a half-written line into the snapshot.
+        return SourceOutcome {
+            source_id: source.source_id.clone(),
+            status: status::UNAVAILABLE,
+            code: Some(codes::DB_UNAVAILABLE),
+            detail: Some(serde_json::json!({
+                "reason": "strict_snapshot_unsupported_for_workbuddy_root",
+            })),
+            hits: Vec::new(),
+            warnings: Vec::new(),
+            error_message: Some(
+                "--strict-snapshot is not supported for workbuddy sources".to_string(),
+            ),
+            side_effects: Vec::new(),
+            violations: Vec::new(),
+        };
+    }
     if source.kind == SourceKind::Memfiles {
         // A memfiles root is a common ancestor (`~/.config`); copying it would
         // clone unrelated configuration. The scan reads only allow-listed files.
@@ -1641,6 +1660,14 @@ fn dispatch(
             read_root,
         ),
         SourceKind::Dsh => dsh::search_at(
+            source,
+            terms,
+            &request.budget,
+            request.snippet_bytes,
+            request.session_id.as_deref(),
+            read_root,
+        ),
+        SourceKind::Workbuddy => workbuddy::search_at(
             source,
             terms,
             &request.budget,

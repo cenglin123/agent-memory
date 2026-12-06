@@ -335,6 +335,10 @@ pub fn locator_schema(source_kind: &str, schema_gen: &str) -> Option<&'static [&
         (crate::recall::contract::SOURCE_KIND_CLAUDE_CODE, SCHEMA_CLAUDE_JSONL_V1) => {
             Some(&["session_id", "message_id", "record_index", "pointer"])
         }
+        (
+            crate::recall::contract::SOURCE_KIND_WORKBUDDY,
+            crate::recall::contract::SCHEMA_WORKBUDDY_JSONL_V1,
+        ) => Some(&["session_id", "message_id", "record_index", "pointer"]),
         (crate::recall::contract::SOURCE_KIND_DSH, SCHEMA_DSH_JSONL) => {
             Some(&["session_id", "carrier", "record_index", "pointer"])
         }

@@ -1581,7 +1581,7 @@ fn mcp_lists_six_tools_with_a_recent_and_qualified_tool_and_unchanged_neighbours
         assert_eq!(tool["annotations"]["readOnlyHint"], expected, "{name}");
     }
 
-    // The search tool definition changed only by naming the DSH source in its
+    // The search tool definition changed by naming the WorkBuddy source in its
     // description (and the `sources` hint of `memory_recent`). The read tool
     // gained the optional reuse session id and the non-read-only annotation
     // (`readOnlyHint: false`) because a device read appends a local feedback
@@ -1589,7 +1589,7 @@ fn mcp_lists_six_tools_with_a_recent_and_qualified_tool_and_unchanged_neighbours
     // `serde_json::to_string(tool)`.
     assert_eq!(
         sha256_hex(serde_json::to_string(&tools[0]).unwrap().as_bytes()),
-        "8d26371a6de1cf3210862a964d0207c40c8170adb930c81f8eef835f910eb0a5"
+        "6376874da796493e7e6e1b23ffc8bf341b17799fb03fa62014ac4ff7827d28d2"
     );
     assert_eq!(
         sha256_hex(serde_json::to_string(&tools[1]).unwrap().as_bytes()),
@@ -1626,7 +1626,7 @@ fn mcp_lists_six_tools_with_a_recent_and_qualified_tool_and_unchanged_neighbours
     let sources_description = properties["sources"]["description"]
         .as_str()
         .expect("the sources field documents its values");
-    for id in ["claude_code", "opencode", "codex", "dsh"] {
+    for id in ["claude_code", "opencode", "codex", "workbuddy", "dsh"] {
         assert!(
             sources_description.contains(id),
             "the sources description names {id}: {sources_description}"

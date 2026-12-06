@@ -25,6 +25,7 @@ use crate::recall::providers::codex::{
 };
 use crate::recall::providers::dsh::{self, DshEventOutcome};
 use crate::recall::providers::hermes;
+use crate::recall::providers::workbuddy::{self, WorkbuddyRecordOutcome};
 use crate::recall::refs::{
     is_valid_json_pointer, parse_content_pointer, Fingerprint, HitRef, Locator,
 };
@@ -359,6 +360,9 @@ pub fn memory_read_with(
         ),
         SourceKind::Codex => reference.schema_gen == SCHEMA_CODEX_ROLLOUT_V1,
         SourceKind::ClaudeCode => reference.schema_gen == SCHEMA_CLAUDE_JSONL_V1,
+        SourceKind::Workbuddy => {
+            reference.schema_gen == crate::recall::contract::SCHEMA_WORKBUDDY_JSONL_V1
+        }
         SourceKind::Dsh => reference.schema_gen == SCHEMA_DSH_JSONL,
         SourceKind::Hermes => {
             reference.schema_gen == crate::recall::contract::SCHEMA_HERMES_SQLITE_V1
@@ -476,6 +480,19 @@ pub fn memory_read_with(
             Vec::new(),
         );
     }
+    if options.strict_snapshot && source.kind == SourceKind::Workbuddy {
+        // WorkBuddy transcripts are live append files under a projects tree
+        // that also carries sidecar tool results: a copy could freeze a
+        // half-written line. Refuse explicitly and copy nothing.
+        return ReadResponse::failure(
+            &RecallError::new(
+                codes::DB_UNAVAILABLE,
+                "--strict-snapshot is not supported for workbuddy sources \
+                 (strict_snapshot_unsupported_for_workbuddy_root)",
+            ),
+            Vec::new(),
+        );
+    }
     if options.strict_snapshot && source.kind == SourceKind::Memfiles {
         // A memfiles root is a common ancestor such as `~/.config`; copying it
         // would clone unrelated configuration. Readback already verifies the
@@ -545,6 +562,7 @@ pub fn memory_read_with(
     let window = if snapshot.is_none()
         && source.kind != SourceKind::Codex
         && source.kind != SourceKind::ClaudeCode
+        && source.kind != SourceKind::Workbuddy
         && source.kind != SourceKind::Dsh
         && source.kind != SourceKind::Memfiles
         && source.kind != SourceKind::HostInstr
@@ -565,6 +583,7 @@ pub fn memory_read_with(
         SourceKind::Opencode => read_opencode(source, request, &read_root),
         SourceKind::Codex => read_codex(source, request, &read_root),
         SourceKind::ClaudeCode => read_claude_code(source, request, &read_root),
+        SourceKind::Workbuddy => read_workbuddy(source, request, &read_root),
         SourceKind::Dsh => read_dsh(source, request, &read_root),
         SourceKind::Hermes => Err(RecallError::new(
             codes::REF_READ_FAILED,
@@ -2595,6 +2614,267 @@ pub(crate) fn scan_claude_stream(
     })
 }
 
+/// `workbuddy-jsonl-v1` readback: one transcript line is one record, and the
+/// locator's JSON pointer selects one projected unit inside it.
+///
+/// `rel_path` is the carrier (`<project>/<session>.jsonl` or
+/// `<project>/<session>/subagents/agent-*.jsonl`); the record is re-projected
+/// and the unit at `pointer` must reproduce the referenced text exactly.
+fn read_workbuddy(
+    source: &SourceConfig,
+    request: &ReadRequest,
+    read_root: &Path,
+) -> Result<ReadOutcome, RecallError> {
+    let reference = &request.reference;
+    let locator = &reference.locator;
+    let session_id = locator.session_id.as_deref().unwrap_or("");
+    if session_id.is_empty() {
+        return Err(RecallError::new(
+            codes::REF_LOCATOR_MISSING,
+            "workbuddy locator requires a session_id",
+        ));
+    }
+    if locator.record_index.is_none() {
+        return Err(RecallError::new(
+            codes::REF_LOCATOR_MISSING,
+            "workbuddy locator requires a record_index",
+        ));
+    }
+    let pointer = locator.pointer.as_deref().unwrap_or("");
+    if !is_valid_json_pointer(pointer) {
+        return Err(RecallError::new(
+            codes::REF_LOCATOR_MISSING,
+            "workbuddy locator requires a JSON pointer",
+        ));
+    }
+    let path = safe_rollout_join(read_root, &reference.rel_path)
+        .ok_or_else(|| RecallError::new(codes::REF_LOCATOR_MISSING, "unsafe rel_path"))?;
+    // The carrier must stay inside the configured root (not merely inside the
+    // read root), so a hand-written ref can never leave the source.
+    if crate::recall::port::reader::rel_from_root(&source.root, &path).is_none() {
+        return Err(RecallError::new(
+            codes::REF_LOCATOR_MISSING,
+            "carrier is outside the configured workbuddy root",
+        ));
+    }
+    let root_str = read_root.to_string_lossy().to_string();
+    if crate::recall::port::reader::rel_from_root(&root_str, &path).is_none() {
+        return Err(RecallError::new(
+            codes::REF_LOCATOR_MISSING,
+            "carrier is outside the read root",
+        ));
+    }
+    let file = File::open(&path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            RecallError::new(codes::REF_LOCATOR_MISSING, "carrier does not exist")
+        } else {
+            RecallError::new(
+                codes::REF_READ_FAILED,
+                format!("carrier cannot be read: {err}"),
+            )
+        }
+    })?;
+    let reader = std::io::BufReader::with_capacity(256 * 1024, file);
+    scan_workbuddy_stream(reader, request)
+}
+
+/// The [`read_workbuddy`] record scan over any transcript stream.
+fn scan_workbuddy_stream(
+    mut reader: impl std::io::BufRead,
+    request: &ReadRequest,
+) -> Result<ReadOutcome, RecallError> {
+    let reference = &request.reference;
+    let locator = &reference.locator;
+    let session_id = locator.session_id.as_deref().unwrap_or("");
+    if session_id.is_empty() {
+        return Err(RecallError::new(
+            codes::REF_LOCATOR_MISSING,
+            "workbuddy locator requires a session_id",
+        ));
+    }
+    let record_index = locator.record_index.ok_or_else(|| {
+        RecallError::new(
+            codes::REF_LOCATOR_MISSING,
+            "workbuddy locator requires a record_index",
+        )
+    })?;
+    let pointer = locator.pointer.as_deref().unwrap_or("");
+    if !is_valid_json_pointer(pointer) {
+        return Err(RecallError::new(
+            codes::REF_LOCATOR_MISSING,
+            "workbuddy locator requires a JSON pointer",
+        ));
+    }
+    let mut preceding: VecDeque<(Locator, String)> =
+        VecDeque::with_capacity(request.context_before);
+    let mut following: Vec<(Locator, String)> = Vec::new();
+    let mut target: Option<(Locator, String)> = None;
+    let mut target_row_sha256: Option<String> = None;
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut index: u64 = 0;
+    let mut scan_bytes: u64 = 0;
+    loop {
+        if target.is_some() && following.len() >= request.context_after {
+            break;
+        }
+        buffer.clear();
+        let line = read_line_bounded(
+            &mut reader,
+            &mut buffer,
+            workbuddy::WORKBUDDY_SCAN_LIMIT_BYTES,
+            target.is_none(),
+        )
+        .map_err(|err| RecallError::new(codes::REF_READ_FAILED, format!("read failed: {err}")))?;
+        let (consumed, terminated, too_long) = match line {
+            BoundedLine::Eof => break,
+            BoundedLine::Line {
+                consumed,
+                terminated,
+                too_long,
+            } => (consumed, terminated, too_long),
+        };
+        scan_bytes = scan_bytes.saturating_add(consumed);
+        if target.is_none() && too_long {
+            return Err(RecallError::new(
+                codes::REF_READ_FAILED,
+                "workbuddy readback hit a record above the decompressed scan limit",
+            ));
+        }
+        if too_long {
+            break;
+        }
+        if target.is_none() && scan_bytes > workbuddy::WORKBUDDY_SCAN_LIMIT_BYTES {
+            return Err(RecallError::new(
+                codes::REF_READ_FAILED,
+                "workbuddy readback exceeded the scan limit before the record",
+            ));
+        }
+        while matches!(buffer.last(), Some(b'\n') | Some(b'\r')) {
+            buffer.pop();
+        }
+        if !terminated {
+            // Half-written final line of a live append: not a record.
+            break;
+        }
+        if buffer.is_empty() {
+            index += 1;
+            continue;
+        }
+        let Ok(value) = serde_json::from_slice::<Value>(&buffer) else {
+            index += 1;
+            continue;
+        };
+        let row_sha256 = sha256_hex(&buffer);
+        let units = match workbuddy::project_record(&value) {
+            WorkbuddyRecordOutcome::Units(units) => units,
+            _ => Vec::new(),
+        };
+        if index == record_index && target.is_none() {
+            let unit = units
+                .iter()
+                .find(|unit| unit.pointer == pointer)
+                .ok_or_else(|| {
+                    RecallError::new(
+                        codes::REF_LOCATOR_MISSING,
+                        "locator pointer does not match the current record projection",
+                    )
+                })?;
+            if unit.text.is_empty() {
+                return Err(RecallError::new(
+                    codes::REF_OUT_OF_RANGE,
+                    "the projected unit is empty",
+                ));
+            }
+            verify_projection_range(
+                &unit.text,
+                &reference.text_range,
+                &reference.fingerprint.range_sha256,
+            )?;
+            target_row_sha256 = Some(row_sha256);
+            target = Some((
+                Locator::codex(
+                    session_id,
+                    locator.message_id.as_deref(),
+                    record_index,
+                    pointer,
+                ),
+                unit.text.clone(),
+            ));
+        } else if target.is_none() {
+            if request.context_before > 0 {
+                for unit in &units {
+                    if unit.text.trim().is_empty() {
+                        continue;
+                    }
+                    if preceding.len() == request.context_before {
+                        preceding.pop_front();
+                    }
+                    preceding.push_back((
+                        Locator::codex(
+                            session_id,
+                            locator.message_id.as_deref(),
+                            index,
+                            &unit.pointer,
+                        ),
+                        unit.text.clone(),
+                    ));
+                }
+            }
+        } else {
+            for unit in &units {
+                if unit.text.trim().is_empty() {
+                    continue;
+                }
+                following.push((
+                    Locator::codex(
+                        session_id,
+                        locator.message_id.as_deref(),
+                        index,
+                        &unit.pointer,
+                    ),
+                    unit.text.clone(),
+                ));
+                if following.len() >= request.context_after {
+                    break;
+                }
+            }
+        }
+        index += 1;
+    }
+
+    let Some(target) = target else {
+        return Err(RecallError::new(
+            codes::REF_LOCATOR_MISSING,
+            "record_index is not present in the carrier",
+        ));
+    };
+
+    let mut warnings = Vec::new();
+    if let Some(expected) = &reference.fingerprint.row_sha256 {
+        if target_row_sha256.as_deref() != Some(expected.as_str()) {
+            warnings.push(WarningEntry::file_stale(
+                Some(reference.source_id.clone()),
+                Some(serde_json::json!({
+                    "expected": expected,
+                    "observed": target_row_sha256,
+                })),
+            ));
+        }
+    }
+
+    let mut windows: Vec<(Locator, String)> =
+        Vec::with_capacity(preceding.len() + 1 + following.len());
+    windows.extend(preceding);
+    windows.push(target);
+    windows.extend(following.into_iter().take(request.context_after));
+    let (segments, truncated) = assemble_codex_segments(windows, request.max_bytes)?;
+    Ok(ReadOutcome {
+        segments,
+        warnings,
+        truncated,
+    })
+}
+
 fn read_archive(
     source: &SourceConfig,
     request: &ReadRequest,
@@ -3688,6 +3968,36 @@ fn locator_without_marker(value: &Value, schema_gen: &str) -> Result<Locator, Re
         SCHEMA_CLAUDE_JSONL_V1 => {
             // Same coordinate shape as a Codex rollout: one JSONL line, one
             // JSON pointer inside that line.
+            reject_unknown(
+                map,
+                &[
+                    "session_id",
+                    "message_id",
+                    "record_index",
+                    "pointer",
+                    "archive_fallback",
+                ],
+                "ref.locator",
+            )?;
+            let pointer = required_string(map, "pointer", "ref.locator")?;
+            if !is_valid_json_pointer(&pointer) {
+                return Err(RecallError::invalid(
+                    "ref.locator.pointer",
+                    "invalid_pointer",
+                    "pointer must be a JSON pointer starting with /",
+                ));
+            }
+            let record_index = required_u64(map, "record_index", "ref.locator")?;
+            let message_id = optional_string(map, "message_id", "ref.locator")?;
+            Ok(Locator::codex(
+                &required_string(map, "session_id", "ref.locator")?,
+                message_id.as_deref(),
+                record_index,
+                &pointer,
+            ))
+        }
+        crate::recall::contract::SCHEMA_WORKBUDDY_JSONL_V1 => {
+            // WorkBuddy uses the same coordinate shape as Claude Code.
             reject_unknown(
                 map,
                 &[

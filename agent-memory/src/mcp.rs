@@ -226,7 +226,7 @@ fn tools_list() -> Value {
                 "type": "array",
                 "items": {"type": "string", "minLength": 1},
                 "minItems": 1,
-                "description": "Session source ids: the source_id of session-type sources in recall.json (default install: claude_code, opencode, codex, dsh, with underscores). Omit to include every enabled session source."
+                "description": "Session source ids: the source_id of session-type sources in recall.json (opencode, codex, claude_code, workbuddy, dsh, hermes). Omit to include every enabled session source."
             },
             "session_id": {
                 "type": "string",
@@ -260,7 +260,7 @@ fn tools_list() -> Value {
         "tools": [
             {
                 "name": MCP_TOOL_NAMES[0],
-                "description": "Read-only unified recall across KB, device notes, OpenCode, Codex, Claude Code and DSH history; optional session_id filtering, no Archive required. Identifier lookups (error codes, paths, version numbers, parameters, session ids) use mode=\"exact\": the local trigram index with AND-ed terms, filters (since/until/roles/kinds/session_kinds), ordering (newest/oldest/relevance) and group_by_session. Conceptual, fuzzy or reworded recall uses the default mode: full-text bm25 and local conversation vectors fused by rank, deduped by session; it accepts since/until/roles/kinds/session_kinds, and order or group_by_session makes it run as exact (detail.resolved_mode says which path answered). A source without an index reports INDEX_REQUIRED for those requests: run agent-memory index. mode=\"legacy\" forces the old scan and rejects those keys. Use memory_read on a hit ref to fetch the surrounding text; context=\"turn\" returns the whole turn where the source proves turn order. When a result set is empty, check source_status[].detail.coverage first: the index may be behind the source data (stale_since).",
+                "description": "Read-only unified recall across KB, device notes, OpenCode, Codex, Claude Code, WorkBuddy and DSH history; optional session_id filtering, no Archive required. Identifier lookups (error codes, paths, version numbers, parameters, session ids) use mode=\"exact\": the local trigram index with AND-ed terms, filters (since/until/roles/kinds/session_kinds), ordering (newest/oldest/relevance) and group_by_session. Conceptual, fuzzy or reworded recall uses the default mode: full-text bm25 and local conversation vectors fused by rank, deduped by session; it accepts since/until/roles/kinds/session_kinds, and order or group_by_session makes it run as exact (detail.resolved_mode says which path answered). A source without an index reports INDEX_REQUIRED for those requests: run agent-memory index. mode=\"legacy\" forces the old scan and rejects those keys. Use memory_read on a hit ref to fetch the surrounding text; context=\"turn\" returns the whole turn where the source proves turn order. When a result set is empty, check source_status[].detail.coverage first: the index may be behind the source data (stale_since).",
                 "inputSchema": search_schema,
                 "annotations": {"readOnlyHint": true}
             },
@@ -272,7 +272,7 @@ fn tools_list() -> Value {
             },
             {
                 "name": MCP_TOOL_NAMES[2],
-                "description": "Read-only, real-time (no index) listing of the most recently active interactive sessions across OpenCode, Codex, Claude Code and DSH, with each session's last turns; every tail ref can be handed to memory_read for the full text. Times ending in Z are UTC; when telling the user when a session was last active, use last_activity_local.",
+                "description": "Read-only, real-time (no index) listing of the most recently active interactive sessions across OpenCode, Codex, Claude Code, WorkBuddy and DSH, with each session's last turns; every tail ref can be handed to memory_read for the full text. Times ending in Z are UTC; when telling the user when a session was last active, use last_activity_local.",
                 "inputSchema": recent_schema,
                 "annotations": {"readOnlyHint": true}
             },

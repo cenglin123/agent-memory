@@ -63,6 +63,7 @@ use crate::recall::providers::claude_code::{self, ClaudeRecordOutcome, ClaudeUni
 use crate::recall::providers::codex::{project_record, RecordOutcome};
 use crate::recall::providers::dsh::{self, DshEventOutcome, DshSessionMeta};
 use crate::recall::providers::hermes;
+use crate::recall::providers::workbuddy::{self, WorkbuddyRecordOutcome, WorkbuddyUnit};
 use crate::recall::refs::Locator;
 use crate::recall::semantic::embed::EmbeddingPlan;
 use regex::Regex;
@@ -270,7 +271,7 @@ pub fn index_source(
     };
     let result = match source.kind {
         SourceKind::Opencode => build_opencode(config, source, &path, rebuild, fallback.as_ref()),
-        SourceKind::Codex | SourceKind::ClaudeCode => {
+        SourceKind::Codex | SourceKind::ClaudeCode | SourceKind::Workbuddy => {
             build_jsonl(source, &path, rebuild, fallback.as_ref())
         }
         SourceKind::Dsh => build_dsh(source, &path, rebuild, fallback.as_ref()),
@@ -3459,6 +3460,8 @@ fn build_jsonl(
         SourceKind::Codex => codex_files(source)?,
         SourceKind::ClaudeCode => claude_code::transcript_files(Path::new(&source.root))
             .map_err(BuildError::Unavailable)?,
+        SourceKind::Workbuddy => workbuddy::transcript_files(Path::new(&source.root))
+            .map_err(BuildError::Unavailable)?,
         _ => return Err(BuildError::Unsupported("not a JSONL source".to_string())),
     };
     let mut conn = open_writable(index_path)
@@ -3866,6 +3869,9 @@ pub(crate) fn scan_jsonl_reader<R: std::io::BufRead>(
         let units = match source.kind {
             SourceKind::Codex => {
                 codex_record_units(rel_path, line_index, &value, &row_sha256, marker)
+            }
+            SourceKind::Workbuddy => {
+                workbuddy_record_units(rel_path, line_index, &value, &row_sha256)
             }
             _ => claude_record_units(rel_path, line_index, &value, &row_sha256),
         };
@@ -4405,6 +4411,64 @@ pub(crate) fn claude_record_units(
     let timestamp_ms = meta.timestamp_ms.unwrap_or(0);
     let mut out = Vec::new();
     for ClaudeUnit {
+        pointer,
+        text,
+        role,
+        kind,
+    } in units
+    {
+        if text.trim().is_empty() {
+            continue;
+        }
+        let (indexed, truncated) = if kind == UNIT_KIND_TOOL_OUTPUT {
+            truncate_chars(&text, TOOL_OUTPUT_MAX_CHARS)
+        } else {
+            (text.clone(), false)
+        };
+        out.push(Unit {
+            session_id: session_id.clone(),
+            session_kind,
+            title: session_id.clone(),
+            rel_path: rel_path.to_string(),
+            locator: Locator::codex(&session_id, meta.uuid.as_deref(), line_index, &pointer),
+            timestamp_ms,
+            role,
+            kind,
+            text: indexed,
+            range_len: text.len() as u64,
+            range_lines: super::projection_line_end(&text),
+            range_sha256: sha256_hex(text.as_bytes()),
+            row_sha256: Some(row_sha256.to_string()),
+            truncated,
+            origin: ORIGIN_LIVE,
+            ..Unit::default()
+        });
+    }
+    out
+}
+
+pub(crate) fn workbuddy_record_units(
+    rel_path: &str,
+    line_index: u64,
+    value: &Value,
+    row_sha256: &str,
+) -> Vec<Unit> {
+    let meta = workbuddy::record_meta(value);
+    let session_id = meta
+        .session_id
+        .clone()
+        .or_else(|| workbuddy::infer_session_id(rel_path))
+        .unwrap_or_default();
+    if session_id.is_empty() {
+        return Vec::new();
+    }
+    let WorkbuddyRecordOutcome::Units(units) = workbuddy::project_record(value) else {
+        return Vec::new();
+    };
+    let session_kind = crate::recall::fulltext::workbuddy_session_kind(rel_path);
+    let timestamp_ms = meta.timestamp_ms.unwrap_or(0);
+    let mut out = Vec::new();
+    for WorkbuddyUnit {
         pointer,
         text,
         role,

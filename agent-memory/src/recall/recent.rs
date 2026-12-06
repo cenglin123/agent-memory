@@ -23,15 +23,18 @@ use crate::recall::contract::{
     codes, search_exit_code, status, status_for_code, status_priority, ErrorEntry, RecallError,
     SourceStatus, WarningEntry, ALL_ROLES, ALL_SESSION_KINDS, CONTRACT_VERSION, ROLE_ASSISTANT,
     ROLE_TOOL, ROLE_USER, SCHEMA_CLAUDE_JSONL_V1, SCHEMA_CODEX_ROLLOUT_V1, SCHEMA_DSH_JSONL,
-    SCHEMA_HERMES_SQLITE_V1, SCHEMA_SQLITE_V2, SOURCE_KIND_CLAUDE_CODE, SOURCE_KIND_CODEX,
-    SOURCE_KIND_DSH, SOURCE_KIND_HERMES, SOURCE_KIND_OPENCODE, UNIT_KIND_TEXT,
+    SCHEMA_HERMES_SQLITE_V1, SCHEMA_SQLITE_V2, SCHEMA_WORKBUDDY_JSONL_V1, SOURCE_KIND_CLAUDE_CODE,
+    SOURCE_KIND_CODEX, SOURCE_KIND_DSH, SOURCE_KIND_HERMES, SOURCE_KIND_OPENCODE,
+    SOURCE_KIND_WORKBUDDY, UNIT_KIND_TEXT,
 };
 use crate::recall::fulltext::build::{
     claude_record_units, codex_files, codex_marker_from_reader, codex_record_units,
-    dsh_record_units, opencode_part_units, opencode_units, truncate_chars, BuildError, CodexMarker,
+    dsh_record_units, opencode_part_units, opencode_units, truncate_chars, workbuddy_record_units,
+    BuildError, CodexMarker,
 };
 use crate::recall::fulltext::{
     claude_session_kind_with_entrypoint, codex_session_kind, opencode_session_kind, rfc3339,
+    workbuddy_session_kind,
 };
 use crate::recall::hash::{root_sha256, sha256_hex, TextRange};
 use crate::recall::port::model::map_sqlite_error;
@@ -83,10 +86,11 @@ pub const RECENT_DEFAULT_MAX_BYTES: usize = 65_536;
 pub const RECENT_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 /// The session-bearing source kinds `memory_recent` enumerates by default.
-pub const RECENT_SOURCE_KINDS: [&str; 5] = [
+pub const RECENT_SOURCE_KINDS: [&str; 6] = [
     SOURCE_KIND_OPENCODE,
     SOURCE_KIND_CODEX,
     SOURCE_KIND_CLAUDE_CODE,
+    SOURCE_KIND_WORKBUDDY,
     SOURCE_KIND_DSH,
     SOURCE_KIND_HERMES,
 ];
@@ -620,7 +624,7 @@ pub fn memory_recent_with(
                         "not_a_session_source",
                         format!(
                             "source {source_id} has kind {}; memory_recent only enumerates \
-                             opencode, codex, claude_code, dsh and hermes sessions",
+                             opencode, codex, claude_code, workbuddy, dsh and hermes sessions",
                             source.kind.as_str()
                         ),
                     ));
@@ -759,6 +763,7 @@ fn collect_source(source: &SourceConfig, request: &RecentRequest) -> Collected {
         SourceKind::Opencode => collect_opencode(source, request),
         SourceKind::Codex => collect_codex(source, request),
         SourceKind::ClaudeCode => collect_claude(source, request),
+        SourceKind::Workbuddy => collect_workbuddy(source, request),
         SourceKind::Dsh => collect_dsh(source, request),
         SourceKind::Hermes => collect_hermes(source, request),
         SourceKind::Kb
@@ -1489,6 +1494,258 @@ fn claude_candidate(
         },
         warnings,
     )))
+}
+
+// ---------------------------------------------------------------------------
+// WorkBuddy (top-level JSONL transcripts)
+// ---------------------------------------------------------------------------
+
+fn collect_workbuddy(source: &SourceConfig, request: &RecentRequest) -> Collected {
+    let root = Path::new(&source.root);
+    let mut files: Vec<(String, PathBuf, i64)> = Vec::new();
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) => {
+            return Collected::unavailable(
+                &source.source_id,
+                codes::SOURCE_ROOT_INVALID,
+                "root_unreadable",
+                format!(
+                    "workbuddy root cannot be enumerated: {}: {error}",
+                    root.display()
+                ),
+            )
+        }
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() || file_type.is_symlink() {
+            continue;
+        }
+        let project = entry.file_name().to_string_lossy().to_string();
+        let Ok(children) = std::fs::read_dir(entry.path()) else {
+            continue;
+        };
+        for child in children.flatten() {
+            let Ok(kind) = child.file_type() else {
+                continue;
+            };
+            // Top-level transcripts only: `<session>/subagents/*.jsonl` is a
+            // worker transcript and is not a session candidate.
+            if !kind.is_file() || kind.is_symlink() {
+                continue;
+            }
+            let name = child.file_name().to_string_lossy().to_string();
+            if !crate::recall::providers::workbuddy::is_transcript_name(&name) {
+                continue;
+            }
+            let mtime = mtime_ms(&child.path()).unwrap_or(0);
+            files.push((format!("{project}/{name}"), child.path(), mtime));
+        }
+    }
+    if let Some(target) = request.session_id.as_deref() {
+        files.retain(|(rel_path, _, _)| {
+            crate::recall::providers::workbuddy::infer_session_id(rel_path).as_deref()
+                == Some(target)
+        });
+    } else if let Some(floor) = since_mtime_floor(request) {
+        files.retain(|(_, _, mtime)| *mtime == 0 || *mtime >= floor);
+    }
+    files.sort_by(|left, right| right.2.cmp(&left.2).then_with(|| left.0.cmp(&right.0)));
+
+    let window = (request.limit * RECENT_CANDIDATE_FACTOR)
+        .max(RECENT_MIN_CANDIDATES)
+        .min(files.len());
+    let mut accepted: Vec<Candidate> = Vec::new();
+    let mut unreadable = 0u64;
+    let mut collected = Collected::new(&source.source_id, status::OK);
+    for (rel_path, path, mtime) in files.into_iter().take(window) {
+        collected.scanned_candidates += 1;
+        match workbuddy_candidate(source, &rel_path, &path, mtime, request) {
+            Ok(Some((candidate, warnings))) => {
+                if !wanted(
+                    &candidate.session_id,
+                    candidate.session_kind,
+                    candidate.last_activity_ms,
+                    request,
+                ) {
+                    continue;
+                }
+                accepted.push(candidate);
+                collected.warnings.extend(warnings);
+            }
+            Ok(None) => {}
+            Err(_) => unreadable += 1,
+        }
+    }
+    if unreadable > 0 {
+        collected.status = status::PARTIAL;
+        collected.code = Some(codes::RECORD_SKIPPED);
+        collected.message = Some(format!(
+            "workbuddy transcripts could not be read (unreadable={unreadable})"
+        ));
+    }
+    collected.sessions = accepted;
+    collected
+}
+
+fn workbuddy_candidate(
+    source: &SourceConfig,
+    rel_path: &str,
+    path: &Path,
+    mtime: i64,
+    request: &RecentRequest,
+) -> Result<Option<(Candidate, Vec<WarningEntry>)>, std::io::Error> {
+    let head = read_head_values(path, RECENT_HEAD_WINDOW_BYTES)?;
+
+    let mut session_id: Option<String> = None;
+    let mut cwd: Option<String> = None;
+    let mut title: Option<String> = None;
+
+    for (_, value) in &head {
+        let meta = crate::recall::providers::workbuddy::record_meta(value);
+        if session_id.is_none() {
+            session_id = meta.session_id.clone();
+        }
+        if cwd.is_none() {
+            cwd = value
+                .get("cwd")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+        }
+        if title.is_none() {
+            title = crate::recall::providers::workbuddy::session_title(value);
+        }
+    }
+
+    let mut window_bytes = RECENT_TAIL_WINDOW_BYTES;
+    let (turns, conversation_ms, any_record_ms, window_truncated) = loop {
+        let tail = read_tail_lines(
+            path,
+            window_bytes,
+            request.tail_turns > 0 && !request.fast_scan,
+        )?;
+        let mut turns: Vec<RawTurn> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut conversation_ms: Option<i64> = None;
+        let mut any_record_ms: Option<i64> = None;
+        for line in tail.lines.iter().rev() {
+            let Ok(value) = serde_json::from_slice::<Value>(&line.bytes) else {
+                continue;
+            };
+            let meta = crate::recall::providers::workbuddy::record_meta(&value);
+            if session_id.is_none() {
+                session_id = meta.session_id.clone();
+            }
+            if let Some(ms) = meta.timestamp_ms {
+                if any_record_ms.is_none() {
+                    any_record_ms = Some(ms);
+                }
+                if conversation_ms.is_none() && workbuddy_is_conversation_record(&value) {
+                    conversation_ms = Some(ms);
+                }
+            }
+            if cwd.is_none() {
+                cwd = value
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string);
+            }
+            if title.is_none() {
+                title = crate::recall::providers::workbuddy::session_title(&value);
+            }
+            if request.tail_turns == 0 {
+                continue;
+            }
+            if turns.len() >= request.tail_turns {
+                // Older lines cannot change the answer once the requested turns
+                // are collected (the clocks above are already updated).
+                continue;
+            }
+            let row_sha256 = sha256_hex(&line.bytes);
+            for unit in workbuddy_record_units(rel_path, line.index, &value, &row_sha256)
+                .iter()
+                .rev()
+            {
+                // Recent tails are the conversation itself: message text only,
+                // never reasoning or tool traffic.
+                if unit.kind != UNIT_KIND_TEXT || !request.wants_role(unit.role) {
+                    continue;
+                }
+                if !seen.insert(format!("{}|{}", unit.locator.compact_json(), unit.kind)) {
+                    continue;
+                }
+                turns.push(raw_turn(
+                    source,
+                    SOURCE_KIND_WORKBUDDY,
+                    SCHEMA_WORKBUDDY_JSONL_V1,
+                    rel_path,
+                    unit,
+                    request.max_chars_per_turn,
+                ));
+                if turns.len() >= request.tail_turns {
+                    break;
+                }
+            }
+        }
+        turns.truncate(request.tail_turns);
+        turns.reverse();
+        let short = turns.len() < request.tail_turns || conversation_ms.is_none();
+        if !short || !tail.window_truncated || window_bytes >= RECENT_TAIL_WINDOW_MAX_BYTES {
+            break (turns, conversation_ms, any_record_ms, tail.window_truncated);
+        }
+        window_bytes = (window_bytes * RECENT_TAIL_WINDOW_GROWTH).min(RECENT_TAIL_WINDOW_MAX_BYTES);
+    };
+
+    let session_id = session_id
+        .or_else(|| crate::recall::providers::workbuddy::infer_session_id(rel_path))
+        .unwrap_or_else(|| rel_path.to_string());
+    let last_activity_ms = conversation_ms
+        .or(any_record_ms)
+        .or((mtime > 0).then_some(mtime));
+    let session_kind = workbuddy_session_kind(rel_path);
+
+    let mut warnings = Vec::new();
+    if request.tail_turns > 0 && window_truncated && turns.len() < request.tail_turns {
+        warnings.push(WarningEntry {
+            scope: "recent",
+            source_id: Some(source.source_id.clone()),
+            hit_id: None,
+            code: crate::recall::contract::WARN_RECENT_TAIL_WINDOW,
+            detail: Some(json!({
+                "reason": "tail_window",
+                "rel_path": rel_path,
+                "window_bytes": window_bytes,
+            })),
+        });
+    }
+
+    Ok(Some((
+        Candidate {
+            source_id: source.source_id.clone(),
+            session_id,
+            session_kind,
+            title,
+            cwd,
+            last_activity_ms,
+            tail: turns,
+        },
+        warnings,
+    )))
+}
+
+/// A WorkBuddy record that carries a conversation turn. Only `message` records
+/// (the owner prompt and the model answer) count as turns; reasoning and tool
+/// records move the clock but are not tail turns.
+fn workbuddy_is_conversation_record(value: &Value) -> bool {
+    matches!(
+        value.get("type").and_then(Value::as_str),
+        Some("message") | Some("reasoning") | Some("function_call") | Some("function_call_result")
+    )
 }
 
 // ---------------------------------------------------------------------------

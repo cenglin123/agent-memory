@@ -134,7 +134,9 @@ pub fn source_stale_since_for(source: &SourceConfig, meta: &IndexMeta) -> Option
 fn stale_since(source: &SourceConfig, meta: &IndexMeta) -> Option<i64> {
     match source.kind {
         SourceKind::Opencode => opencode_stale_since(source, meta),
-        SourceKind::Codex | SourceKind::ClaudeCode => jsonl_stale_since(source, meta),
+        SourceKind::Codex | SourceKind::ClaudeCode | SourceKind::Workbuddy => {
+            jsonl_stale_since(source, meta)
+        }
         SourceKind::Dsh => dsh_stale_since(source, meta),
         SourceKind::Hermes => hermes_stale_since(source, meta),
         SourceKind::Device => files_stale_since(source, meta),
@@ -169,6 +171,9 @@ fn jsonl_stale_since(source: &SourceConfig, meta: &IndexMeta) -> Option<i64> {
         serde_json::from_value::<super::watermark::JsonlWatermark>(meta.watermark.clone()).ok()?;
     let files: Vec<(String, PathBuf)> = match source.kind {
         SourceKind::Codex => super::build::codex_files(source).ok()?,
+        SourceKind::Workbuddy => {
+            crate::recall::providers::workbuddy::transcript_files(Path::new(&source.root)).ok()?
+        }
         _ => {
             crate::recall::providers::claude_code::transcript_files(Path::new(&source.root)).ok()?
         }

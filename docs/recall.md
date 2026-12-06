@@ -75,6 +75,17 @@ Read-only unified recall core for the "最小统一回忆" contract:
   never the owner's words, and `task-notification` attachments,
   `queue-operation` and `api-request-blob` records are not projected at all
   (they repeat the same text).
+- **WorkBuddy search** (`workbuddy-jsonl-v1`) over an explicitly configured
+  WorkBuddy projects root `<root>/<project>/<session-id>.jsonl` (plus
+  `<root>/<project>/<session-id>/subagents/agent-*.jsonl`). It is a JSONL
+  transcript like Claude Code but with a different record schema: `message`
+  (`input_text` / `output_text` blocks), `reasoning` (`rawContent[]`), and
+  separate `function_call` / `function_call_result` records. The ref is
+  `{session_id, message_id?, record_index, pointer}` and readback re-projects
+  the addressed block with the same fail-closed `text_range` +
+  `range_sha256` check. `--strict-snapshot` is refused (live append tree).
+  See "WorkBuddy transcripts" below for the record mapping and the
+  Claude Code differences.
 - **DSH search** (`dsh-jsonl`) over an explicitly configured DeepSeek Harness
   sessions root `<root>/<project-slug>/<session-dir>/<carrier>`. The carrier is
   the highest immutable generation in the directory (`session.jsonl.zstd` for
@@ -162,6 +173,64 @@ only for `opencode` and `codex` sources, and must stay inside the source
   "cache_root": "C:/Users/x/.agent-memory/cache"
 }
 ```
+
+### WorkBuddy transcripts (`workbuddy-jsonl-v1`)
+
+```json
+{"source_id": "workbuddy", "kind": "workbuddy",
+ "root": "<user-home>/.workbuddy/projects", "enabled": true}
+```
+
+- **Layout.** `<root>/<project-slug>/<session-id>.jsonl` for a top-level
+  session, and `<root>/<project-slug>/<session-id>/subagents/agent-*.jsonl` for
+  a dispatched worker. Both are live append files; `journal.jsonl` is not a
+  transcript and is skipped. The source is read-only: nothing under the
+  WorkBuddy home is written, and `--strict-snapshot` is refused because a copy
+  could freeze a half-written final line.
+- **Records.** One line is one record discriminated by `type`:
+  - `message` — `role` (`user` / `assistant` / …) plus `content[]` blocks of
+    `input_text` (owner prompt) and `output_text` (model answer); each block is
+    one `text` unit at pointer `/content/<i>`. A string `content` is one unit at
+    `/content`.
+  - `reasoning` — the model's thinking in `content[]`, or `rawContent[]` when
+    `content` is empty; each `reasoning_text` block is one `reasoning` unit
+    (`role: assistant`) at `/content/<i>` or `/rawContent/<i>`. The thinking is
+    searchable but excluded from `memory_recent` tails.
+  - `function_call` — `name` + `arguments` (a JSON-encoded string). The unit is
+    `name\n<compact arguments>` at `/arguments`, kind `tool_input`,
+    `role: assistant`; invalid JSON falls back to the raw string.
+  - `function_call_result` — `output` (`{"type":"text","text":…}`, a block
+    array, or a string) at `/output/text`, `/output/<i>/text`, or
+    `/output/<i>` for a raw-string array element; kind `tool_output`,
+    `role: tool`. When `output` has no text the display payload
+    `providerData.toolResult.renderer.value` (or `.content`) is used.
+  - `session-meta`, `ai-title`, `file-history-snapshot` and every unknown
+    `type` are counted under `detail.ignored_types` and are not searchable.
+    `ai-title.aiTitle` and `session-meta.meta["codebuddy.ai/sessionTitle"]`
+    supply the `memory_recent` title.
+- **Locator / identity.** `schema_gen = workbuddy-jsonl-v1`; the locator is the
+  same four-coordinate shape as `claude-jsonl-v1`
+  (`session_id`, optional `message_id`, `record_index`, `pointer`), where
+  `message_id` is the record `id` and `record_index` is the 0-based line.
+  `memory_read` re-projects the line and accepts the unit only when the
+  pointer and the byte range match; `row_sha256` drift is a warning, a changed
+  range is `REF_STALE`.
+- **Claude Code differences.** WorkBuddy keeps tool calls and results as their
+  own records instead of `tool_use` / `tool_result` blocks inside a message,
+  so there is no queued-prompt dedup. Reasoning is a first-class record and is
+  indexed as a `reasoning` unit; Claude Code thinking blocks are not. A
+  subagent transcript carries its **own** `sessionId` (not the parent's), so
+  the index stores it as a distinct `worker` session; the lexical path never
+  returns it. Exact mode can include or exclude it with `session_kinds`, and
+  hybrid/auto on a readable index also stores worker rows, so pass
+  `session_kinds: ["interactive"]` to exclude them.
+- **Limits.** The same bounds as the other JSONL providers apply: a line above
+  `WORKBUDDY_SCAN_LIMIT_BYTES` (64 MiB) is skipped and counted, tool output is
+  indexed up to `TOOL_OUTPUT_MAX_CHARS` (20 000 characters) with the full
+  projection still addressable by its ref, a malformed interior line is
+  `RECORD_SKIPPED` (`partial`), and a half-written final line is not a record.
+  A missing or unreadable root is `SOURCE_ROOT_INVALID` (`unavailable`) and
+  never breaks the other sources.
 
 ### DSH session logs (`dsh-jsonl`)
 
@@ -873,7 +942,7 @@ whole part projection (`/content/{i}`).
 | source | watermark | append / update | rebuild |
 |---|---|---|---|
 | OpenCode (`sqlite-v2`) | the source stamp of `opencode.db` and its `-wal` (size, mtime, file identity, WAL checkpoint counter + salts), the highest `rowid` read, and the rolling-reconcile cursor — see "OpenCode rounds" below | rows above the recorded `max_rowid` are projected in the round they appear; an in-place update or a deleted child row is found by the rolling per-session slice within one rotation (48 rounds / 24 h, shorter for a small corpus) | `--rebuild`, identity/schema change, `time_updated` appears/disappears, or `MAX(rowid)` **decreasing** (VACUUM renumbering, a replaced database) |
-| Codex, Claude Code (JSONL) | per file: `size`, `mtime_ns`, indexed byte offset and line count, the head / anchor content probes and the Windows file identity (see "Carrier watermarks" below) | a grown file with a verified prefix resumes at the stored offset, keeping `record_index` continuity; a complete line is required (a half-written tail is never indexed); a file whose bytes are unchanged but whose mtime moved costs two 8 KiB windows instead of a rescan | a shrunk file, a changed file identity, a probe mismatch, or an identity/schema change rebuilds that file (or the whole index) |
+| Codex, Claude Code, WorkBuddy (JSONL) | per file: `size`, `mtime_ns`, indexed byte offset and line count, the head / anchor content probes and the Windows file identity (see "Carrier watermarks" below) | a grown file with a verified prefix resumes at the stored offset, keeping `record_index` continuity; a complete line is required (a half-written tail is never indexed); a file whose bytes are unchanged but whose mtime moved costs two 8 KiB windows instead of a rescan | a shrunk file, a changed file identity, a probe mismatch, or an identity/schema change rebuilds that file (or the whole index) |
 | DSH (`dsh-jsonl`) | per session directory: carrier name, physical `size`, `mtime_ns`, indexed logical line count, the head / anchor probes and the Windows file identity | a grown carrier with a verified prefix resumes after the indexed logical line; titles appended later are applied to the session's existing rows | a shrunk carrier, a new highest generation, a changed file identity or a probe mismatch rebuilds that session |
 | Device notes | per file: `size`, `mtime_ns` | any change re-indexes that file | identity/schema change |
 
@@ -1329,13 +1398,14 @@ Named constants (adjust them here, nowhere else):
 |---|---|---|---|
 | OpenCode | `session_v2.parent_id` non-empty, title starts with `ocsr-`, or title contains `subagent)` | otherwise | — |
 | Claude Code | transcript under `subagents/`, or record `isSidechain: true` | otherwise | — |
+| WorkBuddy | transcript under `<session>/subagents/` (record `sessionId` names the worker) | otherwise | — |
 | Codex | `session_meta.payload.source` contains `exec` or `subagent` | contains `cli`, `vscode` or `app` | missing or unrecognized |
 | DSH | header `origin: "subagent"`, a `parentSession`, or a bare-UUID session directory | otherwise | — |
 
 Device notes have no session concept and are indexed as `unknown`. The lexical
 (scan) path keeps its existing exclusion policy: OpenCode sub-sessions and
-Codex/Claude subagent transcripts are not returned; the index stores them so an
-exact query can include or exclude them with `session_kinds`.
+Codex/Claude/WorkBuddy subagent transcripts are not returned; the index stores
+them so an exact query can include or exclude them with `session_kinds`.
 
 ### Exact-mode request
 
@@ -1587,7 +1657,9 @@ agent-memory memory_recent --config <recall.json> [--request <json|@file>]
 - The activity clock is each host's own session clock: OpenCode
   `session_v2.time_updated`, Codex the `threads` update column, Claude Code
   the newest `type: "user"`/`"assistant"` record or human mid-turn prompt
-  (`queued_command` attachment, timed by its own clock), and DSH the newest
+  (`queued_command` attachment, timed by its own clock), WorkBuddy the newest
+  `message` / `reasoning` / `function_call` / `function_call_result` record,
+  and DSH the newest
   `user/message` / `assistant/message` envelope `time`. Later bookkeeping
   records (`queue-operation`, `system`, `summary`, `task-notification`
   attachments, `file-history-snapshot`, DSH `turn/*` and `step/*`) never move
@@ -1601,7 +1673,10 @@ agent-memory memory_recent --config <recall.json> [--request <json|@file>]
   `<project>/<session>.jsonl` and reads its tail backwards from a 256 KiB
   window that grows ×4 up to 16 MiB until the requested turns and a
   conversation clock are found (large request-snapshot, attachment and image
-  records can fill a fixed window without a single turn); Codex reads the
+  records can fill a fixed window without a single turn); WorkBuddy enumerates
+  top-level `<project>/<session>.jsonl` and reads its tail backwards from the
+  same 256 KiB → 16 MiB window, taking only `message` text as turns; Codex
+  reads the
   state database clock plus the matching rollout tail; DSH enumerates the
   highest generation in every `<project>/<session-dir>`, reads the last 64 MiB
   of the decompressed frame stream (absolute line indices are counted, never
@@ -1610,7 +1685,8 @@ agent-memory memory_recent --config <recall.json> [--request <json|@file>]
   `ref` identical to the one a `memory_search` hit of the same record would
   carry, so `memory_read` reads it back with the same fingerprint check.
   Workers (OpenCode `parent_id`/`ocsr-` title, Claude Code `subagents/` or
-  `isSidechain`, Codex `source=exec/subagent`, DSH `origin=subagent` /
+  `isSidechain`, WorkBuddy `<session>/subagents/`, Codex
+  `source=exec/subagent`, DSH `origin=subagent` /
   `parentSession` / bare-UUID directory, plus Claude `entrypoint` values
   `sdk*`/`print*`) are excluded by default. A `claude -p` session whose
   transcript has no reliable entrypoint stays `interactive` (stated

@@ -28,6 +28,7 @@ pub enum SourceKind {
     Opencode,
     Codex,
     ClaudeCode,
+    Workbuddy,
     Dsh,
     Archive,
     Hermes,
@@ -44,6 +45,7 @@ impl SourceKind {
             SourceKind::Opencode => "opencode",
             SourceKind::Codex => "codex",
             SourceKind::ClaudeCode => "claude_code",
+            SourceKind::Workbuddy => "workbuddy",
             SourceKind::Dsh => "dsh",
             SourceKind::Archive => "archive",
             SourceKind::Hermes => "hermes",
@@ -60,6 +62,7 @@ impl SourceKind {
             "opencode" => Some(SourceKind::Opencode),
             "codex" => Some(SourceKind::Codex),
             "claude_code" => Some(SourceKind::ClaudeCode),
+            "workbuddy" => Some(SourceKind::Workbuddy),
             "dsh" => Some(SourceKind::Dsh),
             "archive" => Some(SourceKind::Archive),
             "hermes" => Some(SourceKind::Hermes),
@@ -77,6 +80,7 @@ impl SourceKind {
             SourceKind::Opencode
                 | SourceKind::Codex
                 | SourceKind::ClaudeCode
+                | SourceKind::Workbuddy
                 | SourceKind::Dsh
                 | SourceKind::Hermes
                 | SourceKind::Device
@@ -458,7 +462,7 @@ impl RecallConfig {
                 return Err(RecallError::invalid(
                     &format!("sources[{index}].kind"),
                     "unsupported_kind",
-                    "kind must be one of kb, device, docs, opencode, codex, claude_code, dsh, hermes, archive, memfiles",
+                    "kind must be one of kb, device, docs, opencode, codex, claude_code, workbuddy, dsh, hermes, archive, memfiles",
                 ));
             }
         }
@@ -745,7 +749,7 @@ fn parse_source(value: &Value, index: usize, v2: bool) -> Result<SourceConfig, R
         RecallError::invalid(
             &format!("{path}.kind"),
             "unsupported_kind",
-            "kind must be one of kb, device, docs, opencode, codex, claude_code, dsh, hermes, archive, memfiles, host_instr",
+            "kind must be one of kb, device, docs, opencode, codex, claude_code, workbuddy, dsh, hermes, archive, memfiles, host_instr",
         )
     })?;
     if kind == SourceKind::Archive && !v2 {

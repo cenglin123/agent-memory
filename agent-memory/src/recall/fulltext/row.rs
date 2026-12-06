@@ -98,14 +98,16 @@ impl Row {
                 self.message_id.as_deref().unwrap_or_default(),
                 self.pointer.as_deref().unwrap_or("/text"),
             ),
-            SourceKind::Codex | SourceKind::ClaudeCode | SourceKind::Dsh | SourceKind::Hermes => {
-                Locator::codex(
-                    &self.session_id,
-                    self.message_id.as_deref(),
-                    self.record_index.unwrap_or(0),
-                    self.pointer.as_deref().unwrap_or("/"),
-                )
-            }
+            SourceKind::Codex
+            | SourceKind::ClaudeCode
+            | SourceKind::Workbuddy
+            | SourceKind::Dsh
+            | SourceKind::Hermes => Locator::codex(
+                &self.session_id,
+                self.message_id.as_deref(),
+                self.record_index.unwrap_or(0),
+                self.pointer.as_deref().unwrap_or("/"),
+            ),
             SourceKind::Kb
             | SourceKind::Device
             | SourceKind::Docs
