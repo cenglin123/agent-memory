@@ -1502,56 +1502,40 @@ fn claude_candidate(
 
 fn collect_workbuddy(source: &SourceConfig, request: &RecentRequest) -> Collected {
     let root = Path::new(&source.root);
-    let mut files: Vec<(String, PathBuf, i64)> = Vec::new();
-    let entries = match std::fs::read_dir(root) {
-        Ok(entries) => entries,
+    let all = match crate::recall::providers::workbuddy::transcript_files(root) {
+        Ok(files) => files,
         Err(error) => {
             return Collected::unavailable(
                 &source.source_id,
                 codes::SOURCE_ROOT_INVALID,
                 "root_unreadable",
-                format!(
-                    "workbuddy root cannot be enumerated: {}: {error}",
-                    root.display()
-                ),
+                format!("workbuddy root cannot be enumerated: {error}"),
             )
         }
     };
-    for entry in entries.flatten() {
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if !file_type.is_dir() || file_type.is_symlink() {
+    let mut files: Vec<(String, PathBuf, i64)> = Vec::new();
+    for (rel_path, path) in all {
+        // Top-level transcripts only: `<session>/subagents/*.jsonl` is a
+        // worker transcript and is not a session candidate.
+        if crate::recall::providers::workbuddy::is_subagent_path(&rel_path) {
             continue;
         }
-        let project = entry.file_name().to_string_lossy().to_string();
-        let Ok(children) = std::fs::read_dir(entry.path()) else {
-            continue;
-        };
-        for child in children.flatten() {
-            let Ok(kind) = child.file_type() else {
-                continue;
-            };
-            // Top-level transcripts only: `<session>/subagents/*.jsonl` is a
-            // worker transcript and is not a session candidate.
-            if !kind.is_file() || kind.is_symlink() {
+        if let Some(target) = request.session_id.as_deref() {
+            let id = crate::recall::providers::workbuddy::session_id_hint(&path)
+                .or_else(|| crate::recall::providers::workbuddy::infer_session_id(&rel_path));
+            if id.as_deref() != Some(target) {
                 continue;
             }
-            let name = child.file_name().to_string_lossy().to_string();
-            if !crate::recall::providers::workbuddy::is_transcript_name(&name) {
-                continue;
-            }
-            let mtime = mtime_ms(&child.path()).unwrap_or(0);
-            files.push((format!("{project}/{name}"), child.path(), mtime));
         }
-    }
-    if let Some(target) = request.session_id.as_deref() {
-        files.retain(|(rel_path, _, _)| {
-            crate::recall::providers::workbuddy::infer_session_id(rel_path).as_deref()
-                == Some(target)
-        });
-    } else if let Some(floor) = since_mtime_floor(request) {
-        files.retain(|(_, _, mtime)| *mtime == 0 || *mtime >= floor);
+        let mtime = mtime_ms(&path).unwrap_or(0);
+        if request.session_id.is_none() {
+            if let Some(floor) = since_mtime_floor(request) {
+                if mtime != 0 && mtime < floor {
+                    continue;
+                }
+            }
+        }
+        files.push((rel_path, path, mtime));
     }
     files.sort_by(|left, right| right.2.cmp(&left.2).then_with(|| left.0.cmp(&right.0)));
 
@@ -1598,6 +1582,11 @@ fn workbuddy_candidate(
     mtime: i64,
     request: &RecentRequest,
 ) -> Result<Option<(Candidate, Vec<WarningEntry>)>, std::io::Error> {
+    if crate::recall::providers::workbuddy::verify_carrier_path(Path::new(&source.root), rel_path)
+        .is_err()
+    {
+        return Ok(None);
+    }
     let head = read_head_values(path, RECENT_HEAD_WINDOW_BYTES)?;
 
     let mut session_id: Option<String> = None;
@@ -1667,7 +1656,7 @@ fn workbuddy_candidate(
                 continue;
             }
             let row_sha256 = sha256_hex(&line.bytes);
-            for unit in workbuddy_record_units(rel_path, line.index, &value, &row_sha256)
+            for unit in workbuddy_record_units(rel_path, line.index, &value, &row_sha256, None)
                 .iter()
                 .rev()
             {

@@ -184,9 +184,12 @@ only for `opencode` and `codex` sources, and must stay inside the source
 - **Layout.** `<root>/<project-slug>/<session-id>.jsonl` for a top-level
   session, and `<root>/<project-slug>/<session-id>/subagents/agent-*.jsonl` for
   a dispatched worker. Both are live append files; `journal.jsonl` is not a
-  transcript and is skipped. The source is read-only: nothing under the
-  WorkBuddy home is written, and `--strict-snapshot` is refused because a copy
-  could freeze a half-written final line.
+  transcript and is skipped. Only those two layouts are carriers: a loose root
+  file, a nested directory, a non-`agent-*` file under `subagents/`, a symlink,
+  a junction/reparse point, or any path that resolves outside the configured
+  root is never enumerated, indexed or read. The source is read-only: nothing
+  under the WorkBuddy home is written, and `--strict-snapshot` is refused
+  because a copy could freeze a half-written final line.
 - **Records.** One line is one record discriminated by `type`:
   - `message` — `role` (`user` / `assistant` / …) plus `content[]` blocks of
     `input_text` (owner prompt) and `output_text` (model answer); each block is
@@ -208,13 +211,16 @@ only for `opencode` and `codex` sources, and must stay inside the source
     `type` are counted under `detail.ignored_types` and are not searchable.
     `ai-title.aiTitle` and `session-meta.meta["codebuddy.ai/sessionTitle"]`
     supply the `memory_recent` title.
-- **Locator / identity.** `schema_gen = workbuddy-jsonl-v1`; the locator is the
-  same four-coordinate shape as `claude-jsonl-v1`
-  (`session_id`, optional `message_id`, `record_index`, `pointer`), where
-  `message_id` is the record `id` and `record_index` is the 0-based line.
-  `memory_read` re-projects the line and accepts the unit only when the
-  pointer and the byte range match; `row_sha256` drift is a warning, a changed
-  range is `REF_STALE`.
+- **Locator / identity.** `schema_gen = workbuddy-jsonl-v1`; the locator is
+  `{session_id, message_id?, record_index, pointer, record_offset, record_len}`.
+  `message_id` is the record `id`, `record_index` the 0-based line, and
+  `record_offset`/`record_len` the carrier byte position of that line. Readback
+  seeks directly to the position (or scans sequentially for an older ref),
+  re-projects the line, and accepts the unit only when the current `sessionId`,
+  record `id`, pointer and byte range all match. A changed session/message id is
+  `REF_STALE`, never a successful read with a stale warning; `row_sha256` drift
+  is a warning only when the ids still prove the same record. Context segments
+  carry each neighbouring record's own identity.
 - **Claude Code differences.** WorkBuddy keeps tool calls and results as their
   own records instead of `tool_use` / `tool_result` blocks inside a message,
   so there is no queued-prompt dedup. Reasoning is a first-class record and is
@@ -229,8 +235,12 @@ only for `opencode` and `codex` sources, and must stay inside the source
   indexed up to `TOOL_OUTPUT_MAX_CHARS` (20 000 characters) with the full
   projection still addressable by its ref, a malformed interior line is
   `RECORD_SKIPPED` (`partial`), and a half-written final line is not a record.
-  A missing or unreadable root is `SOURCE_ROOT_INVALID` (`unavailable`) and
-  never breaks the other sources.
+  Readback has no cumulative pre-target scan ceiling (a ref after a large prefix
+  still resolves via `record_offset`/`record_len`); `context_before` /
+  `context_after` retention is capped by `max_bytes`, and exceeding it sets
+  `truncated` instead of retaining an unbounded window. A missing or unreadable
+  root is `SOURCE_ROOT_INVALID` (`unavailable`) and never breaks the other
+  sources.
 
 ### DSH session logs (`dsh-jsonl`)
 

@@ -64,6 +64,15 @@ pub struct Locator {
     /// for every other generation, so their `hit_id` input is unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub record_index: Option<u64>,
+    /// `workbuddy-jsonl-v1` only: byte offset of the line inside the carrier.
+    /// Together with `record_len` it lets readback seek straight to a record
+    /// instead of rescanning a large prefix.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record_offset: Option<u64>,
+    /// `workbuddy-jsonl-v1` only: byte length of the line (including its
+    /// terminating newline).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record_len: Option<u64>,
     /// `dsh-jsonl` only: the event envelope's `seq`. It is a coordinate, not
     /// an addressing key (`record_index` + `pointer` address the unit); it
     /// lets a reader confirm the event identity after a repair. Absent for
@@ -105,6 +114,8 @@ impl Locator {
             && self.part_type.is_none()
             && self.session_message_id.is_none()
             && self.record_index.is_none()
+            && self.record_offset.is_none()
+            && self.record_len.is_none()
             && self.event_seq.is_none()
             && self.carrier.is_none()
             && self.pointer.is_none()
@@ -144,6 +155,8 @@ impl Locator {
             part_type: None,
             session_message_id: None,
             record_index: None,
+            record_offset: None,
+            record_len: None,
             event_seq: None,
             carrier: None,
             pointer: None,
@@ -161,6 +174,8 @@ impl Locator {
             part_type: None,
             session_message_id: Some(session_message_id.to_string()),
             record_index: None,
+            record_offset: None,
+            record_len: None,
             event_seq: None,
             carrier: None,
             pointer: Some(pointer.to_string()),
@@ -200,6 +215,8 @@ impl Locator {
             part_type: None,
             session_message_id: None,
             record_index: Some(record_index),
+            record_offset: None,
+            record_len: None,
             event_seq: None,
             carrier: None,
             pointer: Some(pointer.to_string()),
@@ -207,6 +224,23 @@ impl Locator {
             projection_offset: None,
             archive_fallback: None,
         }
+    }
+
+    /// `workbuddy-jsonl-v1`: the same coordinates as `codex`, plus the line's
+    /// byte offset/length so readback can seek directly instead of rescanning a
+    /// large prefix.
+    pub fn workbuddy(
+        session_id: &str,
+        message_id: Option<&str>,
+        record_index: u64,
+        pointer: &str,
+        record_offset: u64,
+        record_len: u64,
+    ) -> Self {
+        let mut locator = Self::codex(session_id, message_id, record_index, pointer);
+        locator.record_offset = Some(record_offset);
+        locator.record_len = Some(record_len);
+        locator
     }
 
     /// `dsh-jsonl`: logical line + block pointer, with the event `seq` kept as
@@ -226,6 +260,8 @@ impl Locator {
             part_type: None,
             session_message_id: None,
             record_index: Some(record_index),
+            record_offset: None,
+            record_len: None,
             event_seq,
             carrier: carrier.map(str::to_string),
             pointer: Some(pointer.to_string()),
@@ -246,6 +282,8 @@ impl Locator {
             part_type: None,
             session_message_id: None,
             record_index: None,
+            record_offset: None,
+            record_len: None,
             event_seq: None,
             carrier: None,
             pointer: None,
@@ -338,7 +376,14 @@ pub fn locator_schema(source_kind: &str, schema_gen: &str) -> Option<&'static [&
         (
             crate::recall::contract::SOURCE_KIND_WORKBUDDY,
             crate::recall::contract::SCHEMA_WORKBUDDY_JSONL_V1,
-        ) => Some(&["session_id", "message_id", "record_index", "pointer"]),
+        ) => Some(&[
+            "session_id",
+            "message_id",
+            "record_index",
+            "pointer",
+            "record_offset",
+            "record_len",
+        ]),
         (crate::recall::contract::SOURCE_KIND_DSH, SCHEMA_DSH_JSONL) => {
             Some(&["session_id", "carrier", "record_index", "pointer"])
         }

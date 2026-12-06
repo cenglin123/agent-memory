@@ -16,6 +16,8 @@ use crate::recall::contract::{
 use crate::recall::domain::{classify_access, AccessDecision};
 use crate::recall::hash::{file_sha256_streaming, root_sha256, sha256_hex, TextRange};
 use crate::recall::port::model::PortError;
+#[cfg(windows)]
+use crate::recall::port::reader::final_path_of_open_file;
 use crate::recall::port::sqlite_v2::session_parts;
 use crate::recall::port::{classify_part, read_line_bounded, resolve, BoundedLine, PartOutcome};
 use crate::recall::providers::archive::{self as archive_provider, Unit};
@@ -25,7 +27,7 @@ use crate::recall::providers::codex::{
 };
 use crate::recall::providers::dsh::{self, DshEventOutcome};
 use crate::recall::providers::hermes;
-use crate::recall::providers::workbuddy::{self, WorkbuddyRecordOutcome};
+use crate::recall::providers::workbuddy::{RecordMeta, WorkbuddyRecordOutcome};
 use crate::recall::refs::{
     is_valid_json_pointer, parse_content_pointer, Fingerprint, HitRef, Locator,
 };
@@ -2647,51 +2649,104 @@ fn read_workbuddy(
             "workbuddy locator requires a JSON pointer",
         ));
     }
-    let path = safe_rollout_join(read_root, &reference.rel_path)
-        .ok_or_else(|| RecallError::new(codes::REF_LOCATOR_MISSING, "unsafe rel_path"))?;
     // The carrier must stay inside the configured root (not merely inside the
     // read root), so a hand-written ref can never leave the source.
-    if crate::recall::port::reader::rel_from_root(&source.root, &path).is_none() {
+    if crate::recall::providers::workbuddy::verify_carrier_path(
+        Path::new(&source.root),
+        &reference.rel_path,
+    )
+    .is_err()
+    {
         return Err(RecallError::new(
             codes::REF_LOCATOR_MISSING,
             "carrier is outside the configured workbuddy root",
         ));
     }
-    let root_str = read_root.to_string_lossy().to_string();
-    if crate::recall::port::reader::rel_from_root(&root_str, &path).is_none() {
-        return Err(RecallError::new(
-            codes::REF_LOCATOR_MISSING,
-            "carrier is outside the read root",
-        ));
-    }
-    let file = File::open(&path).map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            RecallError::new(codes::REF_LOCATOR_MISSING, "carrier does not exist")
-        } else {
-            RecallError::new(
-                codes::REF_READ_FAILED,
-                format!("carrier cannot be read: {err}"),
-            )
-        }
-    })?;
+    let (file, _path) =
+        crate::recall::providers::workbuddy::open_carrier(read_root, &reference.rel_path).map_err(
+            |error| {
+                if error.contains("escapes") {
+                    RecallError::new(codes::REF_LOCATOR_MISSING, error)
+                } else if error.contains("opened") {
+                    RecallError::new(codes::REF_READ_FAILED, error)
+                } else {
+                    RecallError::new(codes::REF_LOCATOR_MISSING, error)
+                }
+            },
+        )?;
     let reader = std::io::BufReader::with_capacity(256 * 1024, file);
     scan_workbuddy_stream(reader, request)
 }
 
-/// The [`read_workbuddy`] record scan over any transcript stream.
-fn scan_workbuddy_stream(
-    mut reader: impl std::io::BufRead,
+fn verify_workbuddy_identity(
+    rel_path: &str,
+    locator: &Locator,
+    value: &Value,
+) -> Result<RecordMeta, RecallError> {
+    let meta = crate::recall::providers::workbuddy::record_meta(value);
+    let current_session = meta
+        .session_id
+        .clone()
+        .or_else(|| crate::recall::providers::workbuddy::infer_session_id(rel_path));
+    if let Some(expected) = &locator.session_id {
+        if current_session.as_deref() != Some(expected.as_str()) {
+            return Err(RecallError::new(
+                codes::REF_STALE,
+                "record sessionId does not match the locator",
+            ));
+        }
+    }
+    if let Some(expected) = &locator.message_id {
+        if meta.uuid.as_deref() != Some(expected.as_str()) {
+            return Err(RecallError::new(
+                codes::REF_STALE,
+                "record id does not match the locator",
+            ));
+        }
+    }
+    Ok(meta)
+}
+
+fn workbuddy_row_warning(
+    reference: &HitRef,
+    row_sha256: &str,
+    meta: &RecordMeta,
+    locator: &Locator,
+) -> Result<Vec<WarningEntry>, RecallError> {
+    let Some(expected) = &reference.fingerprint.row_sha256 else {
+        return Ok(Vec::new());
+    };
+    if expected == row_sha256 {
+        return Ok(Vec::new());
+    }
+    // A stable record id proves the line is still the same record even when
+    // unrelated fields moved. Without one, the row hash is the identity.
+    if locator.message_id.is_none() || meta.uuid.is_none() {
+        return Err(RecallError::new(
+            codes::REF_STALE,
+            "row_sha256 changed and the locator has no stable record id",
+        ));
+    }
+    Ok(vec![WarningEntry::file_stale(
+        Some(reference.source_id.clone()),
+        Some(serde_json::json!({
+            "expected": expected,
+            "observed": row_sha256,
+        })),
+    )])
+}
+
+/// Direct readback: `record_offset`/`record_len` point at one complete line, so
+/// a hit after a large prefix never depends on a cumulative scan ceiling.
+fn read_workbuddy_at<R: std::io::BufRead + Seek>(
+    reader: &mut R,
     request: &ReadRequest,
+    offset: u64,
+    len: u64,
 ) -> Result<ReadOutcome, RecallError> {
     let reference = &request.reference;
     let locator = &reference.locator;
     let session_id = locator.session_id.as_deref().unwrap_or("");
-    if session_id.is_empty() {
-        return Err(RecallError::new(
-            codes::REF_LOCATOR_MISSING,
-            "workbuddy locator requires a session_id",
-        ));
-    }
     let record_index = locator.record_index.ok_or_else(|| {
         RecallError::new(
             codes::REF_LOCATOR_MISSING,
@@ -2699,29 +2754,137 @@ fn scan_workbuddy_stream(
         )
     })?;
     let pointer = locator.pointer.as_deref().unwrap_or("");
-    if !is_valid_json_pointer(pointer) {
+    if len == 0 || len > crate::recall::providers::workbuddy::WORKBUDDY_SCAN_LIMIT_BYTES {
         return Err(RecallError::new(
             codes::REF_LOCATOR_MISSING,
-            "workbuddy locator requires a JSON pointer",
+            "record_len is outside the carrier line limit",
         ));
     }
+    if offset > 0 {
+        reader.seek(SeekFrom::Start(offset - 1)).map_err(|error| {
+            RecallError::new(codes::REF_READ_FAILED, format!("seek failed: {error}"))
+        })?;
+        let mut previous = [0u8; 1];
+        reader.read_exact(&mut previous).map_err(|error| {
+            RecallError::new(codes::REF_READ_FAILED, format!("read failed: {error}"))
+        })?;
+        if previous[0] != b'\n' {
+            return Err(RecallError::new(
+                codes::REF_STALE,
+                "record_offset does not point at a line boundary",
+            ));
+        }
+    }
+    reader.seek(SeekFrom::Start(offset)).map_err(|error| {
+        RecallError::new(codes::REF_READ_FAILED, format!("seek failed: {error}"))
+    })?;
+    let mut buffer = vec![0u8; len as usize];
+    reader.read_exact(&mut buffer).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::UnexpectedEof {
+            RecallError::new(
+                codes::REF_LOCATOR_MISSING,
+                "record_len reaches past the carrier",
+            )
+        } else {
+            RecallError::new(codes::REF_READ_FAILED, format!("read failed: {error}"))
+        }
+    })?;
+    while matches!(buffer.last(), Some(b'\n') | Some(b'\r')) {
+        buffer.pop();
+    }
+    let value = serde_json::from_slice::<Value>(&buffer).map_err(|_| {
+        RecallError::new(
+            codes::REF_LOCATOR_MISSING,
+            "record_offset does not point at a JSON record",
+        )
+    })?;
+    let row_sha256 = sha256_hex(&buffer);
+    let meta = verify_workbuddy_identity(&reference.rel_path, locator, &value)?;
+    let units = match crate::recall::providers::workbuddy::project_record(&value) {
+        WorkbuddyRecordOutcome::Units(units) => units,
+        _ => Vec::new(),
+    };
+    let unit = units
+        .iter()
+        .find(|unit| unit.pointer == pointer)
+        .ok_or_else(|| {
+            RecallError::new(
+                codes::REF_LOCATOR_MISSING,
+                "locator pointer does not match the current record projection",
+            )
+        })?;
+    if unit.text.is_empty() {
+        return Err(RecallError::new(
+            codes::REF_OUT_OF_RANGE,
+            "the projected unit is empty",
+        ));
+    }
+    verify_projection_range(
+        &unit.text,
+        &reference.text_range,
+        &reference.fingerprint.range_sha256,
+    )?;
+    let warnings = workbuddy_row_warning(reference, &row_sha256, &meta, locator)?;
+    let target = (
+        Locator::workbuddy(
+            session_id,
+            meta.uuid.as_deref(),
+            record_index,
+            pointer,
+            offset,
+            len,
+        ),
+        unit.text.clone(),
+    );
+    let (segments, truncated) = assemble_codex_segments(vec![target], request.max_bytes)?;
+    Ok(ReadOutcome {
+        segments,
+        warnings,
+        truncated,
+    })
+}
+
+/// Sequential readback, used for refs without a byte position and whenever
+/// context is requested. There is no cumulative scan ceiling (a later record
+/// must stay readable); context retention is bounded by `max_bytes`.
+fn scan_workbuddy_sequential<R: std::io::BufRead + Seek>(
+    mut reader: R,
+    request: &ReadRequest,
+) -> Result<ReadOutcome, RecallError> {
+    let reference = &request.reference;
+    let locator = &reference.locator;
+    let session_id = locator.session_id.as_deref().unwrap_or("");
+    let record_index = locator.record_index.ok_or_else(|| {
+        RecallError::new(
+            codes::REF_LOCATOR_MISSING,
+            "workbuddy locator requires a record_index",
+        )
+    })?;
+    let pointer = locator.pointer.as_deref().unwrap_or("");
     let mut preceding: VecDeque<(Locator, String)> =
         VecDeque::with_capacity(request.context_before);
     let mut following: Vec<(Locator, String)> = Vec::new();
     let mut target: Option<(Locator, String)> = None;
     let mut target_row_sha256: Option<String> = None;
+    let mut target_meta: Option<RecordMeta> = None;
+    let mut preceding_bytes = 0usize;
+    let mut following_bytes = 0usize;
+    let mut context_truncated = false;
+    let mut following_budget_exhausted = false;
     let mut buffer: Vec<u8> = Vec::new();
     let mut index: u64 = 0;
     let mut scan_bytes: u64 = 0;
     loop {
-        if target.is_some() && following.len() >= request.context_after {
+        if target.is_some()
+            && (following.len() >= request.context_after || following_budget_exhausted)
+        {
             break;
         }
         buffer.clear();
         let line = read_line_bounded(
             &mut reader,
             &mut buffer,
-            workbuddy::WORKBUDDY_SCAN_LIMIT_BYTES,
+            crate::recall::providers::workbuddy::WORKBUDDY_SCAN_LIMIT_BYTES,
             target.is_none(),
         )
         .map_err(|err| RecallError::new(codes::REF_READ_FAILED, format!("read failed: {err}")))?;
@@ -2734,27 +2897,23 @@ fn scan_workbuddy_stream(
             } => (consumed, terminated, too_long),
         };
         scan_bytes = scan_bytes.saturating_add(consumed);
-        if target.is_none() && too_long {
-            return Err(RecallError::new(
-                codes::REF_READ_FAILED,
-                "workbuddy readback hit a record above the decompressed scan limit",
-            ));
-        }
-        if too_long {
-            break;
-        }
-        if target.is_none() && scan_bytes > workbuddy::WORKBUDDY_SCAN_LIMIT_BYTES {
-            return Err(RecallError::new(
-                codes::REF_READ_FAILED,
-                "workbuddy readback exceeded the scan limit before the record",
-            ));
-        }
-        while matches!(buffer.last(), Some(b'\n') | Some(b'\r')) {
-            buffer.pop();
-        }
         if !terminated {
             // Half-written final line of a live append: not a record.
             break;
+        }
+        let line_start = scan_bytes.saturating_sub(consumed);
+        if too_long {
+            if target.is_some() {
+                context_truncated = true;
+                break;
+            }
+            // Build skipped this line too (the index line ceiling); a later
+            // record is still addressable, so keep scanning instead of failing.
+            index += 1;
+            continue;
+        }
+        while matches!(buffer.last(), Some(b'\n') | Some(b'\r')) {
+            buffer.pop();
         }
         if buffer.is_empty() {
             index += 1;
@@ -2765,11 +2924,12 @@ fn scan_workbuddy_stream(
             continue;
         };
         let row_sha256 = sha256_hex(&buffer);
-        let units = match workbuddy::project_record(&value) {
+        let units = match crate::recall::providers::workbuddy::project_record(&value) {
             WorkbuddyRecordOutcome::Units(units) => units,
             _ => Vec::new(),
         };
         if index == record_index && target.is_none() {
+            let meta = verify_workbuddy_identity(&reference.rel_path, locator, &value)?;
             let unit = units
                 .iter()
                 .find(|unit| unit.pointer == pointer)
@@ -2791,12 +2951,15 @@ fn scan_workbuddy_stream(
                 &reference.fingerprint.range_sha256,
             )?;
             target_row_sha256 = Some(row_sha256);
+            target_meta = Some(meta.clone());
             target = Some((
-                Locator::codex(
+                Locator::workbuddy(
                     session_id,
-                    locator.message_id.as_deref(),
+                    meta.uuid.as_deref(),
                     record_index,
                     pointer,
+                    line_start,
+                    consumed,
                 ),
                 unit.text.clone(),
             ));
@@ -2806,17 +2969,34 @@ fn scan_workbuddy_stream(
                     if unit.text.trim().is_empty() {
                         continue;
                     }
-                    if preceding.len() == request.context_before {
-                        preceding.pop_front();
+                    let remaining = request.max_bytes.saturating_sub(preceding_bytes);
+                    if remaining == 0 {
+                        context_truncated = true;
+                        break;
                     }
+                    let cut = crate::recall::text::utf8_floor(&unit.text, remaining);
+                    if cut == 0 {
+                        context_truncated = true;
+                        break;
+                    }
+                    if preceding.len() == request.context_before {
+                        if let Some((_, old)) = preceding.pop_front() {
+                            preceding_bytes = preceding_bytes.saturating_sub(old.len());
+                        }
+                    }
+                    let text = unit.text[..cut].to_string();
+                    preceding_bytes = preceding_bytes.saturating_add(text.len());
+                    let meta = crate::recall::providers::workbuddy::record_meta(&value);
                     preceding.push_back((
-                        Locator::codex(
-                            session_id,
-                            locator.message_id.as_deref(),
+                        Locator::workbuddy(
+                            meta.session_id.as_deref().unwrap_or(session_id),
+                            meta.uuid.as_deref(),
                             index,
                             &unit.pointer,
+                            line_start,
+                            consumed,
                         ),
-                        unit.text.clone(),
+                        text,
                     ));
                 }
             }
@@ -2825,15 +3005,31 @@ fn scan_workbuddy_stream(
                 if unit.text.trim().is_empty() {
                     continue;
                 }
+                let remaining = request.max_bytes.saturating_sub(following_bytes);
+                if remaining == 0 {
+                    context_truncated = true;
+                    following_budget_exhausted = true;
+                    break;
+                }
+                let cut = crate::recall::text::utf8_floor(&unit.text, remaining);
+                if cut == 0 {
+                    context_truncated = true;
+                    following_budget_exhausted = true;
+                    break;
+                }
+                let meta = crate::recall::providers::workbuddy::record_meta(&value);
                 following.push((
-                    Locator::codex(
-                        session_id,
-                        locator.message_id.as_deref(),
+                    Locator::workbuddy(
+                        meta.session_id.as_deref().unwrap_or(session_id),
+                        meta.uuid.as_deref(),
                         index,
                         &unit.pointer,
+                        line_start,
+                        consumed,
                     ),
-                    unit.text.clone(),
+                    unit.text[..cut].to_string(),
                 ));
+                following_bytes = following_bytes.saturating_add(cut);
                 if following.len() >= request.context_after {
                     break;
                 }
@@ -2848,31 +3044,59 @@ fn scan_workbuddy_stream(
             "record_index is not present in the carrier",
         ));
     };
-
-    let mut warnings = Vec::new();
-    if let Some(expected) = &reference.fingerprint.row_sha256 {
-        if target_row_sha256.as_deref() != Some(expected.as_str()) {
-            warnings.push(WarningEntry::file_stale(
-                Some(reference.source_id.clone()),
-                Some(serde_json::json!({
-                    "expected": expected,
-                    "observed": target_row_sha256,
-                })),
-            ));
+    let warnings = match (target_row_sha256.as_deref(), target_meta.as_ref()) {
+        (Some(row_sha256), Some(meta)) => {
+            workbuddy_row_warning(reference, row_sha256, meta, locator)?
         }
-    }
+        _ => Vec::new(),
+    };
 
     let mut windows: Vec<(Locator, String)> =
         Vec::with_capacity(preceding.len() + 1 + following.len());
     windows.extend(preceding);
     windows.push(target);
     windows.extend(following.into_iter().take(request.context_after));
-    let (segments, truncated) = assemble_codex_segments(windows, request.max_bytes)?;
+    let (segments, assembly_truncated) = assemble_codex_segments(windows, request.max_bytes)?;
     Ok(ReadOutcome {
         segments,
         warnings,
-        truncated,
+        truncated: assembly_truncated || context_truncated,
     })
+}
+
+/// The [`read_workbuddy`] record scan over any transcript stream.
+fn scan_workbuddy_stream<R: std::io::BufRead + Seek>(
+    mut reader: R,
+    request: &ReadRequest,
+) -> Result<ReadOutcome, RecallError> {
+    let reference = &request.reference;
+    let locator = &reference.locator;
+    let session_id = locator.session_id.as_deref().unwrap_or("");
+    if session_id.is_empty() {
+        return Err(RecallError::new(
+            codes::REF_LOCATOR_MISSING,
+            "workbuddy locator requires a session_id",
+        ));
+    }
+    if locator.record_index.is_none() {
+        return Err(RecallError::new(
+            codes::REF_LOCATOR_MISSING,
+            "workbuddy locator requires a record_index",
+        ));
+    }
+    let pointer = locator.pointer.as_deref().unwrap_or("");
+    if !is_valid_json_pointer(pointer) {
+        return Err(RecallError::new(
+            codes::REF_LOCATOR_MISSING,
+            "workbuddy locator requires a JSON pointer",
+        ));
+    }
+    if let (Some(offset), Some(len)) = (locator.record_offset, locator.record_len) {
+        if request.context_before == 0 && request.context_after == 0 {
+            return read_workbuddy_at(&mut reader, request, offset, len);
+        }
+    }
+    scan_workbuddy_sequential(reader, request)
 }
 
 fn read_archive(
@@ -3997,7 +4221,9 @@ fn locator_without_marker(value: &Value, schema_gen: &str) -> Result<Locator, Re
             ))
         }
         crate::recall::contract::SCHEMA_WORKBUDDY_JSONL_V1 => {
-            // WorkBuddy uses the same coordinate shape as Claude Code.
+            // WorkBuddy uses the Claude Code coordinate shape plus the carrier
+            // byte position. Older/hand-written refs may omit the position;
+            // readback then falls back to a sequential scan.
             reject_unknown(
                 map,
                 &[
@@ -4005,6 +4231,8 @@ fn locator_without_marker(value: &Value, schema_gen: &str) -> Result<Locator, Re
                     "message_id",
                     "record_index",
                     "pointer",
+                    "record_offset",
+                    "record_len",
                     "archive_fallback",
                 ],
                 "ref.locator",
@@ -4019,12 +4247,24 @@ fn locator_without_marker(value: &Value, schema_gen: &str) -> Result<Locator, Re
             }
             let record_index = required_u64(map, "record_index", "ref.locator")?;
             let message_id = optional_string(map, "message_id", "ref.locator")?;
-            Ok(Locator::codex(
+            let record_offset = optional_u64(map, "record_offset", "ref.locator")?;
+            let record_len = optional_u64(map, "record_len", "ref.locator")?;
+            if record_offset.is_some() != record_len.is_some() {
+                return Err(RecallError::invalid(
+                    "ref.locator.record_offset",
+                    "incomplete_position",
+                    "record_offset and record_len must be present together",
+                ));
+            }
+            let mut locator = Locator::codex(
                 &required_string(map, "session_id", "ref.locator")?,
                 message_id.as_deref(),
                 record_index,
                 &pointer,
-            ))
+            );
+            locator.record_offset = record_offset;
+            locator.record_len = record_len;
+            Ok(locator)
         }
         SCHEMA_DSH_JSONL => {
             // Logical line + block pointer; the event `seq` is an optional
@@ -4185,6 +4425,21 @@ fn optional_string(
         None => Ok(None),
         Some(Value::String(value)) => Ok(Some(value.clone())),
         Some(_) => Err(invalid_type(&format!("{parent}.{key}"), "string")),
+    }
+}
+
+fn optional_u64(
+    map: &Map<String, Value>,
+    key: &str,
+    parent: &str,
+) -> Result<Option<u64>, RecallError> {
+    match map.get(key) {
+        None => Ok(None),
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| invalid_type(&format!("{parent}.{key}"), "u64")),
+        Some(_) => Err(invalid_type(&format!("{parent}.{key}"), "u64")),
     }
 }
 
@@ -4383,38 +4638,6 @@ fn open_text_at_root(
         .map_err(|_| RecallError::new(codes::REF_READ_FAILED, "file metadata cannot be read"))?
         .len();
     Ok((resolved, canonical_root, file, file_len))
-}
-
-#[cfg(windows)]
-fn final_path_of_open_file(file: &File) -> std::io::Result<PathBuf> {
-    use std::os::windows::ffi::OsStringExt;
-    use std::os::windows::io::AsRawHandle;
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetFinalPathNameByHandleW(
-            file: *mut core::ffi::c_void,
-            path: *mut u16,
-            len: u32,
-            flags: u32,
-        ) -> u32;
-    }
-
-    let handle = file.as_raw_handle() as *mut core::ffi::c_void;
-    // FILE_NAME_NORMALIZED | VOLUME_NAME_DOS.
-    let flags = 0;
-    let required = unsafe { GetFinalPathNameByHandleW(handle, std::ptr::null_mut(), 0, flags) };
-    if required == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let mut buffer = vec![0u16; required as usize + 1];
-    let written = unsafe {
-        GetFinalPathNameByHandleW(handle, buffer.as_mut_ptr(), buffer.len() as u32, flags)
-    };
-    if written == 0 || written as usize >= buffer.len() {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(std::ffi::OsString::from_wide(&buffer[..written as usize]).into())
 }
 
 fn read_range(file: &mut File, start: u64, end: u64) -> std::io::Result<Vec<u8>> {

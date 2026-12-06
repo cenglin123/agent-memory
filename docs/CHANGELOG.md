@@ -11,5 +11,6 @@
 
 #### 变更内容
 - 新增 `workbuddy` 源与 `workbuddy-jsonl-v1`：索引 message / reasoning / function_call / function_call_result，支持 lexical、full-text exact、readback、`memory_recent` 与 worker 会话分类；格式与差异见 `docs/recall.md`，实现与测试矩阵见 `workbuddy-provider.md`
+- 审计修复：统一载体校验（symlink/reparse/布局/worker 文件名），ref 增加 `record_offset`/`record_len` 并直接定位，回读校验 session/message 身份并按 `max_bytes` 限制上下文；详见 `workbuddy-rework1.md`
 
 ---

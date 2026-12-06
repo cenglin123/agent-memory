@@ -83,9 +83,16 @@ with `providerData.isSubAgent: true`, `providerData.agent: "Explore"`, and a
 | `session-meta` / `ai-title` / `file-history-snapshot` / unknown | — | not indexed | — | counted in `detail.ignored_types` |
 
 - `schema_gen = workbuddy-jsonl-v1`; locator
-  `{session_id, message_id?, record_index, pointer}` (same four-coordinate
-  shape as `claude-jsonl-v1`). `message_id` is the record `id`; `record_index`
-  is the 0-based line.
+  `{session_id, message_id?, record_index, pointer, record_offset, record_len}`
+  (Claude Code coordinates plus the carrier byte position). `message_id` is the
+  record `id`; `record_index` is the 0-based line; `record_offset`/`record_len`
+  address the line bytes. Older refs without the position still read through a
+  sequential scan.
+- Only `<project>/<session>.jsonl` and
+  `<project>/<session>/subagents/agent-*.jsonl` are carriers. A loose root file,
+  nested directory, non-`agent-*` worker file, symlink, junction/reparse point,
+  or a path resolving outside the configured root is rejected by enumeration,
+  indexing and readback through the same validation.
 - Session kind: a path whose component immediately before the file name is
   `subagents` is `worker`; otherwise `interactive`. Subagent transcripts keep
   their own `sessionId`; when a worker record has no `sessionId`, the fallback
@@ -95,8 +102,11 @@ with `providerData.isSubAgent: true`, `providerData.agent: "Explore"`, and a
 - It reads `ai-title.aiTitle` (or the nested `session-meta` title) as the human
   title, and only `message` text units as turns. Reasoning and tool records
   move the activity clock but are not tail turns.
-- Readback re-projects the line and requires an exact pointer plus byte-range
-  + `range_sha256` match; `row_sha256` drift is a warning.
+- Readback seeks directly to `record_offset`/`record_len`, re-projects the
+  line, and requires the current `sessionId`, record `id`, pointer and
+  byte-range hash to match. A changed session/message id is `REF_STALE`;
+  `row_sha256` drift is a warning only when the ids still prove the same
+  record. Context segments use each neighbouring record's own identity.
 
 ## 3. Implementation list
 
@@ -151,13 +161,21 @@ Docs and skill:
 
 ## 4. Test matrix
 
-`tests/recall_workbuddy.rs` (9 tests):
+`tests/recall_workbuddy.rs` (17 tests):
 
 | case | coverage |
 |---|---|
 | `lexical_search_projects_message_reasoning_and_tool_channels` | user / assistant text, reasoning, tool input, tool output; bookkeeping `ignored_types`; subagent and half-written final line excluded; malformed interior line → `partial` |
 | `session_filter_matches_the_filename_and_the_record` | `session_id` filter and coverage detail |
 | `record_session_id_wins_over_a_renamed_file` | refs and `memory_recent` use the record `sessionId`, not the file stem |
+| `readback_rejects_paths_the_enumerator_would_not_accept` | loose root file, nested directory, non-`agent-*` worker rejected |
+| `worker_files_and_nested_transcripts_are_not_indexed` | exact index also ignores non-carrier paths |
+| `links_and_reparse_points_never_escape_the_root` | junction/symlink at project and `subagents/`, enumeration/index/readback all refuse |
+| `a_later_record_after_a_large_prefix_is_readable` | hit after two 33 MiB records reads via `record_offset` |
+| `context_after_is_retained_within_the_byte_budget` | 1000 following projections bounded by `max_bytes` + `truncated` |
+| `readback_rejects_a_same_text_record_with_a_different_id` | same text, different record/session id → `REF_STALE` |
+| `readback_warns_but_reads_when_only_metadata_changed` | stable identity + row-hash drift → warning, content still readable |
+| `session_filter_uses_record_identity_not_path_substrings` | path substring cannot select another session; renamed carrier still found |
 | `refs_read_back_with_exact_range_and_context` | exact read, window context, forged range → `REF_STALE`, stale pointer / path escape → `REF_LOCATOR_MISSING` |
 | `indexed_exact_mode_keeps_worker_sessions_and_truncates_long_tool_output` | index build; exact query; worker `session_kind`; 30 000-char tool output truncated in the index but fully readable over its ref range |
 | `recent_lists_the_session_title_and_last_message_turns` | `ai-title` title, `cwd`, user/assistant tail only |
@@ -183,7 +201,7 @@ Run from `agent-memory/`:
 cargo check --offline                              OK
 cargo test --offline --lib recall::providers::workbuddy
                                                    7 passed
-cargo test --offline --test recall_workbuddy       9 passed
+cargo test --offline --test recall_workbuddy       17 passed
 cargo test --offline --test recall_contract        14 passed
 cargo test --offline --test recall_recent          34 passed
 cargo test --offline --tests                       all binaries passed
@@ -261,4 +279,6 @@ longer hides a usable `toolResult.content`; `subagents` is recognized only
 immediately before the file name; the `/output/<i>` pointer is documented; the
 dead `ensure_inside_root` helper and the one new rustfmt violation were removed.
 Remaining notes are limited to unreadable project subtrees being skipped
-silently (matching Claude Code) and the index title being the session id.
+silently (matching Claude Code), the index title being the session id, and the
+audit log's broader default-visibility/credential item (see
+`workbuddy-rework1.md`).

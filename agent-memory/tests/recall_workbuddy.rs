@@ -13,6 +13,7 @@ mod support;
 
 const SESSION: &str = "11111111-1111-4111-8111-111111111111";
 const WORKER_SESSION: &str = "22222222-2222-4222-8222-222222222222";
+const OTHER_WORKER: &str = "44444444-4444-4444-8444-444444444444";
 const LONG_SESSION: &str = "33333333-3333-4333-8333-333333333333";
 
 fn source(id: &str, root: &Path) -> Value {
@@ -196,6 +197,46 @@ fn build(env: &support::TestEnv) -> Fixture {
         )],
         true,
     );
+    // A non-`agent-*` file under subagents is not a WorkBuddy carrier.
+    write_lines(
+        &sub_dir.join("other.jsonl"),
+        &[message(
+            OTHER_WORKER,
+            "w2",
+            1_796_549_376_000,
+            "user",
+            "input_text",
+            "wbotherworker",
+        )],
+        true,
+    );
+    // Neither nested session directories nor a loose root file are carriers.
+    let nested = project.join(SESSION).join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    write_lines(
+        &nested.join("deep.jsonl"),
+        &[message(
+            SESSION,
+            "n1",
+            1_796_549_377_000,
+            "user",
+            "input_text",
+            "wbnested",
+        )],
+        true,
+    );
+    write_lines(
+        &root.join("loose.jsonl"),
+        &[message(
+            SESSION,
+            "l1",
+            1_796_549_378_000,
+            "user",
+            "input_text",
+            "wbloose",
+        )],
+        true,
+    );
 
     let long_project = root.join("long");
     std::fs::create_dir_all(&long_project).unwrap();
@@ -221,6 +262,44 @@ fn write_lines(path: &Path, lines: &[String], trailing_newline: bool) {
         text.push('\n');
     }
     std::fs::write(path, text).unwrap();
+}
+
+#[cfg(windows)]
+fn make_dir_link(link: &Path, target: &Path) -> bool {
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    if status.map(|status| status.success()).unwrap_or(false) {
+        return true;
+    }
+    std::os::windows::fs::symlink_dir(target, link).is_ok()
+}
+
+#[cfg(unix)]
+fn make_dir_link(link: &Path, target: &Path) -> bool {
+    std::os::unix::fs::symlink(target, link).is_ok()
+}
+
+#[cfg(windows)]
+fn remove_dir_link(link: &Path) {
+    let _ = std::fs::remove_dir(link);
+}
+
+#[cfg(unix)]
+fn remove_dir_link(link: &Path) {
+    let _ = std::fs::remove_file(link);
+}
+
+struct DirLink(PathBuf);
+
+impl Drop for DirLink {
+    fn drop(&mut self) {
+        remove_dir_link(&self.0);
+    }
 }
 
 fn search(config: &Path, request: Value) -> Value {
@@ -287,6 +366,15 @@ fn lexical_search_projects_message_reasoning_and_tool_channels() {
         subagent["results"].as_array().unwrap().is_empty(),
         "{subagent}"
     );
+    let other_worker = search(&config, json!({"query": "wbotherworker"}));
+    assert!(
+        other_worker["results"].as_array().unwrap().is_empty(),
+        "{other_worker}"
+    );
+    let nested = search(&config, json!({"query": "wbnested"}));
+    assert!(nested["results"].as_array().unwrap().is_empty(), "{nested}");
+    let loose = search(&config, json!({"query": "wbloose"}));
+    assert!(loose["results"].as_array().unwrap().is_empty(), "{loose}");
     let partial = search(&config, json!({"query": "wbpartial"}));
     assert!(
         partial["results"].as_array().unwrap().is_empty(),
@@ -420,6 +508,25 @@ fn indexed_exact_mode_keeps_worker_sessions_and_truncates_long_tool_output() {
         hits[0]["ref"]["locator"]["session_id"],
         json!(WORKER_SESSION)
     );
+
+    let other_worker = search(
+        &config,
+        json!({"query": "wbotherworker", "mode": "exact", "sources": ["wb"], "limit": 20}),
+    );
+    assert!(
+        other_worker["results"].as_array().unwrap().is_empty(),
+        "{other_worker}"
+    );
+    let nested = search(
+        &config,
+        json!({"query": "wbnested", "mode": "exact", "sources": ["wb"], "limit": 20}),
+    );
+    assert!(nested["results"].as_array().unwrap().is_empty(), "{nested}");
+    let loose = search(
+        &config,
+        json!({"query": "wbloose", "mode": "exact", "sources": ["wb"], "limit": 20}),
+    );
+    assert!(loose["results"].as_array().unwrap().is_empty(), "{loose}");
 }
 
 #[test]
@@ -599,5 +706,398 @@ fn an_unreadable_transcript_is_partial_and_never_fatal() {
     assert_eq!(
         response["source_status"][0]["code"],
         json!("RECORD_SKIPPED")
+    );
+}
+
+#[test]
+fn readback_rejects_paths_the_enumerator_would_not_accept() {
+    let env = support::TestEnv::new();
+    let fixture = build(&env);
+    let config = config(&env, &fixture.root, None);
+    let response = search(&config, json!({"query": "wbneedle", "limit": 20}));
+    let reference = &response["results"][0]["ref"];
+
+    for rel_path in [
+        format!("proj/{SESSION}/subagents/other.jsonl"),
+        format!("proj/{SESSION}/nested/deep.jsonl"),
+        "loose.jsonl".to_string(),
+    ] {
+        let mut forged = reference.clone();
+        forged["rel_path"] = json!(rel_path);
+        let rejected = read(&config, json!({"ref": forged}));
+        assert_eq!(rejected["code"], json!("REF_LOCATOR_MISSING"), "{rejected}");
+    }
+}
+
+#[test]
+fn worker_files_and_nested_transcripts_are_not_indexed() {
+    let env = support::TestEnv::new();
+    let fixture = build(&env);
+    let cache = env.path().join("cache-carrier-policy");
+    let config = config(&env, &fixture.root, Some(&cache));
+    let parsed = load_config(&config).unwrap();
+    index_all(&parsed, None, false).unwrap();
+
+    for query in ["wbotherworker", "wbnested", "wbloose"] {
+        let response = search(
+            &config,
+            json!({"query": query, "mode": "exact", "sources": ["wb"], "limit": 20}),
+        );
+        assert!(
+            response["results"].as_array().unwrap().is_empty(),
+            "{query}: {response}"
+        );
+    }
+}
+
+#[test]
+fn links_and_reparse_points_never_escape_the_root() {
+    let env = support::TestEnv::new();
+    let root = env.root("workbuddy-links");
+    let project = root.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    write_lines(
+        &project.join("normal.jsonl"),
+        &[message(
+            SESSION,
+            "n1",
+            1_796_549_400_000,
+            "user",
+            "input_text",
+            "wbnormal",
+        )],
+        true,
+    );
+
+    let outside = env.path().join("outside-workbuddy");
+    let outside_sub = outside.join("subagents");
+    std::fs::create_dir_all(&outside_sub).unwrap();
+    write_lines(
+        &outside_sub.join("agent-escape.jsonl"),
+        &[message(
+            "55555555-5555-4555-8555-555555555555",
+            "e1",
+            1_796_549_400_001,
+            "user",
+            "input_text",
+            "wbescape",
+        )],
+        true,
+    );
+    let outside_project = outside.join("evil-project");
+    std::fs::create_dir_all(&outside_project).unwrap();
+    write_lines(
+        &outside_project.join("session.jsonl"),
+        &[message(
+            "66666666-6666-4666-8666-666666666666",
+            "e2",
+            1_796_549_400_002,
+            "user",
+            "input_text",
+            "wbescape",
+        )],
+        true,
+    );
+
+    let session_dir = project.join(SESSION);
+    std::fs::create_dir_all(&session_dir).unwrap();
+    let subagents_link = session_dir.join("subagents");
+    if !make_dir_link(&subagents_link, &outside_sub) {
+        panic!("could not create the subagents junction/symlink");
+    }
+    let _subagents_guard = DirLink(subagents_link);
+    let project_link = root.join("evil-project");
+    if !make_dir_link(&project_link, &outside_project) {
+        panic!("could not create the project junction/symlink");
+    }
+    let _project_guard = DirLink(project_link);
+
+    let config_path = config(&env, &root, None);
+    let response = search(&config_path, json!({"query": "wbescape", "limit": 20}));
+    assert!(
+        response["results"].as_array().unwrap().is_empty(),
+        "{response}"
+    );
+
+    let cache = env.path().join("cache-links");
+    let indexed = config(&env, &root, Some(&cache));
+    let parsed = load_config(&indexed).unwrap();
+    index_all(&parsed, None, false).unwrap();
+    let exact = search(
+        &indexed,
+        json!({"query": "wbescape", "mode": "exact", "sources": ["wb"], "limit": 20}),
+    );
+    assert!(exact["results"].as_array().unwrap().is_empty(), "{exact}");
+
+    let normal = search(&config_path, json!({"query": "wbnormal", "limit": 20}));
+    let mut forged = normal["results"][0]["ref"].clone();
+    forged["rel_path"] = json!(format!("proj/{SESSION}/subagents/agent-escape.jsonl"));
+    let rejected = read(&indexed, json!({"ref": forged}));
+    assert_eq!(rejected["code"], json!("REF_LOCATOR_MISSING"));
+
+    let mut forged = normal["results"][0]["ref"].clone();
+    forged["rel_path"] = json!("evil-project/session.jsonl");
+    let rejected = read(&indexed, json!({"ref": forged}));
+    assert_eq!(rejected["code"], json!("REF_LOCATOR_MISSING"));
+}
+
+#[test]
+fn a_later_record_after_a_large_prefix_is_readable() {
+    let env = support::TestEnv::new();
+    let root = env.root("workbuddy-large-prefix");
+    let project = root.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let main = project.join(format!("{LONG_SESSION}.jsonl"));
+    let huge = "x".repeat(33 * 1024 * 1024);
+    let lines = vec![
+        function_result(
+            LONG_SESSION,
+            "big-1",
+            1_796_549_400_000,
+            "Bash",
+            &format!("prefix-one {huge}"),
+        ),
+        function_result(
+            LONG_SESSION,
+            "big-2",
+            1_796_549_400_001,
+            "Bash",
+            &format!("prefix-two {huge}"),
+        ),
+        message(
+            LONG_SESSION,
+            "target",
+            1_796_549_400_002,
+            "user",
+            "input_text",
+            "wbdeepneedle",
+        ),
+    ];
+    write_lines(&main, &lines, true);
+
+    let cache = env.path().join("cache-large-prefix");
+    let config = config(&env, &root, Some(&cache));
+    let parsed = load_config(&config).unwrap();
+    index_all(&parsed, None, false).unwrap();
+    let response = search(
+        &config,
+        json!({"query": "wbdeepneedle", "mode": "exact", "sources": ["wb"], "limit": 20}),
+    );
+    let hit = response["results"]
+        .as_array()
+        .unwrap()
+        .first()
+        .unwrap_or_else(|| panic!("no later-record hit: {response}"));
+    let offset = hit["ref"]["locator"]["record_offset"].as_u64().unwrap();
+    assert!(
+        offset > 64 * 1024 * 1024,
+        "the hit must be after a >64 MiB prefix: {hit}"
+    );
+
+    let value = read(&config, json!({"ref": hit["ref"].clone()}));
+    assert_eq!(value["ok"], json!(true), "{value}");
+    assert!(value["text"].as_str().unwrap().contains("wbdeepneedle"));
+}
+
+#[test]
+fn context_after_is_retained_within_the_byte_budget() {
+    let env = support::TestEnv::new();
+    let root = env.root("workbuddy-context-budget");
+    let project = root.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let main = project.join(format!("{SESSION}.jsonl"));
+    let mut lines = vec![message(
+        SESSION,
+        "target",
+        1_796_549_400_000,
+        "user",
+        "input_text",
+        "wbbudgettarget",
+    )];
+    let filler = "y".repeat(16 * 1024);
+    for index in 0..1_000 {
+        lines.push(message(
+            SESSION,
+            &format!("c{index}"),
+            1_796_549_400_001 + index,
+            "assistant",
+            "output_text",
+            &format!("context-{index} {filler}"),
+        ));
+    }
+    write_lines(&main, &lines, true);
+
+    let config = config(&env, &root, None);
+    let response = search(&config, json!({"query": "wbbudgettarget"}));
+    let reference = response["results"][0]["ref"].clone();
+    let value = read(
+        &config,
+        json!({"ref": reference, "context_after": 1_000, "max_bytes": 20_000}),
+    );
+    assert_eq!(value["ok"], json!(true), "{value}");
+    assert_eq!(value["truncated"], json!(true), "{value}");
+    let total: usize = value["segments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|segment| segment["text"].as_str().unwrap().len())
+        .sum();
+    assert!(total <= 20_000, "context text exceeded max_bytes: {total}");
+    assert!(
+        value["segments"].as_array().unwrap().len() <= 3,
+        "the byte budget must stop the following window: {value}"
+    );
+}
+
+#[test]
+fn readback_rejects_a_same_text_record_with_a_different_id() {
+    let env = support::TestEnv::new();
+    let root = env.root("workbuddy-identity");
+    let project = root.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let main = project.join(format!("{SESSION}.jsonl"));
+    write_lines(
+        &main,
+        &[message(
+            SESSION,
+            "u1",
+            1_796_549_381_455,
+            "user",
+            "input_text",
+            "wbidneedle",
+        )],
+        true,
+    );
+    let config = config(&env, &root, None);
+    let response = search(&config, json!({"query": "wbidneedle"}));
+    let reference = response["results"][0]["ref"].clone();
+
+    write_lines(
+        &main,
+        &[message(
+            SESSION,
+            "x1",
+            1_796_549_381_455,
+            "user",
+            "input_text",
+            "wbidneedle",
+        )],
+        true,
+    );
+    let rejected = read(&config, json!({"ref": reference.clone()}));
+    assert_eq!(rejected["code"], json!("REF_STALE"), "{rejected}");
+
+    let other_session = SESSION.replace('1', "2");
+    write_lines(
+        &main,
+        &[message(
+            &other_session,
+            "u1",
+            1_796_549_381_455,
+            "user",
+            "input_text",
+            "wbidneedle",
+        )],
+        true,
+    );
+    let rejected = read(&config, json!({"ref": reference}));
+    assert_eq!(rejected["code"], json!("REF_STALE"), "{rejected}");
+}
+
+#[test]
+fn readback_warns_but_reads_when_only_metadata_changed() {
+    let env = support::TestEnv::new();
+    let root = env.root("workbuddy-metadata");
+    let project = root.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let main = project.join(format!("{SESSION}.jsonl"));
+    write_lines(
+        &main,
+        &[message(
+            SESSION,
+            "u1",
+            1_796_549_381_455,
+            "user",
+            "input_text",
+            "wbmetaneedle",
+        )],
+        true,
+    );
+    let config = config(&env, &root, None);
+    let response = search(&config, json!({"query": "wbmetaneedle"}));
+    let reference = response["results"][0]["ref"].clone();
+
+    write_lines(
+        &main,
+        &[message(
+            SESSION,
+            "u1",
+            1_796_549_381_456,
+            "user",
+            "input_text",
+            "wbmetaneedle",
+        )],
+        true,
+    );
+    let value = read(&config, json!({"ref": reference}));
+    assert_eq!(value["ok"], json!(true), "{value}");
+    assert!(
+        value["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| warning["code"] == json!("WARN_FILE_STALE")),
+        "{value}"
+    );
+}
+
+#[test]
+fn session_filter_uses_record_identity_not_path_substrings() {
+    let env = support::TestEnv::new();
+    let root = env.root("workbuddy-filter");
+    let project = root.join("project-abc");
+    std::fs::create_dir_all(&project).unwrap();
+    write_lines(
+        &project.join("carrier.jsonl"),
+        &[message(
+            "session-real",
+            "p1",
+            1_796_549_400_000,
+            "user",
+            "input_text",
+            "wbpathneedle",
+        )],
+        true,
+    );
+    let config = config(&env, &root, None);
+
+    let by_path = search(
+        &config,
+        json!({"query": "wbpathneedle", "session_id": "project-abc"}),
+    );
+    assert!(
+        by_path["results"].as_array().unwrap().is_empty(),
+        "{by_path}"
+    );
+    let by_record = search(
+        &config,
+        json!({"query": "wbpathneedle", "session_id": "session-real"}),
+    );
+    assert_eq!(
+        by_record["results"].as_array().unwrap().len(),
+        1,
+        "{by_record}"
+    );
+
+    let parsed = load_config(&config).unwrap();
+    let request = RecentRequest::parse(&json!({
+        "sources": ["wb"], "session_id": "session-real", "limit": 5
+    }))
+    .unwrap();
+    let recent = serde_json::to_value(memory_recent(&parsed, &request)).unwrap();
+    assert_eq!(
+        recent["sessions"][0]["session_id"],
+        json!("session-real"),
+        "{recent}"
     );
 }

@@ -635,7 +635,14 @@ fn schema_generation_table_includes_codex_rollout() {
     let keys = locator_schema("workbuddy", "workbuddy-jsonl-v1").expect("workbuddy locator");
     assert_eq!(
         keys,
-        &["session_id", "message_id", "record_index", "pointer"]
+        &[
+            "session_id",
+            "message_id",
+            "record_index",
+            "pointer",
+            "record_offset",
+            "record_len"
+        ]
     );
 }
 

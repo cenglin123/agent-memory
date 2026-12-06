@@ -44,6 +44,7 @@ use crate::recall::refs::{Fingerprint, HitRef, Locator};
 use crate::recall::text::{fold_ascii, lexical_match, snippet};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -412,9 +413,136 @@ fn function_call_result_units(value: &Value) -> WorkbuddyRecordOutcome {
 // File enumeration
 // ---------------------------------------------------------------------------
 
+/// The only carrier layouts WorkBuddy may index or read:
+/// `<project>/<session>.jsonl` and
+/// `<project>/<session>/subagents/agent-*.jsonl`.
+fn rel_parts(rel_path: &str) -> Option<Vec<String>> {
+    let normalized = rel_path.replace('\\', "/");
+    let parts: Vec<String> = normalized.split('/').map(str::to_string).collect();
+    if parts
+        .iter()
+        .any(|part| part.is_empty() || part == "." || part == ".." || part.contains(':'))
+    {
+        return None;
+    }
+    match parts.as_slice() {
+        [project, file] if !project.is_empty() && is_transcript_name(file) => Some(parts),
+        [project, session, worker, file]
+            if !project.is_empty()
+                && !session.is_empty()
+                && worker == WORKBUDDY_WORKER_DIR
+                && is_worker_name(file) =>
+        {
+            Some(parts)
+        }
+        _ => None,
+    }
+}
+
+/// Worker transcripts are named `agent-*.jsonl`; any other file under
+/// `subagents/` is not a WorkBuddy carrier.
+pub fn is_worker_name(name: &str) -> bool {
+    name.starts_with("agent-") && is_transcript_name(name)
+}
+
+fn check_components(root: &Path, parts: &[String]) -> Result<PathBuf, String> {
+    let mut path = root.to_path_buf();
+    for (index, part) in parts.iter().enumerate() {
+        path.push(part);
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|error| format!("carrier path cannot be inspected: {error}"))?;
+        if crate::recall::port::reader::is_link_or_reparse(&meta) {
+            return Err("carrier path contains a symlink or reparse point".to_string());
+        }
+        let last = index + 1 == parts.len();
+        if last {
+            if !meta.is_file() {
+                return Err("carrier path is not a regular file".to_string());
+            }
+        } else if !meta.is_dir() {
+            return Err("carrier path component is not a directory".to_string());
+        }
+    }
+    if !crate::recall::port::reader::path_within_root(root, &path) {
+        return Err("carrier path resolves outside the configured root".to_string());
+    }
+    Ok(path)
+}
+
+/// Validate one carrier relative path against the WorkBuddy layout and the
+/// configured root. Enumeration, indexing and readback share this rule.
+pub fn verify_carrier_path(root: &Path, rel_path: &str) -> Result<PathBuf, String> {
+    let parts =
+        rel_parts(rel_path).ok_or_else(|| "unsupported WorkBuddy carrier path".to_string())?;
+    check_components(root, &parts)
+}
+
+/// Validate and open one carrier, then prove the opened handle still resolves
+/// below `root` (a pathname can be swapped between validation and open).
+pub fn open_carrier(root: &Path, rel_path: &str) -> Result<(File, PathBuf), String> {
+    let path = verify_carrier_path(root, rel_path)?;
+    let file = File::open(&path).map_err(|error| format!("carrier cannot be opened: {error}"))?;
+    #[cfg(windows)]
+    {
+        let opened = crate::recall::port::reader::final_path_of_open_file(&file)
+            .map_err(|error| format!("opened carrier path cannot be resolved: {error}"))?;
+        if !crate::recall::port::reader::path_within_root(root, &opened) {
+            return Err("opened carrier escapes the configured root".to_string());
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if !crate::recall::port::reader::path_within_root(root, &path) {
+            return Err("opened carrier escapes the configured root".to_string());
+        }
+    }
+    Ok((file, path))
+}
+
+/// The record `sessionId` a directed `session_id` lookup uses. Reads only a
+/// few short records, so a renamed carrier whose path no longer contains the id
+/// is still found. Falls back to the file stem when no record carries one.
+pub fn session_id_hint(path: &Path) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut buffer: Vec<u8> = Vec::new();
+    for _ in 0..8 {
+        buffer.clear();
+        let line = read_line_bounded(&mut reader, &mut buffer, 64 * 1024, true).ok()?;
+        let (terminated, too_long) = match line {
+            BoundedLine::Eof => break,
+            BoundedLine::Line {
+                terminated,
+                too_long,
+                ..
+            } => (terminated, too_long),
+        };
+        if too_long {
+            continue;
+        }
+        if !terminated {
+            break;
+        }
+        while matches!(buffer.last(), Some(b'\n') | Some(b'\r')) {
+            buffer.pop();
+        }
+        if buffer.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_slice::<Value>(&buffer) else {
+            continue;
+        };
+        if let Some(session_id) = record_meta(&value).session_id {
+            return Some(session_id);
+        }
+    }
+    None
+}
+
 /// Every transcript under `root`, as `(rel_path, absolute path)` pairs with
 /// forward-slash relative paths. Subagent transcripts are included; callers
-/// decide whether to use them.
+/// decide whether to use them. Every candidate is checked with the same
+/// carrier rule readback uses; links/reparse points never cross the root.
 pub fn transcript_files(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     let entries = std::fs::read_dir(root)
         .map_err(|error| format!("workbuddy root cannot be enumerated: {error}"))?;
@@ -422,12 +550,13 @@ pub fn transcript_files(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     for entry in entries {
         let entry =
             entry.map_err(|error| format!("workbuddy root cannot be enumerated: {error}"))?;
-        let Ok(file_type) = entry.file_type() else {
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
             continue;
         };
-        if file_type.is_dir() && !file_type.is_symlink() {
-            projects.push(entry.path());
+        if crate::recall::port::reader::is_link_or_reparse(&meta) || !meta.is_dir() {
+            continue;
         }
+        projects.push(entry.path());
     }
     projects.sort();
     let mut files: Vec<(String, PathBuf)> = Vec::new();
@@ -440,44 +569,54 @@ pub fn transcript_files(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
             continue;
         };
         for entry in entries.flatten() {
-            let Ok(file_type) = entry.file_type() else {
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
                 continue;
             };
-            if file_type.is_symlink() {
+            if crate::recall::port::reader::is_link_or_reparse(&meta) {
                 continue;
             }
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().to_string();
-            if file_type.is_file() {
+            if meta.is_file() {
                 if !is_transcript_name(&name) {
                     continue;
                 }
-                files.push((format!("{project_name}/{name}"), path));
+                let rel = format!("{project_name}/{name}");
+                if let Ok(path) = verify_carrier_path(root, &rel) {
+                    files.push((rel, path));
+                }
                 continue;
             }
-            if !file_type.is_dir() {
+            if !meta.is_dir() {
                 continue;
             }
-            // `<project>/<session>/subagents/*.jsonl`
+            // `<project>/<session>/subagents/agent-*.jsonl`
             let subagents = path.join(WORKBUDDY_WORKER_DIR);
+            let Ok(sub_meta) = std::fs::symlink_metadata(&subagents) else {
+                continue;
+            };
+            if crate::recall::port::reader::is_link_or_reparse(&sub_meta) || !sub_meta.is_dir() {
+                continue;
+            }
             let Ok(sub_entries) = std::fs::read_dir(&subagents) else {
                 continue;
             };
             for sub in sub_entries.flatten() {
-                let Ok(sub_type) = sub.file_type() else {
+                let Ok(sub_meta) = std::fs::symlink_metadata(sub.path()) else {
                     continue;
                 };
-                if sub_type.is_symlink() || !sub_type.is_file() {
+                if crate::recall::port::reader::is_link_or_reparse(&sub_meta) || !sub_meta.is_file()
+                {
                     continue;
                 }
                 let sub_name = sub.file_name().to_string_lossy().to_string();
-                if !is_transcript_name(&sub_name) {
+                if !is_worker_name(&sub_name) {
                     continue;
                 }
-                files.push((
-                    format!("{project_name}/{name}/{WORKBUDDY_WORKER_DIR}/{sub_name}"),
-                    sub.path(),
-                ));
+                let rel = format!("{project_name}/{name}/{WORKBUDDY_WORKER_DIR}/{sub_name}");
+                if let Ok(path) = verify_carrier_path(root, &rel) {
+                    files.push((rel, path));
+                }
             }
         }
     }
@@ -546,12 +685,17 @@ pub fn search_at(
     // Worker transcripts are never returned by the lexical path.
     let files: Vec<(String, PathBuf)> = files
         .into_iter()
-        .filter(|(rel, _)| {
+        .filter(|(rel, path)| {
             if is_subagent_path(rel) {
                 return false;
             }
             match session_filter {
-                Some(id) => infer_session_id(rel).as_deref() == Some(id) || rel.contains(id),
+                Some(id) => {
+                    session_id_hint(path)
+                        .or_else(|| infer_session_id(rel))
+                        .as_deref()
+                        == Some(id)
+                }
                 None => true,
             }
         })
@@ -565,7 +709,7 @@ pub fn search_at(
     let mut stop: Option<StopReason> = None;
     let mut buffer: Vec<u8> = Vec::new();
 
-    'files: for (rel_path, path) in &files {
+    'files: for (rel_path, _path) in &files {
         if health.bytes >= budget.max_bytes_per_source {
             stop = Some(StopReason::Bytes);
             break;
@@ -574,7 +718,7 @@ pub fn search_at(
             stop = Some(StopReason::Time);
             break;
         }
-        let Ok(file) = std::fs::File::open(path) else {
+        let Ok((file, _path)) = open_carrier(read_root, rel_path) else {
             health.error();
             continue;
         };
@@ -642,6 +786,7 @@ pub fn search_at(
                 // Half-written final line of a live append: not a record.
                 break;
             }
+            let line_start = carrier_bytes.saturating_sub(consumed);
             match project_record(&value) {
                 WorkbuddyRecordOutcome::Units(units) => {
                     let row_sha256 = sha256_hex(&buffer);
@@ -669,11 +814,13 @@ pub fn search_at(
                             root_sha256: root_sha256(&source.root),
                             rel_path: rel_path.clone(),
                             schema_gen: SCHEMA_WORKBUDDY_JSONL_V1.to_string(),
-                            locator: Locator::codex(
+                            locator: Locator::workbuddy(
                                 &session_id,
                                 meta.uuid.as_deref(),
                                 line_index,
                                 &unit.pointer,
+                                line_start,
+                                consumed,
                             ),
                             fingerprint: Fingerprint {
                                 range_sha256: sha256_hex(text_bytes),

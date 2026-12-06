@@ -251,6 +251,93 @@ pub fn rel_from_root(root: &str, child: &Path) -> Option<String> {
     rel_from_strings(&root_long, &child_long)
 }
 
+/// Canonical spelling of a path without resolving it through `std::fs`
+/// directly in the recall layer (the boundary test confines that to this
+/// module).
+pub fn canonical_spelling(path: &Path) -> Option<String> {
+    crate::path_spelling::canonical_spelling(path)
+}
+
+/// True when `path` resolves (through any existing symlink, junction or
+/// reparse point) to a location below `root`. Both sides are canonicalised, so
+/// 8.3/long-name spelling and symlink targets agree.
+pub fn path_within_root(root: &Path, path: &Path) -> bool {
+    let Some(root) = canonical_spelling(root) else {
+        return false;
+    };
+    let Some(path) = canonical_spelling(path) else {
+        return false;
+    };
+    let root = root.trim_end_matches('/');
+    if cfg!(windows) {
+        let root = format!("{}/", root.to_ascii_lowercase());
+        path.to_ascii_lowercase().starts_with(&root)
+    } else {
+        path == root || path.starts_with(&format!("{root}/"))
+    }
+}
+
+/// A symlink or any Windows reparse point (junction, mount point, app-exec
+/// link). `DirEntry::file_type()` does not identify every reparse kind, so the
+/// caller must pass `symlink_metadata`.
+pub fn is_link_or_reparse(metadata: &std::fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Final path of an already-open file (Windows handle identity). A pathname can
+/// be swapped after `File::open`; the handle's final path is the one actually
+/// read.
+#[cfg(windows)]
+pub fn final_path_of_open_file(file: &std::fs::File) -> std::io::Result<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFinalPathNameByHandleW(
+            file: *mut core::ffi::c_void,
+            path: *mut u16,
+            len: u32,
+            flags: u32,
+        ) -> u32;
+    }
+
+    let handle = file.as_raw_handle();
+    let flags = 0; // FILE_NAME_NORMALIZED | VOLUME_NAME_DOS
+    let required = unsafe { GetFinalPathNameByHandleW(handle, std::ptr::null_mut(), 0, flags) };
+    if required == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut buffer = vec![0u16; required as usize + 1];
+    let written = unsafe {
+        GetFinalPathNameByHandleW(handle, buffer.as_mut_ptr(), buffer.len() as u32, flags)
+    };
+    if written == 0 || written as usize >= buffer.len() {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(std::ffi::OsString::from_wide(&buffer[..written as usize]).into())
+}
+
+#[cfg(not(windows))]
+pub fn final_path_of_open_file(_file: &std::fs::File) -> std::io::Result<PathBuf> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "final path is only available on Windows",
+    ))
+}
+
 fn rel_from_strings(root: &str, child: &str) -> Option<String> {
     let root = root.replace('\\', "/");
     let child = child.replace('\\', "/");

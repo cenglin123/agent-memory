@@ -3460,8 +3460,9 @@ fn build_jsonl(
         SourceKind::Codex => codex_files(source)?,
         SourceKind::ClaudeCode => claude_code::transcript_files(Path::new(&source.root))
             .map_err(BuildError::Unavailable)?,
-        SourceKind::Workbuddy => workbuddy::transcript_files(Path::new(&source.root))
-            .map_err(BuildError::Unavailable)?,
+        SourceKind::Workbuddy => {
+            workbuddy::transcript_files(Path::new(&source.root)).map_err(BuildError::Unavailable)?
+        }
         _ => return Err(BuildError::Unsupported("not a JSONL source".to_string())),
     };
     let mut conn = open_writable(index_path)
@@ -3774,8 +3775,13 @@ fn scan_jsonl_file(
         crate::cost::counter("index.scan_bytes", size);
         return Ok((size, scanned.1, scanned.2));
     }
-    let mut file =
-        File::open(path).map_err(|error| BuildError::Failed(format!("{rel_path}: {error}")))?;
+    let mut file = if source.kind == SourceKind::Workbuddy {
+        workbuddy::open_carrier(Path::new(&source.root), rel_path)
+            .map_err(|error| BuildError::Failed(format!("{rel_path}: {error}")))?
+            .0
+    } else {
+        File::open(path).map_err(|error| BuildError::Failed(format!("{rel_path}: {error}")))?
+    };
     if start_offset > 0 {
         file.seek(SeekFrom::Start(start_offset))
             .map_err(|error| BuildError::Failed(format!("{rel_path}: {error}")))?;
@@ -3847,6 +3853,7 @@ pub(crate) fn scan_jsonl_reader<R: std::io::BufRead>(
             offset = offset.saturating_sub(consumed);
             break;
         }
+        let line_start = offset.saturating_sub(consumed);
         if too_long {
             skipped_oversize += 1;
             line_index += 1;
@@ -3870,9 +3877,13 @@ pub(crate) fn scan_jsonl_reader<R: std::io::BufRead>(
             SourceKind::Codex => {
                 codex_record_units(rel_path, line_index, &value, &row_sha256, marker)
             }
-            SourceKind::Workbuddy => {
-                workbuddy_record_units(rel_path, line_index, &value, &row_sha256)
-            }
+            SourceKind::Workbuddy => workbuddy_record_units(
+                rel_path,
+                line_index,
+                &value,
+                &row_sha256,
+                Some((line_start, consumed)),
+            ),
             _ => claude_record_units(rel_path, line_index, &value, &row_sha256),
         };
         for mut unit in units {
@@ -4452,6 +4463,7 @@ pub(crate) fn workbuddy_record_units(
     line_index: u64,
     value: &Value,
     row_sha256: &str,
+    position: Option<(u64, u64)>,
 ) -> Vec<Unit> {
     let meta = workbuddy::record_meta(value);
     let session_id = meta
@@ -4483,12 +4495,23 @@ pub(crate) fn workbuddy_record_units(
         } else {
             (text.clone(), false)
         };
+        let locator = match position {
+            Some((offset, len)) => Locator::workbuddy(
+                &session_id,
+                meta.uuid.as_deref(),
+                line_index,
+                &pointer,
+                offset,
+                len,
+            ),
+            None => Locator::codex(&session_id, meta.uuid.as_deref(), line_index, &pointer),
+        };
         out.push(Unit {
             session_id: session_id.clone(),
             session_kind,
             title: session_id.clone(),
             rel_path: rel_path.to_string(),
-            locator: Locator::codex(&session_id, meta.uuid.as_deref(), line_index, &pointer),
+            locator,
             timestamp_ms,
             role,
             kind,
