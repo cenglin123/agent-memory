@@ -1,5 +1,5 @@
 ---
-status: in_progress
+status: done
 size: large
 repository_mode: git
 ---
@@ -57,20 +57,19 @@ repository_mode: git
 | `AGENTS.md` | `F25AF9B22B16A1C9A1320C7B642FAD2B332D8904E991EE6D300B0F0BE5336013` |
 | `README.md` | `870816A4FE5C4F665335F8F2C78F7AD9DC44323C809AD930434700B3566BB52B` |
 | `agent-memory/README.md` | `8B4805D76AC75C9049E01E987A9C1653C576B75E3985A9F22556283BB66E792B` |
-| `docs/CURRENT.md` | `2BBB8F06EB90997533923FDB5D4B1585FBB368526631D1B6B661FA48C43BCBDD` |
+| `docs/CURRENT.md` | `06F3643157E8F68E5E6C356E22286303C6CC09070876EBF15F06289F48059B43` |
 | `docs/STRUCTURE.md` | `A3A86561C5A2B9111B916788F6FC4A31E162C95869DC751A6029F8AA9892EC0A` |
 | `docs/overview.md` | `03EF3FE727D270A040E506732DFA8BCDBD6BEFEF4BE857148318FACEBBB2E084` |
 | `docs/governance.md` | `0502D13F51CAE91366F3CCBF970AFE3824322039E3FED46540054FC8B8F864EB` |
-| `docs/audit-checklist.md` | `FF379E6FB847A25B85E98B9C501763D3172D0A72324EDAD20D88049CB2CAA88C` |
-| `docs/migration.md` | `1AC2E223EADA77B1233860E0B490D84B707264075E9ACE24502F3CC35E5F6F01` |
+| `docs/audit-checklist.md` | `FEBFD8F1AFF701F82DA9FF3243791D300798CEA1F2C5322E4E3414AA0689AFFE` |
 
-源提交：`781173a`（0.3.0 发布记录）；迁移时工作树含未提交文档，源码未变。
+源提交：`781173a`（0.3.0 发布记录）；交付版本：**`df5c18c`**（docs: migrate README into IAD documentation system）；源码未变。
 
 ## 验收
 
 - `python scripts/check_all.py --quiet`、`python scripts/audit.py check`、`python scripts/maintain.py --check`。
 - README/AGENTS 行数；死链；独立入口构建/运行；独立 reviewer 复核内容丢失/链接/命令。
-- 通过后迁移本文件到 `docs/plans/completed/initialization.md`，status: done。
+- 已迁移到 `docs/plans/completed/initialization.md`，status: done。
 
 ## 未决
 

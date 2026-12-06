@@ -31,4 +31,4 @@
 
 ## 审计记录
 
-- 2026-12-06：IAD 文档迁移完成机械检查与独立入口测试；独立复查结论见 [docs/migration.md](migration.md)。
+- 2026-12-06：IAD 文档迁移完成机械检查与独立入口测试；独立复查 **PASS**，结论与哈希证据见 [docs/migration.md](migration.md)。
