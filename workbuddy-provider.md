@@ -92,7 +92,10 @@ with `providerData.isSubAgent: true`, `providerData.agent: "Explore"`, and a
   `<project>/<session>/subagents/agent-*.jsonl` are carriers. A loose root file,
   nested directory, non-`agent-*` worker file, symlink, junction/reparse point,
   or a path resolving outside the configured root is rejected by enumeration,
-  indexing and readback through the same validation.
+  indexing and readback through the same validation. Every read entry point
+  (build, directed `session_id` hint, recent head/tail, readback) uses the same
+  protected open; Windows checks the opened handle's final path and Unix
+  compares the validated `dev`+`ino` with the opened handle.
 - Session kind: a path whose component immediately before the file name is
   `subagents` is `worker`; otherwise `interactive`. Subagent transcripts keep
   their own `sessionId`; when a worker record has no `sessionId`, the fallback
@@ -106,7 +109,10 @@ with `providerData.isSubAgent: true`, `providerData.agent: "Explore"`, and a
   line, and requires the current `sessionId`, record `id`, pointer and
   byte-range hash to match. A changed session/message id is `REF_STALE`;
   `row_sha256` drift is a warning only when the ids still prove the same
-  record. Context segments use each neighbouring record's own identity.
+  record. Context segments use each neighbouring record's own identity. Context
+  reads only bounded regions around the target, with an 8 MiB cumulative scan
+  cap and per-side `max_bytes` retention; a cut sets `truncated`
+  (`context_truncated`).
 
 ## 3. Implementation list
 
@@ -161,7 +167,7 @@ Docs and skill:
 
 ## 4. Test matrix
 
-`tests/recall_workbuddy.rs` (17 tests):
+`tests/recall_workbuddy.rs` (18 tests):
 
 | case | coverage |
 |---|---|
@@ -173,6 +179,7 @@ Docs and skill:
 | `links_and_reparse_points_never_escape_the_root` | junction/symlink at project and `subagents/`, enumeration/index/readback all refuse |
 | `a_later_record_after_a_large_prefix_is_readable` | hit after two 33 MiB records reads via `record_offset` |
 | `context_after_is_retained_within_the_byte_budget` | 1000 following projections bounded by `max_bytes` + `truncated` |
+| `context_scan_is_bounded_when_following_lines_have_no_units` | 8 MiB cumulative context scan cap, no projectionless-line memory growth |
 | `readback_rejects_a_same_text_record_with_a_different_id` | same text, different record/session id → `REF_STALE` |
 | `readback_warns_but_reads_when_only_metadata_changed` | stable identity + row-hash drift → warning, content still readable |
 | `session_filter_uses_record_identity_not_path_substrings` | path substring cannot select another session; renamed carrier still found |
@@ -200,8 +207,8 @@ Run from `agent-memory/`:
 ```text
 cargo check --offline                              OK
 cargo test --offline --lib recall::providers::workbuddy
-                                                   7 passed
-cargo test --offline --test recall_workbuddy       17 passed
+                                                   9 passed
+cargo test --offline --test recall_workbuddy       18 passed
 cargo test --offline --test recall_contract        14 passed
 cargo test --offline --test recall_recent          34 passed
 cargo test --offline --tests                       all binaries passed

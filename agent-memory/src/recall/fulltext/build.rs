@@ -2996,7 +2996,7 @@ fn build_dsh(
             CarrierPlan::Unchanged { fill: false } => continue,
             CarrierPlan::Unchanged { fill: true } => {
                 if let Some(entry) = recorded {
-                    let (head_probe, anchor_probe) = fresh_probes(&session.path, entry.size);
+                    let (head_probe, anchor_probe) = fresh_probes(&session.path, entry.size, None);
                     watermark.files.insert(
                         session.rel_dir.clone(),
                         DshFile {
@@ -3112,7 +3112,7 @@ fn build_dsh(
             }
         }
         if log.state == dsh::DshReadState::Complete {
-            let (head_probe, anchor_probe) = fresh_probes(&session.path, size);
+            let (head_probe, anchor_probe) = fresh_probes(&session.path, size, None);
             watermark.files.insert(
                 session.rel_dir.clone(),
                 DshFile {
@@ -3249,11 +3249,21 @@ enum Probes {
     Absent,
 }
 
-fn compare_probes(path: &Path, head: &str, anchor: &str, offset: u64) -> Probes {
+fn compare_probes(
+    path: &Path,
+    head: &str,
+    anchor: &str,
+    offset: u64,
+    opened: Option<&mut File>,
+) -> Probes {
     if head.is_empty() || anchor.is_empty() {
         return Probes::Absent;
     }
-    match super::stamp::probes(path, offset) {
+    let probes = match opened {
+        Some(file) => super::stamp::probes_from_file(file, offset),
+        None => super::stamp::probes(path, offset),
+    };
+    match probes {
         Some((now_head, now_anchor)) if now_head == head && now_anchor == anchor => Probes::Match,
         _ => Probes::Mismatch,
     }
@@ -3294,6 +3304,7 @@ fn decide_jsonl(
     identity: Option<&str>,
     path: &Path,
     compressed: bool,
+    mut opened: Option<&mut File>,
 ) -> CarrierPlan {
     let Some(entry) = recorded else {
         return CarrierPlan::Rescan("new_file");
@@ -3317,7 +3328,13 @@ fn decide_jsonl(
         }
         // Same size, new timestamp: only the probes separate "touched" from
         // "rewritten in place".
-        return match compare_probes(path, &entry.head_probe, &entry.anchor_probe, entry.offset) {
+        return match compare_probes(
+            path,
+            &entry.head_probe,
+            &entry.anchor_probe,
+            entry.offset,
+            opened.as_mut().map(|file| &mut **file),
+        ) {
             // A round that stopped at a half-written final line left
             // `offset < size`. Those bytes are outside every probe window, so a
             // later round that finds them completed has to read them back: from
@@ -3343,7 +3360,13 @@ fn decide_jsonl(
     if mtime_ns < entry.mtime_ns {
         return CarrierPlan::Rescan("mtime_regression");
     }
-    match compare_probes(path, &entry.head_probe, &entry.anchor_probe, entry.offset) {
+    match compare_probes(
+        path,
+        &entry.head_probe,
+        &entry.anchor_probe,
+        entry.offset,
+        opened.as_mut().map(|file| &mut **file),
+    ) {
         Probes::Mismatch => CarrierPlan::Rescan("probe_mismatch"),
         // `Match` resumes after a verified prefix; `Absent` is the pre-004a rule.
         Probes::Match | Probes::Absent => CarrierPlan::Append {
@@ -3389,7 +3412,13 @@ fn decide_dsh(
         }
         // A backwards timestamp at an unchanged length is the same case: the
         // probes decide, and equal bytes mean nothing was appended.
-        return match compare_probes(path, &entry.head_probe, &entry.anchor_probe, entry.size) {
+        return match compare_probes(
+            path,
+            &entry.head_probe,
+            &entry.anchor_probe,
+            entry.size,
+            None,
+        ) {
             Probes::Match => CarrierPlan::MtimeOnly,
             Probes::Mismatch => CarrierPlan::Rescan("probe_mismatch"),
             Probes::Absent => CarrierPlan::Rescan("same_size_mtime_changed"),
@@ -3398,7 +3427,13 @@ fn decide_dsh(
     if mtime_ns < entry.mtime_ns {
         return CarrierPlan::Rescan("mtime_regression");
     }
-    match compare_probes(path, &entry.head_probe, &entry.anchor_probe, entry.size) {
+    match compare_probes(
+        path,
+        &entry.head_probe,
+        &entry.anchor_probe,
+        entry.size,
+        None,
+    ) {
         Probes::Mismatch => CarrierPlan::Rescan("probe_mismatch"),
         Probes::Match | Probes::Absent => CarrierPlan::Append {
             offset: entry.size,
@@ -3410,8 +3445,22 @@ fn decide_dsh(
 /// Probes for the entry just written. A window that cannot be read leaves both
 /// empty: the next round reads that as "absent" (the pre-004a rule) instead of
 /// trusting bytes it could not verify.
-fn fresh_probes(path: &Path, offset: u64) -> (String, String) {
-    super::stamp::probes(path, offset).unwrap_or_default()
+fn fresh_probes(path: &Path, offset: u64, opened: Option<&mut File>) -> (String, String) {
+    match opened {
+        Some(file) => super::stamp::probes_from_file(file, offset).unwrap_or_default(),
+        None => super::stamp::probes(path, offset).unwrap_or_default(),
+    }
+}
+
+fn file_stamp_from_file(file: &File) -> Option<(u64, u128)> {
+    let metadata = file.metadata().ok()?;
+    let mtime = metadata
+        .modified()
+        .ok()
+        .and_then(|value| value.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|value| value.as_nanos())
+        .unwrap_or(0);
+    Some((metadata.len(), mtime))
 }
 
 /// Does the index hold a different title for this carrier than the one the log
@@ -3501,10 +3550,26 @@ fn build_jsonl(
         if compressed {
             compressed_carriers += 1;
         }
-        let Some((size, mtime_ns)) = file_stamp(path) else {
+        let mut opened = if source.kind == SourceKind::Workbuddy {
+            match workbuddy::open_carrier(Path::new(&source.root), rel_path) {
+                Ok((file, _)) => Some(file),
+                Err(_) => continue,
+            }
+        } else {
+            None
+        };
+        let Some((size, mtime_ns)) = (if let Some(file) = opened.as_ref() {
+            file_stamp_from_file(file)
+        } else {
+            file_stamp(path)
+        }) else {
             continue;
         };
-        let identity = super::stamp::file_identity(path);
+        let identity = if let Some(file) = opened.as_ref() {
+            super::stamp::file_identity_from_file(file)
+        } else {
+            super::stamp::file_identity(path)
+        };
         let recorded = watermark.files.get(rel_path).cloned();
         let (start_offset, start_line, must_rebuild) = match decide_jsonl(
             recorded.as_ref(),
@@ -3513,13 +3578,15 @@ fn build_jsonl(
             identity.as_deref(),
             path,
             compressed,
+            opened.as_mut(),
         ) {
             CarrierPlan::Unchanged { fill: false } => continue,
             CarrierPlan::Unchanged { fill: true } => {
                 // A watermark written before the probes existed: complete it from
                 // two windows. No rescan, no counter — this is the upgrade round.
                 if let Some(entry) = recorded {
-                    let (head_probe, anchor_probe) = fresh_probes(path, entry.offset);
+                    let (head_probe, anchor_probe) =
+                        fresh_probes(path, entry.offset, opened.as_mut());
                     watermark.files.insert(
                         rel_path.clone(),
                         JsonlFile {
@@ -3574,6 +3641,7 @@ fn build_jsonl(
             start_line,
             marker.as_ref(),
             &mut writer,
+            opened.as_mut(),
         );
         let (offset, lines, oversize) = match scanned {
             Ok(value) => value,
@@ -3594,7 +3662,7 @@ fn build_jsonl(
         if compressed {
             compressed_rows += lines;
         }
-        let (head_probe, anchor_probe) = fresh_probes(path, offset);
+        let (head_probe, anchor_probe) = fresh_probes(path, offset, opened.as_mut());
         watermark.files.insert(
             rel_path.clone(),
             JsonlFile {
@@ -3750,6 +3818,7 @@ fn scan_jsonl_file(
     start_line: u64,
     marker: Option<&CodexMarker>,
     writer: &mut Writer<'_>,
+    opened: Option<&mut File>,
 ) -> Result<(u64, u64, u64), BuildError> {
     // A compressed carrier is immutable and has no seekable logical offset: read
     // it whole through the transparent decoder and record its *physical* size as
@@ -3775,12 +3844,20 @@ fn scan_jsonl_file(
         crate::cost::counter("index.scan_bytes", size);
         return Ok((size, scanned.1, scanned.2));
     }
-    let mut file = if source.kind == SourceKind::Workbuddy {
-        workbuddy::open_carrier(Path::new(&source.root), rel_path)
-            .map_err(|error| BuildError::Failed(format!("{rel_path}: {error}")))?
-            .0
-    } else {
-        File::open(path).map_err(|error| BuildError::Failed(format!("{rel_path}: {error}")))?
+    let mut owned;
+    let file: &mut File = match opened {
+        Some(file) => file,
+        None => {
+            owned = if source.kind == SourceKind::Workbuddy {
+                workbuddy::open_carrier(Path::new(&source.root), rel_path)
+                    .map_err(|error| BuildError::Failed(format!("{rel_path}: {error}")))?
+                    .0
+            } else {
+                File::open(path)
+                    .map_err(|error| BuildError::Failed(format!("{rel_path}: {error}")))?
+            };
+            &mut owned
+        }
     };
     if start_offset > 0 {
         file.seek(SeekFrom::Start(start_offset))

@@ -51,6 +51,11 @@ use std::time::Instant;
 /// Line ceiling shared by search, readback and indexing.
 pub const WORKBUDDY_SCAN_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Cumulative byte budget for reading context around one record. A context
+/// request must not turn into an unbounded scan even when the surrounding
+/// lines produce no searchable projection.
+pub const WORKBUDDY_CONTEXT_SCAN_LIMIT_BYTES: u64 = 8 * 1024 * 1024;
+
 /// The directory holding worker transcripts under a session directory.
 pub const WORKBUDDY_WORKER_DIR: &str = "subagents";
 
@@ -445,8 +450,12 @@ pub fn is_worker_name(name: &str) -> bool {
     name.starts_with("agent-") && is_transcript_name(name)
 }
 
-fn check_components(root: &Path, parts: &[String]) -> Result<PathBuf, String> {
+fn check_components(
+    root: &Path,
+    parts: &[String],
+) -> Result<(PathBuf, crate::recall::port::reader::PathIdentity), String> {
     let mut path = root.to_path_buf();
+    let mut identity = crate::recall::port::reader::PathIdentity { dev: 0, ino: 0 };
     for (index, part) in parts.iter().enumerate() {
         path.push(part);
         let meta = std::fs::symlink_metadata(&path)
@@ -459,6 +468,7 @@ fn check_components(root: &Path, parts: &[String]) -> Result<PathBuf, String> {
             if !meta.is_file() {
                 return Err("carrier path is not a regular file".to_string());
             }
+            identity = crate::recall::port::reader::metadata_identity(&meta);
         } else if !meta.is_dir() {
             return Err("carrier path component is not a directory".to_string());
         }
@@ -466,7 +476,7 @@ fn check_components(root: &Path, parts: &[String]) -> Result<PathBuf, String> {
     if !crate::recall::port::reader::path_within_root(root, &path) {
         return Err("carrier path resolves outside the configured root".to_string());
     }
-    Ok(path)
+    Ok((path, identity))
 }
 
 /// Validate one carrier relative path against the WorkBuddy layout and the
@@ -474,13 +484,24 @@ fn check_components(root: &Path, parts: &[String]) -> Result<PathBuf, String> {
 pub fn verify_carrier_path(root: &Path, rel_path: &str) -> Result<PathBuf, String> {
     let parts =
         rel_parts(rel_path).ok_or_else(|| "unsupported WorkBuddy carrier path".to_string())?;
-    check_components(root, &parts)
+    check_components(root, &parts).map(|(path, _)| path)
 }
 
-/// Validate and open one carrier, then prove the opened handle still resolves
-/// below `root` (a pathname can be swapped between validation and open).
+/// Validate and open one carrier, then prove the opened handle still belongs to
+/// the validated file (Windows: final handle path; Unix: dev+inode).
 pub fn open_carrier(root: &Path, rel_path: &str) -> Result<(File, PathBuf), String> {
-    let path = verify_carrier_path(root, rel_path)?;
+    open_carrier_inner(root, rel_path, None)
+}
+
+fn open_carrier_inner(
+    root: &Path,
+    rel_path: &str,
+    expected_override: Option<crate::recall::port::reader::PathIdentity>,
+) -> Result<(File, PathBuf), String> {
+    let parts =
+        rel_parts(rel_path).ok_or_else(|| "unsupported WorkBuddy carrier path".to_string())?;
+    let (path, validated_identity) = check_components(root, &parts)?;
+    let expected = expected_override.unwrap_or(validated_identity);
     let file = File::open(&path).map_err(|error| format!("carrier cannot be opened: {error}"))?;
     #[cfg(windows)]
     {
@@ -496,14 +517,22 @@ pub fn open_carrier(root: &Path, rel_path: &str) -> Result<(File, PathBuf), Stri
             return Err("opened carrier escapes the configured root".to_string());
         }
     }
+    let opened = crate::recall::port::reader::metadata_identity(
+        &file
+            .metadata()
+            .map_err(|error| format!("opened carrier metadata cannot be read: {error}"))?,
+    );
+    if opened != expected {
+        return Err("opened carrier identity changed after validation".to_string());
+    }
     Ok((file, path))
 }
 
 /// The record `sessionId` a directed `session_id` lookup uses. Reads only a
 /// few short records, so a renamed carrier whose path no longer contains the id
 /// is still found. Falls back to the file stem when no record carries one.
-pub fn session_id_hint(path: &Path) -> Option<String> {
-    let file = File::open(path).ok()?;
+pub fn session_id_hint(root: &Path, rel_path: &str) -> Option<String> {
+    let (file, _path) = open_carrier(root, rel_path).ok()?;
     let mut reader = std::io::BufReader::new(file);
     let mut buffer: Vec<u8> = Vec::new();
     for _ in 0..8 {
@@ -685,13 +714,13 @@ pub fn search_at(
     // Worker transcripts are never returned by the lexical path.
     let files: Vec<(String, PathBuf)> = files
         .into_iter()
-        .filter(|(rel, path)| {
+        .filter(|(rel, _)| {
             if is_subagent_path(rel) {
                 return false;
             }
             match session_filter {
                 Some(id) => {
-                    session_id_hint(path)
+                    session_id_hint(read_root, rel)
                         .or_else(|| infer_session_id(rel))
                         .as_deref()
                         == Some(id)
@@ -970,6 +999,44 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[cfg(windows)]
+    fn make_dir_link(link: &Path, target: &Path) -> bool {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if status.map(|status| status.success()).unwrap_or(false) {
+            return true;
+        }
+        std::os::windows::fs::symlink_dir(target, link).is_ok()
+    }
+
+    #[cfg(unix)]
+    fn make_dir_link(link: &Path, target: &Path) -> bool {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+
+    #[cfg(windows)]
+    fn remove_dir_link(link: &Path) {
+        let _ = std::fs::remove_dir(link);
+    }
+
+    #[cfg(unix)]
+    fn remove_dir_link(link: &Path) {
+        let _ = std::fs::remove_file(link);
+    }
+
+    struct DirLink(PathBuf);
+
+    impl Drop for DirLink {
+        fn drop(&mut self) {
+            remove_dir_link(&self.0);
+        }
+    }
+
     fn units(value: Value) -> Vec<(String, String, &'static str, &'static str)> {
         match project_record(&value) {
             WorkbuddyRecordOutcome::Units(units) => units
@@ -1145,6 +1212,50 @@ mod tests {
             infer_session_id("subagents/session.jsonl").as_deref(),
             Some("session")
         );
+    }
+
+    #[test]
+    fn session_id_hint_rejects_a_root_outside_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let outside = dir.path().join("outside");
+        let outside_project = outside.join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside_project).unwrap();
+        let mut temp = tempfile::NamedTempFile::new_in(&outside_project).unwrap();
+        use std::io::Write;
+        temp.write_all(b"{\"sessionId\":\"outside\"}\n").unwrap();
+        temp.persist(outside_project.join("session.jsonl")).unwrap();
+        let link = root.join("proj");
+        if !make_dir_link(&link, &outside_project) {
+            panic!("could not create the root-outside link");
+        }
+        let _guard = DirLink(link);
+        assert!(session_id_hint(&root, "proj/session.jsonl").is_none());
+    }
+
+    #[test]
+    fn open_rejects_a_validation_identity_mismatch() {
+        use crate::recall::port::reader::PathIdentity;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let project = root.join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        let mut temp = tempfile::NamedTempFile::new_in(&project).unwrap();
+        use std::io::Write;
+        temp.write_all(b"{}\n").unwrap();
+        let file = project.join("session.jsonl");
+        temp.persist(&file).unwrap();
+        let parts = rel_parts("proj/session.jsonl").unwrap();
+        let (_, identity) = check_components(&root, &parts).unwrap();
+        let fake = PathIdentity {
+            dev: identity.dev.wrapping_add(1),
+            ino: identity.ino.wrapping_add(1),
+        };
+        let error = open_carrier_inner(&root, "proj/session.jsonl", Some(fake))
+            .expect_err("identity mismatch must fail");
+        assert!(error.contains("identity"), "{error}");
     }
 
     #[test]

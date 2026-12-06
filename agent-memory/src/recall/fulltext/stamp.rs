@@ -73,6 +73,17 @@ pub fn probes(path: &Path, offset: u64) -> Option<(String, String)> {
     Some((head, anchor))
 }
 
+/// Same probes as [`probes`], read through an already validated handle.
+pub fn probes_from_file(file: &mut File, offset: u64) -> Option<(String, String)> {
+    let window = offset.min(PROBE_WINDOW);
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let head = sha256_hex(&read_window(file, 0, window).ok()?);
+    let anchor = sha256_hex(&read_window(file, offset - window, window).ok()?);
+    crate::cost::counter("index.probe_reads", 1);
+    crate::cost::counter("index.probe_bytes", window.saturating_mul(2));
+    Some((head, anchor))
+}
+
 /// Windows file identity: `"<volume serial>:<file index high><file index low>"`,
 /// or `None` on another platform and when the handle cannot be queried.
 ///
@@ -84,6 +95,62 @@ pub fn file_identity(path: &Path) -> Option<String> {
         return None;
     }
     identity_of(path)
+}
+
+/// Same identity as [`file_identity`], queried from an already validated
+/// handle. This is the WorkBuddy path: no second path-based open.
+#[cfg(windows)]
+#[allow(clashing_extern_declarations)]
+pub fn file_identity_from_file(file: &File) -> Option<String> {
+    if identity_is_unavailable() {
+        return None;
+    }
+    type Handle = isize;
+    #[repr(C)]
+    #[derive(Default)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time_low: u32,
+        creation_time_high: u32,
+        last_access_time_low: u32,
+        last_access_time_high: u32,
+        last_write_time_low: u32,
+        last_write_time_high: u32,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+    extern "system" {
+        fn GetFileInformationByHandle(
+            file: Handle,
+            information: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+    use std::os::windows::io::AsRawHandle;
+    let handle = file.as_raw_handle() as Handle;
+    let mut information = ByHandleFileInformation::default();
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut information) };
+    if ok == 0 {
+        return None;
+    }
+    if information.volume_serial_number == 0
+        && information.file_index_high == 0
+        && information.file_index_low == 0
+    {
+        return None;
+    }
+    Some(format!(
+        "{:08x}:{:08x}{:08x}",
+        information.volume_serial_number, information.file_index_high, information.file_index_low
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn file_identity_from_file(_file: &File) -> Option<String> {
+    None
 }
 
 thread_local! {

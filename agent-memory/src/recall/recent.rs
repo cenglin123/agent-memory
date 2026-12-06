@@ -1521,7 +1521,7 @@ fn collect_workbuddy(source: &SourceConfig, request: &RecentRequest) -> Collecte
             continue;
         }
         if let Some(target) = request.session_id.as_deref() {
-            let id = crate::recall::providers::workbuddy::session_id_hint(&path)
+            let id = crate::recall::providers::workbuddy::session_id_hint(root, &rel_path)
                 .or_else(|| crate::recall::providers::workbuddy::infer_session_id(&rel_path));
             if id.as_deref() != Some(target) {
                 continue;
@@ -1578,16 +1578,14 @@ fn collect_workbuddy(source: &SourceConfig, request: &RecentRequest) -> Collecte
 fn workbuddy_candidate(
     source: &SourceConfig,
     rel_path: &str,
-    path: &Path,
+    _path: &Path,
     mtime: i64,
     request: &RecentRequest,
 ) -> Result<Option<(Candidate, Vec<WarningEntry>)>, std::io::Error> {
-    if crate::recall::providers::workbuddy::verify_carrier_path(Path::new(&source.root), rel_path)
-        .is_err()
-    {
-        return Ok(None);
-    }
-    let head = read_head_values(path, RECENT_HEAD_WINDOW_BYTES)?;
+    let (mut file, _opened) =
+        crate::recall::providers::workbuddy::open_carrier(Path::new(&source.root), rel_path)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::PermissionDenied, error))?;
+    let head = read_head_values_from_file(&mut file, RECENT_HEAD_WINDOW_BYTES)?;
 
     let mut session_id: Option<String> = None;
     let mut cwd: Option<String> = None;
@@ -1612,8 +1610,8 @@ fn workbuddy_candidate(
 
     let mut window_bytes = RECENT_TAIL_WINDOW_BYTES;
     let (turns, conversation_ms, any_record_ms, window_truncated) = loop {
-        let tail = read_tail_lines(
-            path,
+        let tail = read_tail_lines_from_file(
+            &mut file,
             window_bytes,
             request.tail_turns > 0 && !request.fast_scan,
         )?;
@@ -2582,6 +2580,15 @@ fn read_tail_lines(
     need_indices: bool,
 ) -> Result<TailRead, std::io::Error> {
     let mut file = std::fs::File::open(path)?;
+    read_tail_lines_from_file(&mut file, max_bytes, need_indices)
+}
+
+fn read_tail_lines_from_file(
+    file: &mut std::fs::File,
+    max_bytes: u64,
+    need_indices: bool,
+) -> Result<TailRead, std::io::Error> {
+    file.seek(SeekFrom::Start(0))?;
     let len = file.metadata()?.len();
     let mut window: Vec<u8> = Vec::new();
     let mut newlines: u64 = 0;
@@ -2655,6 +2662,14 @@ fn read_tail_lines(
 /// Complete records from the first `max_bytes` bytes (bounded head window).
 fn read_head_values(path: &Path, max_bytes: u64) -> Result<Vec<(u64, Value)>, std::io::Error> {
     let mut file = std::fs::File::open(path)?;
+    read_head_values_from_file(&mut file, max_bytes)
+}
+
+fn read_head_values_from_file(
+    file: &mut std::fs::File,
+    max_bytes: u64,
+) -> Result<Vec<(u64, Value)>, std::io::Error> {
+    file.seek(SeekFrom::Start(0))?;
     let len = file.metadata()?.len();
     let take = len.min(max_bytes) as usize;
     let mut bytes = vec![0u8; take];
@@ -2756,6 +2771,86 @@ fn apply_budget(sessions: &mut [Candidate], max_bytes: usize, warnings: &mut Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    fn make_dir_link(link: &Path, target: &Path) -> bool {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if status.map(|status| status.success()).unwrap_or(false) {
+            return true;
+        }
+        std::os::windows::fs::symlink_dir(target, link).is_ok()
+    }
+
+    #[cfg(unix)]
+    fn make_dir_link(link: &Path, target: &Path) -> bool {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+
+    #[cfg(windows)]
+    fn remove_dir_link(link: &Path) {
+        let _ = std::fs::remove_dir(link);
+    }
+
+    #[cfg(unix)]
+    fn remove_dir_link(link: &Path) {
+        let _ = std::fs::remove_file(link);
+    }
+
+    struct DirLink(PathBuf);
+
+    impl Drop for DirLink {
+        fn drop(&mut self) {
+            remove_dir_link(&self.0);
+        }
+    }
+
+    #[test]
+    fn workbuddy_candidate_rejects_a_root_outside_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let outside = dir.path().join("outside");
+        let outside_project = outside.join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside_project).unwrap();
+        let mut temp = tempfile::NamedTempFile::new_in(&outside_project).unwrap();
+        use std::io::Write;
+        temp.write_all(
+            b"{\"sessionId\":\"outside\",\"type\":\"message\",\"role\":\"user\",\"content\":[]}\n",
+        )
+        .unwrap();
+        temp.persist(outside_project.join("session.jsonl")).unwrap();
+        let link = root.join("proj");
+        if !make_dir_link(&link, &outside_project) {
+            panic!("could not create the root-outside link");
+        }
+        let _guard = DirLink(link);
+        let config = crate::recall::config::RecallConfig::from_value(&json!({
+            "version": 2,
+            "sources": [{
+                "source_id": "wb",
+                "kind": "workbuddy",
+                "root": root.to_string_lossy(),
+                "enabled": true
+            }],
+            "source_order": ["wb"],
+            "interpreter": {"kb": {"command": "C:/python/python.exe"}},
+            "domain": "default",
+            "telemetry": {"enabled": false}
+        }))
+        .unwrap();
+        let request = RecentRequest::parse(&json!({"sources": ["wb"]})).unwrap();
+        let path = root.join("proj/session.jsonl");
+        assert!(
+            workbuddy_candidate(&config.sources[0], "proj/session.jsonl", &path, 0, &request)
+                .is_err()
+        );
+    }
 
     fn ms(rfc3339: &str) -> i64 {
         chrono::DateTime::parse_from_rfc3339(rfc3339)

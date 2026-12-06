@@ -2736,8 +2736,212 @@ fn workbuddy_row_warning(
     )])
 }
 
+/// Split a byte region into complete newline-terminated lines. Each item is
+/// `(absolute offset, content without CR/LF, consumed bytes including newline)`.
+/// A partial first/last line is never a record.
+fn workbuddy_region_lines(
+    data: &[u8],
+    base: u64,
+    skip_partial_first: bool,
+) -> Vec<(u64, Vec<u8>, u64)> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut first = true;
+    for (index, byte) in data.iter().enumerate() {
+        if *byte != b'\n' {
+            continue;
+        }
+        let consumed = (index + 1 - start) as u64;
+        let mut end = index;
+        if end > start && data[end - 1] == b'\r' {
+            end -= 1;
+        }
+        if !(first && skip_partial_first) {
+            out.push((
+                base.saturating_add(start as u64),
+                data[start..end].to_vec(),
+                consumed,
+            ));
+        }
+        first = false;
+        start = index + 1;
+    }
+    out
+}
+
+type WorkbuddyContext = (Vec<(Locator, String)>, Vec<(Locator, String)>, bool);
+
+/// Bounded context read around a directly addressed record. The cumulative
+/// scan budget and both retention budgets are enforced before parsing/keeping
+/// more text; exceeding any of them returns the context collected so far with
+/// `context_truncated = true`.
+#[allow(clippy::too_many_arguments)]
+fn read_workbuddy_context<R: std::io::BufRead + Seek>(
+    reader: &mut R,
+    request: &ReadRequest,
+    offset: u64,
+    len: u64,
+    record_index: u64,
+    session_id: &str,
+) -> Result<WorkbuddyContext, RecallError> {
+    let scan_limit = crate::recall::providers::workbuddy::WORKBUDDY_CONTEXT_SCAN_LIMIT_BYTES;
+    let mut scanned = 0u64;
+    let mut truncated = false;
+    let mut preceding: Vec<(Locator, String)> = Vec::new();
+    let mut following: Vec<(Locator, String)> = Vec::new();
+    let mut preceding_bytes = 0usize;
+    let mut following_bytes = 0usize;
+
+    if request.context_before > 0 && offset > 0 {
+        let budget = scan_limit.min(offset);
+        let start = offset - budget;
+        let skip_partial_first = if start > 0 {
+            reader.seek(SeekFrom::Start(start - 1)).map_err(|error| {
+                RecallError::new(codes::REF_READ_FAILED, format!("seek failed: {error}"))
+            })?;
+            let mut previous = [0u8; 1];
+            reader.read_exact(&mut previous).map_err(|error| {
+                RecallError::new(codes::REF_READ_FAILED, format!("read failed: {error}"))
+            })?;
+            previous[0] != b'\n'
+        } else {
+            false
+        };
+        reader.seek(SeekFrom::Start(start)).map_err(|error| {
+            RecallError::new(codes::REF_READ_FAILED, format!("seek failed: {error}"))
+        })?;
+        let mut data = vec![0u8; budget as usize];
+        reader.read_exact(&mut data).map_err(|error| {
+            RecallError::new(codes::REF_READ_FAILED, format!("read failed: {error}"))
+        })?;
+        scanned = scanned.saturating_add(budget);
+        let lines = workbuddy_region_lines(&data, start, skip_partial_first);
+        let take = lines.len().min(request.context_before);
+        let skip = lines.len() - take;
+        if take < request.context_before && start > 0 {
+            truncated = true;
+        }
+        for (position, (line_offset, content, consumed)) in lines.iter().enumerate().skip(skip) {
+            let line_index = record_index.saturating_sub((take - (position - skip)) as u64);
+            let Ok(value) = serde_json::from_slice::<Value>(content) else {
+                continue;
+            };
+            let meta = crate::recall::providers::workbuddy::record_meta(&value);
+            let units = match crate::recall::providers::workbuddy::project_record(&value) {
+                WorkbuddyRecordOutcome::Units(units) => units,
+                _ => Vec::new(),
+            };
+            for unit in units {
+                if unit.text.trim().is_empty() {
+                    continue;
+                }
+                let remaining = request.max_bytes.saturating_sub(preceding_bytes);
+                if remaining == 0 {
+                    truncated = true;
+                    break;
+                }
+                let cut = crate::recall::text::utf8_floor(&unit.text, remaining);
+                if cut == 0 {
+                    truncated = true;
+                    break;
+                }
+                if cut < unit.text.len() {
+                    truncated = true;
+                }
+                preceding.push((
+                    Locator::workbuddy(
+                        meta.session_id.as_deref().unwrap_or(session_id),
+                        meta.uuid.as_deref(),
+                        line_index,
+                        &unit.pointer,
+                        *line_offset,
+                        *consumed,
+                    ),
+                    unit.text[..cut].to_string(),
+                ));
+                preceding_bytes = preceding_bytes.saturating_add(cut);
+            }
+        }
+    }
+
+    if request.context_after > 0 {
+        let remaining_scan = scan_limit.saturating_sub(scanned);
+        if remaining_scan == 0 {
+            truncated = true;
+        } else {
+            let start = offset.saturating_add(len);
+            reader.seek(SeekFrom::Start(start)).map_err(|error| {
+                RecallError::new(codes::REF_READ_FAILED, format!("seek failed: {error}"))
+            })?;
+            let mut data = vec![0u8; remaining_scan as usize];
+            let mut read = 0usize;
+            while read < data.len() {
+                let count = reader.read(&mut data[read..]).map_err(|error| {
+                    RecallError::new(codes::REF_READ_FAILED, format!("read failed: {error}"))
+                })?;
+                if count == 0 {
+                    break;
+                }
+                read += count;
+            }
+            data.truncate(read);
+            let lines = workbuddy_region_lines(&data, start, false);
+            for (position, (line_offset, content, consumed)) in lines.iter().enumerate() {
+                if position >= request.context_after {
+                    break;
+                }
+                let line_index = record_index.saturating_add(1 + position as u64);
+                let Ok(value) = serde_json::from_slice::<Value>(content) else {
+                    continue;
+                };
+                let meta = crate::recall::providers::workbuddy::record_meta(&value);
+                let units = match crate::recall::providers::workbuddy::project_record(&value) {
+                    WorkbuddyRecordOutcome::Units(units) => units,
+                    _ => Vec::new(),
+                };
+                for unit in units {
+                    if unit.text.trim().is_empty() {
+                        continue;
+                    }
+                    let remaining = request.max_bytes.saturating_sub(following_bytes);
+                    if remaining == 0 {
+                        truncated = true;
+                        break;
+                    }
+                    let cut = crate::recall::text::utf8_floor(&unit.text, remaining);
+                    if cut == 0 {
+                        truncated = true;
+                        break;
+                    }
+                    if cut < unit.text.len() {
+                        truncated = true;
+                    }
+                    following.push((
+                        Locator::workbuddy(
+                            meta.session_id.as_deref().unwrap_or(session_id),
+                            meta.uuid.as_deref(),
+                            line_index,
+                            &unit.pointer,
+                            *line_offset,
+                            *consumed,
+                        ),
+                        unit.text[..cut].to_string(),
+                    ));
+                    following_bytes = following_bytes.saturating_add(cut);
+                }
+            }
+            if lines.len() < request.context_after && read as u64 == remaining_scan {
+                truncated = true;
+            }
+        }
+    }
+
+    Ok((preceding, following, truncated))
+}
+
 /// Direct readback: `record_offset`/`record_len` point at one complete line, so
-/// a hit after a large prefix never depends on a cumulative scan ceiling.
+/// a hit after a large prefix never depends on a cumulative scan ceiling. When
+/// context is requested, only the bounded region around the target is read.
 fn read_workbuddy_at<R: std::io::BufRead + Seek>(
     reader: &mut R,
     request: &ReadRequest,
@@ -2836,11 +3040,23 @@ fn read_workbuddy_at<R: std::io::BufRead + Seek>(
         ),
         unit.text.clone(),
     );
-    let (segments, truncated) = assemble_codex_segments(vec![target], request.max_bytes)?;
+    let mut windows: Vec<(Locator, String)> = Vec::new();
+    let mut context_truncated = false;
+    let (mut preceding, following, context_cut) =
+        if request.context_before > 0 || request.context_after > 0 {
+            read_workbuddy_context(reader, request, offset, len, record_index, session_id)?
+        } else {
+            (Vec::new(), Vec::new(), false)
+        };
+    context_truncated |= context_cut;
+    windows.append(&mut preceding);
+    windows.push(target);
+    windows.extend(following.into_iter().take(request.context_after));
+    let (segments, assembly_truncated) = assemble_codex_segments(windows, request.max_bytes)?;
     Ok(ReadOutcome {
         segments,
         warnings,
-        truncated,
+        truncated: assembly_truncated || context_truncated,
     })
 }
 
@@ -2874,6 +3090,7 @@ fn scan_workbuddy_sequential<R: std::io::BufRead + Seek>(
     let mut buffer: Vec<u8> = Vec::new();
     let mut index: u64 = 0;
     let mut scan_bytes: u64 = 0;
+    let mut post_target_scan_bytes: u64 = 0;
     loop {
         if target.is_some()
             && (following.len() >= request.context_after || following_budget_exhausted)
@@ -2897,6 +3114,15 @@ fn scan_workbuddy_sequential<R: std::io::BufRead + Seek>(
             } => (consumed, terminated, too_long),
         };
         scan_bytes = scan_bytes.saturating_add(consumed);
+        if target.is_some() {
+            post_target_scan_bytes = post_target_scan_bytes.saturating_add(consumed);
+            if post_target_scan_bytes
+                >= crate::recall::providers::workbuddy::WORKBUDDY_CONTEXT_SCAN_LIMIT_BYTES
+            {
+                context_truncated = true;
+                break;
+            }
+        }
         if !terminated {
             // Half-written final line of a live append: not a record.
             break;
@@ -3092,9 +3318,7 @@ fn scan_workbuddy_stream<R: std::io::BufRead + Seek>(
         ));
     }
     if let (Some(offset), Some(len)) = (locator.record_offset, locator.record_len) {
-        if request.context_before == 0 && request.context_after == 0 {
-            return read_workbuddy_at(&mut reader, request, offset, len);
-        }
+        return read_workbuddy_at(&mut reader, request, offset, len);
     }
     scan_workbuddy_sequential(reader, request)
 }

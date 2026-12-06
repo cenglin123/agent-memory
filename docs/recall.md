@@ -187,9 +187,13 @@ only for `opencode` and `codex` sources, and must stay inside the source
   transcript and is skipped. Only those two layouts are carriers: a loose root
   file, a nested directory, a non-`agent-*` file under `subagents/`, a symlink,
   a junction/reparse point, or any path that resolves outside the configured
-  root is never enumerated, indexed or read. The source is read-only: nothing
-  under the WorkBuddy home is written, and `--strict-snapshot` is refused
-  because a copy could freeze a half-written final line.
+  root is never enumerated, indexed or read. Every read entry point (index
+  build, directed `session_id` hint, recent head/tail and readback) uses the
+  same protected open; Windows re-checks the opened handle's final path and
+  Unix compares the validated `dev`+`ino` with the opened handle. The source is
+  read-only: nothing under the WorkBuddy home is written, and
+  `--strict-snapshot` is refused because a copy could freeze a half-written
+  final line.
 - **Records.** One line is one record discriminated by `type`:
   - `message` — `role` (`user` / `assistant` / …) plus `content[]` blocks of
     `input_text` (owner prompt) and `output_text` (model answer); each block is
@@ -236,11 +240,12 @@ only for `opencode` and `codex` sources, and must stay inside the source
   projection still addressable by its ref, a malformed interior line is
   `RECORD_SKIPPED` (`partial`), and a half-written final line is not a record.
   Readback has no cumulative pre-target scan ceiling (a ref after a large prefix
-  still resolves via `record_offset`/`record_len`); `context_before` /
-  `context_after` retention is capped by `max_bytes`, and exceeding it sets
-  `truncated` instead of retaining an unbounded window. A missing or unreadable
-  root is `SOURCE_ROOT_INVALID` (`unavailable`) and never breaks the other
-  sources.
+  still resolves via `record_offset`/`record_len`); when context is requested,
+  only bounded regions around the target are read, with an 8 MiB cumulative
+  scan ceiling plus per-side `max_bytes` retention. Exceeding either sets
+  `truncated` (`context_truncated`) instead of silently retaining/scanning an
+  unbounded window. A missing or unreadable root is `SOURCE_ROOT_INVALID`
+  (`unavailable`) and never breaks the other sources.
 
 ### DSH session logs (`dsh-jsonl`)
 

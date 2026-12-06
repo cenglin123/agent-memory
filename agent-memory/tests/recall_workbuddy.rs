@@ -818,6 +818,31 @@ fn links_and_reparse_points_never_escape_the_root() {
         response["results"].as_array().unwrap().is_empty(),
         "{response}"
     );
+    // The directed session lookup must not open the outside link either.
+    let directed = search(
+        &config_path,
+        json!({
+            "query": "wbescape",
+            "session_id": "66666666-6666-4666-8666-666666666666",
+            "limit": 20
+        }),
+    );
+    assert!(
+        directed["results"].as_array().unwrap().is_empty(),
+        "{directed}"
+    );
+    let parsed = load_config(&config_path).unwrap();
+    let recent_request = RecentRequest::parse(&json!({
+        "sources": ["wb"],
+        "session_id": "66666666-6666-4666-8666-666666666666",
+        "limit": 5
+    }))
+    .unwrap();
+    let recent = serde_json::to_value(memory_recent(&parsed, &recent_request)).unwrap();
+    assert!(
+        recent["sessions"].as_array().unwrap().is_empty(),
+        "{recent}"
+    );
 
     let cache = env.path().join("cache-links");
     let indexed = config(&env, &root, Some(&cache));
@@ -946,6 +971,51 @@ fn context_after_is_retained_within_the_byte_budget() {
     assert!(
         value["segments"].as_array().unwrap().len() <= 3,
         "the byte budget must stop the following window: {value}"
+    );
+}
+
+#[test]
+fn context_scan_is_bounded_when_following_lines_have_no_units() {
+    let env = support::TestEnv::new();
+    let root = env.root("workbuddy-context-scan");
+    let project = root.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let main = project.join(format!("{SESSION}.jsonl"));
+    let mut lines = vec![message(
+        SESSION,
+        "target",
+        1_796_549_400_000,
+        "user",
+        "input_text",
+        "wbscanneedle",
+    )];
+    let padding = "z".repeat(16 * 1024);
+    for index in 0..1_000 {
+        lines.push(line(json!({
+            "id": format!("pad-{index}"),
+            "timestamp": 1_796_549_400_001_i64 + index,
+            "type": "message",
+            "role": "user",
+            "content": [],
+            "sessionId": SESSION,
+            "padding": padding
+        })));
+    }
+    write_lines(&main, &lines, true);
+
+    let config = config(&env, &root, None);
+    let response = search(&config, json!({"query": "wbscanneedle"}));
+    let reference = response["results"][0]["ref"].clone();
+    let value = read(
+        &config,
+        json!({"ref": reference, "context_after": 1_000, "max_bytes": 1_048_576}),
+    );
+    assert_eq!(value["ok"], json!(true), "{value}");
+    assert_eq!(value["truncated"], json!(true), "{value}");
+    assert_eq!(
+        value["segments"].as_array().unwrap().len(),
+        1,
+        "projectionless following lines must not be retained: {value}"
     );
 }
 

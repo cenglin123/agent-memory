@@ -296,6 +296,28 @@ pub fn is_link_or_reparse(metadata: &std::fs::Metadata) -> bool {
     }
 }
 
+/// The dev/inode identity of a file on Unix. On other platforms it is a
+/// placeholder; Windows uses the opened handle's final path instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PathIdentity {
+    pub dev: u64,
+    pub ino: u64,
+}
+
+#[cfg(unix)]
+pub fn metadata_identity(metadata: &std::fs::Metadata) -> PathIdentity {
+    use std::os::unix::fs::MetadataExt;
+    PathIdentity {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+    }
+}
+
+#[cfg(not(unix))]
+pub fn metadata_identity(_metadata: &std::fs::Metadata) -> PathIdentity {
+    PathIdentity { dev: 0, ino: 0 }
+}
+
 /// Final path of an already-open file (Windows handle identity). A pathname can
 /// be swapped after `File::open`; the handle's final path is the one actually
 /// read.
