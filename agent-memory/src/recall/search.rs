@@ -800,7 +800,19 @@ pub fn memory_search_with_path(
     }
     // Exact mode orders by time across sources: timestamps are comparable,
     // while BM25 scores are per-corpus and stay in the round-robin merge.
-    if request.mode == SearchMode::Exact && request.order != Order::Relevance {
+    // `auto` can resolve to exact per source; the global order must use that
+    // effective mode, not the literal request mode.
+    let all_sources_exact = outcomes.iter().all(|outcome| {
+        outcome
+            .detail
+            .as_ref()
+            .and_then(|detail| detail.get("resolved_mode"))
+            .and_then(Value::as_str)
+            == Some("exact")
+    });
+    if request.order != Order::Relevance
+        && (request.mode == SearchMode::Exact || all_sources_exact)
+    {
         let newest_first = request.order == Order::Newest;
         merged.sort_by(|a, b| {
             let left = outcomes[a.0].hits[a.1].sort_time;

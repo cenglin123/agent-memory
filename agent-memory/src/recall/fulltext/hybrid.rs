@@ -715,7 +715,11 @@ pub fn search(
         }
     }
     let session_total = kept.len();
-    let page: Vec<Candidate> = kept.into_iter().skip(offset).take(limit).collect();
+    // Pagination is applied once, in the final cross-source merge. A source
+    // must return its prefix up to `offset + limit` (+1 for the next-page
+    // check), never skip its own `offset` a second time.
+    let needed = offset.saturating_add(limit).saturating_add(1);
+    let page: Vec<Candidate> = kept.into_iter().take(needed).collect();
     let hits: Vec<SourceHit> = page
         .into_iter()
         .map(|candidate| {

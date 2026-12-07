@@ -746,6 +746,10 @@ fn short_label_channel_returns_every_qualified_session() {
         exact_detail.get("title_sessions_clipped").is_none(),
         "there is no fixed session cap to clip: {exact_response}"
     );
+    assert!(
+        exact_detail.get("title_scan_clipped").is_none(),
+        "no scan cap is reported: {exact_response}"
+    );
 
     let hybrid_response = search(
         &config,
@@ -1063,8 +1067,161 @@ fn relevance_keeps_title_only_sessions_behind_fifty_body_hits() {
 }
 
 // ---------------------------------------------------------------------------
-// Batch 4: filters on every index state; filter before merge; keep coverage
+// Round 4: cross-source pagination and effective-mode ordering
 // ---------------------------------------------------------------------------
+
+fn many_title_sessions(
+    env: &support::TestEnv,
+    name: &str,
+    prefix: &str,
+    base_ts: i64,
+) -> PathBuf {
+    let root = env.root(name);
+    let db = root.join("opencode.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(support::V2_SCHEMA).unwrap();
+    for index in 0..60i64 {
+        let session = format!("{prefix}-{index:02}");
+        let ts = base_ts + index;
+        conn.execute(
+            "INSERT INTO session_v2(id, title, directory, time_created, time_updated) \
+             VALUES (?1, ?2, 'C:/work', ?3, ?3)",
+            rusqlite::params![session, LONG_NAME, ts],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_message(id, session_id, seq, type, time_created, data) \
+             VALUES (?1, ?2, 1, 'user', ?3, ?4)",
+            rusqlite::params![
+                format!("m-{prefix}-{index:02}"),
+                session,
+                ts,
+                json!({"text": BODY}).to_string()
+            ],
+        )
+        .unwrap();
+    }
+    drop(conn);
+    root
+}
+
+fn two_title_sources(env: &support::TestEnv, order: &[&str]) -> PathBuf {
+    let a = many_title_sessions(env, "oc-a", "a", 0);
+    let b = many_title_sessions(env, "oc-b", "b", 1_000);
+    let cache = env.root("cache");
+    env.write_json(
+        "two-title-sources.json",
+        &config_value(
+            vec![source("a", "opencode", &a), source("b", "opencode", &b)],
+            order.to_vec(),
+            &cache,
+        ),
+    )
+}
+
+fn page_sessions(response: &Value) -> Vec<String> {
+    results(response)
+        .iter()
+        .map(|hit| session_of(hit).to_string())
+        .collect()
+}
+
+#[test]
+fn hybrid_cross_source_pagination_uses_the_offset_once() {
+    let env = support::TestEnv::new();
+    let config = two_title_sources(&env, &["a", "b"]);
+    index_all(&load_config(&config).unwrap(), None, false).unwrap();
+
+    let first = search(
+        &config,
+        json!({
+            "query": LONG_NAME, "mode": "hybrid", "sources": ["a", "b"], "limit": 50
+        }),
+    );
+    assert_eq!(page_sessions(&first).len(), 50, "{first}");
+    assert_eq!(first["next_offset"], json!(50), "{first}");
+
+    let second = search(
+        &config,
+        json!({
+            "query": LONG_NAME, "mode": "hybrid", "sources": ["a", "b"],
+            "limit": 10, "offset": first["next_offset"].as_u64().unwrap()
+        }),
+    );
+    assert_eq!(page_sessions(&second).len(), 10, "second page: {second}");
+
+    let one_shot = search(
+        &config,
+        json!({
+            "query": LONG_NAME, "mode": "hybrid", "sources": ["a", "b"], "limit": 60
+        }),
+    );
+    let mut paged = page_sessions(&first);
+    paged.extend(page_sessions(&second));
+    assert_eq!(
+        paged,
+        page_sessions(&one_shot),
+        "two pages must equal one 60-row request"
+    );
+}
+
+#[test]
+fn hybrid_single_source_pagination_uses_the_offset_once() {
+    let env = support::TestEnv::new();
+    let config = two_title_sources(&env, &["a", "b"]);
+    index_all(&load_config(&config).unwrap(), None, false).unwrap();
+
+    let first = search(
+        &config,
+        json!({
+            "query": LONG_NAME, "mode": "hybrid", "sources": ["a"], "limit": 50
+        }),
+    );
+    assert_eq!(page_sessions(&first).len(), 50, "{first}");
+    let second = search(
+        &config,
+        json!({
+            "query": LONG_NAME, "mode": "hybrid", "sources": ["a"],
+            "limit": 10, "offset": 50
+        }),
+    );
+    assert_eq!(page_sessions(&second).len(), 10, "{second}");
+    let one_shot = search(
+        &config,
+        json!({
+            "query": LONG_NAME, "mode": "hybrid", "sources": ["a"], "limit": 60
+        }),
+    );
+    let mut paged = page_sessions(&first);
+    paged.extend(page_sessions(&second));
+    assert_eq!(paged, page_sessions(&one_shot), "{one_shot}");
+}
+
+#[test]
+fn auto_time_order_uses_each_source_effective_mode() {
+    for order in [&["a", "b"][..], &["b", "a"][..]] {
+        let env = support::TestEnv::new();
+        let config = two_title_sources(&env, order);
+        index_all(&load_config(&config).unwrap(), None, false).unwrap();
+        for mode in ["auto", "exact"] {
+            for (sort, expected) in [("newest", "b-59"), ("oldest", "a-00")] {
+                let response = search(
+                    &config,
+                    json!({
+                        "query": LONG_NAME, "mode": mode, "sources": ["a", "b"],
+                        "order": sort, "limit": 1
+                    }),
+                );
+                assert_eq!(
+                    page_sessions(&response).as_slice(),
+                    [expected.to_string()],
+                    "{mode}/{sort}/order={order:?}: {response}"
+                );
+            }
+        }
+    }
+}
+
 
 fn double_hit_fixture(env: &support::TestEnv) -> (PathBuf, PathBuf) {
     let root = env.root("oc-double");

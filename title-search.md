@@ -5,7 +5,7 @@
 1. 新增 `session_titles`（FTS5，**每会话一行**）作为会话标题索引，`units.title` 保留为展示副本；`INDEX_SCHEMA_VERSION` 3 → 4，旧索引按既有机制整源重建。
 2. 查询拆两个通道：正文（`units` 的三个正文列；同一正文语料、同一命中行下 BM25 与改前一致）+ 标签（`session_titles`，命中后按会话取一条代表条目）。
 3. 标题**不**放进 `units` 行：FTS5 `bm25()` 用整行 token 数做长度归一，标题列会按标题长度稀释正文分值——实测把 `s-main`/`s-worker` 的正文顺序反转，且把标题权重设成 0 也无法避免。
-4. 时间序先把正文与标签候选合并再切页；标签上限在过滤/去重之后才消耗，所有通道都披露 `title_sessions_clipped`。Hybrid 的正文候选先进入词法列表，但 RRF 仍可能被语义 rank 反超，文档按实际行为表述。
+4. 时间序先把正文与标签候选合并再切页；标签通道没有固定会话上限，返回全部合格会话，页由 `limit`/`offset` 在合并后切一次。Hybrid 的正文候选先进入词法列表，但 RRF 仍可能被语义 rank 反超，文档按实际行为表述。
 5. 短于 trigram 最小长度的词由窄表 `sessions`（每会话一行）回答；Claude `ai-title`、WorkBuddy AI 标题、Codex 线程标题、DSH `session/title`、Hermes `sessions.title` 成为会话标签。标题记录即使不产生 unit 也会刷新标签；无变化轮次不写索引。
 6. 审计返工见 §7：B1 标题持久化、B2 限额与披露、B3 时间页、B4 原子迁移，均带可证伪回归用例。
 
@@ -156,6 +156,21 @@
 - 覆盖状态：过滤只会把 `ok`/`empty` 变成 `degraded`/`empty`；`partial`/`truncated` 与 `sources_incomplete` 保持不变。
 - 区分：标签表损坏仍是 `title_query_failed`；过滤无法执行是 `short_terms_unfiltered`，两者不混用。
 - 回归：`short_fallback_respects_since_and_explains_the_empty_page`、`short_fallback_refuses_role_filters_it_cannot_prove`、`short_role_filter_keeps_a_qualified_title_representative`（双命中 + `roles:["user"]` 保留标题代表）、`short_filters_apply_when_the_index_is_missing_or_corrupt`（缺失/损坏索引）、`short_filter_does_not_downgrade_a_partial_scan`（`partial`/`sources_incomplete` 不变）。
+
+### R4-B1 Hybrid 跨源翻页
+
+- 修复：`hybrid::search` 不再在源内 `skip(offset)`；源内返回 `offset+limit+1` 的前缀，`offset` 只在最终跨源合并层应用一次。`next_offset` 连续翻页与一次取 `limit+offset` 的顺序、内容一致。
+- 回归：`hybrid_cross_source_pagination_uses_the_offset_once`（双源）、`hybrid_single_source_pagination_uses_the_offset_once`（单源）。
+
+### R4-B2 auto 的时间序
+
+- 修复：跨源时间排序不再只看请求字面 `mode == exact`；当所有源实际 `resolved_mode == "exact"` 时（含 `auto` 解析成 exact），同样按 `newest`/`oldest` 全局排序。
+- 回归：`auto_time_order_uses_each_source_effective_mode`（`auto`/`exact` × `newest`/`oldest` × 正反 `source_order`）。
+
+### F 文档与实现对齐
+
+- `title-search.md` 摘要删除“所有通道都披露 `title_sessions_clipped`”的过时承诺；当前实现没有固定 50 会话上限，`title_sessions_clipped`/`title_scan_clipped` 在 >50 会话时也不会出现。
+- 保留可证伪断言：`short_label_channel_returns_every_qualified_session` 在 51 个短词标签时断言 exact/hybrid 都返回 51 条，且 `title_sessions_clipped`、`title_scan_clipped` 均缺席；若字段悄悄回来，测试会红。
 
 ### 建议项
 
