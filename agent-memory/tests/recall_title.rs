@@ -1247,7 +1247,7 @@ fn scan_v2_empty_message_type_matches_index_system_role() {
 }
 
 #[test]
-fn scan_reads_session_part_tool_channels() {
+fn fallback_text_only_scope_ignores_side_table_tools() {
     let env = support::TestEnv::new();
     let root = env.root("oc-v2-parts");
     let db = root.join("opencode.db");
@@ -1280,30 +1280,119 @@ fn scan_reads_session_part_tool_channels() {
         .to_string()],
     )
     .unwrap();
+    // Mixed session: inline text is inside the fallback scope, while the
+    // side-table tool above is not.
+    conn.execute(
+        "INSERT INTO session_message(id, session_id, seq, type, time_created, data) \
+         VALUES ('m-inline', 's-parts', 2, 'assistant', 2000, ?1)",
+        rusqlite::params![json!({"content": [
+            {"type": "text", "text": "mixedinline body"}
+        ]})
+        .to_string()],
+    )
+    .unwrap();
     drop(conn);
     let cache = env.root("cache");
     let config = env.write_json(
         "oc-parts.json",
         &config_value(vec![source("oc", "opencode", &root)], vec!["oc"], &cache),
     );
-    let check = |suffix: &str| {
+    let check = |suffix: &str, indexed: bool| {
         for (query, kind) in [("inputtoken", "tool_input"), ("outputtoken", "tool_output")] {
             let response = search(
                 &config,
                 json!({"query": query, "mode": "exact", "sources": ["oc"],
                        "kinds": [kind], "limit": 10}),
             );
-            assert_eq!(
-                results(&response).len(),
-                1,
-                "{suffix} {kind} {query}: {response}"
-            );
+            if indexed {
+                assert_eq!(
+                    results(&response).len(),
+                    1,
+                    "{suffix} {kind} {query}: {response}"
+                );
+            } else {
+                assert!(
+                    results(&response).is_empty(),
+                    "{suffix} tool is outside text_only: {response}"
+                );
+                assert_eq!(
+                    response["source_status"][0]["detail"]["exact"]["fallback_scope"],
+                    json!("text_only"),
+                    "{response}"
+                );
+            }
         }
+        let inline = search(
+            &config,
+            json!({"query": "mixedinline", "mode": "exact", "sources": ["oc"],
+                   "kinds": ["text"], "limit": 10}),
+        );
+        assert_eq!(results(&inline).len(), 1, "{suffix} inline text: {inline}");
+        assert!(
+            hits_for(&inline, "s-parts").len() == 1,
+            "{suffix} inline session: {inline}"
+        );
     };
     index_all(&load_config(&config).unwrap(), None, false).unwrap();
-    check("index");
+    check("index", true);
     std::fs::remove_file(index_path(&cache, "oc")).unwrap();
-    check("fallback");
+    check("fallback", false);
+}
+
+#[test]
+fn fallback_read_context_skips_tool_lines() {
+    let env = support::TestEnv::new();
+    let root = env.root("oc-context-text");
+    let db = root.join("opencode.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(support::V2_SCHEMA).unwrap();
+    conn.execute(
+        "INSERT INTO session_v2(id, title, directory, time_created, time_updated) \
+         VALUES ('s-context', '标题', 'C:/work', 1000, 1000)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO session_message(id, session_id, seq, type, time_created, data) \
+         VALUES ('m-context', 's-context', 1, 'assistant', 1000, ?1)",
+        rusqlite::params![json!({"content": [
+            {"type": "text", "text": "firstneedle body"},
+            {"type": "tool", "tool": "bash", "state": {"input": {}, "output": "tool output"}},
+            {"type": "text", "text": "second body"}
+        ]})
+        .to_string()],
+    )
+    .unwrap();
+    drop(conn);
+    let cache = env.root("cache");
+    let config = env.write_json(
+        "oc-context.json",
+        &config_value(vec![source("oc", "opencode", &root)], vec!["oc"], &cache),
+    );
+    index_all(&load_config(&config).unwrap(), None, false).unwrap();
+    std::fs::remove_file(index_path(&cache, "oc")).unwrap();
+    let response = exact(&config, "firstneedle", "oc", 10);
+    assert_eq!(
+        response["source_status"][0]["detail"]["exact"]["fallback_scope"],
+        json!("text_only"),
+        "{response}"
+    );
+    assert_eq!(results(&response).len(), 1, "{response}");
+    let hit = &results(&response)[0];
+    let parsed = load_config(&config).unwrap();
+    let read = memory_read(
+        &parsed,
+        &ReadRequest::parse(&json!({"ref": hit["ref"], "context_after": 1})).unwrap(),
+    );
+    assert!(read.ok, "{read:?}");
+    let texts: Vec<&str> = read
+        .segments
+        .iter()
+        .map(|segment| segment.text.as_str())
+        .collect();
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert!(texts[1].contains("second body"), "{texts:?}");
+    assert!(!texts[1].contains("tool output"), "{texts:?}");
 }
 
 #[test]
@@ -1351,7 +1440,7 @@ fn scan_metadata_marks_tool_channels_and_titleless_session_kind() {
     let parsed = load_config(&config).unwrap();
     index_all(&parsed, None, false).unwrap();
 
-    let check = |suffix: &str| {
+    let check = |suffix: &str, indexed: bool| {
         let text = search(
             &config,
             json!({"query": "auditneedle", "mode": "exact", "sources": ["oc"],
@@ -1362,37 +1451,47 @@ fn scan_metadata_marks_tool_channels_and_titleless_session_kind() {
             hits_for(&text, "s-notitle").len() == 1,
             "{suffix} titleless text: {text}"
         );
-        let tool = search(
-            &config,
-            json!({"query": "auditneedle", "mode": "exact", "sources": ["oc"],
-                   "kinds": ["tool_output"], "limit": 10}),
-        );
-        assert_eq!(results(&tool).len(), 1, "{suffix} tool_output: {tool}");
-        assert!(
-            hits_for(&tool, "s-tool").len() == 1,
-            "{suffix} tool session: {tool}"
-        );
-        let input = search(
-            &config,
-            json!({"query": "plain", "mode": "exact", "sources": ["oc"],
-                   "kinds": ["tool_input"], "limit": 10}),
-        );
-        assert_eq!(results(&input).len(), 1, "{suffix} tool_input: {input}");
-        let tool_role = search(
-            &config,
-            json!({"query": "auditneedle", "mode": "exact", "sources": ["oc"],
-                   "roles": ["tool"], "limit": 10}),
-        );
-        assert_eq!(results(&tool_role).len(), 1, "{suffix} tool role: {tool_role}");
-        let assistant_role = search(
-            &config,
-            json!({"query": "auditneedle", "mode": "exact", "sources": ["oc"],
-                   "roles": ["assistant"], "limit": 10}),
-        );
-        assert!(
-            results(&assistant_role).is_empty(),
-            "{suffix} tool output must not be assistant: {assistant_role}"
-        );
+        if indexed {
+            let tool = search(
+                &config,
+                json!({"query": "auditneedle", "mode": "exact", "sources": ["oc"],
+                       "kinds": ["tool_output"], "limit": 10}),
+            );
+            assert_eq!(results(&tool).len(), 1, "{suffix} tool_output: {tool}");
+            assert!(
+                hits_for(&tool, "s-tool").len() == 1,
+                "{suffix} tool session: {tool}"
+            );
+            let input = search(
+                &config,
+                json!({"query": "plain", "mode": "exact", "sources": ["oc"],
+                       "kinds": ["tool_input"], "limit": 10}),
+            );
+            assert_eq!(results(&input).len(), 1, "{suffix} tool_input: {input}");
+            let tool_role = search(
+                &config,
+                json!({"query": "auditneedle", "mode": "exact", "sources": ["oc"],
+                       "roles": ["tool"], "limit": 10}),
+            );
+            assert_eq!(results(&tool_role).len(), 1, "{suffix} tool role: {tool_role}");
+        } else {
+            for (query, kind) in [("auditneedle", "tool_output"), ("plain", "tool_input")] {
+                let tool = search(
+                    &config,
+                    json!({"query": query, "mode": "exact", "sources": ["oc"],
+                           "kinds": [kind], "limit": 10}),
+                );
+                assert!(
+                    results(&tool).is_empty(),
+                    "{suffix} tool is outside text_only: {tool}"
+                );
+            }
+            assert_eq!(
+                text["source_status"][0]["detail"]["exact"]["fallback_scope"],
+                json!("text_only"),
+                "{text}"
+            );
+        }
         let interactive = search(
             &config,
             json!({"query": "auditneedle", "mode": "exact", "sources": ["oc"],
@@ -1400,7 +1499,7 @@ fn scan_metadata_marks_tool_channels_and_titleless_session_kind() {
         );
         assert_eq!(
             results(&interactive).len(),
-            2,
+            if indexed { 2 } else { 1 },
             "{suffix} interactive: {interactive}"
         );
         let worker = search(
@@ -1410,11 +1509,63 @@ fn scan_metadata_marks_tool_channels_and_titleless_session_kind() {
         );
         assert!(results(&worker).is_empty(), "{suffix} worker: {worker}");
     };
-    check("index");
+    check("index", true);
     std::fs::remove_file(index_path(&cache, "oc")).unwrap();
-    check("fallback");
+    check("fallback", false);
 }
 
+
+#[test]
+fn fallback_budget_ignores_large_reasoning() {
+    let env = support::TestEnv::new();
+    let root = env.root("oc-reasoning-budget");
+    let db = root.join("opencode.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(support::V2_SCHEMA).unwrap();
+    conn.execute(
+        "INSERT INTO session_v2(id, title, directory, time_created, time_updated) \
+         VALUES ('s-budget', '标题', 'C:/work', 1000, 1000)",
+        [],
+    )
+    .unwrap();
+    let reasoning = "r".repeat(34 * 1024 * 1024);
+    conn.execute(
+        "INSERT INTO session_message(id, session_id, seq, type, time_created, data) \
+         VALUES ('m-budget', 's-budget', 1, 'assistant', 1000, ?1)",
+        rusqlite::params![json!({"content": [
+            {"type": "reasoning", "text": reasoning},
+            {"type": "text", "text": "smallneedle body"}
+        ]})
+        .to_string()],
+    )
+    .unwrap();
+    drop(conn);
+    let cache = env.root("cache");
+    let config = env.write_json(
+        "oc-reasoning-budget.json",
+        &config_value(vec![source("oc", "opencode", &root)], vec!["oc"], &cache),
+    );
+    std::fs::remove_file(index_path(&cache, "oc")).ok();
+    let response = exact(&config, "smallneedle", "oc", 10);
+    assert_eq!(results(&response).len(), 1, "{response}");
+    assert!(
+        response["warnings"]
+            .as_array()
+            .is_some_and(|warnings| warnings.is_empty()),
+        "reasoning must not truncate the text-only fallback: {response}"
+    );
+    assert_eq!(
+        response["source_status"][0]["detail"]["exact"]["fallback_scope"],
+        json!("text_only"),
+        "{response}"
+    );
+    assert!(
+        response["source_status"][0]["detail"]["exact"]
+            .get("budget")
+            .is_none(),
+        "reasoning must not consume the fallback budget: {response}"
+    );
+}
 
 fn fallback_filter_config(env: &support::TestEnv) -> (PathBuf, PathBuf) {
     let root = env.root("oc-fallback-verify");

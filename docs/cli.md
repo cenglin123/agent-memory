@@ -160,6 +160,14 @@ agent-memory surface       [--json]
   full-text index and exact mode". `memory_recent` uses the same envelope and
   adds the all-optional hot-layer request above; in hook mode it ignores
   `--request`, never prints JSON and always exits 0 (empty stdout on any error).
+- **Scan fallback is text-only.** When a source answers with
+  `detail.exact.mode = "scan_fallback"`, the scan read only text bodies; tool and
+  reasoning rows are outside that scope. The block always carries
+  `fallback_scope = "text_only"` and `fallback_reason`
+  (`INDEX_MISSING`/`INDEX_STALE`/`INDEX_CORRUPT`), plus a `hint` and
+  `command_args` for `agent-memory index --config <recall.json> --source <id>`.
+  Run that command when the query needs tool input/output or reasoning content;
+  the index path is unchanged.
 - `index` builds or incrementally updates the live full-text cache (the only
   writer of `<cache_root>/live/`); `--source` limits it to one configured source
   and `--rebuild` forces a full rebuild. Its report carries a whole-run `cost`

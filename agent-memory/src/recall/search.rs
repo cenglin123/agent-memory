@@ -1210,7 +1210,16 @@ fn run_source_inner(
             fulltext::hybrid::HybridSearch::Fallback(reason) => hybrid_fallback = Some(reason),
         }
     }
-    let mut outcome = scan_source(config, source, terms, request, options, domain, embedding);
+    let mut outcome = scan_source(
+        config,
+        source,
+        terms,
+        request,
+        options,
+        domain,
+        embedding,
+        mode != SearchMode::Legacy && !resolution.index_required,
+    );
     let mut resolved = mode.as_str();
     if resolution.index_required {
         // The default mode needed the index for the filters/order the request
@@ -1243,7 +1252,15 @@ fn run_source_inner(
                     );
                     let title_hits =
                         merge_title_hits(&mut outcome, reason.title_hits.clone(), request);
-                    annotate_exact_fallback(config, source, &mut outcome, reason, title_hits, filter)
+                    annotate_exact_fallback(
+                        config,
+                        source,
+                        &mut outcome,
+                        reason,
+                        title_hits,
+                        filter,
+                        config_path,
+                    )
                 }
                 None => {
                     // S5.1: KB answers an explicit exact request through its
@@ -1271,7 +1288,15 @@ fn run_source_inner(
                     );
                     let title_hits =
                         merge_title_hits(&mut outcome, reason.title_hits.clone(), request);
-                    annotate_hybrid_fallback(config, source, &mut outcome, reason, title_hits, filter)
+                    annotate_hybrid_fallback(
+                        config,
+                        source,
+                        &mut outcome,
+                        reason,
+                        title_hits,
+                        filter,
+                        config_path,
+                    )
                 }
                 None => annotate_hybrid_direct(&mut outcome),
             },
@@ -1642,16 +1667,32 @@ fn annotate_exact_fallback(
     reason: fulltext::query::FallbackReason,
     title_hits: u64,
     filter: ShortTermFilter,
+    config_path: Option<&Path>,
 ) {
     let short_terms = reason.code == SHORT_TERMS_FALLBACK;
     let mut detail = match outcome.detail.take() {
         Some(Value::Object(map)) => map,
         _ => Map::new(),
     };
-    let mut block = serde_json::json!({ "mode": "scan_fallback", "reason": reason.code });
+    let mut block = serde_json::json!({
+        "mode": "scan_fallback",
+        "reason": reason.code,
+        "fallback_scope": "text_only",
+        "fallback_reason": reason.code,
+    });
     if let Some(cause) = reason.detail {
         block["cause"] = Value::String(cause);
     }
+    let index = crate::call_surface::index_required_hint(
+        config_path,
+        &source.source_id,
+        source.index,
+    );
+    block["hint"] = Value::String(format!(
+        "scan fallback only reads text bodies; tool and reasoning content need an index. {}",
+        index.hint
+    ));
+    block["command_args"] = serde_json::json!(index.command_args);
     if title_hits > 0 {
         // The scan answered the body; these rows came from the narrow session
         // label table (a term shorter than the trigram minimum). Without this
@@ -1741,6 +1782,7 @@ fn annotate_hybrid_fallback(
     reason: fulltext::query::FallbackReason,
     title_hits: u64,
     filter: ShortTermFilter,
+    config_path: Option<&Path>,
 ) {
     let mut detail = match outcome.detail.take() {
         Some(Value::Object(map)) => map,
@@ -1750,10 +1792,22 @@ fn annotate_hybrid_fallback(
         "mode": "scan_fallback",
         "semantic": "degraded",
         "reason": reason.code,
+        "fallback_scope": "text_only",
+        "fallback_reason": reason.code,
     });
     if let Some(cause) = reason.detail {
         block["cause"] = Value::String(cause);
     }
+    let index = crate::call_surface::index_required_hint(
+        config_path,
+        &source.source_id,
+        source.index,
+    );
+    block["hint"] = Value::String(format!(
+        "scan fallback only reads text bodies; tool and reasoning content need an index. {}",
+        index.hint
+    ));
+    block["command_args"] = serde_json::json!(index.command_args);
     if title_hits > 0 {
         block["title_hits"] = Value::from(title_hits);
         if outcome.status == status::EMPTY {
@@ -1904,6 +1958,7 @@ fn scan_source(
     options: &SearchOptions,
     domain: DomainSelection<'_>,
     embedding: Option<&crate::recall::semantic::EmbeddingPlan>,
+    text_only: bool,
 ) -> SourceOutcome {
     if source.kind == SourceKind::Archive {
         if options.strict_snapshot {
@@ -1952,6 +2007,7 @@ fn scan_source(
             domain,
             embedding,
             options,
+            text_only,
         );
     }
     if source.kind == SourceKind::Codex {
@@ -2099,6 +2155,7 @@ fn scan_source(
         domain,
         embedding,
         options,
+        text_only,
     )
 }
 
@@ -2113,6 +2170,7 @@ fn dispatch(
     domain: DomainSelection<'_>,
     embedding: Option<&crate::recall::semantic::EmbeddingPlan>,
     options: &SearchOptions,
+    text_only: bool,
 ) -> SourceOutcome {
     match source.kind {
         SourceKind::Archive => archive::search(&archive::ArchiveRequest {
@@ -2135,6 +2193,7 @@ fn dispatch(
             request.session_id.as_deref(),
             read_root,
             observe_root,
+            text_only,
         ),
         SourceKind::Codex => codex::search_at(
             source,

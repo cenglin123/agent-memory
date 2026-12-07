@@ -64,6 +64,28 @@ impl V1Reader {
         max_object_bytes: u64,
         health: &mut Health,
     ) -> Result<Vec<PartRecord>, PortError> {
+        self.parts_for_session_scope(session_id, max_object_bytes, health, false)
+    }
+
+    /// Text-only scan: `type:"text"` parts only. Tool and reasoning parts are
+    /// outside the fallback scope and are neither returned nor charged to the
+    /// byte budget.
+    pub fn parts_for_session_text_only(
+        &self,
+        session_id: &str,
+        max_object_bytes: u64,
+        health: &mut Health,
+    ) -> Result<Vec<PartRecord>, PortError> {
+        self.parts_for_session_scope(session_id, max_object_bytes, health, true)
+    }
+
+    fn parts_for_session_scope(
+        &self,
+        session_id: &str,
+        max_object_bytes: u64,
+        health: &mut Health,
+        text_only: bool,
+    ) -> Result<Vec<PartRecord>, PortError> {
         // Count oversize parts without fetching their `data` column, then read
         // only the parts that fit the byte budget.
         let oversize: i64 = self
@@ -120,6 +142,12 @@ impl V1Reader {
             }
             match serde_json::from_slice::<serde_json::Value>(&bytes) {
                 Ok(value) if value.is_object() => {
+                    if text_only
+                        && value.get("type").and_then(serde_json::Value::as_str) != Some("text")
+                    {
+                        // Tool/reasoning rows are outside the text-only scan.
+                        continue;
+                    }
                     health.record(raw_len);
                     parts.push(PartRecord {
                         locator: Locator::v1(session_id, &message_id, &part_id),

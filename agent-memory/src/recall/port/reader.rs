@@ -92,6 +92,27 @@ impl Reader {
         }
     }
 
+    /// Text-only scan variant: reads `type:"text"` bodies only and never reads
+    /// or charges tool/reasoning rows to the scan budget.
+    pub fn parts_for_session_text_only(
+        &mut self,
+        session_id: &str,
+        max_object_bytes: u64,
+        health: &mut Health,
+    ) -> Result<Vec<PartRecord>, PortError> {
+        match self {
+            Reader::V1(reader) => {
+                reader.parts_for_session_text_only(session_id, max_object_bytes, health)
+            }
+            Reader::V2(reader) => {
+                reader.parts_for_session_text_only(session_id, max_object_bytes, health)
+            }
+            Reader::Legacy(reader) => {
+                reader.parts_for_session_text_only(session_id, max_object_bytes, health)
+            }
+        }
+    }
+
     pub fn load_part(&mut self, locator: &Locator) -> Result<PartRecord, PortError> {
         match self {
             Reader::V1(reader) => reader.load_part(locator),

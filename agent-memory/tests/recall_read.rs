@@ -465,11 +465,15 @@ fn opencode_context_returns_one_segment_per_part() {
     let env = support::TestEnv::new();
     let fixture = support::build_v1(&env);
     let configured = support::configured(&env, "readctx", &fixture.root);
-    let hit = search_hit(&configured.config, "midneedle");
+    let hit = search_hit(&configured.config, "needlecrlf");
 
-    let response = read(&configured.config, ref_json(&hit), (1, 1), 1_048_576);
+    let response = read(&configured.config, ref_json(&hit), (1, 0), 1_048_576);
     assert!(response.ok, "{:?}", response.code);
-    assert_eq!(response.segments.len(), 3, "one part before and after");
+    assert_eq!(
+        response.segments.len(),
+        2,
+        "context expands across text parts only"
+    );
     assert!(
         response.text.is_none(),
         "multi-segment responses must omit convenience text"
@@ -483,7 +487,11 @@ fn opencode_context_returns_one_segment_per_part() {
         .map(|segment| serde_json::to_string(&segment.locator).unwrap())
         .collect();
     let unique: std::collections::BTreeSet<&String> = locators.iter().collect();
-    assert_eq!(unique.len(), 3);
+    assert_eq!(unique.len(), 2);
+    assert!(
+        locators.iter().all(|locator| !locator.contains("\"tool\"")),
+        "tool parts are never context neighbors: {locators:?}"
+    );
 
     let serialized = serde_json::to_value(&response).unwrap();
     let keys: std::collections::BTreeSet<&str> = serialized
@@ -531,14 +539,24 @@ fn max_bytes_across_segments_narrows_the_last_one() {
     let env = support::TestEnv::new();
     let fixture = support::build_v1(&env);
     let configured = support::configured(&env, "readmax", &fixture.root);
-    let hit = search_hit(&configured.config, "midneedle");
+    // A long text part right after p-crlf: the budget must cut the second
+    // segment while the first one stays whole.
+    let conn = Connection::open(&fixture.db).unwrap();
+    conn.execute(
+        "INSERT INTO part (id, message_id, session_id, time_created, time_updated, data) \
+         VALUES ('p-long', 'm-main', 's-main', 14, 14, ?1)",
+        rusqlite::params![json!({"type": "text", "text": "z".repeat(500)}).to_string()],
+    )
+    .unwrap();
+    drop(conn);
+    let hit = search_hit(&configured.config, "needlecrlf");
 
-    let previous = read(&configured.config, ref_json(&hit), (1, 0), 1_048_576);
+    let previous = read(&configured.config, ref_json(&hit), (0, 1), 1_048_576);
     assert_eq!(previous.segments.len(), 2);
     let first_len = previous.segments[0].text.len();
     let budget = first_len + 100;
 
-    let response = read(&configured.config, ref_json(&hit), (1, 0), budget);
+    let response = read(&configured.config, ref_json(&hit), (0, 1), budget);
     assert!(response.ok, "{:?}", response.code);
     assert!(response.truncated);
     assert_eq!(response.segments.len(), 2);

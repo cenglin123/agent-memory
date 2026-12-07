@@ -1282,7 +1282,11 @@ pub(crate) fn read_parts_after_resolve(
     let non_text = matches!(
         reference.locator.part_type.as_deref(),
         Some("tool") | Some("reasoning")
-    ) || matches!(pointer, "/reasoning" | "/state/input" | "/state/output");
+    ) || matches!(pointer, "/reasoning" | "/state/input" | "/state/output")
+        || matches!(
+            classify_part(&part.data),
+            PartOutcome::Text { is_tool: true, .. } | PartOutcome::Thinking { .. }
+        );
     let windows: Vec<(Locator, String)> =
         if (request.context_before == 0 && request.context_after == 0) || non_text {
             vec![(part.locator.clone(), projection.clone())]
@@ -1293,7 +1297,11 @@ pub(crate) fn read_parts_after_resolve(
                 .map_err(map_read_error)?;
             let mut eligible: Vec<(Locator, String)> = Vec::new();
             for candidate in ordered {
-                if let PartOutcome::Text { projection, .. } = classify_part(&candidate.data) {
+                if let PartOutcome::Text {
+                    projection,
+                    is_tool: false,
+                } = classify_part(&candidate.data)
+                {
                     if !projection.is_empty() {
                         eligible.push((candidate.locator.clone(), projection));
                     }

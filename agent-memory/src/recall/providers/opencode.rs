@@ -86,12 +86,14 @@ pub fn search(
         None,
         Path::new(&source.root),
         true,
+        false,
     )
 }
 
 /// Search reading from `read_root` (the configured root, or a strict-snapshot
 /// copy of it). `root_sha256`/`rel_path` keep using the configuration string, so
-/// refs are identical in both modes.
+/// refs are identical in both modes. `text_only` is set by `scan_fallback`, which
+/// deliberately reads no tool/reasoning rows.
 pub fn search_at(
     source: &SourceConfig,
     terms: &[String],
@@ -100,6 +102,7 @@ pub fn search_at(
     session_filter: Option<&str>,
     read_root: &Path,
     observe_root: bool,
+    text_only: bool,
 ) -> SourceOutcome {
     let window = if observe_root {
         Some(Window::open(read_root))
@@ -113,6 +116,7 @@ pub fn search_at(
         snippet_bytes,
         session_filter,
         read_root,
+        text_only,
     );
     if let Some(window) = window {
         let (side_effects, violations) = window.close();
@@ -148,6 +152,7 @@ fn scan(
     snippet_bytes: usize,
     session_filter: Option<&str>,
     read_root: &Path,
+    text_only: bool,
 ) -> SourceOutcome {
     let root = read_root;
     // Rel paths / containment are computed against the tree we actually read
@@ -206,11 +211,19 @@ fn scan(
             break;
         }
         scanned_sessions += 1;
-        let parts = match resolved.reader.parts_for_session(
-            &session.session_id,
-            budget.max_bytes_per_source,
-            &mut health,
-        ) {
+        let parts = match if text_only {
+            resolved.reader.parts_for_session_text_only(
+                &session.session_id,
+                budget.max_bytes_per_source,
+                &mut health,
+            )
+        } else {
+            resolved.reader.parts_for_session(
+                &session.session_id,
+                budget.max_bytes_per_source,
+                &mut health,
+            )
+        } {
             Ok(parts) => parts,
             Err(err) => {
                 // A single unreadable session is a partial read, never an
@@ -246,17 +259,34 @@ fn scan(
                     unresolved += 1;
                     continue;
                 }
-                // The legacy scan is text-only: reasoning is indexed but only
-                // reachable through an explicit exact request.
+                // Reasoning is indexed but only reachable through an explicit
+                // exact request.
                 PartOutcome::Thinking { .. } => continue,
                 PartOutcome::Text {
                     projection,
                     is_tool,
                 } => {
                     if projection.is_empty() {
-                        // Legal empty block: no unit, no segment, no error.
                         continue;
                     }
+                    if text_only && is_tool {
+                        // `scan_fallback` reads text bodies only; tool content
+                        // needs the index.
+                        continue;
+                    }
+                    let message_role = match part.message_type.as_str() {
+                        "assistant" => ROLE_ASSISTANT,
+                        "system" => ROLE_SYSTEM,
+                        "synthetic" => ROLE_SYNTHETIC,
+                        "user" => ROLE_USER,
+                        "" if resolved.generation == SCHEMA_SQLITE_V2 => ROLE_SYSTEM,
+                        // Empty role in a legacy/V1 carrier is unverifiable.
+                        _ => "",
+                    };
+                    let session_kind = crate::recall::fulltext::opencode_session_kind(
+                        session.parent_id.as_deref(),
+                        session.title.as_deref(),
+                    );
                     let channels: Vec<(&'static str, String)> = if is_tool {
                         match &part.data {
                             crate::recall::port::PartData::Block(block) => {
@@ -278,19 +308,8 @@ fn scan(
                     } else {
                         vec![(UNIT_KIND_TEXT, projection.clone())]
                     };
-                    let message_role = match part.message_type.as_str() {
-                        "assistant" => ROLE_ASSISTANT,
-                        "system" => ROLE_SYSTEM,
-                        "synthetic" => ROLE_SYNTHETIC,
-                        "user" => ROLE_USER,
-                        "" if resolved.generation == SCHEMA_SQLITE_V2 => ROLE_SYSTEM,
-                        // Empty role in a legacy/V1 carrier is unverifiable.
-                        _ => "",
-                    };
-                    let session_kind = crate::recall::fulltext::opencode_session_kind(
-                        session.parent_id.as_deref(),
-                        session.title.as_deref(),
-                    );
+                    let text_bytes = projection.as_bytes();
+                    let text_range = TextRange::from_span(text_bytes, 0, text_bytes.len());
                     for (kind, channel_text) in channels {
                         let Some(found) = cache.lookup(&channel_text, terms) else {
                             continue;
@@ -300,8 +319,6 @@ fn scan(
                             UNIT_KIND_TOOL_INPUT => ROLE_ASSISTANT,
                             _ => message_role,
                         };
-                        let text_bytes = projection.as_bytes();
-                        let text_range = TextRange::from_span(text_bytes, 0, text_bytes.len());
                         let (display, truncated) = snippet(
                             &channel_text,
                             found.first_byte,

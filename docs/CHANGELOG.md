@@ -13,7 +13,8 @@
 - 审计返工 B1–B5 与逐条回归见 `title-search.md` §7；文档见 `docs/recall.md`「Session labels are searchable」
 - R5：`auto` 的全局时间排序只受有命中的源影响，健康空源不再把顺序拉回轮询；标题代表条目按 `roles`/`session_kinds` 分页选取，不再有固定 64 行截断
 - 长/短词回退在索引缺失/损坏/完好三种状态下都遵守 `since`/`until`、`roles`/`kinds`/`session_kinds`；过滤按源记录元数据核验，合规命中保留、违规排除，仅无法核验时披露 `short_terms_unfiltered`/`long_terms_unfiltered`，`partial`/`truncated` 与 `sources_incomplete` 不被改写
-- 扫描元数据与索引投影对齐：V1/legacy 读取真实 `role`（缺失不默认 user），OpenCode 工具通道按 `tool_input`/`tool_output` 分类并区分 `tool_output` 的 tool 角色，V2 `session_part` 工具记录参与回退扫描，title=NULL 顶层会话复用 `interactive` 分类
+- 扫描元数据与索引投影对齐：V1/legacy 读取真实 `role`（缺失不默认 user），V2 `session_message.type=''` 按索引的 `system` 规则处理；回退扫描的元数据过滤只覆盖正文记录，title=NULL 顶层会话复用 `interactive` 分类
+- 回退扫描改为**仅正文**：只读内联 `text` 与 `/text`，不读 `session_part` 工具行与 `reasoning`，工具/思考内容只由索引提供；响应携带 `detail.exact.mode="scan_fallback"`、`fallback_scope="text_only"`、`fallback_reason` 与索引提示（`hint`/`command_args`），`reasoning`/工具行不占 `BUDGET_BYTES`
 
 ### agent-memory 0.3.1
 
