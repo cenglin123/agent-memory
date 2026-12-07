@@ -10,12 +10,16 @@
 - `assets/dist/agent-memory/agent-memory.exe` 必须本地就位。**exe 不入 Git**
   （.gitignore 排除），fresh clone 只有 build-manifest.json、LICENSE、NOTICE。
   获取方式二选一：
-  1. 从 [GitHub Release v0.3.0](https://github.com/cenglin123/agent-memory/releases/tag/v0.3.0)
+  1. 从 [GitHub Release v0.3.1](https://github.com/cenglin123/agent-memory/releases/tag/v0.3.1)
      下载 `agent-memory.exe`，SHA-256 必须为
-     `e8f3f5b5911761e948a031054caf623985b5be83c703db61f5f3b495dc2fe3a5`（17,186,816 字节）；
+     `a079bd20753adfd3580a8e63104f2a07f74f4b082076213e5992267404ad6157`（17,281,024 字节）；
   2. 从完整套件 `assets/dist/agent-memory/` 复制（哈希须与 build-manifest.json 一致）。
 
-## 升级与回滚注意（0.3.0 / 0.2.6）
+## 升级与回滚注意（0.3.1 / 0.3.0 / 0.2.6）
+
+- **从 0.3.0 升级至 0.3.1**：新增 `workbuddy` 源（`workbuddy-jsonl-v1`）及载体/回读加固；
+  既有 recall（`contract_version = 4`）、OpenCode `fts.sqlite`、`learning.db` schema 不变。
+  普通增量 `index` 不会因升级本身强制重建；新增 WorkBuddy 源首次索引只写该源自己的索引。
 
 - **从 0.2.6 升级至 0.3.0**：0.3.0 仅新增只读 `agent-memory audit-tcf` 校验器与 TCF 工作态
   Skill 指南，不修改既有 grounding / recall（`contract_version = 4`）/ OpenCode `fts.sqlite`
