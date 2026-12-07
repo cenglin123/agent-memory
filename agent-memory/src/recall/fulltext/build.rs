@@ -390,7 +390,14 @@ pub(crate) struct ArchiveRegistration {
     pub projected_units: Option<u64>,
     /// Carrier-group fingerprint the projection read.
     pub carrier_fingerprint: Option<String>,
+    /// Why a zero-row projection is final (`unretrievable_reason`), if known.
+    pub unretrievable_reason: Option<String>,
 }
+
+/// Stable label of a registered session whose projection produced no rows: the
+/// carrier holds the session metadata but no retrievable body (injected context,
+/// an encrypted compaction, or a session created and never used).
+pub const UNRETRIEVABLE_EMPTY_CARRIER: &str = "empty_carrier";
 
 pub(crate) struct Writer<'a> {
     conn: &'a Connection,
@@ -742,14 +749,16 @@ impl<'a> Writer<'a> {
         session_id: &str,
         projected_units: u64,
         carrier_fingerprint: &str,
+        unretrievable_reason: Option<&str>,
     ) -> rusqlite::Result<()> {
         self.conn.execute(
-            "INSERT OR REPLACE INTO archive_sessions(session_id, rule_version, projected_units, carrier_fingerprint) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT OR REPLACE INTO archive_sessions(session_id, rule_version, projected_units, carrier_fingerprint, unretrievable_reason) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
                 session_id,
                 super::FALLBACK_RULE_VERSION,
                 projected_units as i64,
-                carrier_fingerprint
+                carrier_fingerprint,
+                unretrievable_reason
             ],
         )?;
         Ok(())
@@ -763,7 +772,7 @@ impl<'a> Writer<'a> {
         session_id: &str,
     ) -> rusqlite::Result<Option<ArchiveRegistration>> {
         let mut statement = self.conn.prepare(
-            "SELECT rule_version, projected_units, carrier_fingerprint FROM archive_sessions WHERE session_id = ?1",
+            "SELECT rule_version, projected_units, carrier_fingerprint, unretrievable_reason FROM archive_sessions WHERE session_id = ?1",
         )?;
         let mut rows = statement.query(params![session_id])?;
         match rows.next()? {
@@ -771,10 +780,12 @@ impl<'a> Writer<'a> {
                 let rule_version: Option<String> = row.get(0)?;
                 let units: Option<i64> = row.get(1)?;
                 let carrier_fingerprint: Option<String> = row.get(2)?;
+                let unretrievable_reason: Option<String> = row.get(3)?;
                 Ok(Some(ArchiveRegistration {
                     rule_version,
                     projected_units: units.map(|value| value.max(0) as u64),
                     carrier_fingerprint,
+                    unretrievable_reason,
                 }))
             }
             None => Ok(None),
@@ -790,6 +801,21 @@ impl<'a> Writer<'a> {
                 |row| row.get::<_, i64>(0),
             )
             .map(|value| value.max(0) as u64)
+    }
+
+    /// Registered archive-only sessions that projected no rows, grouped by
+    /// `unretrievable_reason` (a registration written without one reads as
+    /// `unknown`).
+    pub(crate) fn archive_unretrievable_counts(&self) -> rusqlite::Result<BTreeMap<String, u64>> {
+        let mut statement = self.conn.prepare(
+            "SELECT COALESCE(unretrievable_reason, 'unknown'), COUNT(*) \
+             FROM archive_sessions WHERE COALESCE(projected_units, 0) = 0 \
+             GROUP BY 1",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
+        })?;
+        rows.collect()
     }
 
     pub(crate) fn forget_archive_session(&self, session_id: &str) -> rusqlite::Result<()> {

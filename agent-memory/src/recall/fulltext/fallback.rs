@@ -403,6 +403,7 @@ impl FallbackContext {
 
     /// The `detail.archive` block of one source build.
     pub fn detail(&self, report: &Report, identity_reason: Option<&'static str>) -> Value {
+        let empty_carriers: u64 = report.unretrievable.values().sum();
         let mut value = json!({
             "status": if self.available() { "ok" } else { "failed" },
             "rule_version": self.rule_version,
@@ -413,6 +414,15 @@ impl FallbackContext {
             "removed": report.removed,
             "carriers_skipped": report.carriers_skipped,
             "skipped_registered_empty": report.skipped_registered_empty,
+            // Zero-row archive-only carriers are accounted, not errors: the
+            // reason says why the projection is final for this evidence.
+            "empty_carriers": empty_carriers,
+            "unretrievable": report.unretrievable,
+            // Sessions the live source still owns as metadata with no body:
+            // present, empty, and never archive gaps.
+            "live_metadata_only": report.live_metadata_only,
+            // Invariant: 0 = no session is backed by both origins at once.
+            "duplicate_sessions": report.duplicate_sessions,
         });
         if let Some(reason) = self.error.as_ref().or(report.reason.as_ref()) {
             value["reason"] = json!(reason);
@@ -864,6 +874,19 @@ pub struct Report {
     /// Archive-only sessions skipped this run because their registration says
     /// the current rule version projected zero rows for them (§D).
     pub skipped_registered_empty: u64,
+    /// Registered archive-only sessions whose projection is empty, grouped by
+    /// `unretrievable_reason` (`empty_carrier` when the carrier holds metadata
+    /// but no retrievable body; an unlabelled legacy row reads as `unknown`
+    /// until the in-place migration labels it).
+    pub unretrievable: BTreeMap<String, u64>,
+    /// Sessions that are still present in the live source as metadata only (no
+    /// live units), so they are **not** gaps: the live source owns them with an
+    /// empty body. Never projected from the archive.
+    pub live_metadata_only: u64,
+    /// Sessions the registry backed **and** the live scan already served with
+    /// live rows, counted before this pass cleans them. 0 on a healthy index;
+    /// a non-zero value is reported (and cleaned) instead of hidden.
+    pub duplicate_sessions: u64,
     pub reason: Option<String>,
 }
 
@@ -878,6 +901,43 @@ impl Report {
             ..Report::default()
         }
     }
+}
+
+/// The registration reason of a zero-row archive projection: the carrier holds
+/// the session metadata but no retrievable body (injected context, an encrypted
+/// compaction, a session created and never used).
+fn empty_carrier_reason(units: u64) -> Option<&'static str> {
+    if units == 0 {
+        Some(super::build::UNRETRIEVABLE_EMPTY_CARRIER)
+    } else {
+        None
+    }
+}
+
+/// Sessions the registry backed that the live scan already served with live
+/// rows, captured **before** cleanup. Live-first keeps this at 0; a non-zero
+/// value is a dual-origin session the pass then cleans up (reported, never
+/// silently ignored).
+fn duplicate_origin_sessions(
+    live: &BTreeSet<String>,
+    registered_before: &BTreeSet<String>,
+) -> u64 {
+    registered_before.intersection(live).count() as u64
+}
+
+/// Fill the accounting fields every `apply_*` reports: the empty-carrier reason
+/// tally and the duplicate-origin count observed at the start of the pass.
+fn finish_report(
+    writer: &Writer<'_>,
+    report: &mut Report,
+    live: &BTreeSet<String>,
+    registered_before: &BTreeSet<String>,
+) -> Result<(), String> {
+    report.unretrievable = writer
+        .archive_unretrievable_counts()
+        .map_err(|error| error.to_string())?;
+    report.duplicate_sessions = duplicate_origin_sessions(live, registered_before);
+    Ok(())
 }
 
 /// What this run still has to do for one archive-only session (§D).
@@ -1169,11 +1229,12 @@ pub(super) fn apply_jsonl(
             .map_err(|error| error.to_string())?;
         let fingerprint = carrier_fingerprint_for(&fingerprints, session);
         writer
-            .remember_archive_session(session, units, &fingerprint)
+            .remember_archive_session(session, units, &fingerprint, empty_carrier_reason(units))
             .map_err(|error| error.to_string())?;
         report.added += 1;
     }
 
+    finish_report(writer, &mut report, &live_sessions, &registered)?;
     report.archive_only_sessions = writer
         .archive_sessions()
         .map(|sessions| sessions.len() as u64)
@@ -1268,12 +1329,24 @@ pub(super) fn apply_opencode(
                 .map_err(|error| error.to_string())?;
             let fingerprint = carrier_fingerprint_for(&fingerprints, session);
             writer
-                .remember_archive_session(session, units, &fingerprint)
+                .remember_archive_session(session, units, &fingerprint, empty_carrier_reason(units))
                 .map_err(|error| error.to_string())?;
             report.added += added;
         }
     }
 
+    // The live source still owns metadata-only sessions (session rows with no
+    // body): the live scan keeps them in `sessions` with zero rows. They are not
+    // archive gaps and are never projected. Count them against the unit-backed
+    // live set (`live_sessions` above is the richer live set, which already
+    // includes them).
+    let live_named = writer
+        .opencode_live_sessions()
+        .map_err(|error| error.to_string())?;
+    let unit_backed = writer.live_sessions().map_err(|error| error.to_string())?;
+    report.live_metadata_only = live_named.difference(&unit_backed).count() as u64;
+
+    finish_report(writer, &mut report, &unit_backed, &registered)?;
     report.archive_only_sessions = writer
         .archive_sessions()
         .map(|sessions| sessions.len() as u64)
@@ -1408,7 +1481,7 @@ pub(super) fn apply_dsh(
                 .map_err(|error| error.to_string())?;
             let fingerprint = carrier_fingerprint_for(&fingerprints, session);
             writer
-                .remember_archive_session(session, units, &fingerprint)
+                .remember_archive_session(session, units, &fingerprint, empty_carrier_reason(units))
                 .map_err(|error| error.to_string())?;
             added += 1;
         }
@@ -1416,6 +1489,7 @@ pub(super) fn apply_dsh(
     }
     report.skipped_registered_empty += skipped.len() as u64;
 
+    finish_report(writer, &mut report, &live_sessions, &registered)?;
     report.archive_only_sessions = writer
         .archive_sessions()
         .map(|sessions| sessions.len() as u64)

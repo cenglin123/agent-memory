@@ -300,7 +300,8 @@ impl World {
         let conn = rusqlite::Connection::open(self.index_db(source_id)).expect("index db");
         let mut statement = conn
             .prepare(
-                "SELECT session_id, rule_version, projected_units, carrier_fingerprint \
+                "SELECT session_id, rule_version, projected_units, carrier_fingerprint, \
+                        unretrievable_reason \
                  FROM archive_sessions ORDER BY session_id",
             )
             .expect("prepare");
@@ -311,6 +312,7 @@ impl World {
                     rule_version: row.get::<_, Option<String>>(1)?,
                     projected_units: row.get::<_, Option<i64>>(2)?,
                     carrier_fingerprint: row.get::<_, Option<String>>(3)?,
+                    unretrievable_reason: row.get::<_, Option<String>>(4)?,
                 })
             })
             .expect("query");
@@ -374,6 +376,7 @@ struct RegistryRow {
     rule_version: Option<String>,
     projected_units: Option<i64>,
     carrier_fingerprint: Option<String>,
+    unretrievable_reason: Option<String>,
 }
 
 fn archive_of(report: &Value) -> &Value {
@@ -436,12 +439,29 @@ fn zero_row_sessions_are_registered_and_skipped_on_the_next_run() {
             Some(0),
             "{source_id}: the empty projection is recorded"
         );
+        assert_eq!(
+            entry.unretrievable_reason.as_deref(),
+            Some("empty_carrier"),
+            "{source_id}: the zero-row projection is labelled, not an error"
+        );
         assert!(
             entry
                 .carrier_fingerprint
                 .as_deref()
                 .is_some_and(|fingerprint| !fingerprint.is_empty()),
             "{source_id}: the carrier version is recorded: {entry:?}"
+        );
+        // The report counts the empty carrier by reason and keeps the
+        // duplicate-origin invariant at zero.
+        assert_eq!(archive_of(report)["status"], "ok", "{source_id}");
+        assert_eq!(archive_of(report)["empty_carriers"], 1, "{source_id}: {report}");
+        assert_eq!(
+            archive_of(report)["unretrievable"]["empty_carrier"], 1,
+            "{source_id}: {report}"
+        );
+        assert_eq!(
+            archive_of(report)["duplicate_sessions"], 0,
+            "{source_id}: {report}"
         );
     }
 }
@@ -931,3 +951,248 @@ fn one_session_across_two_carriers_projects_the_real_content() {
         "the content survives the second round: {report}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 7. Live metadata-only sessions (a session row with no body) are counted as
+//    live-empty, never as archive gaps or duplicate projections.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn live_metadata_only_opencode_session_is_reported_and_never_archived() {
+    let world = build_world("registry-live-empty");
+    let config = world.config();
+    world.capture(&config);
+
+    // `zero-oc` keeps its session row but has no message: the live scan holds
+    // it in `sessions` with zero units, so the fallback must treat it as live
+    // (an empty live body), not as an archive-only session.
+    let reports = world.index(&config, Some("opencode"), false);
+    let report = world.report(&reports, "opencode");
+    let archive = archive_of(report);
+    assert_eq!(archive["status"], "ok", "{report}");
+    assert_eq!(archive["archive_only_sessions"], 0, "{report}");
+    assert_eq!(archive["empty_carriers"], 0, "{report}");
+    assert_eq!(archive["live_metadata_only"], 1, "{report}");
+    assert_eq!(archive["duplicate_sessions"], 0, "{report}");
+    assert!(world.registry("opencode").is_empty(), "not registered");
+    assert_eq!(
+        needle_hits(&world.cache_root, "opencode", "zero"),
+        0,
+        "no body, no hit, and no error"
+    );
+
+    // The live scan still owns the session label (it is a live, empty session).
+    let conn = rusqlite::Connection::open(world.index_db("opencode")).expect("index db");
+    let rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sessions WHERE session_id = 'zero-oc'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("session row");
+    assert_eq!(rows, 1, "the live metadata row is indexed");
+}
+
+/// The OpenCode archive-only session with no message: the projector produces
+/// zero rows and the registration says why (`empty_carrier`), counted in the
+/// status but never an error.
+#[test]
+fn opencode_empty_carrier_is_registered_with_reason() {
+    let world = build_world("registry-empty-carrier");
+    let config = world.config();
+    world.capture(&config);
+    // The session leaves the live database entirely; the archive still holds
+    // its metadata (and no body).
+    {
+        let conn = rusqlite::Connection::open(&world.opencode_db).expect("opencode db");
+        conn.execute("DELETE FROM session_v2 WHERE id = 'zero-oc'", [])
+            .expect("delete live session");
+    }
+
+    let reports = world.index(&config, Some("opencode"), false);
+    let report = world.report(&reports, "opencode");
+    let archive = archive_of(report);
+    assert_eq!(archive["status"], "ok", "{report}");
+    assert_eq!(archive["archive_only_sessions"], 1, "{report}");
+    assert_eq!(archive["empty_carriers"], 1, "{report}");
+    assert_eq!(archive["unretrievable"]["empty_carrier"], 1, "{report}");
+    assert_eq!(archive["skipped_registered_empty"], 0, "{report}");
+    assert_eq!(archive["duplicate_sessions"], 0, "{report}");
+    let entry = world.registry_row("opencode", "zero-oc");
+    assert_eq!(entry.projected_units, Some(0), "{entry:?}");
+    assert_eq!(
+        entry.unretrievable_reason.as_deref(),
+        Some("empty_carrier"),
+        "the zero-row projection is labelled: {entry:?}"
+    );
+
+    // Second run: the label lets the fallback skip the carrier without an
+    // error, and the tally is unchanged.
+    let reports = world.index(&config, Some("opencode"), false);
+    let report = world.report(&reports, "opencode");
+    let archive = archive_of(report);
+    assert_eq!(archive["status"], "ok", "{report}");
+    assert_eq!(archive["skipped_registered_empty"], 1, "{report}");
+    assert_eq!(archive["empty_carriers"], 1, "{report}");
+    assert!(
+        !World::phases(report)
+            .iter()
+            .any(|phase| phase == "archive_carrier_rebuild"),
+        "an empty carrier is not re-decompressed: {report}"
+    );
+}
+
+/// Regression: the fallback only ever projects `archived − live`, and a session
+/// is never backed by both origins. Repeated runs leave zero duplicate rows.
+#[test]
+fn repeated_archive_projection_never_duplicates_rows() {
+    let world = build_world("registry-dedup");
+    let config = world.config();
+    world.capture(&config);
+    world.remove_content_sessions();
+    // Make the OpenCode empty session archive-only as well, so both the
+    // content-bearing and the empty archive paths re-run.
+    {
+        let conn = rusqlite::Connection::open(&world.opencode_db).expect("opencode db");
+        conn.execute("DELETE FROM session_v2 WHERE id = 'zero-oc'", [])
+            .expect("delete live session");
+    }
+
+    for round in 0..3 {
+        let reports = world.index(&config, None, false);
+        for source_id in ["claude_code", "codex", "dsh", "opencode"] {
+            let report = world.report(&reports, source_id);
+            assert_eq!(
+                archive_of(report)["duplicate_sessions"], 0,
+                "{source_id} round {round}: {report}"
+            );
+            assert_eq!(archive_of(report)["status"], "ok", "{source_id} round {round}");
+        }
+    }
+
+    // Row-level assertion: a doc_key is unique, and every registered session
+    // holds exactly the rows its registration claims.
+    for source_id in ["claude_code", "codex", "dsh", "opencode"] {
+        let conn = rusqlite::Connection::open(world.index_db(source_id)).expect("index db");
+        let (rows, distinct): (i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), COUNT(DISTINCT doc_key) FROM doc_keys",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("doc_key counts");
+        assert_eq!(rows, distinct, "{source_id}: duplicate doc_key rows");
+        let mut statement = conn
+            .prepare(
+                "SELECT session_id, COUNT(*) FROM doc_keys WHERE origin = 'archive' \
+                 GROUP BY session_id",
+            )
+            .expect("prepare");
+        let archived: Vec<(String, i64)> = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("query")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("rows");
+        for (session, count) in archived {
+            let registered = world.registry_row(source_id, &session);
+            assert_eq!(
+                registered.projected_units,
+                Some(count),
+                "{source_id}/{session}: the registration matches the rows"
+            );
+        }
+    }
+}
+
+/// A registration left on a live session (a dual-origin state) is reported at
+/// the start of the pass and then cleaned: the live rows survive, the registry
+/// entry is gone.
+#[test]
+fn a_registration_on_a_live_session_is_reported_and_cleaned() {
+    let world = build_world("registry-dual-origin");
+    let config = world.config();
+    world.capture(&config);
+    world.index(&config, None, false);
+
+    let live_session = "00000000-2222-4222-8222-222222222222";
+    {
+        let conn = rusqlite::Connection::open(world.index_db("claude_code")).expect("index db");
+        conn.execute(
+            "INSERT OR REPLACE INTO archive_sessions(\
+                 session_id, rule_version, projected_units, carrier_fingerprint) \
+             VALUES (?1, 'fallback-1', 1, 'fp')",
+            rusqlite::params![live_session],
+        )
+        .expect("seed dual-origin registration");
+    }
+
+    let reports = world.index(&config, Some("claude_code"), false);
+    let report = world.report(&reports, "claude_code");
+    assert_eq!(archive_of(report)["duplicate_sessions"], 1, "{report}");
+    assert!(
+        world
+            .registry("claude_code")
+            .iter()
+            .all(|row| row.session_id != live_session),
+        "the dual-origin registration is cleaned: {:?}",
+        world.registry("claude_code")
+    );
+    assert_eq!(
+        needle_hits(&world.cache_root, "claude_code", CONTENT_TEXT),
+        1,
+        "the live rows survive: {report}"
+    );
+}
+
+/// An index written before the reason column is widened in place: the legacy
+/// registration rows survive and read back as `unknown` until reprocessed.
+#[test]
+fn archive_sessions_gains_the_reason_column_in_place() {
+    let env = TestEnv::new();
+    let path = env.root("legacy-index").join("fts.sqlite");
+    fs::create_dir_all(path.parent().expect("parent")).expect("legacy dir");
+    {
+        let conn = rusqlite::Connection::open(&path).expect("legacy db");
+        conn.execute_batch(
+            "CREATE TABLE archive_sessions (
+                 session_id TEXT PRIMARY KEY,
+                 rule_version TEXT,
+                 projected_units INTEGER,
+                 carrier_fingerprint TEXT
+             );
+             INSERT INTO archive_sessions VALUES ('s-empty', 'fallback-1', 0, 'fp');
+             INSERT INTO archive_sessions VALUES ('s-real', 'fallback-1', 7, 'fp');",
+        )
+        .expect("legacy shape");
+    }
+
+    let conn = agent_memory::recall::fulltext::open_writable(&path).expect("open migrates");
+    let columns: Vec<String> = conn
+        .prepare("PRAGMA table_info(archive_sessions)")
+        .expect("prepare")
+        .query_map([], |row| row.get::<_, String>(1))
+        .expect("query")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("columns");
+    assert!(
+        columns.iter().any(|name| name == "unretrievable_reason"),
+        "the reason column is added in place: {columns:?}"
+    );
+    let reason = |session: &str| -> Option<String> {
+        conn.query_row(
+            "SELECT unretrievable_reason FROM archive_sessions WHERE session_id = ?1",
+            [session],
+            |row| row.get(0),
+        )
+        .expect("legacy row survives")
+    };
+    assert_eq!(
+        reason("s-empty").as_deref(),
+        Some("empty_carrier"),
+        "a zero-row legacy registration is labelled by the in-place migration"
+    );
+    assert_eq!(reason("s-real"), None, "a non-empty registration stays unlabelled");
+}
+
+
+

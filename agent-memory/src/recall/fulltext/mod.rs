@@ -737,7 +737,8 @@ CREATE TABLE IF NOT EXISTS archive_sessions (
     session_id TEXT PRIMARY KEY,
     rule_version TEXT,
     projected_units INTEGER,
-    carrier_fingerprint TEXT
+    carrier_fingerprint TEXT,
+    unretrievable_reason TEXT
 );
 CREATE TABLE IF NOT EXISTS conversation_units (
     rowid INTEGER PRIMARY KEY,
@@ -1327,6 +1328,18 @@ fn migrate_archive_sessions(conn: &Connection) -> rusqlite::Result<()> {
     if !columns.iter().any(|name| name == "carrier_fingerprint") {
         add_archive_sessions_column(conn, "carrier_fingerprint TEXT")?;
     }
+    if !columns.iter().any(|name| name == "unretrievable_reason") {
+        add_archive_sessions_column(conn, "unretrievable_reason TEXT")?;
+    }
+    // A zero-row registration written before this column existed is an empty
+    // carrier: the projection produced no rows for that carrier state. Label it
+    // here, because the skip path never reprojects it (so it would otherwise
+    // stay `unknown` forever). Idempotent: only unlabelled zero-row rows move.
+    conn.execute(
+        "UPDATE archive_sessions SET unretrievable_reason = ?1 \
+         WHERE COALESCE(projected_units, 0) = 0 AND unretrievable_reason IS NULL",
+        [build::UNRETRIEVABLE_EMPTY_CARRIER],
+    )?;
     Ok(())
 }
 
