@@ -2,7 +2,7 @@
 
 本目录是 **agent-memory** 的 Rust 实现：本机会话证据归档、统一回忆与检索（`memory_search` / `memory_read` / `memory_recent`），通过 MCP 暴露给 Claude Code、OpenCode、Codex、DSH、Hermes 等宿主。安装与项目级说明见仓库根 [README](../README.md)；专题文档在 [../docs/](../docs/)。
 
-当前版本 **0.3.0**（Stage 3B：`audit-tcf` 只读工作上下文校验 + TCF Skill）。完整发布说明在 [docs/releases/0.3.0.md](../docs/releases/0.3.0.md)。
+当前版本 **0.3.1**（WorkBuddy 源 + 载体校验/回读预算加固 + IAD 文档体系）。完整发布说明在 [docs/releases/0.3.1.md](../docs/releases/0.3.1.md)。
 
 ## 隔离边界
 

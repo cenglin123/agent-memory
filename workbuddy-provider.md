@@ -169,7 +169,7 @@ Docs and skill:
 
 ## 4. Test matrix
 
-`tests/recall_workbuddy.rs` (20 tests):
+`tests/recall_workbuddy.rs` (21 tests):
 
 | case | coverage |
 |---|---|
@@ -184,6 +184,7 @@ Docs and skill:
 | `context_scan_is_bounded_when_following_lines_have_no_units` | 8 MiB cumulative context scan cap, no projectionless-line memory growth |
 | `legacy_ref_without_offset_is_bounded_by_context_budget` | old ref after a 9 MiB prefix → `REF_LEGACY_UNBOUNDED`, no full scan |
 | `legacy_ref_context_after_returns_the_target_with_context_truncated` | old ref with a 9 MiB following line returns target + `truncated` |
+| `workbuddy_home_root_resolves_the_projects_subtree` | source root `~/.workbuddy` reads `projects/`; explicit projects root still works |
 | `readback_rejects_a_same_text_record_with_a_different_id` | same text, different record/session id → `REF_STALE` |
 | `readback_warns_but_reads_when_only_metadata_changed` | stable identity + row-hash drift → warning, content still readable |
 | `session_filter_uses_record_identity_not_path_substrings` | path substring cannot select another session; renamed carrier still found |
@@ -212,7 +213,7 @@ Run from `agent-memory/`:
 cargo check --offline                              OK
 cargo test --offline --lib recall::providers::workbuddy
                                                    9 passed
-cargo test --offline --test recall_workbuddy       20 passed
+cargo test --offline --test recall_workbuddy       21 passed
 cargo test --offline --test recall_contract        14 passed
 cargo test --offline --test recall_recent          34 passed
 cargo test --offline --tests                       all binaries passed
@@ -246,7 +247,9 @@ only the synthetic fixture.
 
 - **Not enabled.** `recall.json` was not changed. WorkBuddy answers only after
   the owner adds an explicit source:
-  `{"source_id": "workbuddy", "kind": "workbuddy", "root": "<user-home>/.workbuddy/projects", "enabled": true}`.
+  `{"source_id": "workbuddy", "kind": "workbuddy", "root": "<user-home>/.workbuddy", "enabled": true}`.
+  The root may be the WorkBuddy home (`projects/` is resolved automatically) or
+  an explicit `projects/` directory.
 - **No archive capture / fallback.** `capture_all` does not enumerate
   WorkBuddy (the same choice as Hermes), so `agent-memory capture-all` silently
   skips it and there are no `archive-record-v1` fallback rows for deleted

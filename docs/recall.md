@@ -76,8 +76,10 @@ Read-only unified recall core for the "最小统一回忆" contract:
   `queue-operation` and `api-request-blob` records are not projected at all
   (they repeat the same text).
 - **WorkBuddy search** (`workbuddy-jsonl-v1`) over an explicitly configured
-  WorkBuddy projects root `<root>/<project>/<session-id>.jsonl` (plus
-  `<root>/<project>/<session-id>/subagents/agent-*.jsonl`). It is a JSONL
+  WorkBuddy root `<root>/<project>/<session-id>.jsonl` (plus
+  `<root>/<project>/<session-id>/subagents/agent-*.jsonl`). A WorkBuddy home
+  (`~/.workbuddy`) is accepted directly and resolves its `projects/` subtree;
+  an explicit `projects` root is also accepted. It is a JSONL
   transcript like Claude Code but with a different record schema: `message`
   (`input_text` / `output_text` blocks), `reasoning` (`rawContent[]`), and
   separate `function_call` / `function_call_result` records. The ref is
@@ -178,8 +180,11 @@ only for `opencode` and `codex` sources, and must stay inside the source
 
 ```json
 {"source_id": "workbuddy", "kind": "workbuddy",
- "root": "<user-home>/.workbuddy/projects", "enabled": true}
+ "root": "<user-home>/.workbuddy", "enabled": true}
 ```
+
+The root may be the WorkBuddy home (`~/.workbuddy`, whose `projects/` subtree is
+used) or the `projects/` directory itself.
 
 - **Layout.** `<root>/<project-slug>/<session-id>.jsonl` for a top-level
   session, and `<root>/<project-slug>/<session-id>/subagents/agent-*.jsonl` for

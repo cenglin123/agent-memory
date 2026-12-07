@@ -36,7 +36,7 @@ were already closed.
 Run from `agent-memory/`:
 
 ```text
-cargo test --offline --test recall_workbuddy       20 passed
+cargo test --offline --test recall_workbuddy       21 passed
 cargo test --offline --lib recall::providers::workbuddy
                                                    9 passed
 cargo test --offline --lib recall::read::workbuddy_budget_tests

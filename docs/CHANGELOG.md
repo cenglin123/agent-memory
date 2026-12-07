@@ -1,5 +1,14 @@
 # 变更记录
 
+## 2026-12-07
+
+### agent-memory 0.3.1
+
+#### 变更内容
+- 新增 `workbuddy` 源与 `workbuddy-jsonl-v1`，支持 message / reasoning / function_call / function_call_result、worker 会话与 `memory_recent`
+- 统一载体受保护 open（symlink/reparse、Windows 句柄路径、Unix dev+ino），回读增加位置/身份/上下文预算加固，旧 ref 超预算返回 `REF_LEGACY_UNBOUNDED`
+- IAD 文档体系与凭据/发布分包闸门文档同步更新；详见 `docs/releases/0.3.1.md` 与 `am-release-0.3.1.md`
+
 ## 2026-12-06
 
 ### 初始化文档体系

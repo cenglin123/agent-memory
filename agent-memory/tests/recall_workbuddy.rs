@@ -710,6 +710,51 @@ fn an_unreadable_transcript_is_partial_and_never_fatal() {
 }
 
 #[test]
+fn workbuddy_home_root_resolves_the_projects_subtree() {
+    let env = support::TestEnv::new();
+    let home = env.path().join(".workbuddy");
+    let project = home.join("projects/proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let main = project.join(format!("{SESSION}.jsonl"));
+    write_lines(
+        &main,
+        &[message(
+            SESSION,
+            "u1",
+            1_796_549_400_000,
+            "user",
+            "input_text",
+            "wbhome need needle",
+        )],
+        true,
+    );
+    let config_path = config(&env, &home, None);
+    let response = search(&config_path, json!({"query": "wbhome need needle"}));
+    assert_eq!(
+        response["results"].as_array().unwrap().len(),
+        1,
+        "{response}"
+    );
+    let reference = response["results"][0]["ref"].clone();
+    let value = read(&config_path, json!({"ref": reference}));
+    assert_eq!(value["ok"], json!(true), "{value}");
+    assert!(value["text"]
+        .as_str()
+        .unwrap()
+        .contains("wbhome need needle"));
+
+    let cache = env.path().join("cache-home-root");
+    let indexed = config(&env, &home, Some(&cache));
+    let parsed = load_config(&indexed).unwrap();
+    index_all(&parsed, None, false).unwrap();
+    let exact = search(
+        &indexed,
+        json!({"query": "wbhome need needle", "mode": "exact", "sources": ["wb"], "limit": 20}),
+    );
+    assert_eq!(exact["results"].as_array().unwrap().len(), 1, "{exact}");
+}
+
+#[test]
 fn readback_rejects_paths_the_enumerator_would_not_accept() {
     let env = support::TestEnv::new();
     let fixture = build(&env);

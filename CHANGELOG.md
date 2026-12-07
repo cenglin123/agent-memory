@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.3.1 — 2026-12-07
+
+First-class WorkBuddy session source plus carrier/readback hardening, the IAD
+documentation system, and operational documentation updates. Existing recall
+contract (`CONTRACT_VERSION = 4`), OpenCode `fts.sqlite`, and `learning.db`
+schemas are unchanged; no versioned migration is required.
+
+- **WorkBuddy source (`workbuddy-jsonl-v1`).** New live source for the
+  WorkBuddy 5.12.3 transcript tree. Enumerates `<project>/<session>.jsonl` and
+  `<project>/<session>/subagents/agent-*.jsonl`, projecting `message`,
+  `reasoning`, `function_call` and `function_call_result` into
+  `text`/`reasoning`/`tool_input`/`tool_output` channels with the existing
+  `user`/`assistant`/`tool`/`system`/`synthetic` roles. A WorkBuddy home
+  (`~/.workbuddy`) is accepted directly and resolves its `projects/` subtree;
+  an explicit `projects` root also works. Worker transcripts are indexed as
+  `worker` and excluded from the lexical path.
+- **Carrier and readback hardening.** Enumeration, index build (including
+  watermark probes/identity), lexical `session_id` hints, `memory_recent`
+  head/tail reads and readback share one protected open. Only the two carrier
+  layouts are accepted; symlinks, Windows junctions/reparse points, loose or
+  nested files and non-`agent-*` worker files are refused. Windows re-checks
+  the opened handle's final path; Unix compares validated `dev`+`ino` with the
+  opened handle. Index refs carry `record_offset`/`record_len` for direct
+  readback. Context reads have an 8 MiB cumulative scan cap plus `max_bytes`
+  retention; legacy refs without a byte position return
+  `REF_LEGACY_UNBOUNDED` when the target cannot be reached, never a whole-file
+  scan. Same-text/different-id replacements are `REF_STALE`.
+- **IAD documentation system.** `README.md` was split into `docs/` topics with
+  `AGENTS.md` as the single agent entry point, `docs/STRUCTURE.md`, migration
+  map, audit checklist and maintenance scripts. Release notes and recall/session
+  documentation were reorganized around the new index.
+- **Credential and release/package-gate documentation.** Credential-triage
+  findings and the release/package-gate checklist were updated in the local
+  operations notes; no credential values were added to the repository.
+
 ## 0.3.0 — 2026-12-05
 
 Stage 3B read-only Task Context File (TCF) verifier (`agent-memory audit-tcf`)

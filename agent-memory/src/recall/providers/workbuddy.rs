@@ -450,11 +450,24 @@ pub fn is_worker_name(name: &str) -> bool {
     name.starts_with("agent-") && is_transcript_name(name)
 }
 
+fn data_root(root: &Path) -> PathBuf {
+    // The WorkBuddy home (`~/.workbuddy`) contains the transcript tree under
+    // `projects/`; an explicit projects root is also accepted.
+    if root.file_name().and_then(|name| name.to_str()) == Some(".workbuddy")
+        && root.join("projects").is_dir()
+    {
+        root.join("projects")
+    } else {
+        root.to_path_buf()
+    }
+}
+
 fn check_components(
     root: &Path,
     parts: &[String],
 ) -> Result<(PathBuf, crate::recall::port::reader::PathIdentity), String> {
-    let mut path = root.to_path_buf();
+    let base = data_root(root);
+    let mut path = base.to_path_buf();
     let mut identity = crate::recall::port::reader::PathIdentity { dev: 0, ino: 0 };
     for (index, part) in parts.iter().enumerate() {
         path.push(part);
@@ -473,7 +486,7 @@ fn check_components(
             return Err("carrier path component is not a directory".to_string());
         }
     }
-    if !crate::recall::port::reader::path_within_root(root, &path) {
+    if !crate::recall::port::reader::path_within_root(&base, &path) {
         return Err("carrier path resolves outside the configured root".to_string());
     }
     Ok((path, identity))
@@ -498,6 +511,7 @@ fn open_carrier_inner(
     rel_path: &str,
     expected_override: Option<crate::recall::port::reader::PathIdentity>,
 ) -> Result<(File, PathBuf), String> {
+    let base = data_root(root);
     let parts =
         rel_parts(rel_path).ok_or_else(|| "unsupported WorkBuddy carrier path".to_string())?;
     let (path, validated_identity) = check_components(root, &parts)?;
@@ -507,13 +521,13 @@ fn open_carrier_inner(
     {
         let opened = crate::recall::port::reader::final_path_of_open_file(&file)
             .map_err(|error| format!("opened carrier path cannot be resolved: {error}"))?;
-        if !crate::recall::port::reader::path_within_root(root, &opened) {
+        if !crate::recall::port::reader::path_within_root(&base, &opened) {
             return Err("opened carrier escapes the configured root".to_string());
         }
     }
     #[cfg(not(windows))]
     {
-        if !crate::recall::port::reader::path_within_root(root, &path) {
+        if !crate::recall::port::reader::path_within_root(&base, &path) {
             return Err("opened carrier escapes the configured root".to_string());
         }
     }
@@ -573,7 +587,8 @@ pub fn session_id_hint(root: &Path, rel_path: &str) -> Option<String> {
 /// decide whether to use them. Every candidate is checked with the same
 /// carrier rule readback uses; links/reparse points never cross the root.
 pub fn transcript_files(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
-    let entries = std::fs::read_dir(root)
+    let base = data_root(root);
+    let entries = std::fs::read_dir(&base)
         .map_err(|error| format!("workbuddy root cannot be enumerated: {error}"))?;
     let mut projects: Vec<PathBuf> = Vec::new();
     for entry in entries {
