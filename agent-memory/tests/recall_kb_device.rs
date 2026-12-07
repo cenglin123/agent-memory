@@ -446,10 +446,61 @@ fn kb_hard_timeout_is_truncated_not_empty() {
     let detail = source_status(&response, "kb").detail.as_ref().unwrap();
     assert_eq!(detail["budget"]["reason"], codes::BUDGET_TIME);
     assert_eq!(detail["code"], codes::KB_TIMEOUT);
+    assert_eq!(detail["reason"], "kb_hard_timeout");
+    assert_eq!(detail["budget"]["timeout_ms"], 2_000);
+    assert_eq!(detail["budget"]["truncated"], true);
+    assert_eq!(detail["budget"]["retryable"], true);
+    assert_eq!(detail["budget"]["retry_after_ms"], 0);
     assert!(
         detail.get("CONTENT_UNRESOLVED").is_none(),
         "a hard timeout must not stack partial"
     );
+
+    // A budget stop is a coverage limit, not a failure: it stays visible in
+    // `source_status`/`sources_incomplete` and the exit code, but it is not an
+    // `errors[]` entry to "handle".
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    assert_eq!(response.pagination.sources_incomplete, vec!["kb"]);
+}
+
+#[test]
+fn kb_timeout_ceiling_is_configurable_without_changing_defaults() {
+    let env = support::TestEnv::new();
+    let root = env.root("kb-timeout-config");
+    install_stub(&root);
+    env.write("kb-timeout-config/notes/alpha.md", CHUNK.as_bytes());
+    let source = env.md_source("kb", "kb", &root);
+    let mut interpreter = interpreter("timeout");
+    interpreter["kb"]["timeout_ms"] = json!(2_500);
+
+    // The default ceiling is still 18 s; the request budget stays the shorter
+    // guard. A configured ceiling of 2.5 s must be honoured exactly.
+    let config = env.write_json(
+        "kb-timeout-config.json",
+        &json!({
+            "version": 1,
+            "sources": [source],
+            "source_order": ["kb"],
+            "interpreter": interpreter,
+        }),
+    );
+
+    let started = std::time::Instant::now();
+    let response = search(
+        &config,
+        json!({"query": "stub", "budget": {"max_elapsed_ms_per_source": 60_000}}),
+    );
+    let elapsed_ms = started.elapsed().as_millis();
+
+    assert_eq!(source_status(&response, "kb").status, status::TRUNCATED);
+    assert_eq!(source_status(&response, "kb").code, Some(codes::KB_TIMEOUT));
+    let detail = source_status(&response, "kb").detail.as_ref().unwrap();
+    assert_eq!(detail["budget"]["timeout_ms"], 2_500);
+    assert!(
+        elapsed_ms < 15_000,
+        "a 2.5 s configured ceiling must not wait for the default 18 s (took {elapsed_ms} ms)"
+    );
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
 }
 
 #[test]

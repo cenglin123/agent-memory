@@ -18,6 +18,14 @@
 - 统一载体受保护 open（symlink/reparse、Windows 句柄路径、Unix dev+ino），回读增加位置/身份/上下文预算加固，旧 ref 超预算返回 `REF_LEGACY_UNBOUNDED`
 - IAD 文档体系与凭据/发布分包闸门文档同步更新；详见 `docs/releases/0.3.1.md` 与 `am-release-0.3.1.md`
 
+### 预算截断与 KB 超时语义
+
+#### 变更内容
+- `truncated`（`BUDGET_*`、`KB_TIMEOUT`）不再进入 `errors[]`：仍由 `source_status`、`pagination.sources_incomplete` 与退出码 4/10 表达，`isError` 不变；预算截断是覆盖率限制，不是失败。`partial`（如 `CONTENT_UNRESOLVED`）仍保留在 `errors[]`。
+- KB 子进程硬超时上限可配：`interpreter.kb.timeout_ms`（默认 18000，范围 1000–120000），仍受 `max_elapsed_ms_per_source - 2000` 约束；超时 `detail.budget` 带 `truncated`、`retryable`、`retry_after_ms`。
+- archive 预算截断 `detail.budget` 增加 `truncated`、`scanned_records`、`total_records`；默认 32 MiB 与 20 s 预算不变。
+- 实测与取舍记录：`source-noise.md`。
+
 ## 2026-12-06
 
 ### 初始化文档体系

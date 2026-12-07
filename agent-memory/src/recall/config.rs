@@ -167,6 +167,10 @@ pub struct KbInterpreter {
     pub command: String,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
+    /// Hard-timeout ceiling for one `ask.py` call. The effective timeout is
+    /// still `min(timeout_ms, max_elapsed_ms_per_source - 2000)`, so a request
+    /// budget can shorten it but never lengthen it past this ceiling.
+    pub timeout_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1132,7 +1136,11 @@ fn parse_interpreter(value: &Value, v2: bool) -> Result<InterpreterConfig, Recal
 
 fn parse_kb(value: &Value) -> Result<KbInterpreter, RecallError> {
     let kb_map = as_object(value, "interpreter.kb")?;
-    reject_unknown(kb_map, &["command", "args", "env"], "interpreter.kb")?;
+    reject_unknown(
+        kb_map,
+        &["command", "args", "env", "timeout_ms"],
+        "interpreter.kb",
+    )?;
 
     let command = require(kb_map, "command", "interpreter.kb")?;
     let command = match command {
@@ -1177,7 +1185,29 @@ fn parse_kb(value: &Value) -> Result<KbInterpreter, RecallError> {
         Some(_) => return Err(invalid_type("interpreter.kb.env", "object")),
     };
 
-    Ok(KbInterpreter { command, args, env })
+    let timeout_ms = match kb_map.get("timeout_ms") {
+        None => crate::recall::contract::DEFAULT_KB_HARD_TIMEOUT_MS,
+        Some(value) => {
+            let number = value
+                .as_u64()
+                .ok_or_else(|| invalid_type("interpreter.kb.timeout_ms", "integer"))?;
+            if !(1_000..=crate::recall::contract::MAX_KB_HARD_TIMEOUT_MS).contains(&number) {
+                return Err(RecallError::invalid(
+                    "interpreter.kb.timeout_ms",
+                    "out_of_range",
+                    "interpreter.kb.timeout_ms must be an integer in 1000..=120000",
+                ));
+            }
+            number
+        }
+    };
+
+    Ok(KbInterpreter {
+        command,
+        args,
+        env,
+        timeout_ms,
+    })
 }
 
 fn parse_telemetry(value: &Value) -> Result<TelemetryConfig, RecallError> {
@@ -1560,6 +1590,35 @@ mod tests {
         value["interpreter"] = serde_json::json!({"kb": {}});
         let err = RecallConfig::from_value(&value).unwrap_err();
         assert_eq!(err.detail.unwrap()["reason"], "missing_key");
+    }
+
+    #[test]
+    fn kb_timeout_defaults_and_range() {
+        let cfg = RecallConfig::from_value(&v1_config()).expect("default config");
+        assert_eq!(
+            cfg.interpreter.kb.timeout_ms,
+            crate::recall::contract::DEFAULT_KB_HARD_TIMEOUT_MS
+        );
+
+        let mut value = v1_config();
+        value["interpreter"]["kb"]["timeout_ms"] = serde_json::json!(30_000);
+        let cfg = RecallConfig::from_value(&value).expect("configured ceiling");
+        assert_eq!(cfg.interpreter.kb.timeout_ms, 30_000);
+
+        for bad in [999, 120_001] {
+            let mut value = v1_config();
+            value["interpreter"]["kb"]["timeout_ms"] = serde_json::json!(bad);
+            let err = RecallConfig::from_value(&value).unwrap_err();
+            assert_eq!(
+                err.detail.unwrap()["reason"], "out_of_range",
+                "value {bad} must be rejected"
+            );
+        }
+
+        let mut value = v1_config();
+        value["interpreter"]["kb"]["timeout_ms"] = serde_json::json!("3000");
+        let err = RecallConfig::from_value(&value).unwrap_err();
+        assert_eq!(err.detail.unwrap()["reason"], "invalid_type");
     }
 
     #[test]

@@ -1121,6 +1121,69 @@ fn onboarding_writes_and_preserves_an_archive_source() {
     assert!(back.ok, "{:?}", back.code);
 }
 
+#[test]
+fn archive_budget_truncation_is_explicit_and_not_an_error() {
+    let env = support::TestEnv::new();
+    let fixture = fixture();
+    let big = format!("{NEEDLE} {}", "x".repeat(20_000));
+    let lines = vec![
+        support::codex_meta("s-budget"),
+        support::codex_user(&big),
+        support::codex_user(NEEDLE),
+    ];
+    let path = write_jsonl(&fixture, "rollout-budget.jsonl", &lines);
+    capture(&fixture, &path, "default");
+    let config = v2_config(
+        &env,
+        "archive-budget.json",
+        vec![archive_source(&fixture)],
+        vec!["ar"],
+        "default",
+    );
+
+    let response = search(
+        &config,
+        json!({
+            "query": NEEDLE,
+            "sources": ["ar"],
+            "budget": {"max_bytes_per_source": 8192}
+        }),
+    );
+
+    assert_eq!(source_status(&response, "ar").status, status::TRUNCATED);
+    assert_eq!(
+        source_status(&response, "ar").code,
+        Some(codes::BUDGET_BYTES)
+    );
+    // The stop is self-describing: how much of the archive was actually read.
+    let budget = &source_status(&response, "ar").detail.as_ref().unwrap()["budget"];
+    assert_eq!(budget["reason"], codes::BUDGET_BYTES);
+    assert_eq!(budget["truncated"], true);
+    assert!(
+        budget["scanned_records"].as_u64().unwrap()
+            < budget["total_records"].as_u64().unwrap(),
+        "budget must stop before the whole archive: {budget}"
+    );
+
+    // Already-found hits survive the stop, and the source is reported as
+    // incomplete rather than failed.
+    assert!(!response.results.is_empty(), "budget must keep found hits");
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    assert_eq!(response.pagination.sources_incomplete, vec!["ar"]);
+    assert_eq!(response.exit_code, 10);
+}
+
+fn source_status<'a>(
+    response: &'a SearchResponse,
+    source_id: &str,
+) -> &'a agent_memory::recall::contract::SourceStatus {
+    response
+        .source_status
+        .iter()
+        .find(|entry| entry.source_id == source_id)
+        .unwrap_or_else(|| panic!("source {source_id} status is missing"))
+}
+
 fn python_exe() -> String {
     if let Ok(path) = std::env::var("PATH") {
         for dir in path.split(';') {

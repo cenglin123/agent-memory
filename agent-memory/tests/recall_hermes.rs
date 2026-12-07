@@ -618,7 +618,7 @@ fn scan_fallback_keeps_all_requested_scope_filters() {
 }
 
 #[test]
-fn budget_exhaustion_keeps_the_budget_error_code() {
+fn budget_exhaustion_is_truncated_without_an_error_entry() {
     let fixture = fixture();
     let conn = rusqlite::Connection::open(fixture.db()).unwrap();
     let content = format!("BUDGET_SENTINEL {}", "x".repeat(9_000));
@@ -645,11 +645,21 @@ fn budget_exhaustion_keeps_the_budget_error_code() {
         response["source_status"][0]["code"], "BUDGET_BYTES",
         "{response}"
     );
-    assert!(response["errors"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|error| error["code"] == "BUDGET_BYTES"));
+    // The stop is visible through the status, the incomplete list and the exit
+    // code, but a deliberate budget limit is not an error to handle.
+    assert!(
+        !response["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|error| error["code"] == "BUDGET_BYTES"),
+        "{response}"
+    );
+    assert_eq!(
+        response["pagination"]["sources_incomplete"],
+        json!(["hermes"]),
+        "{response}"
+    );
 }
 
 // ---------------------------------------------------------------------------

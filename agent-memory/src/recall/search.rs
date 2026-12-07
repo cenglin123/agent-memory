@@ -4,7 +4,8 @@
 use crate::recall::budget::Budget;
 use crate::recall::config::{RecallConfig, SourceConfig, SourceKind};
 use crate::recall::contract::{
-    codes, is_incomplete, search_exit_code, status, status_priority, ErrorEntry, RecallError,
+    codes, is_error_status, is_incomplete, search_exit_code, status, status_priority, ErrorEntry,
+    RecallError,
     SideEffect, SourceStatus, WarningEntry, CONTRACT_VERSION, RESOLVED_MODE_KB_LEXICAL,
     SEARCH_MODE_AUTO, SEARCH_MODE_EXACT, SEARCH_MODE_HYBRID, SEARCH_MODE_LEGACY,
     SEARCH_REQUEST_KEY_GROUP_BY_SESSION, SEARCH_REQUEST_KEY_KINDS, SEARCH_REQUEST_KEY_MODE,
@@ -17,8 +18,8 @@ use crate::recall::fulltext::{self, query::ExactFilters, Order};
 use crate::recall::host_instr;
 use crate::recall::memfiles;
 use crate::recall::providers::{
-    archive, claude_code, codex, device, docs, dsh, hermes, kb, opencode, workbuddy, DomainSelection,
-    SourceHit, SourceOutcome,
+    archive, claude_code, codex, device, docs, dsh, hermes, kb, opencode, workbuddy,
+    DomainSelection, SourceHit, SourceOutcome,
 };
 use crate::recall::refs::{hit_id, HitRef};
 use crate::recall::snapshot::StrictSnapshot;
@@ -826,7 +827,7 @@ pub fn memory_search_with(
         .filter_map(|index| {
             let outcome = &outcomes[*index];
             let status = outcome.exit_status();
-            if !is_incomplete(status) {
+            if !is_error_status(status) {
                 return None;
             }
             Some(ErrorEntry {
@@ -1063,7 +1064,7 @@ fn run_source_inner(
                 return match &host_instr_live {
                     Some(resolution) => attach_host_instr_detail(outcome, resolution),
                     None => outcome,
-                }
+                };
             }
             fulltext::query::ExactSearch::Fallback(reason) => fallback = Some(reason),
         }
@@ -1100,7 +1101,7 @@ fn run_source_inner(
                 return match &host_instr_live {
                     Some(resolution) => attach_host_instr_detail(outcome, resolution),
                     None => outcome,
-                }
+                };
             }
             fulltext::hybrid::HybridSearch::Fallback(reason) => hybrid_fallback = Some(reason),
         }

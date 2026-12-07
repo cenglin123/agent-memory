@@ -1,5 +1,6 @@
 # 构建产物
 agent-memory/target/
+/target/
 assets/dist/agent-memory/*.exe
 assets/dist/agent-memory/*.zip
 *.pdb

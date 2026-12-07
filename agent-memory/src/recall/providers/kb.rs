@@ -18,8 +18,8 @@
 use crate::recall::budget::Budget;
 use crate::recall::config::{KbInterpreter, SourceConfig};
 use crate::recall::contract::{
-    codes, kb_hard_timeout_ms, rank_basis_for_mode, score_kind_for_mode, status, status_for_code,
-    WarningEntry, KB_CONTRACT_VERSION, WARN_GRAPH_FALLBACK, WARN_RERANK_TIMEOUT,
+    codes, kb_hard_timeout_ms_with, rank_basis_for_mode, score_kind_for_mode, status,
+    status_for_code, WarningEntry, KB_CONTRACT_VERSION, WARN_GRAPH_FALLBACK, WARN_RERANK_TIMEOUT,
     WARN_RERANK_UNAVAILABLE,
 };
 use crate::recall::hash::{file_sha256_streaming, sha256_hex, root_sha256, TextRange};
@@ -152,7 +152,10 @@ fn run(request: &KbRequest<'_>) -> SourceOutcome {
     }
 
     let started = Instant::now();
-    let timeout_ms = kb_hard_timeout_ms(request.budget.max_elapsed_ms_per_source);
+    let timeout_ms = kb_hard_timeout_ms_with(
+        request.budget.max_elapsed_ms_per_source,
+        request.interpreter.timeout_ms,
+    );
     let args = build_args(
         &request.interpreter.args,
         &script,
@@ -185,10 +188,20 @@ fn run(request: &KbRequest<'_>) -> SourceOutcome {
         let mut detail = Map::new();
         detail.insert("code".into(), Value::String(codes::KB_TIMEOUT.to_string()));
         detail.insert(
+            "reason".into(),
+            Value::String("kb_hard_timeout".to_string()),
+        );
+        detail.insert(
             "budget".into(),
             serde_json::json!({
                 "reason": codes::BUDGET_TIME,
                 "elapsed_ms": started.elapsed().as_millis() as u64,
+                "timeout_ms": timeout_ms,
+                "truncated": true,
+                // Not a rate limit: the child is warm on the second call, so an
+                // immediate retry is allowed.
+                "retryable": true,
+                "retry_after_ms": 0,
             }),
         );
         return SourceOutcome {
@@ -199,7 +212,9 @@ fn run(request: &KbRequest<'_>) -> SourceOutcome {
             hits: Vec::new(),
             warnings: Vec::new(),
             error_message: Some(format!(
-                "KB subprocess exceeded its {timeout_ms} ms hard timeout and was killed"
+                "KB subprocess exceeded its {timeout_ms} ms hard timeout and was killed; \
+                 retry once immediately (the child's index is warm after a cold start), \
+                 or raise interpreter.kb.timeout_ms / budget.max_elapsed_ms_per_source"
             )),
             side_effects: Vec::new(),
             violations: Vec::new(),
@@ -744,10 +759,18 @@ mod tests {
 
     #[test]
     fn hard_timeout_formula() {
+        use crate::recall::contract::{kb_hard_timeout_ms, kb_hard_timeout_ms_with};
+
         assert_eq!(kb_hard_timeout_ms(4_000), 2_000);
         assert_eq!(kb_hard_timeout_ms(20_000), 18_000);
         assert_eq!(kb_hard_timeout_ms(600_000), 18_000);
         assert_eq!(kb_hard_timeout_ms(1_000), 1_000);
+        // A configured ceiling can only be reached when the request budget
+        // allows it; it never overrides the "budget - 2 s" guard.
+        assert_eq!(kb_hard_timeout_ms_with(60_000, 30_000), 30_000);
+        assert_eq!(kb_hard_timeout_ms_with(20_000, 30_000), 18_000);
+        assert_eq!(kb_hard_timeout_ms_with(600_000, 500_000), 120_000);
+        assert_eq!(kb_hard_timeout_ms_with(4_000, 30_000), 2_000);
     }
 
     #[test]

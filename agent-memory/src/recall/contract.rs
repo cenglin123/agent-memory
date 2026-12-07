@@ -110,7 +110,7 @@ pub mod status {
     /// Exact mode only: the source answered, but through a fallback because its
     /// full-text index was missing, stale or unreadable. A degraded source is
     /// never healthy (exit `4`/`10`) and never an `errors[]` entry: `errors[]`
-    /// stays reserved for the six incomplete states.
+    /// stays reserved for the `ERROR_ENTRY_STATUSES` failure states.
     pub const DEGRADED: &str = "degraded";
     pub const EMPTY: &str = "empty";
     pub const OK: &str = "ok";
@@ -137,6 +137,19 @@ pub const INCOMPLETE_STATUSES: [&str; 6] = [
     status::ERROR,
     status::PARTIAL,
     status::TRUNCATED,
+];
+
+/// Statuses that produce an `errors[]` entry. This is deliberately narrower
+/// than `INCOMPLETE_STATUSES`: `truncated` means "the bounded search stopped at
+/// its budget", which is a known coverage limit, not a failure. It stays in
+/// `source_status`, `pagination.sources_incomplete`, and the non-zero exit code
+/// (`4`/`10`) so callers still see it, but it is not an error to handle.
+pub const ERROR_ENTRY_STATUSES: [&str; 5] = [
+    status::UNCONFIGURED,
+    status::UNAVAILABLE,
+    status::UNSUPPORTED,
+    status::ERROR,
+    status::PARTIAL,
 ];
 
 /// Source statuses that force a non-zero search exit code when results exist.
@@ -469,9 +482,26 @@ pub const ASK_EXIT_LOCAL_UNAVAILABLE: i32 = 12;
 pub const ASK_EXIT_PROFILE_MISMATCH: i32 = 13;
 pub const ASK_EXIT_REMOTE_AUTH_REQUIRED: i32 = 16;
 
-/// KB subprocess hard timeout: `max(1000, min(18000, max_elapsed - 2000))`.
+/// Default KB subprocess hard-timeout ceiling. The contract formula never lets
+/// the child run past `max_elapsed - 2000`, even when the configured ceiling is
+/// larger; a larger ceiling is useful because `ask.py` can need more than 18 s on
+/// a cold, cloud-backed vault.
+pub const DEFAULT_KB_HARD_TIMEOUT_MS: u64 = 18_000;
+/// Upper bound accepted for `interpreter.kb.timeout_ms`.
+pub const MAX_KB_HARD_TIMEOUT_MS: u64 = 120_000;
+
+/// KB subprocess hard timeout with the default ceiling:
+/// `max(1000, min(18000, max_elapsed - 2000))`.
 pub fn kb_hard_timeout_ms(max_elapsed_ms: u64) -> u64 {
-    max_elapsed_ms.saturating_sub(2_000).clamp(1_000, 18_000)
+    kb_hard_timeout_ms_with(max_elapsed_ms, DEFAULT_KB_HARD_TIMEOUT_MS)
+}
+
+/// KB subprocess hard timeout with an explicit ceiling:
+/// `max(1000, min(configured_ceiling, max_elapsed - 2000))`. The ceiling is
+/// clamped to `1000..=MAX_KB_HARD_TIMEOUT_MS`.
+pub fn kb_hard_timeout_ms_with(max_elapsed_ms: u64, configured_ceiling_ms: u64) -> u64 {
+    let ceiling = configured_ceiling_ms.clamp(1_000, MAX_KB_HARD_TIMEOUT_MS);
+    max_elapsed_ms.saturating_sub(2_000).clamp(1_000, ceiling)
 }
 
 /// Device readable set: direct children matching this pattern (§3.4 Device).
@@ -573,6 +603,11 @@ pub fn status_priority(status: &str) -> usize {
 
 pub fn is_incomplete(status: &str) -> bool {
     INCOMPLETE_STATUSES.contains(&status)
+}
+
+/// Whether a source status belongs in `errors[]`.
+pub fn is_error_status(status: &str) -> bool {
+    ERROR_ENTRY_STATUSES.contains(&status)
 }
 
 pub fn is_degraded(status: &str) -> bool {

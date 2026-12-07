@@ -703,7 +703,7 @@ pub fn memory_recent_with(
         .iter()
         .filter_map(|index| {
             let outcome = &outcomes[*index];
-            if !crate::recall::contract::is_incomplete(outcome.exit_status()) {
+            if !crate::recall::contract::is_error_status(outcome.exit_status()) {
                 return None;
             }
             Some(ErrorEntry {

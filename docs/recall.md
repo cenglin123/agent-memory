@@ -14,8 +14,8 @@ Read-only unified recall core for the "最小统一回忆" contract:
   file is never rewritten. There is no discovery: no `$HOME`, `%APPDATA%`,
   XDG, binding file or environment override is ever consulted. The KB
   interpreter command is mandatory and never defaults to `PATH`.
-  `domain` is required in v2; `telemetry`, `interpreter.embedding` and
-  `cache_root` are optional. `archive` sources are accepted only in v2, and
+  `domain` is required in v2; `telemetry`, `interpreter.embedding`,
+  `interpreter.kb.timeout_ms` and `cache_root` are optional. `archive` sources are accepted only in v2, and
   the root must be an explicitly configured, initialized archive
   (`state/schema.json` present). `cache_root` is the explicit root of the
   deletable live full-text cache (see "Live full-text index and exact mode");
@@ -114,7 +114,16 @@ Read-only unified recall core for the "最小统一回忆" contract:
   `REF_OUT_OF_RANGE`, never a panic). `context: "turn"` returns the whole turn
   as independently readable `archive-record-v1` segments, and `related_hops`
   exposes bounded `next`-edge neighbours — see "Graph expansion and turn
-  assembly (P4)" below.
+  assembly (P4)" below. Archive search is a manifest-driven record scan, so its
+  per-source budget is a **coverage** limit: records are charged as their
+  `len` is read, the scan stops before the next record once
+  `budget.max_bytes_per_source` or `max_elapsed_ms_per_source` is reached, and
+  the source is `truncated` with `BUDGET_BYTES`/`BUDGET_TIME` while the hits
+  already found are returned. `detail.budget` makes the reached fraction
+  explicit (`truncated: true`, `scanned_records`, `total_records`, plus
+  `consumed_bytes`/`elapsed_ms`). The default 32 MiB covers only a small slice
+  of a multi-gigabyte Archive; raise `budget.max_bytes_per_source` (up to
+  1 GiB) or scope the query with `session_id` when full coverage matters.
 - **`session_id` filter** (optional): matched exactly against the enumerated
   sessions before any body is read, for OpenCode V1/V2/legacy and Codex.
   `detail.coverage.total_sessions` counts the filtered population and
@@ -169,7 +178,7 @@ only for `opencode` and `codex` sources, and must stay inside the source
      "root": "C:/Users/x/.agent-memory", "enabled": true}
   ],
   "source_order": ["kb", "oc", "cx", "cc", "host_mem", "opencode_instr", "archive"],
-  "interpreter": {"kb": {"command": "C:/python/python.exe"}},
+  "interpreter": {"kb": {"command": "C:/python/python.exe", "timeout_ms": 18000}},
   "domain": "default",
   "telemetry": {"enabled": false},
   "cache_root": "C:/Users/x/.agent-memory/cache"
@@ -544,7 +553,7 @@ store: a read-only search cannot create an `applied` or `confirmed` event.
 ```
 
 - **KB**: the single entry point is `<kb.root>/.meta/scripts/ask.py`, started
-  with the configured `interpreter.kb.command/args/env` and
+  with the configured `interpreter.kb.command/args/env/timeout_ms` and
   `--json --no-log --top-k <n> -- <query>` (the script path follows the
   configured interpreter args; `--` terminates option parsing so a legal query
   such as `-foo` is never mistaken for a flag). An explicit `mode: "exact"`
@@ -558,9 +567,15 @@ store: a read-only search cannot create an `applied` or `confirmed` event.
   parsing (`detail.rerank.skipped` is likewise read only from such envelopes);
   `degraded`, that compatibility-time `detail.rerank.skipped="timeout"` and
   `detail.graph_fallback` become `warnings[]` only. The hard timeout is
-  `max(1000, min(18000, max_elapsed_ms_per_source - 2000))`; the child is killed
-  on expiry and the source becomes `truncated` with `KB_TIMEOUT` +
-  `detail.budget.reason=BUDGET_TIME`. `ask.py` exit codes map to
+  `max(1000, min(interpreter.kb.timeout_ms, max_elapsed_ms_per_source - 2000))`;
+  `interpreter.kb.timeout_ms` is optional and defaults to `18000` (range
+  `1000..=120000`). The child is killed on expiry and the source becomes
+  `truncated` with `KB_TIMEOUT`, `detail.reason = "kb_hard_timeout"` and
+  `detail.budget = {reason: "BUDGET_TIME", elapsed_ms, timeout_ms,
+  truncated: true, retryable: true, retry_after_ms: 0}`. `retry_after_ms = 0`
+  means an immediate retry is allowed: the child's index is warm after a cold
+  start, so the usual cause (a first query on a cloud-hydrated vault) usually
+  does not repeat. `ask.py` exit codes map to
   `DB_UNAVAILABLE` (12), `SCHEMA_UNSUPPORTED` (13), `KB_QUERY_FAILED` (16, 2 with
   an envelope, unlisted codes) and `KB_CONTRACT_UNSUPPORTED` (exit 2 with empty
   stdout). Only `path/score/chunk_index/chunk_text` reach recall: a hit whose
@@ -755,9 +770,10 @@ store: a read-only search cannot create an `applied` or `confirmed` event.
   opened for Codex either, because rollouts are live append files.
 - **Aggregation**: `source_rank` interleaving by `source_order`, native per-source
   order, no cross-source score comparison, `source_status[]` as the only status
-  authority, `pagination.sources_incomplete` for the six incomplete states and
-  `next_offset` only when the page is non-empty, every requested source is
-  `ok|empty` and the next page exists.
+  authority, `pagination.sources_incomplete` for the six incomplete states,
+  `errors[]` only for the failure states (`truncated` budget stops are not
+  errors) and `next_offset` only when the page is non-empty, every requested
+  source is `ok|empty` and the next page exists.
 - **Transports**: `agent-memory memory_search|memory_read --config <file>
   [--strict-snapshot] [--request <json|@file>]` and
   `agent-memory mcp --config <file> [--strict-snapshot]` share
@@ -1686,8 +1702,12 @@ If the index is missing, stale (another root/kind/schema generation) or
 unreadable, the source answers through the existing scan and reports
 `status = "degraded"` with `detail.reason = INDEX_MISSING | INDEX_STALE |
 INDEX_CORRUPT` and `detail.exact = {mode: "scan_fallback", reason, cause?}`.
-A degraded source is never an `errors[]` entry (that stays reserved for the six
-incomplete states) but it does force the non-zero search exit code (`4`/`10`).
+A degraded source is never an `errors[]` entry (that stays reserved for the
+actionable states `unconfigured`/`unavailable`/`unsupported`/`error`/`partial`) but
+it does force the non-zero search exit code (`4`/`10`). Likewise a `truncated`
+source (a deliberate byte/time budget stop) is reported through `source_status`,
+`sources_incomplete` and the exit code, not through `errors[]`; its
+`detail.budget` carries `truncated: true` and the coverage counters.
 KB is not indexed: an explicit exact request is answered by the KB's own
 lexical entry point (`ask.py --bm25` plus the whole-term filter) and marked
 `detail.exact = {mode: "kb_lexical", reason: "not_indexed"}` with

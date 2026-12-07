@@ -82,6 +82,8 @@
 | `max_elapsed_ms_per_source` | integer | 20000 | 4000–600000 |
 | `kb_top_k` | integer | 20 | 1–50 |
 
+预算耗尽返回 `truncated`，不是失败：已得结果保留，`source_status`、`pagination.sources_incomplete` 与退出码（4/10）照常标注，但 `errors[]` 不含它（`detail.budget.truncated = true` 与覆盖计数说明截断范围）。KB 子进程的硬超时上限由 `interpreter.kb.timeout_ms` 配置（默认 18000，范围 1000–120000），仍受 `max_elapsed_ms_per_source - 2000` 约束。
+
 ## memory_read
 
 请求里必须有 `ref`；最省事的做法是把 `memory_search` / `memory_recent` 命中里的 `ref` 对象原样放进来。

@@ -1347,6 +1347,11 @@ pub fn search(request: &ArchiveRequest<'_>) -> SourceOutcome {
                 );
             }
         }
+        // A bounded archive scan is a coverage limit, not a failure: the same
+        // numbers make the reached fraction explicit for any consumer.
+        budget.insert("truncated".into(), Value::Bool(true));
+        budget.insert("scanned_records".into(), Value::from(counters.searched));
+        budget.insert("total_records".into(), Value::from(counters.records));
         Value::Object(budget)
     });
 
