@@ -1704,9 +1704,11 @@ them added cost and noise without recall). The cache sits next to the index:
   exact can honour them), and the response is byte-identical to the same request
   with an explicit `mode: "exact"`. Without an index a source that needed one
   answers from the scan as `degraded` with `detail.reason = "INDEX_REQUIRED"` and
-  `detail.hybrid|exact.hint = "run agent-memory index"` (plus `cause` when the
-  index exists but is stale); other sources are unaffected and the request as a
-  whole still succeeds. `mode: "legacy"` still rejects those keys
+  `detail.hybrid|exact.hint` naming the complete executable
+  `agent-memory index --config <recall.json> --source <id>` line (the same block
+  carries `command` and `command_args`); `cause` appears when the index exists
+  but is stale. Other sources are unaffected and the request as a whole still
+  succeeds. `mode: "legacy"` still rejects those keys
   (`exact_only`), and `mode: "hybrid"` still rejects `order`/`group_by_session`
   (`hybrid_fixed_order`).
 - **Degradation**: without a vector cache or a model, the lexical branch answers

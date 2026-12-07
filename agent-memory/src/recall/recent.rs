@@ -185,7 +185,7 @@ impl RecentRequest {
         let map = value
             .as_object()
             .ok_or_else(|| invalid_type("request", "object"))?;
-        reject_unknown(map, &RECENT_REQUEST_KEYS, "")?;
+        reject_unknown(map, &RECENT_REQUEST_KEYS, "", Some(map))?;
 
         let sources = match map.get("sources") {
             None => None,
@@ -238,7 +238,16 @@ impl RecentRequest {
 
         let limit = match map.get("limit") {
             None => RECENT_DEFAULT_LIMIT,
-            Some(value) => checked_integer(value, "limit", 1, RECENT_MAX_LIMIT as i64)?,
+            Some(value) => match checked_integer(value, "limit", 1, RECENT_MAX_LIMIT as i64) {
+                Ok(limit) => limit,
+                Err(_) => {
+                    return Err(RecallError::invalid(
+                        "limit",
+                        "out_of_range",
+                        crate::call_surface::recent_limit_message(value.as_i64()),
+                    ))
+                }
+            },
         };
         let session_kinds = parse_enum_array(
             map.get("session_kinds"),
@@ -510,18 +519,19 @@ impl Collected {
     }
 
     fn unconfigured(source_id: &str, configured_session_sources: &[String]) -> Self {
-        let list = if configured_session_sources.is_empty() {
-            "(none)".to_string()
-        } else {
-            configured_session_sources.join(", ")
-        };
+        let corrected = configured_session_sources
+            .first()
+            .map(|valid| serde_json::json!({"sources": [valid]}));
         Collected {
             source_id: source_id.to_string(),
             status: status::UNCONFIGURED,
             code: Some(codes::SOURCE_NOT_CONFIGURED),
             detail: None,
-            message: Some(format!(
-                "source is not configured or is disabled; configured session sources: {list}"
+            message: Some(crate::call_surface::unknown_source_message(
+                None,
+                configured_session_sources,
+                "session sources",
+                corrected.as_ref(),
             )),
             sessions: Vec::new(),
             scanned_candidates: 0,

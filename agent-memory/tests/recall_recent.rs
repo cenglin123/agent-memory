@@ -1466,11 +1466,18 @@ fn source_not_configured_names_the_enabled_session_sources() {
     let response = recent(&config, json!({"sources": ["claude-code"]}));
     assert_eq!(response.errors.len(), 1);
     assert_eq!(response.errors[0].code, codes::SOURCE_NOT_CONFIGURED);
-    assert_eq!(
-        response.errors[0].message,
-        "source is not configured or is disabled; configured session sources: \
-         claude_code, codex, opencode",
-        "the hyphenated id is answered with the real ids, sorted"
+    assert!(
+        response.errors[0].message.starts_with(
+            "source is not configured or is disabled; configured session sources: \
+             claude_code, codex, opencode"
+        ),
+        "the hyphenated id is answered with the real ids, sorted: {}",
+        response.errors[0].message
+    );
+    assert!(
+        response.errors[0].message.contains("corrected request:"),
+        "{}",
+        response.errors[0].message
     );
 
     // A disabled source is not offered as an available id.
@@ -1480,10 +1487,13 @@ fn source_not_configured_names_the_enabled_session_sources() {
     let disabled = env.write_json("disabled-config.json", &document);
     let config = load_config(&disabled).unwrap();
     let response = recent(&config, json!({"sources": ["codex"]}));
-    assert_eq!(
-        response.errors[0].message,
-        "source is not configured or is disabled; configured session sources: \
-         claude_code, opencode"
+    assert!(
+        response.errors[0].message.starts_with(
+            "source is not configured or is disabled; configured session sources: \
+             claude_code, opencode"
+        ),
+        "{}",
+        response.errors[0].message
     );
 }
 
@@ -1589,11 +1599,11 @@ fn mcp_lists_six_tools_with_a_recent_and_qualified_tool_and_unchanged_neighbours
     // `serde_json::to_string(tool)`.
     assert_eq!(
         sha256_hex(serde_json::to_string(&tools[0]).unwrap().as_bytes()),
-        "6376874da796493e7e6e1b23ffc8bf341b17799fb03fa62014ac4ff7827d28d2"
+        "f4b4aaa94c9a756c5e27e48c9d0a51cd8eda8cc8315a5c952605c88b803ea394"
     );
     assert_eq!(
         sha256_hex(serde_json::to_string(&tools[1]).unwrap().as_bytes()),
-        "92f509564546c0d0a745b32e8fbd55163c0d57b164fd0a9c8fdb103d8f5ce23f"
+        "f0be7ac94256e9e067f950c1542b50800041c972550f136c8ab3126c2db3ecf0"
     );
 
     let schema = &tools[2]["inputSchema"];

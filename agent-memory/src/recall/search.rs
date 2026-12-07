@@ -135,7 +135,7 @@ impl SearchRequest {
         let map = value
             .as_object()
             .ok_or_else(|| invalid_type("request", "object"))?;
-        reject_unknown(map, &SEARCH_KEYS, "")?;
+        reject_unknown(map, &SEARCH_KEYS, "", Some(map))?;
 
         let query = require(map, "query")?;
         let query = match query {
@@ -211,7 +211,7 @@ impl SearchRequest {
         let budget = match map.get("budget") {
             None => Budget::default(),
             Some(Value::Object(inner)) => {
-                reject_unknown(inner, &BUDGET_KEYS, "budget")?;
+                reject_unknown(inner, &BUDGET_KEYS, "budget", Some(map))?;
                 let max_bytes = match inner.get("max_bytes_per_source") {
                     None => Budget::default().max_bytes_per_source as u64,
                     Some(value) => {
@@ -620,6 +620,18 @@ pub fn memory_search_with(
     request: &SearchRequest,
     options: &SearchOptions,
 ) -> SearchResponse {
+    memory_search_with_path(config, request, options, None)
+}
+
+/// Like [`memory_search_with`], but with the configuration path that produced
+/// `config`. It is used only to render the executable `agent-memory index
+/// --config … --source …` hint; library callers may omit it.
+pub fn memory_search_with_path(
+    config: &RecallConfig,
+    request: &SearchRequest,
+    options: &SearchOptions,
+    config_path: Option<&Path>,
+) -> SearchResponse {
     let terms = tokenize(&request.query);
     if terms.is_empty() {
         return SearchResponse::request_failure(&RecallError::invalid(
@@ -673,6 +685,7 @@ pub fn memory_search_with(
                                     domain,
                                     embedding,
                                     semantic_query,
+                                    config_path,
                                 ),
                             )
                         }));
@@ -702,6 +715,7 @@ pub fn memory_search_with(
                         domain,
                         embedding.as_ref(),
                         &semantic_query,
+                        config_path,
                     ))
                 }
                 _ => slots[index] = Some(SourceOutcome::unconfigured(source_id)),
@@ -713,17 +727,36 @@ pub fn memory_search_with(
         .map(|slot| slot.expect("every requested source produced an outcome"))
         .collect();
     let configured_sources = config.enabled_sources();
+    // A retry that keeps only the ids this configuration actually enables.
+    let mut corrected_sources: Vec<String> = match &request.sources {
+        Some(ids) => ids
+            .iter()
+            .filter(|id| {
+                config
+                    .source(id)
+                    .map(|source| source.enabled)
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .collect(),
+        None => configured_sources.clone(),
+    };
+    if corrected_sources.is_empty() {
+        corrected_sources = configured_sources.clone();
+    }
+    let corrected = (!corrected_sources.is_empty()).then(|| {
+        serde_json::json!({
+            "query": request.query,
+            "sources": corrected_sources,
+        })
+    });
     for outcome in &mut outcomes {
         if outcome.code == Some(codes::SOURCE_NOT_CONFIGURED) {
-            let list = if configured_sources.is_empty() {
-                "(none)".to_string()
-            } else {
-                configured_sources.join(", ")
-            };
-            outcome.error_message = Some(format!(
-                "source {} is not configured or is disabled; configured sources: {list}; \
-                 use {{\"sources\": [\"<source_id>\"]}} or omit sources for every enabled source",
-                outcome.source_id
+            outcome.error_message = Some(crate::call_surface::unknown_source_message(
+                Some(&outcome.source_id),
+                &configured_sources,
+                "sources",
+                corrected.as_ref(),
             ));
         }
     }
@@ -897,6 +930,7 @@ fn run_source(
     domain: DomainSelection<'_>,
     embedding: Option<&crate::recall::semantic::EmbeddingPlan>,
     semantic_query: &crate::recall::semantic::SemanticQuery,
+    config_path: Option<&Path>,
 ) -> SourceOutcome {
     let mut outcome = run_source_inner(
         config,
@@ -907,6 +941,7 @@ fn run_source(
         domain,
         embedding,
         semantic_query,
+        config_path,
     );
     if source.kind == SourceKind::Device {
         crate::recall::providers::device::enrich(source, &mut outcome);
@@ -924,6 +959,7 @@ fn run_source_inner(
     domain: DomainSelection<'_>,
     embedding: Option<&crate::recall::semantic::EmbeddingPlan>,
     semantic_query: &crate::recall::semantic::SemanticQuery,
+    config_path: Option<&Path>,
 ) -> SourceOutcome {
     if options.strict_snapshot && source.kind == SourceKind::Memfiles {
         // Readback refuses a memfiles snapshot (the root can be a shared config
@@ -1119,7 +1155,7 @@ fn run_source_inner(
     if resolution.index_required {
         // The default mode needed the index for the filters/order the request
         // carried; this source has none. Answer from the scan, say why.
-        annotate_index_required(config, source, &mut outcome, mode);
+        annotate_index_required(config, source, &mut outcome, mode, config_path);
     } else {
         match mode {
             SearchMode::Exact => match fallback {
@@ -1212,6 +1248,7 @@ fn annotate_index_required(
     source: &SourceConfig,
     outcome: &mut SourceOutcome,
     mode: SearchMode,
+    config_path: Option<&Path>,
 ) {
     let mut detail = match outcome.detail.take() {
         Some(Value::Object(map)) => map,
@@ -1222,21 +1259,16 @@ fn annotate_index_required(
     } else {
         "hybrid"
     };
+    // One builder owns the wording and the exact argv (including `--config`),
+    // so copying the hint is directly executable.
+    let index =
+        crate::call_surface::index_required_hint(config_path, &source.source_id, source.index);
     let mut block = serde_json::json!({
         "mode": "scan_fallback",
         "reason": crate::recall::contract::INDEX_REQUIRED,
-        "hint": if source.index {
-            format!(
-                "run `agent-memory index --source {}` (or `agent-memory index` for every source)",
-                source.source_id
-            )
-        } else {
-            format!(
-                "source {} has index=false; set \"index\": true and run \
-                 `agent-memory index --source {}`",
-                source.source_id, source.source_id
-            )
-        },
+        "hint": index.hint,
+        "command": index.command,
+        "command_args": index.command_args,
     });
     if mode != SearchMode::Exact {
         block["semantic"] = Value::String("degraded".to_string());
@@ -2147,6 +2179,7 @@ pub(crate) fn reject_unknown(
     map: &Map<String, Value>,
     allowed: &[&str],
     parent: &str,
+    root: Option<&Map<String, Value>>,
 ) -> Result<(), RecallError> {
     if let Some(key) = map.keys().find(|key| !allowed.contains(&key.as_str())) {
         let path = if parent.is_empty() {
@@ -2154,16 +2187,26 @@ pub(crate) fn reject_unknown(
         } else {
             format!("{parent}.{key}")
         };
+        let corrected = root.map(|root| corrected_request(root, parent, key));
         return Err(RecallError::invalid(
             &path,
             "unknown_key",
-            format!(
-                "unknown request key: {path}; allowed keys: {}",
-                allowed.join(", ")
-            ),
+            crate::call_surface::unknown_key_message(&path, allowed, corrected.as_deref()),
         ));
     }
     Ok(())
+}
+
+/// The request with the offending key removed, so the caller can retry a
+/// literal JSON document instead of translating a key list by hand.
+fn corrected_request(root: &Map<String, Value>, parent: &str, key: &str) -> String {
+    let mut corrected = root.clone();
+    if parent.is_empty() {
+        corrected.remove(key);
+    } else if let Some(Value::Object(inner)) = corrected.get_mut(parent) {
+        inner.remove(key);
+    }
+    Value::Object(corrected).to_string()
 }
 
 fn require<'a>(map: &'a Map<String, Value>, key: &str) -> Result<&'a Value, RecallError> {
@@ -2171,9 +2214,7 @@ fn require<'a>(map: &'a Map<String, Value>, key: &str) -> Result<&'a Value, Reca
         RecallError::invalid(
             key,
             "missing_key",
-            format!(
-                "{key} is required; run `agent-memory surface --json` for required/optional parameters"
-            ),
+            crate::call_surface::required_key_message(key),
         )
     })
 }

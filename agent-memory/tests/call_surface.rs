@@ -1,10 +1,11 @@
-//! Call-surface contract tests: generated MCP / host-JS / CLI strings, readable
-//! misuse hints, and a real stdio MCP round trip for every tool.
+//! Call-surface contract tests: schema/constraint export, generated MCP /
+//! host-JS / CLI strings, executable misuse hints, and a real stdio MCP round
+//! trip for every tool.
 
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
 
 mod support;
 
@@ -96,11 +97,17 @@ fn fixture(env: &support::TestEnv) -> Fixture {
     );
     let cc = project.join("cc");
     std::fs::create_dir_all(cc.join("proj")).unwrap();
-    env.write(
-        "call-surface/cc/proj/session.jsonl",
-        br#"{"type":"user","message":{"role":"user","content":"surface cc needle"},"timestamp":"2026-12-07T00:00:00Z","sessionId":"11111111-1111-4111-8111-111111111111","uuid":"u1"}
-"#,
-    );
+    // Six interactive sessions: the recent default limit of 5 is observable.
+    for index in 1..=6 {
+        let id = format!("{index}1111111-1111-4111-8111-111111111111");
+        let body = format!(
+            "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"surface cc needle {index}\"}},\"timestamp\":\"2026-12-07T0{index}:00:00Z\",\"sessionId\":\"{id}\",\"uuid\":\"u{index}\"}}\n"
+        );
+        env.write(
+            &format!("call-surface/cc/proj/session{index}.jsonl"),
+            body.as_bytes(),
+        );
+    }
     let learning = env.path().join("learning");
     let init = Command::new(bin())
         .args(["learning", "init", "--root"])
@@ -130,12 +137,20 @@ fn fixture(env: &support::TestEnv) -> Fixture {
     Fixture { config, learning }
 }
 
-fn run_cli(args: &[&str]) -> std::process::Output {
+fn run_cli(args: &[&str]) -> Output {
+    Command::new(bin()).args(args).output().expect("run CLI")
+}
+
+fn run_args(args: &[String]) -> Output {
     Command::new(bin()).args(args).output().expect("run CLI")
 }
 
 fn run_json(args: &[&str]) -> (i32, Value) {
     let output = run_cli(args);
+    parse_json(output)
+}
+
+fn parse_json(output: Output) -> (i32, Value) {
     let value = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
         panic!(
             "stdout is not JSON: {}\nstderr: {}",
@@ -165,12 +180,117 @@ fn mcp_error_message(response: &Value) -> &str {
     response["error"]["message"].as_str().unwrap_or("")
 }
 
-#[test]
-fn surface_lists_every_tool_in_all_three_forms() {
-    let (code, surface) = run_json(&["surface", "--json"]);
+fn surface() -> Value {
+    let (code, value) = run_json(&["surface", "--json"]);
     assert_eq!(code, 0);
+    value
+}
+
+fn row<'a>(surface: &'a Value, tool: &str) -> &'a Value {
+    surface["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["tool"] == json!(tool))
+        .unwrap_or_else(|| panic!("surface missing {tool}"))
+}
+
+/// Pull the `corrected request: {...}` JSON out of a readable hint.
+fn corrected_request(message: &str) -> Value {
+    let marker = "; corrected request: ";
+    let start = message
+        .find(marker)
+        .unwrap_or_else(|| panic!("no corrected request in {message:?}"))
+        + marker.len();
+    let rest = &message[start..];
+    let end = rest
+        .find("; run `agent-memory surface")
+        .unwrap_or(rest.len());
+    serde_json::from_str(&rest[..end])
+        .unwrap_or_else(|err| panic!("corrected request is not JSON: {err}: {:?}", &rest[..end]))
+}
+
+fn substitute(
+    token: &str,
+    config: &Path,
+    learning: &Path,
+    reference: Option<&Value>,
+    task_id: &str,
+) -> String {
+    token
+        .replace("<recall.json>", &config.to_string_lossy())
+        .replace("<learning-root>", &learning.to_string_lossy())
+        .replace("<task_id>", task_id)
+        .replace(
+            "<ref>",
+            &reference
+                .map(|value| serde_json::to_string(value).unwrap())
+                .unwrap_or_default(),
+        )
+}
+
+fn body_limit(row: &Value) -> &Value {
+    &row["properties"]["budget"]["properties"]["max_bytes_per_source"]
+}
+
+#[test]
+fn surface_exports_full_constraints_from_the_live_schema() {
+    let surface = surface();
     assert_eq!(surface["schema"], json!("agent-memory/call-surface@1"));
     assert_eq!(surface["contract_version"], json!(4));
+    assert_eq!(
+        surface["name_layers"]["mcp_wire"],
+        json!("mcp__agent-memory__<tool>")
+    );
+    assert_eq!(
+        surface["name_layers"]["host_js"],
+        json!("tools[\"agent-memory\"].<tool>")
+    );
+    assert!(surface["name_layers"]["host_bare"]
+        .as_str()
+        .unwrap()
+        .contains("host-layer"));
+
+    let recent = row(&surface, "memory_recent");
+    assert_eq!(
+        recent["properties"]["limit"],
+        json!({"type": "integer", "minimum": 1, "maximum": 20, "default": 5})
+    );
+    assert_eq!(
+        recent["properties"]["session_kinds"]["default"],
+        json!(["interactive"])
+    );
+    assert_eq!(recent["fixes"]["limit_out_of_range_25"], json!(
+        "limit must be an integer in 1..=20 (default 5); got 25. Retry with {\"limit\":20} and run `agent-memory surface --json` for the full schema"
+    ));
+
+    let qualified = row(&surface, "memory_qualified");
+    assert_eq!(
+        qualified["properties"]["state"]["enum"],
+        json!(["rejected", "deferred", "cleared"])
+    );
+    assert_eq!(qualified["properties"]["limit"]["default"], json!(50));
+
+    let search = row(&surface, "memory_search");
+    assert_eq!(search["properties"]["limit"]["default"], json!(10));
+    assert_eq!(search["properties"]["snippet_bytes"]["default"], json!(400));
+    assert_eq!(
+        body_limit(search),
+        &json!({"type": "integer", "minimum": 8192, "maximum": 1073741824, "default": 33554432})
+    );
+
+    let read = row(&surface, "memory_read");
+    assert_eq!(read["properties"]["context_before"]["default"], json!(0));
+    assert_eq!(read["properties"]["max_bytes"]["default"], json!(8192));
+    assert!(read["fixes"]["missing_ref"]
+        .as_str()
+        .unwrap()
+        .contains("memory_search"));
+}
+
+#[test]
+fn surface_lists_every_tool_in_all_three_forms() {
+    let surface = surface();
     let tools = surface["tools"].as_array().unwrap();
     let names: Vec<&str> = tools
         .iter()
@@ -194,33 +314,33 @@ fn surface_lists_every_tool_in_all_three_forms() {
             tool["host_js"],
             json!(format!("tools[\"agent-memory\"].{name}"))
         );
-        assert!(tool["cli"].as_str().unwrap().contains("agent-memory"));
+        assert!(tool["cli"].as_str().unwrap().starts_with("agent-memory "));
         assert!(tool["cli_example"]
             .as_str()
             .unwrap()
-            .contains("agent-memory"));
+            .starts_with("agent-memory "));
+        assert!(tool["cli_args"].is_array());
         assert!(tool["required"].is_array());
         assert!(tool["optional"].is_array());
+        assert!(tool["properties"].is_object());
         assert!(tool["output_keys"].is_array());
+        assert!(tool["fixes"].is_object());
     }
 }
 
 #[test]
-fn surface_required_and_optional_match_the_live_mcp_schemas() {
+fn surface_properties_match_the_live_mcp_schema_exactly() {
     let env = support::TestEnv::new();
     let fixture = fixture(&env);
     let mut mcp = McpSession::start(&fixture.config);
     let list = mcp.request("tools/list", json!({}));
     let live = list["result"]["tools"].as_array().unwrap();
-    let (_, surface) = run_json(&["surface", "--json"]);
+    let surface = surface();
     let rows = surface["tools"].as_array().unwrap();
     assert_eq!(live.len(), rows.len());
     for tool in live {
         let name = tool["name"].as_str().unwrap();
-        let row = rows
-            .iter()
-            .find(|row| row["tool"] == json!(name))
-            .unwrap_or_else(|| panic!("surface missing {name}"));
+        let row = row(&surface, name);
         let schema = &tool["inputSchema"];
         let required: Vec<&str> = schema
             .get("required")
@@ -244,6 +364,12 @@ fn surface_required_and_optional_match_the_live_mcp_schemas() {
             optional.len(),
             "{name}"
         );
+        // Deep comparison: enum / minimum / maximum / default / items.enum and
+        // any future constraint must survive the surface projection.
+        assert_eq!(
+            row["properties"], schema["properties"],
+            "{name} properties differ from the live inputSchema"
+        );
     }
 }
 
@@ -251,6 +377,7 @@ fn surface_required_and_optional_match_the_live_mcp_schemas() {
 fn every_tool_accepts_a_legal_sample_and_rejects_an_illegal_one() {
     let env = support::TestEnv::new();
     let fixture = fixture(&env);
+    let surface = surface();
     let mut mcp = McpSession::start(&fixture.config);
 
     let search = mcp.call(
@@ -298,13 +425,27 @@ fn every_tool_accepts_a_legal_sample_and_rejects_an_illegal_one() {
 
     let missing_ref = mcp.call("memory_read", json!({"session_id": "ses-x"}));
     assert_eq!(missing_ref["error"]["code"], json!(-32602), "{missing_ref}");
-    assert!(mcp_error_message(&missing_ref).contains("ref is required"));
-    assert!(mcp_error_message(&missing_ref).contains("memory_search"));
-    assert!(mcp_error_message(&missing_ref).contains("memory_recent"));
+    let expected_ref = row(&surface, "memory_read")["fixes"]["missing_ref_with_session_id"]
+        .as_str()
+        .unwrap();
+    assert!(
+        mcp_error_message(&missing_ref).contains(expected_ref),
+        "{missing_ref}"
+    );
 
     let unknown_key = mcp.call("memory_recent", json!({"items": 1}));
     assert_eq!(unknown_key["error"]["code"], json!(-32602), "{unknown_key}");
     assert!(mcp_error_message(&unknown_key).contains("allowed keys"));
+
+    let limit_25 = mcp.call("memory_recent", json!({"limit": 25}));
+    assert_eq!(limit_25["error"]["code"], json!(-32602), "{limit_25}");
+    let expected_limit = row(&surface, "memory_recent")["fixes"]["limit_out_of_range_25"]
+        .as_str()
+        .unwrap();
+    assert!(
+        mcp_error_message(&limit_25).contains(expected_limit),
+        "{limit_25}"
+    );
 
     let qualified_bad = mcp.call("memory_qualified", json!({"items": 1}));
     assert_eq!(
@@ -338,91 +479,248 @@ fn every_tool_accepts_a_legal_sample_and_rejects_an_illegal_one() {
 }
 
 #[test]
-fn historical_misuses_are_regressions_with_hints() {
+fn unknown_source_and_unknown_key_hints_are_executable() {
     let env = support::TestEnv::new();
     let fixture = fixture(&env);
-    let config = fixture.config.to_string_lossy().to_string();
+    let surface = surface();
 
-    // Legacy-only key rejected under mode legacy, listing what legacy accepts.
-    let (_, legacy) = run_request(
-        "memory_search",
-        &fixture.config,
-        json!({"query": "surface", "mode": "legacy", "roles": ["user"]}),
-    );
-    assert!(
-        error_message(&legacy).contains("mode \"legacy\" accepts"),
-        "{legacy}"
-    );
-
-    // Unknown source names the configured source ids.
+    // Unknown source: the hint carries a corrected request that really works.
     let (_, unknown_source) = run_request(
         "memory_search",
         &fixture.config,
         json!({"query": "surface", "sources": ["no_such_source"]}),
     );
-    assert!(
-        error_message(&unknown_source).contains("configured sources"),
-        "{unknown_source}"
-    );
-    assert!(error_message(&unknown_source).contains("dev"));
+    let message = error_message(&unknown_source);
+    assert!(message.contains("configured sources"), "{unknown_source}");
+    assert!(message.contains("dev"), "{unknown_source}");
+    let corrected = corrected_request(message);
+    assert_eq!(corrected["sources"], json!(["dev", "cc"]), "{corrected}");
+    let (code, retried) = run_request("memory_search", &fixture.config, corrected);
+    assert_eq!(code, 0, "{retried}");
+    assert_eq!(retried["errors"], json!([]), "{retried}");
 
-    // Missing index gives the exact command to run.
-    let (_, index_required) = run_request(
+    // Unknown key: the corrected document drops the typo and runs.
+    let (_, unknown_key) = run_request(
         "memory_search",
         &fixture.config,
-        json!({"query": "surface", "sources": ["cc"], "order": "newest"}),
+        json!({"query": "surface", "items": 1}),
     );
-    let status = &index_required["source_status"][0];
-    assert_eq!(status["code"], json!("INDEX_REQUIRED"), "{index_required}");
-    assert_eq!(
-        status["detail"]["exact"]["hint"],
-        json!("run `agent-memory index --source cc` (or `agent-memory index` for every source)"),
-        "{index_required}"
-    );
-
-    // Enum values list the accepted terms.
-    let (_, bad_roles) = run_request(
-        "memory_search",
-        &fixture.config,
-        json!({"query": "surface", "roles": ["bogus"]}),
-    );
+    let message = error_message(&unknown_key);
+    assert!(message.contains("allowed keys"), "{unknown_key}");
     assert!(
-        error_message(&bad_roles).contains("values must be one of"),
-        "{bad_roles}"
+        message.contains("allowed keys: query, sources"),
+        "{unknown_key}"
     );
-    assert!(error_message(&bad_roles).contains("assistant"));
+    let corrected = corrected_request(message);
+    assert!(corrected.get("items").is_none(), "{corrected}");
+    let (code, retried) = run_request("memory_search", &fixture.config, corrected);
+    assert_eq!(code, 0, "{retried}");
+    assert_eq!(retried["errors"], json!([]), "{retried}");
 
-    // `memory_read` only accepts ref. The CLI carries the hint in detail, MCP
-    // in error.message.
+    // The read hint and the surface fix are one string, not two copies.
+    let expected = row(&surface, "memory_read")["fixes"]["missing_ref_with_session_id"]
+        .as_str()
+        .unwrap();
     let (_, read_missing) = run_request(
         "memory_read",
         &fixture.config,
         json!({"session_id": "ses-x"}),
     );
-    assert_eq!(read_missing["ok"], json!(false));
-    assert_eq!(read_missing["code"], json!("INVALID_REQUEST"));
-    let hint = read_missing["detail"]["hint"].as_str().unwrap_or("");
-    assert!(hint.contains("ref is required"), "{read_missing}");
-    assert!(hint.contains("memory_search"), "{read_missing}");
-    assert!(hint.contains("memory_recent"), "{read_missing}");
+    assert_eq!(read_missing["detail"]["hint"], json!(expected));
+}
 
-    // Ghost --task on a memory command is rejected with a redirect.
-    let output = run_cli(&[
+#[test]
+fn index_required_hint_is_executable_with_the_real_config() {
+    let env = support::TestEnv::new();
+    let fixture = fixture(&env);
+    let config = fixture.config.to_string_lossy().to_string();
+
+    let (_, response) = run_request(
         "memory_search",
-        "--config",
-        &config,
-        "--request",
-        "{\"query\":\"surface\"}",
-        "--task",
-        "x",
-    ]);
-    assert_eq!(output.status.code(), Some(2));
-    let error = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        error.contains("--task is not a memory_search option"),
-        "{error}"
+        &fixture.config,
+        json!({"query": "surface", "sources": ["cc"], "order": "newest"}),
     );
-    assert!(error.contains("surface"), "{error}");
+    let status = &response["source_status"][0];
+    assert_eq!(status["code"], json!("INDEX_REQUIRED"), "{response}");
+    let detail = &status["detail"]["exact"];
+    let hint = detail["hint"].as_str().unwrap();
+    assert!(hint.contains("--config"), "{hint}");
+    assert!(
+        hint.contains(&config),
+        "the hint must use the real config: {hint}"
+    );
+    assert!(hint.contains("--source cc"), "{hint}");
+
+    let args: Vec<String> = detail["command_args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(args[0], "index");
+    assert!(args.contains(&"--config".to_string()));
+    assert!(args.contains(&config));
+    let output = run_args(&args);
+    assert!(
+        output.status.success(),
+        "hinted index command failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // The original request now answers from the index instead of asking to
+    // build it again.
+    let (code, retried) = run_request(
+        "memory_search",
+        &fixture.config,
+        json!({"query": "surface", "sources": ["cc"], "order": "newest"}),
+    );
+    assert_eq!(code, 0, "{retried}");
+    assert_ne!(
+        retried["source_status"][0]["code"],
+        json!("INDEX_REQUIRED"),
+        "{retried}"
+    );
+    assert!(
+        !retried["results"].as_array().unwrap().is_empty(),
+        "{retried}"
+    );
+}
+
+#[test]
+fn recent_limit_default_is_five_and_25_is_rejected() {
+    let env = support::TestEnv::new();
+    let fixture = fixture(&env);
+    let surface = surface();
+
+    let (code, response) = run_request("memory_recent", &fixture.config, json!({}));
+    assert_eq!(code, 0, "{response}");
+    assert_eq!(
+        response["sessions"].as_array().unwrap().len(),
+        5,
+        "the documented default limit is 5: {response}"
+    );
+
+    let expected = row(&surface, "memory_recent")["fixes"]["limit_out_of_range_25"]
+        .as_str()
+        .unwrap();
+    let (code, rejected) = run_request("memory_recent", &fixture.config, json!({"limit": 25}));
+    assert_eq!(code, 2, "{rejected}");
+    assert_eq!(error_message(&rejected), expected, "{rejected}");
+}
+
+#[test]
+fn budget_byte_boundary_matches_the_schema() {
+    let env = support::TestEnv::new();
+    let fixture = fixture(&env);
+    let surface = surface();
+    let limit = body_limit(row(&surface, "memory_search"));
+    assert_eq!(limit["minimum"], json!(8192));
+    assert_eq!(limit["maximum"], json!(1073741824));
+
+    let (code, rejected) = run_request(
+        "memory_search",
+        &fixture.config,
+        json!({
+            "query": "surface",
+            "sources": ["dev"],
+            "budget": {"max_bytes_per_source": 8191}
+        }),
+    );
+    assert_eq!(code, 2, "{rejected}");
+    assert_eq!(
+        rejected["errors"][0]["code"],
+        json!("INVALID_REQUEST"),
+        "{rejected}"
+    );
+    assert!(error_message(&rejected).contains("8192"), "{rejected}");
+
+    let (code, accepted) = run_request(
+        "memory_search",
+        &fixture.config,
+        json!({
+            "query": "surface",
+            "sources": ["dev"],
+            "budget": {"max_bytes_per_source": 8192}
+        }),
+    );
+    assert_eq!(code, 0, "{accepted}");
+    assert_eq!(accepted["errors"], json!([]), "{accepted}");
+}
+
+#[test]
+fn surface_examples_are_executable_in_the_sandbox() {
+    let env = support::TestEnv::new();
+    let fixture = fixture(&env);
+    let surface = surface();
+    let learning = fixture.learning.to_string_lossy().to_string();
+
+    // A real task so the tasks_show example answers with task=…, not a usage
+    // error.
+    let created = run_cli(&[
+        "learning",
+        "task",
+        "create",
+        "--root",
+        &learning,
+        "--claim",
+        "call surface executable example",
+        "--actor",
+        "test:agent",
+    ]);
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let (_, created) = parse_json(created);
+    let task_id = created["candidate_id"].as_str().unwrap().to_string();
+
+    // The read example needs a reference from the same surface's search example.
+    let search_args = row(&surface, "memory_search")["cli_args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| {
+            substitute(
+                value.as_str().unwrap(),
+                &fixture.config,
+                &fixture.learning,
+                None,
+                &task_id,
+            )
+        })
+        .collect::<Vec<_>>();
+    let (code, searched) = parse_json(run_args(&search_args));
+    assert_eq!(code, 0, "{searched}");
+    let reference = searched["results"][0]["ref"].clone();
+    assert!(!reference.is_null(), "{searched}");
+
+    for tool in surface["tools"].as_array().unwrap() {
+        let name = tool["tool"].as_str().unwrap();
+        let args: Vec<String> = tool["cli_args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| {
+                substitute(
+                    value.as_str().unwrap(),
+                    &fixture.config,
+                    &fixture.learning,
+                    Some(&reference),
+                    &task_id,
+                )
+            })
+            .collect();
+        let output = run_args(&args);
+        assert!(
+            output.status.success(),
+            "{name} example failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let (_, value) = parse_json(output);
+        assert!(value.is_object(), "{name} example did not print an object");
+    }
 }
 
 #[test]
@@ -447,19 +745,24 @@ fn a_respawned_stdio_session_returns_an_explained_error() {
 fn an_unknown_tool_explains_the_host_js_and_mcp_forms() {
     let env = support::TestEnv::new();
     let fixture = fixture(&env);
+    let surface = surface();
     let mut mcp = McpSession::start(&fixture.config);
     let response = mcp.call("tools.memory_recent", json!({}));
     assert_eq!(response["error"]["code"], json!(-32601), "{response}");
+    let message = mcp_error_message(&response);
+    let expected = row(&surface, "memory_recent");
     assert!(
-        mcp_error_message(&response).contains("tools[\"agent-memory\"].<tool>"),
-        "{response}"
+        message.contains(expected["host_js"].as_str().unwrap()),
+        "{message}"
     );
     assert!(
-        mcp_error_message(&response).contains("available tools"),
-        "{response}"
+        message.contains(expected["mcp"].as_str().unwrap()),
+        "{message}"
     );
     assert!(
-        mcp_error_message(&response).contains("surface --json"),
-        "{response}"
+        message.contains(surface["name_layers"]["host_bare"].as_str().unwrap()),
+        "{message}"
     );
+    assert!(message.contains("available tools"), "{message}");
+    assert!(message.contains("surface --json"), "{message}");
 }

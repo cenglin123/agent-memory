@@ -29,7 +29,10 @@ pub const UNKNOWN_METHOD: i32 = -32601;
 pub fn run_stdio(config_path: &Path, strict_snapshot: bool) -> i32 {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
-    let options = ExecutionOptions { strict_snapshot };
+    let options = ExecutionOptions {
+        strict_snapshot,
+        config_path: Some(config_path.to_string_lossy().to_string()),
+    };
     for line in stdin.lock().lines() {
         let Ok(line) = line else {
             return 0;
@@ -102,327 +105,20 @@ fn handle_message(
     }
 }
 
-/// Task-observability tool names (local to the MCP transport; the recall
-/// contract's `MCP_TOOL_NAMES` stays frozen at the four memory tools).
-const TASKS_TOOL_LIST: &str = "tasks_list";
-const TASKS_TOOL_SHOW: &str = "tasks_show";
+use crate::call_surface::{TASKS_TOOL_LIST, TASKS_TOOL_SHOW};
 use crate::tasks as tasks_module;
 
-/// Schema for the two task-observability tools: explicit source paths, no
-/// discovery, at least one source required.
-fn tasks_schema(show: bool) -> Value {
-    let mut properties = json!({
-        "am_learning_root": {"type": "string", "minLength": 1,
-            "description": "Absolute learning-store root; reuses the existing read-only `learning workspace` projection."},
-        "kanban_db": {"type": "string", "minLength": 1,
-            "description": "Absolute path to a Hermes kanban board database; opened read-only with column probing (old and new schemas)."},
-        "ocsr_log": {"type": "string", "minLength": 1,
-            "description": "Absolute path to an OCSR dispatch-log.jsonl; only the tail is read."},
-        "ocsr_tail": {"type": "integer", "minimum": 1, "maximum": 10000,
-            "description": "How many tail lines of the dispatch log to parse (default 200)."},
-        "opencode_active_json": {"type": "object",
-            "description": "A captured GET /api/session/active payload (data + observed_at). This tool performs no network I/O."},
-        "opencode_bindings": {"type": "object",
-            "description": "Explicit session-id → task-id bindings for the active payload; unbound sessions are listed as unbound activities."},
-        "now": {"type": "integer",
-            "description": "Projection reference time as epoch seconds (default: wall clock)."},
-        "heartbeat_window_seconds": {"type": "integer", "minimum": 1,
-            "description": "Heartbeat freshness window (default 600)."},
-    });
-    if show {
-        properties["task_id"] = json!({"type": "string", "minLength": 1,
-            "description": "The task id (exact id or alias first; a suffix applies only when exactly one task matches — ambiguity answers TASK_NOT_FOUND) to show."});
-    }
-    let required: Vec<&str> = if show { vec!["task_id"] } else { Vec::new() };
-    let mut schema = json!({
-        "type": "object",
-        "properties": properties,
-        "additionalProperties": false
-    });
-    if !required.is_empty() {
-        schema["required"] = json!(required);
-    }
-    schema
+fn tools_list() -> Value {
+    crate::call_surface::tools_list()
 }
 
 fn tool_names() -> Vec<String> {
-    tools_list()["tools"]
-        .as_array()
-        .map(|tools| {
-            tools
-                .iter()
-                .filter_map(|tool| tool["name"].as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default()
+    crate::call_surface::tool_names()
 }
 
-/// The machine-readable call surface for every MCP tool. It is generated from
-/// the same `tools_list()` schemas the server exposes, so the MCP name, host-JS
-/// form and CLI form cannot drift from the live tool list.
+/// The machine-readable call surface (see [`crate::call_surface`]).
 pub fn call_surface() -> Value {
-    let list = tools_list();
-    let tools = list["tools"].as_array().cloned().unwrap_or_default();
-    let mut rows = Vec::new();
-    for tool in &tools {
-        let name = tool["name"].as_str().unwrap_or_default().to_string();
-        if name.is_empty() {
-            continue;
-        }
-        let schema = &tool["inputSchema"];
-        let required: Vec<String> = schema
-            .get("required")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let optional: Vec<String> = schema
-            .get("properties")
-            .and_then(Value::as_object)
-            .map(|properties| {
-                properties
-                    .keys()
-                    .filter(|key| !required.iter().any(|required| required == *key))
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
-        let (cli, cli_example, output_keys, note) = cli_surface(&name);
-        rows.push(json!({
-            "tool": name,
-            "mcp": format!("mcp__agent-memory__{name}"),
-            "host_js": format!("tools[\"agent-memory\"].{name}"),
-            "cli": cli,
-            "cli_example": cli_example,
-            "required": required,
-            "optional": optional,
-            "output_keys": output_keys,
-            "note": note,
-        }));
-    }
-    json!({
-        "schema": "agent-memory/call-surface@1",
-        "contract_version": CONTRACT_VERSION,
-        "surfaces": {
-            "mcp": "mcp__agent-memory__<tool>",
-            "host_js": "tools[\"agent-memory\"].<tool>",
-            "cli": "agent-memory <tool> ...",
-        },
-        "tools": rows,
-    })
-}
-
-fn cli_surface(name: &str) -> (String, String, Vec<&'static str>, &'static str) {
-    match name {
-        "memory_search" => (
-            "agent-memory memory_search --config <recall.json> --request '<json>'".to_string(),
-            "agent-memory memory_search --config <recall.json> --request '{\"query\":\"...\"}'"
-                .to_string(),
-            vec!["results", "source_status", "errors", "warnings", "pagination"],
-            "mode \"legacy\" rejects since/until/roles/kinds/session_kinds/order/group_by_session; mode \"hybrid\" rejects order/group_by_session; default mode accepts all keys.",
-        ),
-        "memory_read" => (
-            "agent-memory memory_read --config <recall.json> --request '<json>'".to_string(),
-            "agent-memory memory_read --config <recall.json> --request '{\"ref\": <ref from memory_search or memory_recent>}'"
-                .to_string(),
-            vec!["segments", "text", "text_range", "range_sha256", "truncated", "warnings"],
-            "takes a returned `ref` object; session_id is only a device reuse hint, never a substitute for ref.",
-        ),
-        "memory_recent" => (
-            "agent-memory memory_recent --config <recall.json> --request '<json>'".to_string(),
-            "agent-memory memory_recent --config <recall.json> --request '{\"limit\":5,\"tail_turns\":2}'"
-                .to_string(),
-            vec!["sessions", "source_status", "errors", "warnings"],
-            "request is optional; omitted --request with empty stdin means the documented defaults.",
-        ),
-        "memory_qualified" => (
-            "agent-memory learning qualified --root <recall-dir>/learning --json".to_string(),
-            "agent-memory learning qualified --root <recall-dir>/learning --state rejected --json"
-                .to_string(),
-            vec!["qualified", "total", "count", "root", "ok"],
-            "CLI equivalent of the MCP tool; the MCP root is always <recall-dir>/learning.",
-        ),
-        "tasks_list" => (
-            "agent-memory tasks --json <source flags>".to_string(),
-            "agent-memory tasks --json --am-learning-root <learning-root>".to_string(),
-            vec!["tasks", "unbound_activities", "sources", "observer"],
-            "at least one explicit source flag is required (--am-learning-root, --kanban-db, --ocsr-log, or --opencode-active-json).",
-        ),
-        "tasks_show" => (
-            "agent-memory tasks show <task_id> --json <source flags>".to_string(),
-            "agent-memory tasks show <task_id> --json --am-learning-root <learning-root>"
-                .to_string(),
-            vec!["task", "observer"],
-            "at least one explicit source flag is required; unknown/ambiguous ids return task=null and exit 1.",
-        ),
-        _ => (
-            format!("agent-memory {name} ..."),
-            format!("agent-memory {name} ..."),
-            Vec::new(),
-            "",
-        ),
-    }
-}
-
-fn tools_list() -> Value {
-    let search_schema = json!({
-        "type": "object",
-        "properties": {
-            "query": {"type": "string", "minLength": 1},
-            "sources": {"type": "array", "items": {"type": "string"}, "minItems": 1},
-            "limit": {"type": "integer", "minimum": 1, "maximum": 100},
-            "offset": {"type": "integer", "minimum": 0, "maximum": 10000},
-            "snippet_bytes": {"type": "integer", "minimum": 1, "maximum": 8192},
-            "session_id": {"type": "string", "minLength": 1, "maxLength": 200},
-            "domain": {"type": "string", "minLength": 1, "maxLength": 64},
-            "related_hops": {"type": "integer", "minimum": 1, "maximum": 2},
-            "mode": {"type": "string", "enum": ["auto", "exact", "hybrid", "legacy"]},
-            "since": {"type": "string", "minLength": 1},
-            "until": {"type": "string", "minLength": 1},
-            "roles": {
-                "type": "array",
-                "items": {"type": "string", "enum": ["user", "assistant", "tool", "doc", "system", "synthetic"]},
-                "minItems": 1
-            },
-            "kinds": {
-                "type": "array",
-                "items": {"type": "string", "enum": ["text", "tool_input", "tool_output", "reasoning"]},
-                "minItems": 1
-            },
-            "session_kinds": {
-                "type": "array",
-                "items": {"type": "string", "enum": ["interactive", "worker", "unknown"]},
-                "minItems": 1
-            },
-            "order": {"type": "string", "enum": ["newest", "oldest", "relevance"]},
-            "group_by_session": {"type": "boolean"},
-            "budget": {
-                "type": "object",
-                "properties": {
-                    "max_bytes_per_source": {"type": "integer"},
-                    "max_elapsed_ms_per_source": {"type": "integer"},
-                    "kb_top_k": {"type": "integer", "minimum": 1, "maximum": 50}
-                },
-                "additionalProperties": false
-            }
-        },
-        "required": ["query"],
-        "additionalProperties": false
-    });
-    let read_schema = json!({
-        "type": "object",
-        "properties": {
-            "ref": {"type": "object"},
-            "context_before": {"type": "integer", "minimum": 0, "maximum": 1000},
-            "context_after": {"type": "integer", "minimum": 0, "maximum": 1000},
-            "max_bytes": {"type": "integer", "minimum": 1, "maximum": 1048576},
-            "domain": {"type": "string", "minLength": 1, "maxLength": 64},
-            "context": {"type": "string", "enum": ["turn"]},
-            "session_id": {"type": "string", "minLength": 1, "maxLength": 200,
-                           "description": "Optional caller session id; device reads use it only for local reuse dedup."}
-        },
-        "required": ["ref"],
-        "additionalProperties": false
-    });
-    let qualified_schema = json!({
-        "type": "object",
-        "properties": {
-            "state": {
-                "type": "string",
-                "enum": ["rejected", "deferred", "cleared"],
-                "description": "Only pass candidates whose newest qualification has this state."
-            },
-            "query": {
-                "type": "string",
-                "minLength": 1,
-                "description": "Normalized substring match against the candidate claim and the qualification basis/counterexample."
-            },
-            "limit": {"type": "integer", "minimum": 1, "maximum": 200}
-        },
-        "additionalProperties": false
-    });
-    let recent_schema = json!({
-        "type": "object",
-        "properties": {
-            "sources": {
-                "type": "array",
-                "items": {"type": "string", "minLength": 1},
-                "minItems": 1,
-                "description": "Session source ids: the source_id of session-type sources in recall.json (opencode, codex, claude_code, workbuddy, dsh, hermes). Omit to include every enabled session source."
-            },
-            "session_id": {
-                "type": "string",
-                "minLength": 1,
-                "description": "Return only this session (any kind), looked up directly in each source; combine with tail_turns to read its last turns."
-            },
-            "limit": {"type": "integer", "minimum": 1, "maximum": 20},
-            "session_kinds": {
-                "type": "array",
-                "items": {"type": "string", "enum": ["interactive", "worker", "unknown"]},
-                "minItems": 1
-            },
-            "exclude_session_ids": {
-                "type": "array",
-                "items": {"type": "string", "minLength": 1},
-                "minItems": 1
-            },
-            "since": {"type": "string", "minLength": 1},
-            "tail_turns": {"type": "integer", "minimum": 0, "maximum": 20},
-            "tail_roles": {
-                "type": "array",
-                "items": {"type": "string", "enum": ["user", "assistant", "tool"]},
-                "minItems": 1
-            },
-            "max_chars_per_turn": {"type": "integer", "minimum": 1, "maximum": 8000},
-            "max_bytes": {"type": "integer", "minimum": 1, "maximum": 4194304}
-        },
-        "additionalProperties": false
-    });
-    json!({
-        "tools": [
-            {
-                "name": MCP_TOOL_NAMES[0],
-                "description": "Read-only unified recall across KB, device notes, OpenCode, Codex, Claude Code, WorkBuddy and DSH history; optional session_id filtering, no Archive required. Identifier lookups (error codes, paths, version numbers, parameters, session ids) use mode=\"exact\": the local trigram index with AND-ed terms, filters (since/until/roles/kinds/session_kinds), ordering (newest/oldest/relevance) and group_by_session. Conceptual, fuzzy or reworded recall uses the default mode: full-text bm25 and local conversation vectors fused by rank, deduped by session; it accepts since/until/roles/kinds/session_kinds, and order or group_by_session makes it run as exact (detail.resolved_mode says which path answered). A source without an index reports INDEX_REQUIRED for those requests: run agent-memory index. mode=\"legacy\" forces the old scan and rejects those keys. Use memory_read on a hit ref to fetch the surrounding text; context=\"turn\" returns the whole turn where the source proves turn order. When a result set is empty, check source_status[].detail.coverage first: the index may be behind the source data (stale_since).",
-                "inputSchema": search_schema,
-                "annotations": {"readOnlyHint": true}
-            },
-            {
-                "name": MCP_TOOL_NAMES[1],
-                "description": "Readback of a recall reference with context and byte budget. The source is never modified; a device read appends one local feedback line under the cache root (reuse counter, no content), so this tool is not strictly read-only.",
-                "inputSchema": read_schema,
-                "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true}
-            },
-            {
-                "name": MCP_TOOL_NAMES[2],
-                "description": "Read-only, real-time (no index) listing of the most recently active interactive sessions across OpenCode, Codex, Claude Code, WorkBuddy and DSH, with each session's last turns; every tail ref can be handed to memory_read for the full text. Times ending in Z are UTC; when telling the user when a session was last active, use last_activity_local.",
-                "inputSchema": recent_schema,
-                "annotations": {"readOnlyHint": true}
-            },
-            {
-                "name": MCP_TOOL_NAMES[3],
-                "description": "Read-only list of knowledge candidates that currently carry a qualification: rejected (disproved; do not use as a premise), deferred (cannot be judged yet; owner and re-review trigger recorded) or cleared (previous qualification withdrawn). The learning root is the `learning` directory next to the configured recall.json; there is no root argument. Use it before presenting a conclusion to check whether that conclusion was already rejected.",
-                "inputSchema": qualified_schema,
-                "annotations": {"readOnlyHint": true}
-            },
-            {
-                "name": TASKS_TOOL_LIST,
-                "description": "Read-only device task observability: aggregate explicit self-reported sources (AM learning workspace, a Hermes kanban board database, an OCSR dispatch-log tail, a captured OpenCode active-sessions payload) into one view with three independent columns — acceptance (driven only by claim/accept/abandon; exit 0 or a chat-reported done never promotes it), run_state (driven only by identity-bearing start/end/heartbeat; a lost heartbeat reads as unknown) and observation freshness. Metadata only: bodies, prompts, tool I/O and absolute private paths are redacted; every source is labelled authority=self-reported; a source that fails degrades to source-unavailable without poisoning the view. At least one source argument is required; nothing is discovered or guessed.",
-                "inputSchema": tasks_schema(false),
-                "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true}
-            },
-            {
-                "name": TASKS_TOOL_SHOW,
-                "description": "Read-only single-task view from the same task-observability aggregation as tasks_list (same source arguments, plus task_id; exact ids and aliases match first, a suffix only when exactly one task fits — ambiguity answers TASK_NOT_FOUND). Returns task=null with code=TASK_NOT_FOUND when no task or an ambiguous suffix matches; body contents stay behind each source's own authorisation surface.",
-                "inputSchema": tasks_schema(true),
-                "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true}
-            }
-        ]
-    })
+    crate::call_surface::surface()
 }
 
 fn call_tool(id: &Value, params: &Value, config_path: &Path, options: &ExecutionOptions) -> Value {
@@ -445,20 +141,10 @@ fn call_tool(id: &Value, params: &Value, config_path: &Path, options: &Execution
         return call_tasks(id, &arguments, name == TASKS_TOOL_SHOW);
     }
     let Some(op) = Op::parse(name) else {
-        let available = tool_names().join(", ");
-        let host_hint = if name.starts_with("tools.") || name.starts_with("tools[") {
-            format!("host JS calls use tools[\"agent-memory\"].<tool>, not {name}; ")
-        } else {
-            String::new()
-        };
         return error_response(
             id,
             UNKNOWN_METHOD,
-            &format!(
-                "{host_hint}unknown tool: {name}; available tools: {available}; \
-                 MCP calls use mcp__agent-memory__<tool>; run `agent-memory surface --json` \
-                 for exact strings"
-            ),
+            &crate::call_surface::unknown_tool_message(name),
             Some(json!({"available_tools": tool_names()})),
         );
     };

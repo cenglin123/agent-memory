@@ -54,7 +54,11 @@ JS `tools["agent-memory"].<tool>`、CLI `agent-memory <tool> ...`，并列出每
 工具的必填/可选字段。代码执行里不要写 `tools.memory_recent(...)`（宿主没有
 这个工具）；`memory_read` 只接受 `ref`，不要传 `session_id` 代替。错误
 `errors[].message`（MCP 为 `error.message`）带可执行 hint；`INDEX_REQUIRED`
-会给出具体 `agent-memory index --source <id>` 命令。
+会给出可直接照抄的
+`agent-memory index --config <recall.json> --source <id>` 命令（用本次配置的
+实际路径）。三个名字是不同层：`mcp__agent-memory__<tool>` 是 MCP 线上名、
+`tools["agent-memory"].<tool>` 是宿主代码执行形式、裸 `tools.<tool>` 是宿主层
+错误（不会发到服务端，服务端无法验证）。
 
 ## 最小示例
 

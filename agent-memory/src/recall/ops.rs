@@ -8,7 +8,9 @@ use crate::recall::config::RecallConfig;
 use crate::recall::contract::{codes, is_error_code, RecallError};
 use crate::recall::read::{memory_read_with, ReadOptions, ReadRequest, ReadResponse};
 use crate::recall::recent::{memory_recent_with, RecentOptions, RecentRequest, RecentResponse};
-use crate::recall::search::{memory_search_with, SearchOptions, SearchRequest, SearchResponse};
+use crate::recall::search::{
+    memory_search_with_path, SearchOptions, SearchRequest, SearchResponse,
+};
 use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,9 +39,12 @@ impl Op {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ExecutionOptions {
     pub strict_snapshot: bool,
+    /// The `--config` path that produced `RecallConfig`. Runtime hints quote it
+    /// so a printed `agent-memory index ...` line is directly executable.
+    pub config_path: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -70,13 +75,14 @@ pub fn execute(
         Op::Search => {
             let (response, is_error) = match SearchRequest::parse(request) {
                 Ok(parsed) => {
-                    let response = memory_search_with(
+                    let response = memory_search_with_path(
                         config,
                         &parsed,
                         &SearchOptions {
                             strict_snapshot: options.strict_snapshot,
                             eval_freeze_decay: false,
                         },
+                        options.config_path.as_deref().map(std::path::Path::new),
                     );
                     let is_error = response
                         .errors
@@ -180,10 +186,7 @@ pub fn config_failure(op: Op, error: &RecallError) -> Executed {
 }
 
 pub fn invalid_request(op: Op, path: &str, reason: &str, message: &str) -> Executed {
-    config_failure(
-        op,
-        &RecallError::invalid(path, reason, message.to_string()),
-    )
+    config_failure(op, &RecallError::invalid(path, reason, message.to_string()))
 }
 
 pub fn unknown_operation(name: &str) -> Executed {

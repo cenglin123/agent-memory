@@ -2142,6 +2142,7 @@ fn strict_search(request: Value, config: &Path) -> (Value, i32) {
         &request,
         &ExecutionOptions {
             strict_snapshot: true,
+            ..ExecutionOptions::default()
         },
     );
     (executed.value, executed.exit_code)
@@ -2224,6 +2225,7 @@ fn a10c_strict_bad_ref_reports_p0_before_the_refusal() {
         &json!({"ref": reference, "max_bytes": 4096}),
         &ExecutionOptions {
             strict_snapshot: true,
+            ..ExecutionOptions::default()
         },
     );
     assert_eq!(
@@ -2256,6 +2258,7 @@ fn a10d_strict_valid_ref_is_refused_with_d1() {
         &json!({"ref": reference, "max_bytes": 4096}),
         &ExecutionOptions {
             strict_snapshot: true,
+            ..ExecutionOptions::default()
         },
     );
     assert_eq!(executed.value["ok"], false);
@@ -2295,6 +2298,7 @@ fn a10e_archive_fallback_keeps_its_own_strict_refusal() {
         &json!({"ref": reference}),
         &ExecutionOptions {
             strict_snapshot: true,
+            ..ExecutionOptions::default()
         },
     );
     let message = executed.value["code"].as_str().unwrap_or("");

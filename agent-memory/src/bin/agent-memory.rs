@@ -2078,6 +2078,7 @@ fn run(args: &[String]) -> CliResult<u8> {
                     &request,
                     &ExecutionOptions {
                         strict_snapshot: strict,
+                        config_path: Some(config_path.clone()),
                     },
                 ),
                 Err(error) => recall::ops::config_failure(op, &error),

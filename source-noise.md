@@ -150,16 +150,17 @@ provider 的大文件扫描竞争。
 `truncated` 仍出现在 `source_status` 与 `pagination.sources_incomplete`。
 
 全量 `cargo test --offline --tests` 在 `recall_hybrid` 处失败并停止；该 crate 仅下列
-2 例失败，均来自并行会话未提交的标题检索改动：
+2 例失败：
 
 - `the_default_mode_degrades_only_the_source_without_an_index`：期望旧文案
-  `run agent-memory index`，而工作树里并行未提交的标题检索改动已把 hint 改成
-  `run \`agent-memory index --source dev\` ...`；
+  `run agent-memory index`，而调用面硬化提交 `aeb0c8e` 已把 hint 改成
+  `run \`agent-memory index --source dev\` ...`；这一例的归因是调用面提交，
+  不是标题检索。
 - `hybrid_applies_filters_before_semantic_candidates`：标题通道/RRF 排序变化使
-  `s-main` 排在 `s-worker` 前。
+  `s-main` 排在 `s-worker` 前（这一例来自标题检索）。
 
-两例都不触碰本任务的 `errors[]` 过滤；失败响应里 `errors[]` 也已是空数组。未修改
-这两个用例，避免跨任务串线。其余已运行 crate 全部通过；本任务涉及的
+两例都不触碰本任务的 `errors[]` 过滤；失败响应里 `errors[]` 也已是空数组。当时未修改
+这两个用例，避免跨任务串线；调用面返工后来只更新了第一条的 hint 断言。其余已运行 crate 全部通过；本任务涉及的
 `recall_kb_device`、`recall_archive`、`recall_hermes`、`recall_contract`、
 `recall_config_v2`、`recall_recent`、`recall_codex`、`recall_opencode`、
 `recall_hermes_carrier`、`recall_cli_mcp`、`skill_entry` 均已单独复跑通过。

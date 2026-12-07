@@ -1087,7 +1087,7 @@ fn the_default_mode_degrades_only_the_source_without_an_index() {
     assert_eq!(degraded["resolved_mode"], json!("hybrid"), "{degraded}");
     assert_eq!(
         degraded["hybrid"]["hint"],
-        json!("run `agent-memory index --source dev` (or `agent-memory index` for every source)"),
+        json!("run `agent-memory index --config <recall.json> --source dev` (or `agent-memory index --config <recall.json>` for every source)"),
         "{degraded}"
     );
     // The request as a whole still answered from the indexed source.

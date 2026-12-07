@@ -85,18 +85,15 @@ impl ReadRequest {
         let map = value
             .as_object()
             .ok_or_else(|| invalid_type("request", "object"))?;
-        reject_unknown(map, &READ_KEYS, "")?;
+        reject_unknown_request(map, &READ_KEYS)?;
         let reference = match map.get("ref") {
             Some(value) => parse_ref(value)?,
             None => {
-                let hint = if map.contains_key("session_id") {
-                    "ref is required; session_id is not a reference. Call memory_search or \
-                     memory_recent first, then pass the returned hit/tail `ref` object as \"ref\""
-                } else {
-                    "ref is required; call memory_search or memory_recent and pass a returned \
-                     `ref` object (memory_read never accepts a raw session_id)"
-                };
-                return Err(RecallError::invalid("ref", "missing_key", hint));
+                return Err(RecallError::invalid(
+                    "ref",
+                    "missing_key",
+                    crate::call_surface::missing_ref_message(map.contains_key("session_id")),
+                ));
             }
         };
         let context_before =
@@ -4664,7 +4661,26 @@ fn reject_unknown(
         return Err(RecallError::invalid(
             &path,
             "unknown_key",
-            format!("unknown key: {path}; allowed keys: {}", allowed.join(", ")),
+            crate::call_surface::unknown_key_message(&path, allowed, None),
+        ));
+    }
+    Ok(())
+}
+
+/// Top-level request keys get a corrected document; nested `ref` fields keep
+/// the key list (the caller cannot retry a fragment as a whole request).
+fn reject_unknown_request(map: &Map<String, Value>, allowed: &[&str]) -> Result<(), RecallError> {
+    if let Some(key) = map.keys().find(|key| !allowed.contains(&key.as_str())) {
+        let mut corrected = map.clone();
+        corrected.remove(key);
+        return Err(RecallError::invalid(
+            key,
+            "unknown_key",
+            crate::call_surface::unknown_key_message(
+                key,
+                allowed,
+                Some(&Value::Object(corrected).to_string()),
+            ),
         ));
     }
     Ok(())
@@ -4750,7 +4766,11 @@ fn optional_integer(
 }
 
 fn missing(path: &str) -> RecallError {
-    RecallError::invalid(path, "missing_key", format!("{path} is required"))
+    RecallError::invalid(
+        path,
+        "missing_key",
+        crate::call_surface::required_key_message(path),
+    )
 }
 
 fn invalid_type(path: &str, expected: &str) -> RecallError {

@@ -48,6 +48,7 @@ pub mod attachment;
 pub mod evidence;
 pub mod audit_scan;
 pub mod cache_store;
+pub mod call_surface;
 pub mod capture;
 pub mod capture_all;
 pub mod capture_dsh;
