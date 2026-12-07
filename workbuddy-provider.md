@@ -1,7 +1,9 @@
 # WorkBuddy provider (`workbuddy-jsonl-v1`)
 
-Status: implemented in the working tree, not enabled in the live `recall.json`,
-not released or installed. `contract_version` stays `4`.
+Status: implemented and released in 0.3.1. The provider has no auto-discovery;
+this machine's live `recall.json` was explicitly enabled with root
+`<user-home>/.workbuddy` during the 0.3.1 installation. `contract_version`
+stays `4`.
 
 ## 1. Source format (observed read-only)
 
@@ -245,9 +247,9 @@ only the synthetic fixture.
 
 ## 6. Gaps and risks
 
-- **Not enabled.** `recall.json` was not changed. WorkBuddy answers only after
-  the owner adds an explicit source:
-  `{"source_id": "workbuddy", "kind": "workbuddy", "root": "<user-home>/.workbuddy", "enabled": true}`.
+- **No auto-discovery.** The provider never guesses a root. The 0.3.1 install
+  added an explicit source to this machine's `recall.json`:
+  `{"source_id": "workbuddy", "kind": "workbuddy", "root": "<user-home>/.workbuddy", "enabled": true, "index": true}`.
   The root may be the WorkBuddy home (`projects/` is resolved automatically) or
   an explicit `projects/` directory.
 - **No archive capture / fallback.** `capture_all` does not enumerate
