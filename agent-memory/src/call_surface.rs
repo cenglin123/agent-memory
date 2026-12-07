@@ -353,9 +353,56 @@ fn render_args(args: &[String], shell: Shell) -> String {
     rendered
 }
 
+/// Windows native command-line quoting (the CRT rules): a run of backslashes
+/// is literal unless it precedes `"`, where it is doubled and the quote is
+/// escaped as `\"`. Used only by the PowerShell 5.1 `--%` form.
+fn cmd_quote(arg: &str) -> String {
+    let chars: Vec<char> = arg.chars().collect();
+    let mut out = String::from("\"");
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\\' {
+            let mut j = i;
+            while j < chars.len() && chars[j] == '\\' {
+                j += 1;
+            }
+            let count = j - i;
+            if j < chars.len() && chars[j] == '"' {
+                out.push_str(&"\\".repeat(2 * count));
+                out.push_str("\\\"");
+                i = j + 1;
+            } else {
+                out.push_str(&"\\".repeat(count));
+                i = j;
+            }
+        } else if chars[i] == '"' {
+            out.push_str("\\\"");
+            i += 1;
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// PowerShell 5.1 native-argv-safe form. `--%` stops PowerShell parsing, and
+/// the rest is passed through the Windows CRT rules, so ASCII `"`, an empty
+/// argument, trailing spaces and `%VAR%` survive. PowerShell 7's `--%` does not
+/// take the same path; it uses [`render_args`] instead.
+fn render_stop_parsing(args: &[String]) -> String {
+    let mut rendered = String::from("agent-memory --%");
+    for arg in args {
+        rendered.push(' ');
+        rendered.push_str(&cmd_quote(arg));
+    }
+    rendered
+}
+
 /// Readable hint form: plain tokens carry no quotes. This is display text, not
-/// an executable command; `command_args`/`command_ps`/`command_sh` are the
-/// authoritative forms.
+/// an executable command; `command_args`/`command_ps`/`command_pwsh`/`command_sh`
+/// are the authoritative forms.
 fn render_display(args: &[String]) -> String {
     let mut rendered = String::from("agent-memory");
     for arg in args {
@@ -716,22 +763,26 @@ pub struct IndexHint {
     pub hint: String,
     /// Shell-free argv: the primary, lossless form.
     pub command_args: Vec<String>,
-    /// PowerShell-escaped form (`'` → `''`).
+    /// Windows PowerShell 5.1 form: `--%` stop-parsing + CRT-quoted args.
     pub command_ps: String,
-    /// POSIX-sh escaped form (`'` → `'\''`).
+    /// PowerShell 7 form: single-quoted args with `''`/`‘‘`/`’’` doubling.
+    pub command_pwsh: String,
+    /// POSIX-sh escaped form (`'` → `'\''`), every argument quoted.
     pub command_sh: String,
-    /// Backwards-compatible alias for `command_ps`.
+    /// Backwards-compatible alias for the PowerShell 7 form.
     pub command: String,
 }
 
 fn finish_index_hint(hint: String, command_args: Vec<String>) -> IndexHint {
-    let command_ps = render_args(&command_args, Shell::PowerShell);
+    let command_ps = render_stop_parsing(&command_args);
+    let command_pwsh = render_args(&command_args, Shell::PowerShell);
     let command_sh = render_args(&command_args, Shell::Posix);
     IndexHint {
         hint,
         command_args,
-        command: command_ps.clone(),
+        command: command_pwsh.clone(),
         command_ps,
+        command_pwsh,
         command_sh,
     }
 }

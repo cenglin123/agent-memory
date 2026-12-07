@@ -1359,6 +1359,7 @@ fn annotate_index_required(
         "command": index.command,
         "command_args": index.command_args,
         "command_ps": index.command_ps,
+        "command_pwsh": index.command_pwsh,
         "command_sh": index.command_sh,
     });
     if mode != SearchMode::Exact {

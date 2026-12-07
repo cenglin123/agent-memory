@@ -62,20 +62,25 @@ agent-memory surface       [--json]
   hints. Hints render bounds and enums from that same schema: if a `maximum`
   or `enum` is absent, the hint omits it rather than repeating a stale
   constant. An index hint gives `agent-memory index --config <recall.json>
-  --source <id>` (never the bare `agent-memory index --source <id>`) as three
-  forms:
+  --source <id>` (never the bare `agent-memory index --source <id>`) as:
   - `command_args` — the authoritative lossless argv array; exec it directly,
     no shell;
-  - `command_ps` — PowerShell single-quoted form; ASCII `'` and smart single
-    quotes become `''` / `‘‘` / `’’`, so U+2018/U+2019/U+201C/U+201D and CJK
-    stay literal;
+  - `command_ps` — Windows PowerShell **5.1** form: `--%` stop-parsing plus
+    CRT-quoted arguments. PS 5.1's normal argument binder drops ASCII `"` and
+    empty arguments when calling a native program, so do not use
+    `command_pwsh` in 5.1;
+  - `command_pwsh` — PowerShell **7** form: single-quoted arguments with
+    `''` / `‘‘` / `’’` doubling; ASCII/smart quotes, CJK and trailing spaces
+    survive;
   - `command_sh` — POSIX sh single-quoted form: **every** argument is quoted,
     `'` → `'\''`, so `audit[1]` cannot glob, `#audit` cannot comment, and
     `$(cmd)`/backticks cannot execute.
   Runtime parameters are always quoted; `<...>` is treated as a placeholder
   only in static examples, never in a runtime command. `command_args` is the
-  authority; the two shell strings are generated (and tested) renderings, so
-  compare the argv after pasting. Documentation and tests should quote these
+  authority; the shell strings are generated (and tested) renderings, so
+  compare the argv after pasting. Known limitation: `command_ps` and
+  `command_pwsh` target different PowerShell families; when the version is
+  unknown, use `command_args`. Documentation and tests should quote these
   fields instead of hand-writing invocation strings.
 - The three names are distinct layers:
   - **MCP wire name**: `memory_recent` — the bare `name` returned by

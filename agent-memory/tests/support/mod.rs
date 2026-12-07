@@ -134,6 +134,13 @@ impl TestEnv {
         self.dir.path()
     }
 
+    /// The ambient environment captured before the case cleared it. Used by
+    /// tests that must launch a real native process (PowerShell needs the
+    /// system variables to pass native stdout through).
+    pub fn saved_env(&self) -> &BTreeMap<String, String> {
+        &self.saved
+    }
+
     pub fn root(&self, name: &str) -> PathBuf {
         let path = self.base.join(name);
         std::fs::create_dir_all(&path).expect("source root");

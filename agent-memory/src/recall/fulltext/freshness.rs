@@ -776,5 +776,6 @@ fn insert_index_repair(
     out.insert("command".into(), json!(hint.command));
     out.insert("command_args".into(), json!(hint.command_args));
     out.insert("command_ps".into(), json!(hint.command_ps));
+    out.insert("command_pwsh".into(), json!(hint.command_pwsh));
     out.insert("command_sh".into(), json!(hint.command_sh));
 }

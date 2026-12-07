@@ -4,6 +4,7 @@
 
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
@@ -242,20 +243,109 @@ fn posix_path(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-fn read_argv(path: &Path) -> Vec<String> {
-    std::fs::read_to_string(path)
-        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
-        .lines()
-        .enumerate()
-        .map(|(index, line)| {
-            let line = line.trim_end_matches('\r');
-            if index == 0 {
-                line.trim_start_matches('\u{feff}').to_string()
-            } else {
-                line.to_string()
+fn ps_single(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('\'', "''")
+        .replace('‘', "‘‘")
+        .replace('’', "’’")
+}
+
+fn python_exe() -> PathBuf {
+    for candidate in [
+        r"C:\Program Files\Python313\python.exe",
+        r"C:\Program Files\Python312\python.exe",
+    ] {
+        let path = PathBuf::from(candidate);
+        if path.is_file() {
+            return path;
+        }
+    }
+    if let Ok(output) = Command::new("where").arg("python").output() {
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let line = line.trim();
+            if line.to_ascii_lowercase().contains("windowsapps") {
+                continue;
             }
-        })
-        .collect()
+            let path = PathBuf::from(line);
+            if path.is_file() {
+                return path;
+            }
+        }
+    }
+    PathBuf::from("python")
+}
+
+fn python_echo_script(env: &support::TestEnv) -> PathBuf {
+    env.write(
+        "echo-argv.py",
+        b"import sys, json\nprint(json.dumps(sys.argv[1:]))\n",
+    )
+}
+
+fn echoed_argv(output: &Output) -> Vec<String> {
+    assert!(
+        output.status.success(),
+        "native echo failed: {}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "native echo is not JSON: {error}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        )
+    })
+}
+
+/// Launch a real native process through the PowerShell 5.1 `--%` form and
+/// assert the argv it received is the authoritative `command_args`.
+#[cfg(windows)]
+fn assert_native_ps51(env: &support::TestEnv, command: &str, expected: &[String]) {
+    let python = python_exe();
+    let echo = python_echo_script(env);
+    let rest = command
+        .strip_prefix("agent-memory --%")
+        .unwrap_or_else(|| panic!("not a PS 5.1 stop-parsing form: {command}"));
+    let script = format!(
+        "& \"{}\" --% \"{}\"{}",
+        python.display(),
+        echo.display(),
+        rest
+    );
+    let output = run_powershell_with_env(&script, "C:", env.saved_env());
+    assert_eq!(echoed_argv(&output), expected, "{script}");
+}
+
+#[cfg(windows)]
+fn assert_native_pwsh(env: &support::TestEnv, command: &str, expected: &[String]) {
+    let python = python_exe();
+    let echo = python_echo_script(env);
+    let rest = command
+        .strip_prefix("agent-memory")
+        .unwrap_or_else(|| panic!("not a PowerShell form: {command}"));
+    let script = format!("& \"{}\" '{}'{}", python.display(), ps_single(&echo), rest);
+    if let Some(output) = run_pwsh_with_env(&script, "C:", env.saved_env()) {
+        assert_eq!(echoed_argv(&output), expected, "{script}");
+    } else {
+        eprintln!("pwsh 7 not installed; PS 7 argv check skipped");
+    }
+}
+
+#[cfg(windows)]
+fn assert_native_bash(env: &support::TestEnv, command: &str, expected: &[String]) {
+    let python = python_exe();
+    let echo = python_echo_script(env);
+    let rest = command
+        .strip_prefix("agent-memory")
+        .unwrap_or_else(|| panic!("not a sh form: {command}"));
+    let script = format!(
+        "{} {} {}",
+        sh_quote(&posix_path(&python)),
+        sh_quote(&posix_path(&echo)),
+        rest
+    );
+    let output = run_bash_with_env(&script, env.saved_env());
+    assert_eq!(echoed_argv(&output), expected, "{script}");
 }
 
 #[cfg(windows)]
@@ -329,20 +419,67 @@ fn run_bash(script: &str) -> Output {
         .expect("run bash")
 }
 
-fn write_ps_shim(env: &support::TestEnv, out: &Path) -> PathBuf {
-    let out = out.to_string_lossy().replace('\'', "''");
-    env.write(
-        "argv-shim.ps1",
-        format!("$args | Set-Content -Encoding utf8 '{out}'\n").as_bytes(),
-    )
+/// The native-echo children run with the ambient environment captured before
+/// `TestEnv` cleared it: PowerShell 5.1 otherwise starts but does not pass a
+/// native process's stdout through.
+#[cfg(windows)]
+fn run_powershell_with_env(script: &str, drive: &str, saved: &BTreeMap<String, String>) -> Output {
+    Command::new("powershell")
+        .env_clear()
+        .envs(
+            saved
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str())),
+        )
+        .env("SystemDrive", drive)
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            script,
+        ])
+        .output()
+        .expect("run powershell")
 }
 
-fn write_sh_shim(env: &support::TestEnv, out: &Path) -> PathBuf {
-    let out = out.to_string_lossy().replace('\'', "'\\''");
-    env.write(
-        "argv-shim.sh",
-        format!("printf '%s\\n' \"$@\" > '{out}'\n").as_bytes(),
-    )
+#[cfg(windows)]
+fn run_pwsh_with_env(
+    script: &str,
+    drive: &str,
+    saved: &BTreeMap<String, String>,
+) -> Option<Output> {
+    Command::new("pwsh")
+        .env_clear()
+        .envs(
+            saved
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str())),
+        )
+        .env("SystemDrive", drive)
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            script,
+        ])
+        .output()
+        .ok()
+}
+
+#[cfg(windows)]
+fn run_bash_with_env(script: &str, saved: &BTreeMap<String, String>) -> Output {
+    Command::new(git_bash())
+        .env_clear()
+        .envs(
+            saved
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str())),
+        )
+        .args(["-c", script])
+        .output()
+        .expect("run bash")
 }
 
 /// A minimal OpenCode source that `index` can build, for the `index-health`
@@ -1059,9 +1196,14 @@ fn quoted_config_path_hint_is_executable_in_both_shells() {
     assert_eq!(args[2], expected, "{args:?}");
 
     let command_ps = detail["command_ps"].as_str().unwrap();
+    let command_pwsh = detail["command_pwsh"].as_str().unwrap();
     let command_sh = detail["command_sh"].as_str().unwrap();
-    // PowerShell doubles the ASCII quote; POSIX closes and reopens it.
-    assert!(command_ps.contains("O''Brien config.json"), "{command_ps}");
+    assert!(command_ps.starts_with("agent-memory --% "), "{command_ps}");
+    assert!(command_ps.contains("O'Brien config.json"), "{command_ps}");
+    assert!(
+        command_pwsh.contains("O''Brien config.json"),
+        "{command_pwsh}"
+    );
     assert!(
         command_sh.contains("O'\\''Brien config.json"),
         "{command_sh}"
@@ -1076,11 +1218,10 @@ fn quoted_config_path_hint_is_executable_in_both_shells() {
 
     #[cfg(windows)]
     {
-        let rest_ps = command_ps.strip_prefix("agent-memory").unwrap();
-        let rest_sh = command_sh.strip_prefix("agent-memory").unwrap();
-        // `TestEnv` clears the process environment; PowerShell needs the drive
-        // to exist, or it materialises a literal `%SystemDrive%` cache under
-        // the current directory.
+        assert_native_ps51(&env, command_ps, &args);
+        assert_native_pwsh(&env, command_pwsh, &args);
+        assert_native_bash(&env, command_sh, &args);
+
         let drive = quoted_config
             .to_string_lossy()
             .chars()
@@ -1088,56 +1229,35 @@ fn quoted_config_path_hint_is_executable_in_both_shells() {
             .map(|ch| format!("{ch}:"))
             .unwrap_or_else(|| "C:".to_string());
 
-        // The real binary through each shell.
-        let script = format!("& \"{}\"{}", bin(), rest_ps);
+        let rest = command_ps.strip_prefix("agent-memory --%").unwrap();
+        let script = format!("& \"{}\" --%{}", bin(), rest);
         let output = run_powershell(&script, &drive);
         assert!(
             output.status.success(),
-            "PowerShell failed for {script}: {}\n{}",
+            "real PS 5.1 run failed for {script}: {}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        let script = format!("{} {}", sh_quote(&posix_path(Path::new(bin()))), rest_sh);
+
+        let rest = command_pwsh.strip_prefix("agent-memory").unwrap();
+        let script = format!("& \"{}\"{}", bin(), rest);
+        if let Some(output) = run_pwsh(&script, &drive) {
+            assert!(
+                output.status.success(),
+                "real PS 7 run failed for {script}: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        let rest = command_sh.strip_prefix("agent-memory").unwrap();
+        let script = format!("{} {}", sh_quote(&posix_path(Path::new(bin()))), rest);
         let output = run_bash(&script);
         assert!(
             output.status.success(),
             "bash failed for {script}: {}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
-        );
-
-        // Shims record the argv each shell actually delivered; the config path
-        // must be byte-identical to the original.
-        let ps_argv = env.path().join("ps-argv.txt");
-        let ps_shim = write_ps_shim(&env, &ps_argv);
-        let script = format!("& \"{}\"{}", ps_shim.display(), rest_ps);
-        let output = run_powershell(&script, &drive);
-        assert!(
-            output.status.success(),
-            "PowerShell shim failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let argv = read_argv(&ps_argv);
-        assert_eq!(
-            argv.get(2).map(String::as_str),
-            Some(expected.as_str()),
-            "PowerShell argv: {argv:?}"
-        );
-
-        let sh_argv = env.path().join("sh-argv.txt");
-        let sh_shim = write_sh_shim(&env, &sh_argv);
-        let script = format!("bash {} {}", sh_quote(&posix_path(&sh_shim)), rest_sh);
-        let output = run_bash(&script);
-        assert!(
-            output.status.success(),
-            "bash shim failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let argv = read_argv(&sh_argv);
-        assert_eq!(
-            argv.get(2).map(String::as_str),
-            Some(expected.as_str()),
-            "bash argv: {argv:?}"
         );
     }
 }
@@ -1161,7 +1281,7 @@ fn index_health_repair_hint_carries_config_and_runs() {
     assert!(hint.command_args.contains(&config));
     assert!(hint.command_ps.contains(&config), "{}", hint.command_ps);
     assert!(hint.command_sh.contains(&config), "{}", hint.command_sh);
-    assert_eq!(hint.command, hint.command_ps);
+    assert_eq!(hint.command, hint.command_pwsh);
     let output = run_args(&hint.command_args);
     assert!(
         output.status.success(),
@@ -1363,80 +1483,40 @@ fn runtime_enum_errors_equal_the_surface_hint() {
 fn special_source_ids_survive_every_shell() {
     let env = support::TestEnv::new();
     let config = env.path().join("cfg.json");
-    // Shell metacharacters, placeholder-looking values, smart quotes (both
-    // single and double), and a mix of straight/curly quotes.
+    // Native argv matrix: ASCII/curly quotes, shell metacharacters,
+    // placeholder-looking ids, empty string, CJK and a trailing space.
     for id in [
-        "audit[1]",
-        "a b",
-        "#audit",
-        "O'Brien",
-        "$(cmd)",
-        "`audit`",
-        "<audit>",
-        "{x}",
-        "$x",
-        "%x%",
-        "!x",
         "A\"B",
+        "A\\\"B",
+        "O'Brien",
         "A“B",
         "A”B",
         "A‘B",
         "A’B",
-        "A'B“C’D",
+        "<audit>",
+        "",
+        "中文 源",
+        "trail ",
+        "audit[1]",
+        "a b",
+        "#audit",
+        "$(cmd)",
+        "`audit`",
+        "{x}",
+        "$x",
+        "%x%",
+        "!x",
     ] {
         let hint = agent_memory::call_surface::index_required_hint(Some(&config), id, true);
         assert_eq!(hint.command_args[4], id, "{id}");
-        assert!(hint.command_ps.starts_with("agent-memory '"), "{id}");
+        assert!(hint.command_ps.starts_with("agent-memory --% "), "{id}");
 
         #[cfg(windows)]
         {
-            let ps_argv = env.path().join("ps5-argv.txt");
-            let ps_shim = write_ps_shim(&env, &ps_argv);
-            let rest = hint.command_ps.strip_prefix("agent-memory").unwrap();
-            let script = format!("& \"{}\"{}", ps_shim.display(), rest);
-            let output = run_powershell(&script, "C:");
-            assert!(
-                output.status.success(),
-                "{id} PowerShell 5.1 shim failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert_eq!(
-                read_argv(&ps_argv).get(4).map(String::as_str),
-                Some(id),
-                "{id}"
-            );
-
-            let pwsh_argv = env.path().join("ps7-argv.txt");
-            let pwsh_shim = write_ps_shim(&env, &pwsh_argv);
-            let script = format!("& \"{}\"{}", pwsh_shim.display(), rest);
-            if let Some(output) = run_pwsh(&script, "C:") {
-                assert!(
-                    output.status.success(),
-                    "{id} PowerShell 7 shim failed: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                assert_eq!(
-                    read_argv(&pwsh_argv).get(4).map(String::as_str),
-                    Some(id),
-                    "{id} (pwsh 7)"
-                );
-            }
-
-            let sh_argv = env.path().join("sh-argv.txt");
-            let sh_shim = write_sh_shim(&env, &sh_argv);
-            let rest = hint.command_sh.strip_prefix("agent-memory").unwrap();
-            let script = format!("bash {} {}", sh_quote(&posix_path(&sh_shim)), rest);
-            let output = run_bash(&script);
-            assert!(
-                output.status.success(),
-                "{id} bash shim failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert_eq!(
-                read_argv(&sh_argv).get(4).map(String::as_str),
-                Some(id),
-                "{id}"
-            );
+            // Real native process, not a .ps1 receiving $args.
+            assert_native_ps51(&env, &hint.command_ps, &hint.command_args);
+            assert_native_pwsh(&env, &hint.command_pwsh, &hint.command_args);
+            assert_native_bash(&env, &hint.command_sh, &hint.command_args);
         }
     }
 }
@@ -1475,57 +1555,49 @@ fn curly_quote_and_cjk_paths_survive_powershell() {
             json!("INDEX_REQUIRED"),
             "{response}"
         );
-        let command = response["source_status"][0]["detail"]["exact"]["command_ps"]
-            .as_str()
-            .unwrap();
+        let detail = &response["source_status"][0]["detail"]["exact"];
+        let args: Vec<String> = detail["command_args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(args[2], expected, "{name}");
+        let command_ps = detail["command_ps"].as_str().unwrap();
         assert!(
-            command.starts_with("agent-memory '"),
-            "PowerShell form must use single-quote delimiters: {command}"
+            command_ps.starts_with("agent-memory --% "),
+            "PS 5.1 form: {command_ps}"
         );
 
         #[cfg(windows)]
         {
-            let argv_path = env.path().join(format!("ps-argv-{index}.txt"));
-            let shim = write_ps_shim(&env, &argv_path);
-            let rest = command.strip_prefix("agent-memory").unwrap();
-            let script = format!("& \"{}\"{}", shim.display(), rest);
+            assert_native_ps51(&env, command_ps, &args);
+            assert_native_pwsh(&env, detail["command_pwsh"].as_str().unwrap(), &args);
+            assert_native_bash(&env, detail["command_sh"].as_str().unwrap(), &args);
+
+            let rest = command_ps.strip_prefix("agent-memory --%").unwrap();
+            let script = format!("& \"{}\" --%{}", bin(), rest);
             let output = run_powershell(&script, "C:");
             assert!(
                 output.status.success(),
-                "{name} shim failed: {}",
+                "{name} real PS 5.1 run failed: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            assert_eq!(
-                read_argv(&argv_path).get(2).map(String::as_str),
-                Some(expected.as_str()),
-                "{name}"
-            );
 
-            let pwsh_argv = env.path().join(format!("pwsh-argv-{index}.txt"));
-            let pwsh_shim = write_ps_shim(&env, &pwsh_argv);
-            let script = format!("& \"{}\"{}", pwsh_shim.display(), rest);
+            let rest = detail["command_pwsh"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("agent-memory")
+                .unwrap();
+            let script = format!("& \"{}\"{}", bin(), rest);
             if let Some(output) = run_pwsh(&script, "C:") {
                 assert!(
                     output.status.success(),
-                    "{name} PowerShell 7 shim failed: {}",
+                    "{name} real PS 7 run failed: {}",
                     String::from_utf8_lossy(&output.stderr)
                 );
-                assert_eq!(
-                    read_argv(&pwsh_argv).get(2).map(String::as_str),
-                    Some(expected.as_str()),
-                    "{name} (pwsh 7)"
-                );
             }
-
-            let script = format!("& \"{}\"{}", bin(), rest);
-            let output = run_powershell(&script, "C:");
-            assert!(
-                output.status.success(),
-                "{name} real run failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
         }
-        let _ = expected;
     }
 }
 
