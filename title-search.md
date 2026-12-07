@@ -193,14 +193,7 @@
 - V1/legacy 读取父消息的真实 `role`；缺失 role 标记为不可核验，不再默认 `user`；V2 `type=''` 按索引的 `system` 规则处理。
 - OpenCode 工具 part 按真实通道拆为 `tool_input`/`tool_output`，`tool_input` 角色 assistant、`tool_output` 角色 tool；会话 kind 复用 `opencode_session_kind`，title=NULL 顶层为 `interactive`。
 - 扫描通过 `session_part` 读取与索引相同的侧表工具记录（助手 `content:[]` 时）。
-- 回归：`scan_metadata_reads_real_message_role`、`scan_metadata_marks_tool_channels_and_titleless_session_kind`、`scan_unknown_role_is_disclosed_not_defaulted`、`scan_v2_empty_message_type_matches_index_system_role`、`fallback_text_only_scope_ignores_side_table_tools`。
-
-### R9 回退=仅正文
-
-- 架构决策：回退（`scan_fallback`）不再复刻索引的工具/思考投影，只扫描正文（内联 `content` 的 `type:"text"` 与 `/text`）。`reasoning` 与 `session_part` 工具行在回退中不读取、不参与检索、不占预算。
-- 披露：`detail.exact`/`detail.hybrid` 携带 `mode="scan_fallback"`、`fallback_scope="text_only"`、`fallback_reason`（`INDEX_MISSING|INDEX_STALE|INDEX_CORRUPT`）和可执行的索引提示；`source_status` 保持 `degraded`，不影响既有 `partial` 语义。
-- `memory_read` 的上下文档位只在正文段落间取邻居，工具行不当作段落；`context_after/context_before` 不会把工具内容带进正文窗口。
-- 回归：`fallback_read_context_skips_tool_lines`（正文/工具/正文三段，`context_after:1` 返回第二段正文）、`fallback_budget_ignores_large_reasoning`（34 MB reasoning + 小正文仍命中且无 `budget`）、`fallback_text_only_scope_ignores_side_table_tools`（侧表工具只在索引命中，回退 0 条并披露 `text_only`）。
+- 回归：`scan_metadata_reads_real_message_role`、`scan_metadata_marks_tool_channels_and_titleless_session_kind`、`scan_unknown_role_is_disclosed_not_defaulted`、`scan_v2_empty_message_type_matches_index_system_role`、`scan_reads_session_part_tool_channels`。
 
 ### 建议项
 

@@ -1040,14 +1040,15 @@ One query is answered by two channels:
   milliseconds, device notes seconds); hits that fail the bound are dropped and
   counted as `filtered_out`. A scan hit from a source that knows its record
   metadata (`role`/`kind`/`session_kind`, e.g. OpenCode, device, docs) is checked
-  against `roles`/`kinds`/`session_kinds` and kept only when compliant. The
-  fallback scan is **text-only**: it reads inline text bodies and `/text` rows,
-  never `session_part` tool rows or reasoning bodies, so tool/reasoning content
-  needs the index (disclosed as `fallback_scope = "text_only"`). The session kind
-  uses the same `opencode_session_kind` rule as the index (a titleless top-level
-  session is `interactive`, not `unknown`). A missing message role is treated as
-  unverified, never as `user`; a V2 empty `session_message.type` follows the
-  index's `system` rule. Only a
+  against `roles`/`kinds`/`session_kinds` and kept only when compliant. OpenCode
+  tool parts are classified as `tool_input`/`tool_output` (not `text`), and the
+  session kind uses the same `opencode_session_kind` rule as the index (a
+  titleless top-level session is `interactive`, not `unknown`). A missing
+  message role is treated as unverified, never as `user`; a V2 empty
+  `session_message.type` follows the index's `system` rule. Tool channels carry
+  their channel role (`tool_input` → assistant, `tool_output` → tool). The scan
+  reads the same `session_part` tool rows as the index when an assistant message
+  has an empty `content` array. Only a
   hit with neither source-record metadata nor a title representative is refused:
   the source becomes `degraded` with `short_terms_unfiltered` (or
   `long_terms_unfiltered` for a long query), distinct from the label-table
@@ -1772,20 +1773,13 @@ them added cost and noise without recall). The cache sits next to the index:
 If the index is missing, stale (another root/kind/schema generation) or
 unreadable, the source answers through the existing scan and reports
 `status = "degraded"` with `detail.reason = INDEX_MISSING | INDEX_STALE |
-INDEX_CORRUPT` and
-`detail.exact = {mode: "scan_fallback", reason, fallback_scope: "text_only",
-fallback_reason, hint, command_args, cause?}`. The scan fallback reads text
-bodies only — inline `content` items of `type:"text"` and `/text` rows; tool and
-reasoning rows are not read, not charged to `BUDGET_BYTES`, and do not appear in
-results. The block carries a ready-to-execute index hint (`command_args`) for
-callers that need tool or reasoning content. A degraded source is never an
-`errors[]` entry (that stays reserved for the
+INDEX_CORRUPT` and `detail.exact = {mode: "scan_fallback", reason, cause?}`.
+A degraded source is never an `errors[]` entry (that stays reserved for the
 actionable states `unconfigured`/`unavailable`/`unsupported`/`error`/`partial`) but
 it does force the non-zero search exit code (`4`/`10`). Likewise a `truncated`
 source (a deliberate byte/time budget stop) is reported through `source_status`,
 `sources_incomplete` and the exit code, not through `errors[]`; its
-`detail.budget` carries `truncated: true` and the coverage counters. A
-`truncated`/`BUDGET_BYTES` stop can only come from text bodies actually read.
+`detail.budget` carries `truncated: true` and the coverage counters.
 KB is not indexed: an explicit exact request is answered by the KB's own
 lexical entry point (`ask.py --bm25` plus the whole-term filter) and marked
 `detail.exact = {mode: "kb_lexical", reason: "not_indexed"}` with

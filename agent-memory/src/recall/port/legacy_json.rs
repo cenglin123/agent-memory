@@ -72,27 +72,6 @@ impl LegacyReader {
         max_object_bytes: u64,
         health: &mut Health,
     ) -> Result<Vec<PartRecord>, PortError> {
-        self.parts_for_session_scope(session_id, max_object_bytes, health, false)
-    }
-
-    /// Text-only scan: `type:"text"` parts only. Tool and reasoning parts are
-    /// outside the fallback scope and are neither returned nor charged.
-    pub fn parts_for_session_text_only(
-        &self,
-        session_id: &str,
-        max_object_bytes: u64,
-        health: &mut Health,
-    ) -> Result<Vec<PartRecord>, PortError> {
-        self.parts_for_session_scope(session_id, max_object_bytes, health, true)
-    }
-
-    fn parts_for_session_scope(
-        &self,
-        session_id: &str,
-        max_object_bytes: u64,
-        health: &mut Health,
-        text_only: bool,
-    ) -> Result<Vec<PartRecord>, PortError> {
         let Some(session_component) = safe_component(session_id) else {
             return Ok(Vec::new());
         };
@@ -172,12 +151,6 @@ impl LegacyReader {
                             health.skip(bytes.len() as u64);
                             continue;
                         };
-                        if text_only
-                            && value.get("type").and_then(Value::as_str) != Some("text")
-                        {
-                            // Tool/reasoning rows are outside the text-only scan.
-                            continue;
-                        }
                         health.record(bytes.len() as u64);
                         message_parts.push(PartRecord {
                             locator: Locator::v1(session_id, &message_id, id),

@@ -108,30 +108,8 @@ impl V2Reader {
     pub fn parts_for_session(
         &self,
         session_id: &str,
-        max_object_bytes: u64,
-        health: &mut Health,
-    ) -> Result<Vec<PartRecord>, PortError> {
-        self.parts_for_session_scope(session_id, max_object_bytes, health, false)
-    }
-
-    /// Text-only fallback scan: inline `type:"text"` bodies and `/text` rows
-    /// only. Tool and reasoning parts are never read and never charged to the
-    /// budget; side-table parts are ignored entirely.
-    pub fn parts_for_session_text_only(
-        &self,
-        session_id: &str,
-        max_object_bytes: u64,
-        health: &mut Health,
-    ) -> Result<Vec<PartRecord>, PortError> {
-        self.parts_for_session_scope(session_id, max_object_bytes, health, true)
-    }
-
-    fn parts_for_session_scope(
-        &self,
-        session_id: &str,
         _max_object_bytes: u64,
         health: &mut Health,
-        text_only: bool,
     ) -> Result<Vec<PartRecord>, PortError> {
         let oversize_rows: i64 = self
             .conn
@@ -180,11 +158,6 @@ impl V2Reader {
                 }
             };
             if self.has_session_parts && session_parts::is_fallback(&message_type, &value) {
-                if text_only {
-                    // Tool/reasoning side rows are outside the text-only
-                    // fallback; do not read or charge them.
-                    continue;
-                }
                 let cols = self.part_columns.unwrap_or_default();
                 session_parts::visit_message(
                     &self.conn,
@@ -229,12 +202,6 @@ impl V2Reader {
             match value.get("content") {
                 Some(Value::Array(items)) => {
                     for (index, item) in items.iter().enumerate() {
-                        if text_only
-                            && item.get("type").and_then(Value::as_str) != Some("text")
-                        {
-                            // The fallback scan reads text bodies only.
-                            continue;
-                        }
                         let pointer = format!("/content/{index}");
                         // Oversize is a per-part decision in V2: one huge row
                         // with small parts must not poison those parts.
@@ -252,13 +219,8 @@ impl V2Reader {
                             sort_id: format!("{seq:020}:{index:06}"),
                             raw_bytes: part_bytes,
                         });
-                        if text_only {
-                            health.record(part_bytes);
-                        }
                     }
-                    if !text_only {
-                        health.record(raw_len);
-                    }
+                    health.record(raw_len);
                 }
                 Some(_) => health.skip(raw_len),
                 None => match value.get("text") {
@@ -280,11 +242,7 @@ impl V2Reader {
                             sort_id: format!("{seq:020}:000000"),
                             raw_bytes: part_bytes,
                         });
-                        if text_only {
-                            health.record(part_bytes);
-                        } else {
-                            health.record(raw_len);
-                        }
+                        health.record(raw_len);
                     }
                     None => health.skip(raw_len),
                 },
