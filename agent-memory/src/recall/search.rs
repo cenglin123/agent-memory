@@ -631,7 +631,7 @@ pub fn memory_search_with(
     request: &SearchRequest,
     options: &SearchOptions,
 ) -> SearchResponse {
-    memory_search_with_path(config, request, options, None)
+    memory_search_with_path(config, request, options, None, None)
 }
 
 /// Like [`memory_search_with`], but with the configuration path that produced
@@ -642,6 +642,7 @@ pub fn memory_search_with_path(
     request: &SearchRequest,
     options: &SearchOptions,
     config_path: Option<&Path>,
+    raw_request: Option<&Value>,
 ) -> SearchResponse {
     let terms = tokenize(&request.query);
     if terms.is_empty() {
@@ -755,12 +756,28 @@ pub fn memory_search_with_path(
     if corrected_sources.is_empty() {
         corrected_sources = configured_sources.clone();
     }
-    let corrected = (!corrected_sources.is_empty()).then(|| {
-        serde_json::json!({
-            "query": request.query,
-            "sources": corrected_sources,
+    // The corrected request is a lossless rewrite of the original document:
+    // only the offending `sources` value changes. Filters, order, limit,
+    // session_id and any key the parser preserved stay byte-for-byte.
+    let corrected = raw_request
+        .map(|raw| {
+            let mut corrected = raw.clone();
+            if let Some(object) = corrected.as_object_mut() {
+                object.insert(
+                    "sources".into(),
+                    serde_json::json!(corrected_sources.clone()),
+                );
+            }
+            corrected
         })
-    });
+        .or_else(|| {
+            (!corrected_sources.is_empty()).then(|| {
+                serde_json::json!({
+                    "query": request.query,
+                    "sources": corrected_sources.clone(),
+                })
+            })
+        });
     for outcome in &mut outcomes {
         if outcome.code == Some(codes::SOURCE_NOT_CONFIGURED) {
             outcome.error_message = Some(crate::call_surface::unknown_source_message(

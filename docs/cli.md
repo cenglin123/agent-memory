@@ -65,8 +65,11 @@ agent-memory surface       [--json]
   --source <id>` (never the bare `agent-memory index --source <id>`) as three
   forms:
   - `command_args` — the lossless argv array; exec it directly, no shell;
-  - `command_ps` — PowerShell escaping (`'` → `''`);
-  - `command_sh` — POSIX sh escaping (`'` → `'\''`).
+  - `command_ps` — PowerShell double-quoted form, with backtick-escaped
+    backtick / `$` / `"`; smart quotes, CJK and spaces stay literal;
+  - `command_sh` — POSIX sh single-quoted form: **every** argument is quoted,
+    `'` → `'\''`, so `audit[1]` cannot glob, `#audit` cannot comment, and
+    `$(cmd)`/backticks cannot execute.
   Documentation and tests should quote these fields instead of hand-writing
   invocation strings.
 - The three names are distinct layers:

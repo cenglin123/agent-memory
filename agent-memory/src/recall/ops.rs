@@ -83,6 +83,7 @@ pub fn execute(
                             eval_freeze_decay: false,
                         },
                         options.config_path.as_deref().map(std::path::Path::new),
+                        Some(request),
                     );
                     let is_error = response
                         .errors

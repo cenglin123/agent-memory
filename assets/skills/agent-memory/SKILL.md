@@ -59,8 +59,10 @@ JS 是 `tools["agent-memory"].memory_recent`、CLI 是
 接受 `ref`，不要传 `session_id` 代替。错误 `errors[].message`（MCP 为
 `error.message`）带可执行 hint；`INDEX_REQUIRED` 会给出
 `agent-memory index --config <recall.json> --source <id>` 的三种形式：
-`command_args`（argv 数组，直接 exec，最可靠）、`command_ps`
-（PowerShell，`'` 写作 `''`）、`command_sh`（POSIX，`'` 写作 `'\''`）。
+`command_args`（argv 数组，直接 exec，最可靠）、`command_ps`（PowerShell
+双引号 + 反引号转义，弯引号/中文/`$`/反引号安全）、`command_sh`（POSIX
+单引号，所有参数都引用，`'` 写作 `'\''`，`audit[1]`/`#audit`/`$(cmd)` 不会
+被 Bash 解释）。
 枚举/范围/默认值提示与 `surface` 同源，schema 没有的值不会出现在提示里。
 
 ## 最小示例

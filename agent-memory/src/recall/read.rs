@@ -100,7 +100,26 @@ impl ReadRequest {
             optional_integer(map.get("context_before"), "context_before", 0, 1_000, 0)?;
         let context_after =
             optional_integer(map.get("context_after"), "context_after", 0, 1_000, 0)?;
-        let max_bytes = optional_integer(map.get("max_bytes"), "max_bytes", 1, 1_048_576, 8_192)?;
+        let max_bytes = match map.get("max_bytes") {
+            None => 8_192,
+            Some(value) => match value.as_i64() {
+                Some(number) if (1..=1_048_576).contains(&number) => number as usize,
+                Some(number) => {
+                    return Err(RecallError::invalid(
+                        "max_bytes",
+                        "out_of_range",
+                        crate::call_surface::range_message(
+                            "memory_read",
+                            "max_bytes",
+                            "memory_read.max_bytes",
+                            Some("max_bytes"),
+                            Some(number),
+                        ),
+                    ))
+                }
+                None => return Err(invalid_type("max_bytes", "integer")),
+            },
+        };
         let domain = match map.get("domain") {
             None => None,
             Some(value) => Some(crate::recall::domain::parse_domain_value(value, "domain")?),

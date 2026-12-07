@@ -1043,8 +1043,9 @@ fn quoted_config_path_hint_is_executable_in_both_shells() {
 
     let command_ps = detail["command_ps"].as_str().unwrap();
     let command_sh = detail["command_sh"].as_str().unwrap();
-    // PowerShell doubles the quote; POSIX closes and reopens it.
-    assert!(command_ps.contains("O''Brien config.json"), "{command_ps}");
+    // PowerShell uses double quotes (ASCII `'` is literal there); POSIX closes
+    // and reopens the single quote.
+    assert!(command_ps.contains("O'Brien config.json"), "{command_ps}");
     assert!(
         command_sh.contains("O'\\''Brien config.json"),
         "{command_sh}"
@@ -1339,5 +1340,215 @@ fn runtime_enum_errors_equal_the_surface_hint() {
             &agent_memory::call_surface::enum_values("memory_qualified", "state")
         )),
         "{state}"
+    );
+}
+
+#[test]
+fn special_source_ids_survive_every_shell() {
+    let env = support::TestEnv::new();
+    let config = env.path().join("cfg.json");
+    for id in ["audit[1]", "a b", "#audit", "O'Brien", "$(cmd)", "`audit`"] {
+        let hint = agent_memory::call_surface::index_required_hint(Some(&config), id, true);
+        assert_eq!(hint.command_args[4], id, "{id}");
+
+        #[cfg(windows)]
+        {
+            let ps_argv = env.path().join("ps-argv.txt");
+            let ps_shim = write_ps_shim(&env, &ps_argv);
+            let rest = hint.command_ps.strip_prefix("agent-memory").unwrap();
+            let script = format!("& \"{}\"{}", ps_shim.display(), rest);
+            let output = run_powershell(&script, "C:");
+            assert!(
+                output.status.success(),
+                "{id} PowerShell shim failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                read_argv(&ps_argv).get(4).map(String::as_str),
+                Some(id),
+                "{id}"
+            );
+
+            let sh_argv = env.path().join("sh-argv.txt");
+            let sh_shim = write_sh_shim(&env, &sh_argv);
+            let rest = hint.command_sh.strip_prefix("agent-memory").unwrap();
+            let script = format!("bash {} {}", sh_quote(&posix_path(&sh_shim)), rest);
+            let output = run_bash(&script);
+            assert!(
+                output.status.success(),
+                "{id} bash shim failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                read_argv(&sh_argv).get(4).map(String::as_str),
+                Some(id),
+                "{id}"
+            );
+        }
+    }
+}
+
+#[test]
+fn curly_quote_and_cjk_paths_survive_powershell() {
+    let env = support::TestEnv::new();
+    let fixture = fixture(&env);
+    for (index, name) in [
+        "O’Brien config.json",
+        "O‘Brien config.json",
+        "中文 配置$`cfg`.json",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = env.path().join(format!("dir {name}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join(name);
+        let mut document: Value =
+            serde_json::from_slice(&std::fs::read(&fixture.config).unwrap()).unwrap();
+        // A fresh cache per copy, or the first iteration's index would make the
+        // later ones answer instead of emitting INDEX_REQUIRED.
+        document["cache_root"] = json!(env
+            .path()
+            .join(format!("cache-{index}"))
+            .to_string_lossy());
+        std::fs::write(&config, serde_json::to_string(&document).unwrap()).unwrap();
+        let expected = config.to_string_lossy().to_string();
+        let (_, response) = run_request(
+            "memory_search",
+            &config,
+            json!({"query": "surface", "sources": ["cc"], "order": "newest"}),
+        );
+        assert_eq!(
+            response["source_status"][0]["code"],
+            json!("INDEX_REQUIRED"),
+            "{response}"
+        );
+        let command = response["source_status"][0]["detail"]["exact"]["command_ps"]
+            .as_str()
+            .unwrap();
+        assert!(
+            !command.contains('\''),
+            "PowerShell form must not use single-quote delimiters: {command}"
+        );
+
+        #[cfg(windows)]
+        {
+            let argv_path = env.path().join(format!("ps-argv-{index}.txt"));
+            let shim = write_ps_shim(&env, &argv_path);
+            let rest = command.strip_prefix("agent-memory").unwrap();
+            let script = format!("& \"{}\"{}", shim.display(), rest);
+            let output = run_powershell(&script, "C:");
+            assert!(
+                output.status.success(),
+                "{name} shim failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                read_argv(&argv_path).get(2).map(String::as_str),
+                Some(expected.as_str()),
+                "{name}"
+            );
+
+            let script = format!("& \"{}\"{}", bin(), rest);
+            let output = run_powershell(&script, "C:");
+            assert!(
+                output.status.success(),
+                "{name} real run failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let _ = expected;
+    }
+}
+
+#[test]
+fn read_max_bytes_hint_follows_the_schema() {
+    let with_max = json!({"type": "integer", "minimum": 1, "maximum": 1048576, "default": 8192});
+    let message = agent_memory::call_surface::range_message_for(
+        &with_max,
+        "memory_read.max_bytes",
+        Some("max_bytes"),
+        Some(1_048_577),
+    );
+    assert!(message.contains("1048576"), "{message}");
+
+    let without_max = json!({"type": "integer", "minimum": 1, "default": 8192});
+    let message = agent_memory::call_surface::range_message_for(
+        &without_max,
+        "memory_read.max_bytes",
+        Some("max_bytes"),
+        Some(1_048_577),
+    );
+    assert!(!message.contains("1048576"), "{message}");
+    assert!(message.contains("at least 1"), "{message}");
+    assert!(!message.contains("retry with"), "{message}");
+
+    let env = support::TestEnv::new();
+    let fixture = fixture(&env);
+    let (_, search) = run_request(
+        "memory_search",
+        &fixture.config,
+        json!({"query": "surface", "sources": ["dev"]}),
+    );
+    let reference = serde_json::to_string(&search["results"][0]["ref"]).unwrap();
+    let (_, read) = run_json(&[
+        "memory_read",
+        "--config",
+        &fixture.config.to_string_lossy(),
+        "--request",
+        &format!("{{\"ref\":{reference},\"max_bytes\":1048577}}"),
+    ]);
+    assert_eq!(
+        read["detail"]["message"],
+        json!(agent_memory::call_surface::range_message(
+            "memory_read",
+            "max_bytes",
+            "memory_read.max_bytes",
+            Some("max_bytes"),
+            Some(1_048_577)
+        )),
+        "{read}"
+    );
+}
+
+#[test]
+fn unknown_source_corrected_request_is_lossless() {
+    let env = support::TestEnv::new();
+    let fixture = fixture(&env);
+    let request = json!({
+        "query": "surface",
+        "sources": ["no_such_source"],
+        "since": "2099-01-01T00:00:00Z",
+        "until": "2099-12-31T00:00:00Z",
+        "order": "oldest",
+        "kinds": ["text"],
+        "roles": ["user"],
+        "limit": 1,
+        "session_id": "ses-x",
+    });
+    let (_, response) = run_request("memory_search", &fixture.config, request.clone());
+    let corrected = corrected_request(error_message(&response));
+    for key in [
+        "query",
+        "since",
+        "until",
+        "order",
+        "kinds",
+        "roles",
+        "limit",
+        "session_id",
+    ] {
+        assert_eq!(corrected[key], request[key], "{key}: {corrected}");
+    }
+    assert_eq!(corrected["sources"], json!(["dev", "cc"]), "{corrected}");
+
+    let (code, retried) = run_request("memory_search", &fixture.config, corrected);
+    // The degraded source makes the exit code 4; the point is that the filter
+    // survived (no rows) and the request was accepted (no errors).
+    assert!(code == 0 || code == 4, "{retried}");
+    assert_eq!(retried["errors"], json!([]), "{retried}");
+    assert!(
+        retried["results"].as_array().unwrap().is_empty(),
+        "the 2099 filter must survive the rewrite: {retried}"
     );
 }

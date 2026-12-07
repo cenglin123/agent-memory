@@ -314,50 +314,78 @@ enum Shell {
     Posix,
 }
 
-/// Quote one argv token for the target shell. PowerShell doubles `'` inside a
-/// single-quoted string; POSIX closes the quote, emits an escaped `'`, and
-/// reopens it (`'\''`). Tokens with no shell metacharacters stay bare.
-/// `command_args` remains the authoritative form for callers that exec
-/// directly and never go through a shell.
-fn shell_token(arg: &str, shell: Shell) -> String {
-    // `<recall.json>` / `<ref>` are documentation placeholders, not shell
-    // text; leave them bare so the hint stays readable.
-    let placeholder = arg.len() > 2 && arg.starts_with('<') && arg.ends_with('>');
-    let needs_quotes = !placeholder
-        && (arg.is_empty()
-            || arg.chars().any(|ch| {
-                ch.is_whitespace()
-                    || matches!(
-                        ch,
-                        '\'' | '"'
-                            | '{'
-                            | '}'
-                            | '$'
-                            | '`'
-                            | '\\'
-                            | ';'
-                            | '&'
-                            | '|'
-                            | '<'
-                            | '>'
-                            | '('
-                            | ')'
-                    )
-            }));
-    if !needs_quotes {
-        return arg.to_string();
-    }
-    match shell {
-        Shell::PowerShell => format!("'{}'", arg.replace('\'', "''")),
-        Shell::Posix => format!("'{}'", arg.replace('\'', "'\\''")),
-    }
+fn is_placeholder(arg: &str) -> bool {
+    arg.len() > 2 && arg.starts_with('<') && arg.ends_with('>')
+}
+
+/// PowerShell double-quoted literal. Double quotes keep smart quotes (U+2018 /
+/// U+2019), CJK and spaces literal; backtick, `$` and `"` are escaped with the
+/// PowerShell backtick. Curly quotes in a single-quoted string would be parsed
+/// as quotes by PowerShell 5.1, which is the C2 failure.
+fn ps_quote(arg: &str) -> String {
+    let escaped = arg
+        .replace('`', "``")
+        .replace('$', "`$")
+        .replace('"', "`\"");
+    format!("\"{escaped}\"")
+}
+
+/// POSIX single-quoted literal. Every argument is quoted unconditionally:
+/// `audit[1]` must not glob, `#audit` must not start a comment, and `$(cmd)` /
+/// backticks must not execute.
+fn sh_quote(arg: &str) -> String {
+    format!("'{}'", arg.replace('\'', "'\\''"))
 }
 
 fn render_args(args: &[String], shell: Shell) -> String {
     let mut rendered = String::from("agent-memory");
     for arg in args {
         rendered.push(' ');
-        rendered.push_str(&shell_token(arg, shell));
+        if is_placeholder(arg) {
+            rendered.push_str(arg);
+        } else {
+            rendered.push_str(&match shell {
+                Shell::PowerShell => ps_quote(arg),
+                Shell::Posix => sh_quote(arg),
+            });
+        }
+    }
+    rendered
+}
+
+/// Readable hint form: plain tokens carry no quotes. This is display text, not
+/// an executable command; `command_args`/`command_ps`/`command_sh` are the
+/// authoritative forms.
+fn render_display(args: &[String]) -> String {
+    let mut rendered = String::from("agent-memory");
+    for arg in args {
+        rendered.push(' ');
+        let needs_quotes = !is_placeholder(arg)
+            && (arg.is_empty()
+                || arg.chars().any(|ch| {
+                    ch.is_whitespace()
+                        || matches!(
+                            ch,
+                            '\'' | '"'
+                                | '{'
+                                | '}'
+                                | '$'
+                                | '`'
+                                | '\\'
+                                | ';'
+                                | '&'
+                                | '|'
+                                | '<'
+                                | '>'
+                                | '('
+                                | ')'
+                        )
+                }));
+        if needs_quotes {
+            rendered.push_str(&ps_quote(arg));
+        } else {
+            rendered.push_str(arg);
+        }
     }
     rendered
 }
@@ -503,8 +531,8 @@ pub fn surface() -> Value {
             "mcp": mcp_name(&name),
             "mcp_registered": mcp_name(&name),
             "host_js": host_js_name(&name),
-            "cli": render_args(&args, Shell::Posix),
-            "cli_example": render_args(&args, Shell::Posix),
+            "cli": render_display(&args),
+            "cli_example": render_display(&args),
             "cli_args": args,
             // The complete inputSchema, not only its properties.
             "input_schema": schema.clone(),
@@ -575,23 +603,46 @@ pub fn recent_limit_message(got: Option<i64>) -> String {
 /// deleting `maximum` from the schema also deletes it from the hint (the
 /// audit's delete-constraint experiment).
 pub fn recent_limit_message_for(limit: &Value, got: Option<i64>) -> String {
-    let min = limit.get("minimum").and_then(Value::as_i64);
-    let max = limit.get("maximum").and_then(Value::as_i64);
-    let default = limit.get("default").and_then(Value::as_i64);
+    range_message_for(limit, "limit", Some("limit"), got)
+}
+
+/// Integer-range hint for any tool field. The bounds come only from the live
+/// schema property; a missing `minimum`/`maximum` is omitted, never replaced by
+/// a constant.
+pub fn range_message(
+    tool: &str,
+    key: &str,
+    label: &str,
+    retry_key: Option<&str>,
+    got: Option<i64>,
+) -> String {
+    let property = property(tool, key).unwrap_or_else(|| json!({}));
+    range_message_for(&property, label, retry_key, got)
+}
+
+pub fn range_message_for(
+    property: &Value,
+    label: &str,
+    retry_key: Option<&str>,
+    got: Option<i64>,
+) -> String {
+    let min = property.get("minimum").and_then(Value::as_i64);
+    let max = property.get("maximum").and_then(Value::as_i64);
+    let default = property.get("default").and_then(Value::as_i64);
     let range = match (min, max) {
         (Some(min), Some(max)) => format!("between {min} and {max}"),
         (Some(min), None) => format!("at least {min}"),
         (None, Some(max)) => format!("at most {max}"),
         (None, None) => "an integer".to_string(),
     };
-    let mut message = format!("limit must be {range}");
+    let mut message = format!("{label} must be {range}");
     if let Some(default) = default {
         message.push_str(&format!(" (default {default})"));
     }
     if let Some(value) = got {
         message.push_str(&format!("; got {value}"));
-        if let Some(max) = max {
-            message.push_str(&format!("; retry with {{\"limit\":{max}}}"));
+        if let (Some(max), Some(key)) = (max, retry_key) {
+            message.push_str(&format!("; retry with {{\"{key}\":{max}}}"));
         }
     }
     message.push_str("; run `agent-memory surface --json` for the schema");
@@ -706,14 +757,14 @@ pub fn index_required_hint(
         source_id.to_string(),
     ];
     let all_args: Vec<String> = vec!["index".into(), "--config".into(), config];
-    let command_ps = render_args(&command_args, Shell::PowerShell);
+    let display = render_display(&command_args);
     let hint = if index_enabled {
         format!(
-            "run `{command_ps}` (or `{}` for every source)",
-            render_args(&all_args, Shell::PowerShell)
+            "run `{display}` (or `{}` for every source)",
+            render_display(&all_args)
         )
     } else {
-        format!("source {source_id} has index=false; set \"index\": true and run `{command_ps}`")
+        format!("source {source_id} has index=false; set \"index\": true and run `{display}`")
     };
     finish_index_hint(hint, command_args)
 }
@@ -739,10 +790,10 @@ pub fn index_repair_hint(
     if rebuild {
         command_args.push("--rebuild".into());
     }
-    let command_ps = render_args(&command_args, Shell::PowerShell);
+    let display = render_display(&command_args);
     let hint = match reason {
-        Some(reason) => format!("run `{command_ps}` ({reason})"),
-        None => format!("run `{command_ps}`"),
+        Some(reason) => format!("run `{display}` ({reason})"),
+        None => format!("run `{display}`"),
     };
     finish_index_hint(hint, command_args)
 }

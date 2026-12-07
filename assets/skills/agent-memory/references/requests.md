@@ -112,8 +112,11 @@
 `ref` 会被拒绝并提示先用 `memory_search` / `memory_recent` 取 ref。
 `INDEX_REQUIRED` 会给出 `agent-memory index --config <recall.json>
 --source <id>` 的三种形式：`command_args`（argv 数组，直接 exec）、
-`command_ps`（PowerShell，`'`→`''`）、`command_sh`（POSIX，`'`→`'\''`）。
-区间/枚举/默认值提示与 `surface` 同源；schema 缺失的约束不会在提示里出现。
+`command_ps`（PowerShell 双引号 + 反引号转义，弯引号/中文/`$`/反引号
+安全）、`command_sh`（POSIX 单引号，所有参数都引用，`'`→`'\''`；
+`audit[1]`/`#audit`/`$(cmd)` 不会被解释）。区间/枚举/默认值提示与
+`surface` 同源；schema 缺失的约束不会在提示里出现。未知源的
+`corrected request` 是原请求的无损改写（只替换 `sources`）。
 
 ## memory_recent
 
