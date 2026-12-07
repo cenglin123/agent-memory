@@ -35,6 +35,7 @@ fn help_exits_zero_and_lists_every_command() {
             "memory_read",
             "memory_recent",
             "mcp",
+            "surface",
         ] {
             assert!(
                 text.contains(command),
