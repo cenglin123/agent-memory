@@ -1016,7 +1016,10 @@ One query is answered by two channels:
   **before** the page is cut; the label channel evaluates the whole qualified
   session set, so the true newest/oldest title-only session is selected even when
   more than 50 sessions carry the same label. `offset` pages through that merged
-  set, so sessions beyond the first page are reachable. In `order: "relevance"`
+  set, so sessions beyond the first page are reachable. The representative unit
+  is selected by paging `doc_keys` until one satisfies the role/session-kind
+  filters; there is no 64-row cutoff that can hide the only `user` turn behind
+  64 `assistant` turns. In `order: "relevance"`
   the exact channel keeps body hits in their BM25 order and appends label hits
   after them (the label table's BM25 is a different corpus and is not compared
   with a body score). In hybrid mode, body candidates enter the lexical candidate

@@ -1067,8 +1067,328 @@ fn relevance_keeps_title_only_sessions_behind_fifty_body_hits() {
 }
 
 // ---------------------------------------------------------------------------
-// Round 4: cross-source pagination and effective-mode ordering
+// Round 5: empty sources must not defeat global time order; roles page units
 // ---------------------------------------------------------------------------
+
+fn one_session_source(
+    env: &support::TestEnv,
+    name: &str,
+    session: &str,
+    ts: i64,
+    title: &str,
+    body: &str,
+) -> PathBuf {
+    let root = env.root(name);
+    let db = root.join("opencode.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(support::V2_SCHEMA).unwrap();
+    conn.execute(
+        "INSERT INTO session_v2(id, title, directory, time_created, time_updated) \
+         VALUES (?1, ?2, 'C:/work', ?3, ?3)",
+        rusqlite::params![session, title, ts],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO session_message(id, session_id, seq, type, time_created, data) \
+         VALUES (?1, ?2, 1, 'user', ?3, ?4)",
+        rusqlite::params![
+            format!("m-{session}"),
+            session,
+            ts,
+            json!({"text": body}).to_string()
+        ],
+    )
+    .unwrap();
+    drop(conn);
+    root
+}
+
+fn python_exe_for_kb() -> String {
+    if let Ok(path) = std::env::var("PATH") {
+        for dir in path.split(';') {
+            for name in ["python.exe", "python3.exe"] {
+                let candidate = Path::new(dir).join(name);
+                if candidate.is_file() {
+                    return candidate.to_string_lossy().to_string();
+                }
+            }
+        }
+    }
+    "python".to_string()
+}
+
+fn empty_kb_root(env: &support::TestEnv) -> PathBuf {
+    let root = env.root("empty-kb");
+    let scripts = root.join(".meta").join("scripts");
+    std::fs::create_dir_all(&scripts).unwrap();
+    let stub = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/recall/kb_stub/ask.py");
+    std::fs::copy(stub, scripts.join("ask.py")).unwrap();
+    root
+}
+
+fn empty_kb_config(
+    env: &support::TestEnv,
+    sources: Vec<Value>,
+    order: Vec<&str>,
+    cache: &Path,
+) -> PathBuf {
+    let mut value = config_value(sources, order, cache);
+    value["interpreter"]["kb"] = json!({
+        "command": python_exe_for_kb(),
+        "args": ["-B"],
+        "env": {"KB_STUB": "ok-empty"}
+    });
+    env.write_json("empty-kb-config.json", &value)
+}
+
+#[test]
+fn healthy_empty_sources_do_not_defeat_auto_time_order() {
+    for order in [&["a", "b", "empty"][..], &["b", "a", "empty"][..], &["empty", "a", "b"][..]] {
+        let env = support::TestEnv::new();
+        let a = one_session_source(&env, "oc-a", "a-01", 1_000, LONG_NAME, BODY);
+        let b = one_session_source(&env, "oc-b", "b-01", 2_000, LONG_NAME, BODY);
+        let empty = empty_kb_root(&env);
+        let cache = env.root("cache");
+        let config = empty_kb_config(
+            &env,
+            vec![
+                source("a", "opencode", &a),
+                source("b", "opencode", &b),
+                source("empty", "kb", &empty),
+            ],
+            order.to_vec(),
+            &cache,
+        );
+        index_all(&load_config(&config).unwrap(), None, false).unwrap();
+        for mode in ["auto", "exact"] {
+            for (sort, expected) in [("newest", "b-01"), ("oldest", "a-01")] {
+                let response = search(
+                    &config,
+                    json!({
+                        "query": LONG_NAME, "mode": mode,
+                        "sources": ["a", "b", "empty"], "order": sort, "limit": 1
+                    }),
+                );
+                assert_eq!(
+                    page_sessions(&response).as_slice(),
+                    [expected.to_string()],
+                    "{mode}/{sort}/order={order:?}: {response}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn empty_and_unknown_sources_keep_global_order_and_status() {
+    let env = support::TestEnv::new();
+    let a = one_session_source(&env, "oc-a", "a-01", 1_000, LONG_NAME, BODY);
+    let b = one_session_source(&env, "oc-b", "b-01", 2_000, LONG_NAME, BODY);
+    let empty = empty_kb_root(&env);
+    let cache = env.root("cache");
+    let config = empty_kb_config(
+        &env,
+        vec![
+            source("a", "opencode", &a),
+            source("b", "opencode", &b),
+            source("empty", "kb", &empty),
+        ],
+        vec!["a", "b", "empty"],
+        &cache,
+    );
+    index_all(&load_config(&config).unwrap(), None, false).unwrap();
+    let response = search(
+        &config,
+        json!({
+            "query": LONG_NAME, "mode": "auto",
+            "sources": ["a", "b", "empty", "ghost"], "order": "newest", "limit": 1
+        }),
+    );
+    assert_eq!(
+        page_sessions(&response).as_slice(),
+        ["b-01".to_string()],
+        "{response}"
+    );
+    assert!(
+        response["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|error| error["source_id"] == json!("ghost")),
+        "the unknown source must still be reported: {response}"
+    );
+}
+
+#[test]
+fn title_role_filter_reaches_a_representative_past_sixty_four() {
+    let env = support::TestEnv::new();
+    let root = env.root("oc-role-tail");
+    let db = root.join("opencode.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(support::V2_SCHEMA).unwrap();
+    conn.execute(
+        "INSERT INTO session_v2(id, title, directory, time_created, time_updated) \
+         VALUES ('s-role-tail', ?1, 'C:/work', 1, 1)",
+        rusqlite::params![format!("{LONG_NAME} 角色")],
+    )
+    .unwrap();
+    // 64 newer assistant units; the only user unit is the 65th.
+    for index in 0..64i64 {
+        conn.execute(
+            "INSERT INTO session_message(id, session_id, seq, type, time_created, data) \
+             VALUES (?1, 's-role-tail', ?2, 'assistant', ?3, ?4)",
+            rusqlite::params![
+                format!("a-{index:02}"),
+                index,
+                1_000 + index,
+                json!({"text": format!("assistant {index}")}).to_string()
+            ],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "INSERT INTO session_message(id, session_id, seq, type, time_created, data) \
+         VALUES ('u-tail', 's-role-tail', 100, 'user', 500, ?1)",
+        rusqlite::params![json!({"text": "the only user turn"}).to_string()],
+    )
+    .unwrap();
+    drop(conn);
+    let cache = env.root("cache");
+    let config = env.write_json(
+        "oc-role-tail.json",
+        &config_value(vec![source("oc", "opencode", &root)], vec!["oc"], &cache),
+    );
+    index_all(&load_config(&config).unwrap(), None, false).unwrap();
+
+    for mode in ["exact", "auto", "hybrid"] {
+        let user = search(
+            &config,
+            json!({
+                "query": LONG_NAME, "mode": mode, "sources": ["oc"],
+                "roles": ["user"], "limit": 10
+            }),
+        );
+        assert_eq!(hits_for(&user, "s-role-tail").len(), 1, "{mode} user: {user}");
+        assert_eq!(results(&user)[0]["role"], json!("user"), "{mode}: {user}");
+    }
+    let assistant = search(
+        &config,
+        json!({
+            "query": LONG_NAME, "mode": "exact", "sources": ["oc"],
+            "roles": ["assistant"], "limit": 10
+        }),
+    );
+    assert_eq!(results(&assistant).len(), 1, "{assistant}");
+    assert_eq!(results(&assistant)[0]["role"], json!("assistant"), "{assistant}");
+}
+
+#[test]
+fn title_kind_filter_reaches_a_representative_past_sixty_four() {
+    let env = support::TestEnv::new();
+    let root = env.root("oc-kind-tail");
+    let db = root.join("opencode.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(support::V2_SCHEMA).unwrap();
+    conn.execute(
+        "INSERT INTO session_v2(id, title, directory, time_created, time_updated) \
+         VALUES ('s-kind-tail', ?1, 'C:/work', 1, 1)",
+        rusqlite::params![LONG_NAME],
+    )
+    .unwrap();
+    for index in 0..64i64 {
+        conn.execute(
+            "INSERT INTO session_message(id, session_id, seq, type, time_created, data) \
+             VALUES (?1, 's-kind-tail', ?2, 'assistant', ?3, ?4)",
+            rusqlite::params![
+                format!("ka-{index:02}"),
+                index,
+                1_000 + index,
+                json!({"content": [{
+                    "type": "tool", "tool": "bash",
+                    "state": {"input": {}, "output": format!("tool {index}")}
+                }]})
+                .to_string()
+            ],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "INSERT INTO session_message(id, session_id, seq, type, time_created, data) \
+         VALUES ('kt-tail', 's-kind-tail', 100, 'user', 500, ?1)",
+        rusqlite::params![json!({"text": "the only text turn"}).to_string()],
+    )
+    .unwrap();
+    drop(conn);
+    let cache = env.root("cache");
+    let config = env.write_json(
+        "oc-kind-tail.json",
+        &config_value(vec![source("oc", "opencode", &root)], vec!["oc"], &cache),
+    );
+    index_all(&load_config(&config).unwrap(), None, false).unwrap();
+
+    let response = search(
+        &config,
+        json!({
+            "query": LONG_NAME, "mode": "exact", "sources": ["oc"],
+            "kinds": ["text"], "limit": 10
+        }),
+    );
+    assert_eq!(results(&response).len(), 1, "{response}");
+    assert_eq!(results(&response)[0]["kind"], json!("text"), "{response}");
+}
+
+#[test]
+fn two_character_title_role_filter_reaches_a_representative_past_sixty_four() {
+    let env = support::TestEnv::new();
+    let root = env.root("oc-short-role-tail");
+    let db = root.join("opencode.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(support::V2_SCHEMA).unwrap();
+    conn.execute(
+        "INSERT INTO session_v2(id, title, directory, time_created, time_updated) \
+         VALUES ('s-short-tail', ?1, 'C:/work', 1, 1)",
+        rusqlite::params![SHORT_NAME],
+    )
+    .unwrap();
+    for index in 0..64i64 {
+        conn.execute(
+            "INSERT INTO session_message(id, session_id, seq, type, time_created, data) \
+             VALUES (?1, 's-short-tail', ?2, 'assistant', ?3, ?4)",
+            rusqlite::params![
+                format!("sa-{index:02}"),
+                index,
+                1_000 + index,
+                json!({"text": format!("assistant {index}")}).to_string()
+            ],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "INSERT INTO session_message(id, session_id, seq, type, time_created, data) \
+         VALUES ('su-tail', 's-short-tail', 100, 'user', 500, ?1)",
+        rusqlite::params![json!({"text": "the only user turn"}).to_string()],
+    )
+    .unwrap();
+    drop(conn);
+    let cache = env.root("cache");
+    let config = env.write_json(
+        "oc-short-role-tail.json",
+        &config_value(vec![source("oc", "opencode", &root)], vec!["oc"], &cache),
+    );
+    index_all(&load_config(&config).unwrap(), None, false).unwrap();
+
+    let user = search(
+        &config,
+        json!({
+            "query": SHORT_NAME, "mode": "exact", "sources": ["oc"],
+            "roles": ["user"], "limit": 10
+        }),
+    );
+    assert_eq!(hits_for(&user, "s-short-tail").len(), 1, "{user}");
+    assert_eq!(results(&user)[0]["role"], json!("user"), "{user}");
+}
+
 
 fn many_title_sessions(
     env: &support::TestEnv,

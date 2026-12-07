@@ -746,36 +746,50 @@ fn representative_unit(
         Order::Oldest => "ts ASC, rowid ASC",
         _ => "ts DESC, rowid ASC",
     };
-    sql.push_str(&format!(" ORDER BY {order} LIMIT 64"));
-    let rowids: Vec<i64> = {
-        let mut statement = conn.prepare(&sql)?;
-        let params: Vec<&dyn ToSql> = values.iter().map(|value| value.as_ref()).collect();
+    // The role/session-kind check is applied to loaded rows, so a fixed
+    // `LIMIT 64` before that check would silently lose a matching unit at
+    // position 65. Page through `doc_keys` until one row satisfies every filter
+    // or the session is exhausted.
+    let mut offset = 0i64;
+    loop {
+        let page_sql = format!(
+            "{sql} ORDER BY {order} LIMIT 64 OFFSET ?{}",
+            values.len() + 1
+        );
+        let offset_value = offset;
+        let mut params: Vec<&dyn ToSql> =
+            values.iter().map(|value| value.as_ref()).collect();
+        params.push(&offset_value);
+        let mut statement = conn.prepare(&page_sql)?;
         let rows = statement.query_map(params.as_slice(), |row| row.get::<_, i64>(0))?;
-        rows.collect::<rusqlite::Result<Vec<i64>>>()?
-    };
-    if rowids.is_empty() {
-        return Ok(None);
-    }
-    let loaded = Row::load_by_rowids(conn, &rowids)?;
-    let mut by_rowid: std::collections::BTreeMap<i64, Row> =
-        loaded.into_iter().map(|row| (row.rowid, row)).collect();
-    for rowid in rowids {
-        let Some(unit) = by_rowid.remove(&rowid) else {
-            continue;
-        };
-        if let Some(roles) = filters.roles {
-            if !roles.is_empty() && !roles.iter().any(|role| role == &unit.role) {
-                continue;
-            }
+        let rowids: Vec<i64> = rows.collect::<rusqlite::Result<Vec<i64>>>()?;
+        if rowids.is_empty() {
+            return Ok(None);
         }
-        if let Some(kinds) = filters.session_kinds {
-            if !kinds.is_empty() && !kinds.iter().any(|kind| kind == &unit.session_kind) {
+        let loaded = Row::load_by_rowids(conn, &rowids)?;
+        let mut by_rowid: std::collections::BTreeMap<i64, Row> =
+            loaded.into_iter().map(|row| (row.rowid, row)).collect();
+        for rowid in &rowids {
+            let Some(unit) = by_rowid.remove(rowid) else {
                 continue;
+            };
+            if let Some(roles) = filters.roles {
+                if !roles.is_empty() && !roles.iter().any(|role| role == &unit.role) {
+                    continue;
+                }
             }
+            if let Some(kinds) = filters.session_kinds {
+                if !kinds.is_empty() && !kinds.iter().any(|kind| kind == &unit.session_kind) {
+                    continue;
+                }
+            }
+            return Ok(Some(unit));
         }
-        return Ok(Some(unit));
+        if rowids.len() < 64 {
+            return Ok(None);
+        }
+        offset += rowids.len() as i64;
     }
-    Ok(None)
 }
 
 /// The schema generation a ref of this source must carry.

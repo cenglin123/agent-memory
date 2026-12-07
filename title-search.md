@@ -101,8 +101,8 @@
 
 1. **bm25 行级长度归一**：这是本次改表结构的直接原因；`units` 不带标签，同一正文语料、同一命中行下正文评分与改前一致，并由回归测试锁死。若将来有人把标签加回 `units`，该测试会立刻失败。
 2. **代表条目是会话级选择**：标签命中的 `timestamp`/`snippet` 来自代表 unit（默认该会话最新一条），不是“标题时间”；同一会话只出一条，宁可少而准，不铺满页面。
-3. **代表条目受过滤器约束**：`since`/`until`/`roles`/`kinds`/`session_kinds` 在选代表条目时生效（`doc_keys` + 载入后校验）；一个会话若所有 unit 都不满足过滤器则该命中缺失，这是有意为之。
-4. **短词通道成本**：`sessions` 每会话一行，扫描是 O(会话数)；代表条目按过滤器挑一条，单会话上限 64 行。
+3. **代表条目受过滤器约束**：`since`/`until`/`roles`/`kinds`/`session_kinds` 在选代表条目时生效（`doc_keys` 分页 + 载入后校验，直到找到合格 unit）；一个会话若所有 unit 都不满足过滤器则该命中缺失，这是有意为之。
+4. **短词通道成本**：`sessions` 每会话一行，扫描是 O(会话数)；代表条目按过滤器分页挑一条，没有固定 64 行截断，第 65 条才合格的 `user` 也能命中。
 5. **标签来源差异**：宿主没有标题时标签回落为 session id；这类会话不写标签行（与 `sessions` 的既有规则一致），只能按正文命中。
 6. **每轮写入**：`session_titles` 在 finalize 时由 `sessions` 同步；两张小表内容相同则不写，因此“无变化轮次不写索引”的既有性质保留（只多一次 O(会话数) 的读取）。
 7. **无固定会话上限**：标签通道返回全部合格会话，页由 `limit`/`offset` 在合并后切；`title_sessions_clipped`/`title_scan_clipped` 当前不会出现，保留给未来显式上限。
@@ -171,6 +171,16 @@
 
 - `title-search.md` 摘要删除“所有通道都披露 `title_sessions_clipped`”的过时承诺；当前实现没有固定 50 会话上限，`title_sessions_clipped`/`title_scan_clipped` 在 >50 会话时也不会出现。
 - 保留可证伪断言：`short_label_channel_returns_every_qualified_session` 在 51 个短词标签时断言 exact/hybrid 都返回 51 条，且 `title_sessions_clipped`、`title_scan_clipped` 均缺席；若字段悄悄回来，测试会红。
+
+### R5-D1 空源不得改变全局时间序
+
+- 修复：全局时间排序只看**有命中的源**的实际 `resolved_mode`；健康空源（无命中）不再把 `auto` 拉回轮询顺序。未知/错误源不参与排序，但仍保留在 `source_status`/`errors`。
+- 回归：`healthy_empty_sources_do_not_defeat_auto_time_order`（2 exact + 1 空 KB × newest/oldest × 正反源序 × auto/exact）、`empty_and_unknown_sources_keep_global_order_and_status`。
+
+### R5-D2 标题代表条目的角色分页
+
+- 修复：`representative_unit` 不再 `LIMIT 64` 后筛角色/session kind；改为每批 64 行继续分页，直到找到满足 `roles`/`session_kinds` 的 unit 或会话耗尽。第 65 条才合格的 `user` 仍能命中；`kinds` 仍在 SQL 中先过滤。
+- 回归：`title_role_filter_reaches_a_representative_past_sixty_four`（长标题，exact/auto/hybrid）、`two_character_title_role_filter_reaches_a_representative_past_sixty_four`、`title_kind_filter_reaches_a_representative_past_sixty_four`。
 
 ### 建议项
 
