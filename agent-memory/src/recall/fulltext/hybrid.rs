@@ -265,11 +265,9 @@ fn lexical_branch(
 fn title_branch(
     conn: &Connection,
     parts: &[String],
+    terms: &[Term],
     filters: &HybridFilters<'_>,
 ) -> rusqlite::Result<Option<super::query::TitleChannel>> {
-    let Some(expression) = or_expression(parts) else {
-        return Ok(None);
-    };
     let rep = super::query::RepFilters {
         session_id: filters.session_id,
         since_ms: filters.since_ms,
@@ -281,9 +279,20 @@ fn title_branch(
         // the page order, not this choice.
         order: Order::Relevance,
     };
-    // Hybrid does not verify short terms (they never enter `MATCH`), so the
-    // label channel does not filter on them either.
-    title_channel(conn, &expression, &rep, &[]).map(Some)
+    if parts.is_empty() {
+        // Every term is shorter than the trigram minimum: the label FTS table
+        // cannot answer, but the narrow per-session table can.
+        return super::query::session_label_channel(conn, terms, &rep).map(Some);
+    }
+    let Some(expression) = or_expression(parts) else {
+        return Ok(None);
+    };
+    let short: Vec<String> = terms
+        .iter()
+        .filter(|term| !term.is_long_enough())
+        .map(|term| crate::recall::text::fold_ascii(&term.text))
+        .collect();
+    title_channel(conn, &expression, &rep, &short).map(Some)
 }
 
 struct SemanticCandidate {
@@ -449,6 +458,10 @@ pub fn search(
             code: crate::recall::contract::SHORT_TERMS_FALLBACK,
             detail: None,
             title_hits: Vec::new(),
+            title_sessions_scanned: 0,
+            title_sessions: 0,
+            title_sessions_clipped: false,
+            title_scan_clipped: false,
         });
     }
     let (conn, _path, state) = open_for_query(config, source);
@@ -457,6 +470,10 @@ pub fn search(
             code: state.reason().unwrap_or(INDEX_REASON_CORRUPT),
             detail: state.detail().map(str::to_string),
             title_hits: Vec::new(),
+            title_sessions_scanned: 0,
+            title_sessions: 0,
+            title_sessions_clipped: false,
+            title_scan_clipped: false,
         });
     }
     let meta = IndexMeta::load(&conn).ok().flatten();
@@ -468,17 +485,25 @@ pub fn search(
                 code: INDEX_REASON_CORRUPT,
                 detail: Some(format!("index_query_failed: {error}")),
                 title_hits: Vec::new(),
+                title_sessions_scanned: 0,
+            title_sessions: 0,
+                title_sessions_clipped: false,
+                title_scan_clipped: false,
             })
         }
     };
     let lexical_count = lexical_rows.len();
-    let title = match title_branch(&conn, &lexical.parts, filters) {
+    let title = match title_branch(&conn, &lexical.parts, &terms, filters) {
         Ok(channel) => channel,
         Err(error) => {
             return HybridSearch::Fallback(FallbackReason {
                 code: INDEX_REASON_CORRUPT,
                 detail: Some(format!("index_query_failed: {error}")),
                 title_hits: Vec::new(),
+                title_sessions_scanned: 0,
+            title_sessions: 0,
+                title_sessions_clipped: false,
+                title_scan_clipped: false,
             })
         }
     };
@@ -555,7 +580,13 @@ pub fn search(
     // their ranks are larger, so their reciprocal-rank contribution is smaller,
     // and a session the body branch already found is not repeated.
     let mut title_sessions = 0u64;
+    let mut title_sessions_scanned = 0u64;
+    let mut title_sessions_clipped = false;
+    let mut title_scan_clipped = false;
     if let Some(channel) = title {
+        title_sessions_scanned = channel.matched_sessions;
+        title_sessions_clipped = channel.sessions_clipped;
+        title_scan_clipped = channel.scan_clipped;
         for TitleHit { row, score: _ } in channel.hits {
             if lexical_sessions.contains(&row.session_id) || candidates.contains_key(&row.rowid) {
                 continue;
@@ -640,10 +671,11 @@ pub fn search(
             } else {
                 candidate.row.unit_text()
             };
-            let rule_b = lexical_accepts(
-                distinct_terms(evidence, &lexical.parts),
-                query_terms,
-            );
+            let rule_b = (candidate.from_title && lexical.parts.is_empty())
+                || lexical_accepts(
+                    distinct_terms(evidence, &lexical.parts),
+                    query_terms,
+                );
             let rule_c =
                 support >= SEMANTIC_SUPPORT_UNITS && turn_max >= SEMANTIC_TURN_MAX_SIMILARITY;
             rule_a || rule_b || rule_c
@@ -727,8 +759,21 @@ pub fn search(
     detail.insert("fusion".into(), json!("rrf"));
     detail.insert("rrf_k".into(), json!(RRF_K as u64));
     detail.insert("lexical_candidates".into(), json!(lexical_count));
+    if title_sessions_scanned > 0 || title_sessions > 0 {
+        detail.insert(
+            "title_sessions_scanned".into(),
+            json!(title_sessions_scanned),
+        );
+        detail.insert("title_sessions".into(), json!(title_sessions));
+    }
     if title_sessions > 0 {
         detail.insert("title_candidates".into(), json!(title_sessions));
+    }
+    if title_sessions_clipped {
+        detail.insert("title_sessions_clipped".into(), json!(true));
+    }
+    if title_scan_clipped {
+        detail.insert("title_scan_clipped".into(), json!(true));
     }
     if lexical.truncated > 0 {
         detail.insert("lexical_terms_truncated".into(), json!(lexical.truncated));

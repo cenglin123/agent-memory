@@ -7,9 +7,11 @@
 
 use agent_memory::recall::config::load_config;
 use agent_memory::recall::fulltext::build::index_all;
+use agent_memory::recall::fulltext::{freshness, index_path};
 use agent_memory::recall::read::{memory_read, ReadRequest};
 use agent_memory::recall::search::{memory_search, SearchRequest};
 use serde_json::{json, Value};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 mod support;
@@ -431,3 +433,509 @@ fn a_repeated_title_does_not_flood_the_page() {
         "the page stays bounded: {response}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// B1: labels change independently of body rows
+// ---------------------------------------------------------------------------
+
+fn first_report_status(reports: &[agent_memory::recall::fulltext::build::BuildReport]) -> String {
+    reports.first().expect("one report").status.clone()
+}
+
+fn labels_changed(reports: &[agent_memory::recall::fulltext::build::BuildReport]) -> u64 {
+    reports
+        .first()
+        .and_then(|report| report.detail.as_ref())
+        .and_then(|detail| detail.get("labels_changed"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+}
+
+#[test]
+fn codex_thread_title_change_reaches_an_unchanged_rollout() {
+    let env = support::TestEnv::new();
+    let home = env.root("codex-title-change");
+    let session = "55555555-5555-4555-8555-555555555555";
+    support::build_codex_rollout(
+        &home,
+        session,
+        &[support::codex_meta(session), support::codex_user(BODY)],
+    );
+    let old_name = "旧线索甲";
+    support::build_session_index(
+        &home.join("session_index.jsonl"),
+        &[(session, &format!("{old_name} 旧标题"))],
+    );
+    let cache = env.root("cache");
+    let config = env.write_json(
+        "codex-title-change.json",
+        &config_value(vec![source("cx", "codex", &home)], vec!["cx"], &cache),
+    );
+    let parsed = load_config(&config).unwrap();
+    assert_eq!(first_report_status(&index_all(&parsed, None, false).unwrap()), "built");
+
+    // The rollout did not change: only the external thread title did.
+    support::build_session_index(
+        &home.join("session_index.jsonl"),
+        &[(session, &format!("{LONG_NAME} 新标题"))],
+    );
+    let reports = index_all(&parsed, None, false).unwrap();
+    assert_eq!(first_report_status(&reports), "updated", "{reports:?}");
+    assert_eq!(labels_changed(&reports), 1, "{reports:?}");
+
+    let fresh = exact(&config, LONG_NAME, "cx", 10);
+    assert_eq!(
+        hits_for(&fresh, session).len(),
+        1,
+        "the new thread title must answer: {fresh}"
+    );
+    let old = exact(&config, old_name, "cx", 10);
+    assert!(
+        hits_for(&old, session).is_empty(),
+        "the old label must be replaced: {old}"
+    );
+
+    // A round that really changed nothing still writes nothing.
+    let unchanged = index_all(&parsed, None, false).unwrap();
+    assert_eq!(first_report_status(&unchanged), "unchanged", "{unchanged:?}");
+}
+
+#[test]
+fn claude_title_only_append_reaches_the_label_index() {
+    let env = support::TestEnv::new();
+    let root = env.root("claude-title-change");
+    let session = "66666666-6666-4666-8666-666666666666";
+    let dir = root.join("project");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{session}.jsonl"));
+    let old_name = "旧线索乙";
+    let mut lines = vec![
+        json!({"type": "ai-title", "aiTitle": format!("{old_name} 旧 claude 标题"), "sessionId": session}),
+        json!({
+            "type": "user", "sessionId": session, "uuid": "u1",
+            "timestamp": "2026-10-25T13:25:00Z",
+            "message": {"role": "user", "content": BODY}
+        }),
+    ];
+    std::fs::write(
+        &path,
+        lines
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    let cache = env.root("cache");
+    let config = env.write_json(
+        "claude-title-change.json",
+        &config_value(vec![source("cc", "claude_code", &root)], vec!["cc"], &cache),
+    );
+    let parsed = load_config(&config).unwrap();
+    index_all(&parsed, None, false).unwrap();
+
+    // A title record appended with no body row: the projector yields no unit,
+    // but the label must still move.
+    lines.push(json!({
+        "type": "ai-title", "aiTitle": format!("{LONG_NAME} 新 claude 标题"), "sessionId": session
+    }));
+    let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    writeln!(file, "{}", lines.last().unwrap()).unwrap();
+    drop(file);
+    let reports = index_all(&parsed, None, false).unwrap();
+    assert_eq!(first_report_status(&reports), "updated", "{reports:?}");
+    assert_eq!(labels_changed(&reports), 1, "{reports:?}");
+
+    let fresh = exact(&config, LONG_NAME, "cc", 10);
+    assert_eq!(
+        hits_for(&fresh, session).len(),
+        1,
+        "the appended ai-title must answer: {fresh}"
+    );
+    let old = exact(&config, old_name, "cc", 10);
+    assert!(
+        hits_for(&old, session).is_empty(),
+        "the old label must be replaced: {old}"
+    );
+}
+
+#[test]
+fn workbuddy_title_only_append_reaches_the_label_index() {
+    let env = support::TestEnv::new();
+    let root = env.root("wb-title-change");
+    let session = "77777777-7777-4777-8777-777777777777";
+    let dir = root.join("project");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{session}.jsonl"));
+    let old_name = "旧线索丙";
+    let mut lines = vec![
+        json!({
+            "id": "title-1", "timestamp": 1_796_549_379_515i64,
+            "type": "ai-title", "aiTitle": format!("{old_name} 旧 wb 标题"),
+            "sessionId": session, "cwd": "C:/work"
+        }),
+        json!({
+            "id": "u1", "timestamp": 1_796_549_380_000i64, "type": "message",
+            "role": "user", "content": [{"type": "text", "text": BODY}],
+            "sessionId": session, "cwd": "C:/work"
+        }),
+    ];
+    std::fs::write(
+        &path,
+        lines
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    let cache = env.root("cache");
+    let config = env.write_json(
+        "wb-title-change.json",
+        &config_value(vec![source("wb", "workbuddy", &root)], vec!["wb"], &cache),
+    );
+    let parsed = load_config(&config).unwrap();
+    index_all(&parsed, None, false).unwrap();
+
+    lines.push(json!({
+        "id": "title-2", "timestamp": 1_796_549_381_000i64,
+        "type": "ai-title", "aiTitle": format!("{LONG_NAME} 新 wb 标题"),
+        "sessionId": session, "cwd": "C:/work"
+    }));
+    let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    writeln!(file, "{}", lines.last().unwrap()).unwrap();
+    drop(file);
+    let reports = index_all(&parsed, None, false).unwrap();
+    assert_eq!(first_report_status(&reports), "updated", "{reports:?}");
+    assert_eq!(labels_changed(&reports), 1, "{reports:?}");
+
+    let fresh = exact(&config, LONG_NAME, "wb", 10);
+    assert_eq!(
+        hits_for(&fresh, session).len(),
+        1,
+        "the appended AI title must answer: {fresh}"
+    );
+    let old = exact(&config, old_name, "wb", 10);
+    assert!(
+        hits_for(&old, session).is_empty(),
+        "the old label must be replaced: {old}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// B2: the label limit is applied after filters, and every path discloses it
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_late_valid_label_is_not_lost_to_a_raw_scan_limit() {
+    let env = support::TestEnv::new();
+    let root = env.root("oc-limit");
+    let db = root.join("opencode.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(support::V2_SCHEMA).unwrap();
+    conn.execute_batch("BEGIN;").unwrap();
+    let valid = "s-valid";
+    for index in 0..2001usize {
+        let session_id = if index == 2000 {
+            valid.to_string()
+        } else {
+            format!("s-{index:04}")
+        };
+        let title = if index == 2000 {
+            // Long label: it ranks after the short labels in the FTS table.
+            format!("needle {}", "x".repeat(800))
+        } else {
+            "needle".to_string()
+        };
+        conn.execute(
+            "INSERT INTO session_v2(id, title, directory, time_created, time_updated) \
+             VALUES (?1, ?2, 'C:/work', ?3, ?4)",
+            rusqlite::params![session_id, title, index as i64, index as i64],
+        )
+        .unwrap();
+        let ts = if index == 2000 { 2_000_000i64 } else { 1_000i64 };
+        conn.execute(
+            "INSERT INTO session_message(id, session_id, seq, type, time_created, data) \
+             VALUES (?1, ?2, 1, 'user', ?3, ?4)",
+            rusqlite::params![
+                format!("m-{index:04}"),
+                session_id,
+                ts,
+                json!({"text": BODY}).to_string()
+            ],
+        )
+        .unwrap();
+    }
+    let _ = valid;
+    conn.execute_batch("COMMIT;").unwrap();
+    drop(conn);
+    let cache = env.root("cache");
+    let config = env.write_json(
+        "oc-limit.json",
+        &config_value(vec![source("oc", "opencode", &root)], vec!["oc"], &cache),
+    );
+    index_all(&load_config(&config).unwrap(), None, false).unwrap();
+
+    let response = search(
+        &config,
+        json!({
+            "query": "needle", "mode": "exact", "sources": ["oc"], "limit": 10,
+            "since": "1970-01-01T00:16:40Z"
+        }),
+    );
+    let hits = results(&response);
+    assert_eq!(hits.len(), 1, "the one in-range label must be found: {response}");
+    assert_eq!(session_of(&hits[0]), valid, "{response}");
+    assert!(
+        response["source_status"][0]["detail"]["exact"]["title_sessions_scanned"]
+            .as_u64()
+            .unwrap()
+            >= 2001,
+        "the scan must pass the old 2000-row cap: {response}"
+    );
+}
+
+#[test]
+fn short_label_cap_is_disclosed_in_exact_and_hybrid() {
+    let env = support::TestEnv::new();
+    let root = env.root("oc-short-cap");
+    let db = root.join("opencode.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(support::V2_SCHEMA).unwrap();
+    conn.execute_batch("BEGIN;").unwrap();
+    for index in 0..51i64 {
+        let session = format!("s-{index:02}");
+        conn.execute(
+            "INSERT INTO session_v2(id, title, directory, time_created, time_updated) \
+             VALUES (?1, ?2, 'C:/work', ?3, ?3)",
+            rusqlite::params![session, format!("{SHORT_NAME}会话{index}"), index],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_message(id, session_id, seq, type, time_created, data) \
+             VALUES (?1, ?2, 1, 'user', ?3, ?4)",
+            rusqlite::params![
+                format!("m-{index:02}"),
+                session,
+                index,
+                json!({"text": BODY}).to_string()
+            ],
+        )
+        .unwrap();
+    }
+    conn.execute_batch("COMMIT;").unwrap();
+    drop(conn);
+    let cache = env.root("cache");
+    let config = env.write_json(
+        "oc-short-cap.json",
+        &config_value(vec![source("oc", "opencode", &root)], vec!["oc"], &cache),
+    );
+    index_all(&load_config(&config).unwrap(), None, false).unwrap();
+
+    let exact_response = exact(&config, SHORT_NAME, "oc", 100);
+    let exact_detail = &exact_response["source_status"][0]["detail"]["exact"];
+    assert_eq!(results(&exact_response).len(), 50, "{exact_response}");
+    assert_eq!(exact_detail["title_sessions"], json!(50), "{exact_response}");
+    assert_eq!(
+        exact_detail["title_sessions_clipped"], json!(true),
+        "exact short path must disclose the cap: {exact_response}"
+    );
+
+    let hybrid_response = search(
+        &config,
+        json!({
+            "query": SHORT_NAME, "mode": "hybrid", "sources": ["oc"], "limit": 100
+        }),
+    );
+    let hybrid_detail = &hybrid_response["source_status"][0]["detail"]["hybrid"];
+    assert_eq!(
+        hybrid_detail["title_sessions_clipped"], json!(true),
+        "hybrid short path must disclose the cap: {hybrid_response}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// B3: time order includes title-only sessions before the page is cut
+// ---------------------------------------------------------------------------
+
+fn timed_opencode(env: &support::TestEnv, name: &str, sessions: &[(&str, &str, i64)]) -> PathBuf {
+    let root = env.root(name);
+    let db = root.join("opencode.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(support::V2_SCHEMA).unwrap();
+    for (index, (session, title, ts)) in sessions.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO session_v2(id, title, directory, time_created, time_updated) \
+             VALUES (?1, ?2, 'C:/work', ?3, ?3)",
+            rusqlite::params![session, title, ts],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_message(id, session_id, seq, type, time_created, data) \
+             VALUES (?1, ?2, 1, 'user', ?3, ?4)",
+            rusqlite::params![
+                format!("m-{index}"),
+                session,
+                ts,
+                json!({"text": BODY}).to_string()
+            ],
+        )
+        .unwrap();
+    }
+    drop(conn);
+    root
+}
+
+#[test]
+fn newest_page_keeps_a_newer_title_only_session() {
+    let env = support::TestEnv::new();
+    let root = timed_opencode(
+        &env,
+        "oc-newest",
+        &[
+            ("s-title", LONG_NAME, 3_000),
+            ("s-body", "body only", 2_000),
+        ],
+    );
+    let cache = env.root("cache");
+    let config = env.write_json(
+        "oc-newest.json",
+        &config_value(vec![source("oc", "opencode", &root)], vec!["oc"], &cache),
+    );
+    index_all(&load_config(&config).unwrap(), None, false).unwrap();
+
+    let response = search(
+        &config,
+        json!({
+            "query": LONG_NAME, "mode": "exact", "sources": ["oc"],
+            "order": "newest", "limit": 1
+        }),
+    );
+    assert_eq!(results(&response).len(), 1, "{response}");
+    assert_eq!(session_of(&results(&response)[0]), "s-title", "{response}");
+}
+
+#[test]
+fn oldest_page_keeps_an_older_title_only_session() {
+    let env = support::TestEnv::new();
+    let root = timed_opencode(
+        &env,
+        "oc-oldest",
+        &[
+            ("s-title", LONG_NAME, 1_000),
+            ("s-body", "body only", 2_000),
+        ],
+    );
+    let cache = env.root("cache");
+    let config = env.write_json(
+        "oc-oldest.json",
+        &config_value(vec![source("oc", "opencode", &root)], vec!["oc"], &cache),
+    );
+    index_all(&load_config(&config).unwrap(), None, false).unwrap();
+
+    let response = search(
+        &config,
+        json!({
+            "query": LONG_NAME, "mode": "exact", "sources": ["oc"],
+            "order": "oldest", "limit": 1
+        }),
+    );
+    assert_eq!(results(&response).len(), 1, "{response}");
+    assert_eq!(session_of(&results(&response)[0]), "s-title", "{response}");
+}
+
+// ---------------------------------------------------------------------------
+// B4: a stale schema is never "healthy"; a half migration is recoverable
+// ---------------------------------------------------------------------------
+
+fn source_config(config: &Path, id: &str) -> agent_memory::recall::config::SourceConfig {
+    load_config(config)
+        .unwrap()
+        .sources
+        .into_iter()
+        .find(|source| source.source_id == id)
+        .expect("source")
+}
+
+#[test]
+fn a_v3_index_is_not_healthy_and_rebuilds_explicitly() {
+    let env = support::TestEnv::new();
+    let root = opencode_fixture(&env);
+    let cache = env.root("cache");
+    let config = env.write_json(
+        "schema-stale.json",
+        &config_value(vec![source("oc", "opencode", &root)], vec!["oc"], &cache),
+    );
+    let parsed = load_config(&config).unwrap();
+    index_all(&parsed, None, false).unwrap();
+    let path = index_path(&cache, "oc");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute(
+            "UPDATE meta SET value = '3' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+    }
+    let source = source_config(&config, "oc");
+    let (status, code, value) = freshness::health_report(&parsed, &source, &path);
+    assert_eq!(status, "schema_stale", "{value}");
+    assert_eq!(code, 8, "{value}");
+
+    let response = exact(&config, LONG_NAME, "oc", 10);
+    let detail = &response["source_status"][0]["detail"]["exact"];
+    assert_eq!(detail["cause"], json!("index_schema_version"), "{response}");
+
+    let reports = index_all(&parsed, None, false).unwrap();
+    assert_eq!(reports[0].reason.as_deref(), Some("index_schema_changed"));
+    assert_eq!(
+        hits_for(&exact(&config, LONG_NAME, "oc", 10), "s-long").len(),
+        1
+    );
+}
+
+#[test]
+fn a_half_migrated_index_is_reported_and_recovers() {
+    let env = support::TestEnv::new();
+    let root = opencode_fixture(&env);
+    let cache = env.root("cache");
+    let config = env.write_json(
+        "schema-half.json",
+        &config_value(vec![source("oc", "opencode", &root)], vec!["oc"], &cache),
+    );
+    let parsed = load_config(&config).unwrap();
+    index_all(&parsed, None, false).unwrap();
+    let path = index_path(&cache, "oc");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute("DELETE FROM meta", []).unwrap();
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES \
+             ('schema_version', '4'), ('migration_state', 'half_migrated')",
+            [],
+        )
+        .unwrap();
+    }
+    let source = source_config(&config, "oc");
+    let (status, code, value) = freshness::health_report(&parsed, &source, &path);
+    assert_eq!(status, "schema_half_migrated", "{value}");
+    assert_eq!(code, 8, "{value}");
+
+    let response = exact(&config, LONG_NAME, "oc", 10);
+    let detail = &response["source_status"][0]["detail"]["exact"];
+    assert_eq!(
+        detail["cause"],
+        json!("index_schema_half_migrated"),
+        "{response}"
+    );
+
+    let reports = index_all(&parsed, None, false).unwrap();
+    assert_eq!(reports[0].reason.as_deref(), Some("index_schema_changed"));
+    assert_eq!(
+        hits_for(&exact(&config, LONG_NAME, "oc", 10), "s-long").len(),
+        1
+    );
+}
+

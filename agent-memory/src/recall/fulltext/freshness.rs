@@ -652,6 +652,22 @@ pub fn health_report(
         }
     };
     let expected = super::projector_version(source.kind);
+    if meta.schema_version != super::INDEX_SCHEMA_VERSION {
+        out.insert("status".into(), json!("schema_stale"));
+        out.insert(
+            "hint".into(),
+            json!("run agent-memory index --rebuild (schema_version is stale)"),
+        );
+        return ("schema_stale".into(), 8, Value::Object(out));
+    }
+    if super::schema_migration_state(&index).as_deref() == Some(super::MIGRATION_HALF) {
+        out.insert("status".into(), json!("schema_half_migrated"));
+        out.insert(
+            "hint".into(),
+            json!("run agent-memory index --rebuild (layout migration did not finish)"),
+        );
+        return ("schema_half_migrated".into(), 8, Value::Object(out));
+    }
     out.insert(
         "projector".into(),
         json!({"expected": expected, "stored": meta.projector_version, "matches": meta.projector_version == expected}),

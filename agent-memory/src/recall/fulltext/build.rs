@@ -299,6 +299,12 @@ pub fn index_source(
                 None => super::vectors::VectorReport::skipped("embedding_not_configured"),
             };
             let vector_value = serde_json::to_value(&vector_report).unwrap_or(Value::Null);
+            let labels_changed = stats
+                .detail
+                .as_ref()
+                .and_then(|detail| detail.get("labels_changed"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
             match stats.detail.as_mut() {
                 Some(Value::Object(map)) => {
                     map.insert("vectors".into(), vector_value);
@@ -315,7 +321,7 @@ pub fn index_source(
                 path: Some(path.to_string_lossy().to_string()),
                 status: if stats.rebuilt {
                     "built".to_string()
-                } else if stats.added > 0 || stats.removed > 0 {
+                } else if stats.added > 0 || stats.removed > 0 || labels_changed > 0 {
                     "updated".to_string()
                 } else {
                     "unchanged".to_string()
@@ -984,7 +990,12 @@ fn rebuild_reason(
     fallback: Option<&FallbackIdentity>,
 ) -> Option<&'static str> {
     let meta = previous?;
-    if meta.schema_version != INDEX_SCHEMA_VERSION {
+    if meta.schema_version != INDEX_SCHEMA_VERSION
+        || (meta.source_id.is_empty() && meta.source_root.is_empty())
+    {
+        // The second shape is the marker-only meta a layout migration commits
+        // before the rebuild that fills it: its version is current but it has no
+        // source identity yet.
         return Some("index_schema_changed");
     }
     if meta.source_id != source.source_id
@@ -3642,6 +3653,40 @@ fn load_session_titles(conn: &Connection) -> rusqlite::Result<BTreeMap<String, S
     Ok(titles)
 }
 
+/// Persist labels observed by a build even when the carrier that carries them
+/// produced no new unit.
+///
+/// An append-only rollout can gain a title record (`ai-title`, an AI title, a
+/// DSH `session/title` event) without gaining a body row. A Codex thread title
+/// can change in the state database while its rollout is byte-identical. In both
+/// cases `Writer::insert` never runs, so the label would keep its old value.
+/// This pass compares the small label map with `sessions` and writes only real
+/// changes, preserving a no-change round's zero-write property.
+fn refresh_session_labels(
+    conn: &Connection,
+    titles: &BTreeMap<String, String>,
+) -> rusqlite::Result<u64> {
+    let existing = load_session_titles(conn)?;
+    let mut changed = 0u64;
+    for (session_id, title) in titles {
+        let title = title.trim();
+        if title.is_empty() || title == session_id {
+            continue;
+        }
+        if existing.get(session_id).map(String::as_str) == Some(title) {
+            continue;
+        }
+        conn.execute(
+            "INSERT INTO sessions(session_id, title, session_kind) VALUES \
+             (?1, ?2, COALESCE((SELECT session_kind FROM sessions WHERE session_id = ?1), 'interactive')) \
+             ON CONFLICT(session_id) DO UPDATE SET title = excluded.title",
+            params![session_id, title],
+        )?;
+        changed += 1;
+    }
+    Ok(changed)
+}
+
 fn build_jsonl(
     source: &SourceConfig,
     index_path: &Path,
@@ -3866,6 +3911,10 @@ fn build_jsonl(
         archive_report = super::fallback::apply_jsonl(context, source, &mut writer, &mut titles)
             .unwrap_or_else(|error| super::fallback::Report::failed(error));
     }
+    // Persist labels seen this round even when the carrier produced no unit
+    // (a title-only append, or a Codex thread title in the external index).
+    let labels_changed = refresh_session_labels(&tx, &titles)
+        .map_err(|error| BuildError::Failed(format!("session labels refresh failed: {error}")))?;
 
     let finalize = cost::phase("finalize");
     let counts = finish_counts(&tx, newest_floor(previous.as_ref()))
@@ -3897,6 +3946,9 @@ fn build_jsonl(
         .map_err(|error| BuildError::Failed(format!("index commit failed: {error}")))?;
 
     let mut detail = json!({ "files": watermark.files.len() });
+    if labels_changed > 0 {
+        detail["labels_changed"] = json!(labels_changed);
+    }
     if skipped_oversize > 0 {
         detail["skipped_oversize"] = json!(skipped_oversize);
     }

@@ -189,9 +189,9 @@ pub fn column_expression(columns: &[&str], expression: &str) -> String {
 
 /// Label-channel candidates kept per query (one representative per session).
 pub const TITLE_SESSION_LIMIT: usize = 50;
-/// Label-table rows one query may read. One row is one session, so this is a
-/// session count, not a unit count.
-pub const TITLE_SCAN_LIMIT: usize = 2_000;
+// The label index has one row per session. A query scans every matching row
+// (the table is bounded by the source's session count); the result limit is
+// applied after filters, so a filtered-out session never consumes a slot.
 
 // ---------------------------------------------------------------------------
 // session_kind rules (named so they can be adjusted in one place)
@@ -1377,20 +1377,56 @@ const KNOWN_TABLES: [&str; 7] = [
     "session_titles",
 ];
 
+/// `meta.migration_state` value written when a layout migration has replaced
+/// the old tables but the rebuild that fills them has not committed yet.
+pub const MIGRATION_HALF: &str = "half_migrated";
+
 fn migrate_layout(conn: &Connection) -> rusqlite::Result<()> {
+    migrate_layout_inner(conn, None)
+}
+
+/// Drop every table of an index written by an older layout and leave a marker
+/// that the rebuild is still owed.
+///
+/// The drops and the marker are one transaction: an interruption before the
+/// commit leaves the old file untouched (the next open retries), and an
+/// interruption after it leaves `migration_state=half_migrated`, which both
+/// queries and `index-health` report as "rebuild required" instead of losing the
+/// version key. `fail_after_drops` exists only for the rollback test.
+fn migrate_layout_inner(
+    conn: &Connection,
+    fail_after_drops: Option<usize>,
+) -> rusqlite::Result<()> {
     let stale = match meta_schema_version(conn) {
         // A file without a `meta` table is fresh (or foreign): create_schema
         // below decides.
         None => false,
-        Some(version) => version != INDEX_SCHEMA_VERSION,
+        Some(version) => {
+            version != INDEX_SCHEMA_VERSION
+                || schema_migration_state(conn).as_deref() == Some(MIGRATION_HALF)
+        }
     };
     if !stale {
         return Ok(());
     }
-    for table in KNOWN_TABLES {
-        conn.execute(&format!("DROP TABLE IF EXISTS {table}"), [])?;
+    let tx = conn.unchecked_transaction()?;
+    for (index, table) in KNOWN_TABLES.iter().enumerate() {
+        tx.execute(&format!("DROP TABLE IF EXISTS {table}"), [])?;
+        if fail_after_drops == Some(index + 1) {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ABORT),
+                Some("injected migration interruption".to_string()),
+            ));
+        }
     }
-    Ok(())
+    tx.execute_batch(&format!(
+        "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         DELETE FROM meta;
+         INSERT INTO meta(key, value) VALUES
+             ('schema_version', '{INDEX_SCHEMA_VERSION}'),
+             ('migration_state', '{MIGRATION_HALF}');"
+    ))?;
+    tx.commit()
 }
 
 /// Schema generation stored in an existing index, if it has one. Read before a
@@ -1426,8 +1462,20 @@ fn meta_schema_version(conn: &Connection) -> Option<u32> {
     .ok()
 }
 
+/// The half-migration marker, if present. Public so `index-health` and query
+/// state can agree on the same explanation.
+pub fn schema_migration_state(conn: &Connection) -> Option<String> {
+    conn.query_row(
+        "SELECT value FROM meta WHERE key = 'migration_state'",
+        [],
+        |row| row.get::<_, String>(0),
+    )
+    .ok()
+}
+
 /// A writable index handle. The caller owns the transaction. An existing file
-/// from an older layout generation is cleared first (the caller rebuilds).
+/// from an older layout generation is cleared first (the caller rebuilds), with
+/// the drop and the half-migration marker committed atomically.
 pub fn open_writable(path: &Path) -> rusqlite::Result<Connection> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|err| {
@@ -1473,6 +1521,12 @@ pub fn index_state(conn: &Connection, expected_projector: &str) -> &'static str 
     let Ok(Some(meta)) = IndexMeta::load(conn) else {
         return "migrated_only";
     };
+    if meta.schema_version != INDEX_SCHEMA_VERSION {
+        return "schema_stale";
+    }
+    if schema_migration_state(conn).as_deref() == Some(MIGRATION_HALF) {
+        return "schema_half_migrated";
+    }
     if meta.last_build_failed {
         return "rebuild_failed";
     }
@@ -1569,6 +1623,12 @@ pub fn open_for_query(
     };
     if meta.schema_version != INDEX_SCHEMA_VERSION {
         return (conn, path, IndexState::Stale("index_schema_version"));
+    }
+    if schema_migration_state(&conn).as_deref() == Some(MIGRATION_HALF) {
+        // The migration committed but the rebuild that fills the new layout
+        // did not: the version key is present so the cause must be the marker,
+        // not `index_meta_missing`.
+        return (conn, path, IndexState::Stale("index_schema_half_migrated"));
     }
     if meta.source_id != source.source_id || meta.source_root != source.root {
         return (conn, path, IndexState::Stale("source_identity_mismatch"));
@@ -2174,6 +2234,34 @@ mod tests {
     /// the row's total token count, so a label column in `units` would change
     /// body scores by title length (measured: it flipped a body ranking). This
     /// pin fails if the label ever moves back into the unit row.
+    #[test]
+    fn layout_migration_rolls_back_when_interrupted_after_a_drop() {
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory db");
+        conn.execute_batch(
+            "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO meta VALUES ('schema_version', '3');
+             CREATE TABLE units (text TEXT);",
+        )
+        .expect("v3 fixture");
+        let error = migrate_layout_inner(&conn, Some(1)).expect_err("interruption");
+        assert!(
+            error.to_string().contains("injected migration interruption"),
+            "{error}"
+        );
+        // The whole migration is one transaction: the first DROP and the version
+        // row are still exactly where they were.
+        assert_eq!(meta_schema_version(&conn), Some(3));
+        let units: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'units'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("sqlite_master");
+        assert_eq!(units, 1, "the dropped table must be rolled back");
+        assert_eq!(schema_migration_state(&conn), None);
+    }
+
     #[test]
     fn the_label_index_is_its_own_table_and_units_carry_no_label_terms() {
         let conn = rusqlite::Connection::open_in_memory().expect("in-memory db");

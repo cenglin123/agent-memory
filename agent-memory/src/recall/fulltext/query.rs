@@ -31,7 +31,7 @@ use super::row::{Row, ROW_COLUMNS};
 const ROW_COLUMNS_COUNT: usize = 20;
 use super::{
     column_expression, fts_phrase, match_expression, open_for_query, parse_terms, IndexMeta, Order,
-    Term, BODY_CHANNELS, CANDIDATE_WINDOW, TITLE_SCAN_LIMIT, TITLE_SESSION_LIMIT, TITLE_TABLE,
+    Term, BODY_CHANNELS, CANDIDATE_WINDOW, TITLE_SESSION_LIMIT, TITLE_TABLE,
     TITLE_TABLE_BM25,
 };
 use crate::recall::config::{RecallConfig, SourceConfig, SourceKind};
@@ -101,6 +101,14 @@ pub struct FallbackReason {
     /// legacy scan). The caller merges these into the scan outcome; they are
     /// never a reason to skip the scan.
     pub title_hits: Vec<SourceHit>,
+    /// Label sessions the short-term channel examined.
+    pub title_sessions_scanned: u64,
+    /// Label sessions the short-term channel represented (before page merge).
+    pub title_sessions: u64,
+    /// More labelled sessions qualified than the page prefix kept.
+    pub title_sessions_clipped: bool,
+    /// The label scan itself stopped at its safety cap.
+    pub title_scan_clipped: bool,
 }
 
 impl FallbackReason {
@@ -109,6 +117,10 @@ impl FallbackReason {
             code: state.reason().unwrap_or(INDEX_REASON_CORRUPT),
             detail: state.detail().map(str::to_string),
             title_hits: Vec::new(),
+            title_sessions_scanned: 0,
+            title_sessions: 0,
+            title_sessions_clipped: false,
+            title_scan_clipped: false,
         }
     }
 
@@ -117,6 +129,10 @@ impl FallbackReason {
             code: SHORT_TERMS_FALLBACK,
             detail: None,
             title_hits: Vec::new(),
+            title_sessions_scanned: 0,
+            title_sessions: 0,
+            title_sessions_clipped: false,
+            title_scan_clipped: false,
         }
     }
 }
@@ -160,11 +176,33 @@ pub fn search(
             session_kinds: filters.session_kinds.as_deref(),
             order: filters.order,
         };
-        let title_hits =
-            session_label_channel(&conn, source, &terms, &rep, snippet_bytes, mark_origin)
-                .unwrap_or_default();
+        let title = match session_label_channel(&conn, &terms, &rep) {
+            Ok(title) => title,
+            Err(error) => {
+                // A broken label table must not turn the whole short query into
+                // an empty answer: fall back to the scan and disclose the cause.
+                return ExactSearch::Fallback(FallbackReason {
+                    code: INDEX_REASON_CORRUPT,
+                    detail: Some(format!("title_query_failed: {error}")),
+                    title_hits: Vec::new(),
+                    title_sessions_scanned: 0,
+                    title_sessions: 0,
+                    title_sessions_clipped: false,
+                    title_scan_clipped: false,
+                });
+            }
+        };
+        let title_hits: Vec<SourceHit> = title
+            .hits
+            .into_iter()
+            .map(|hit| hit.row.into_hit(source, &terms, snippet_bytes, mark_origin))
+            .collect();
         let mut reason = FallbackReason::short_terms();
         reason.title_hits = title_hits;
+        reason.title_sessions_scanned = title.matched_sessions;
+        reason.title_sessions = title.sessions;
+        reason.title_sessions_clipped = title.sessions_clipped;
+        reason.title_scan_clipped = title.scan_clipped;
         return ExactSearch::Fallback(reason);
     };
     let short: Vec<String> = terms
@@ -193,6 +231,10 @@ pub fn search(
                 code: INDEX_REASON_CORRUPT,
                 detail: Some(format!("index_query_failed: {error}")),
                 title_hits: Vec::new(),
+                title_sessions_scanned: 0,
+                title_sessions: 0,
+                title_sessions_clipped: false,
+                title_scan_clipped: false,
             })
         }
     }
@@ -256,10 +298,9 @@ fn run_query(
         ))
     })?;
 
-    let mut kept: Vec<SourceHit> = Vec::new();
+    let mut body_hits: Vec<SourceHit> = Vec::new();
     let mut group_counts: std::collections::BTreeMap<String, u64> = Default::default();
     let mut seen_sessions: std::collections::BTreeSet<String> = Default::default();
-    let mut body_sessions: std::collections::BTreeSet<String> = Default::default();
     let mut considered = 0u64;
     let mut dropped_short = 0u64;
     let mut window_clipped = false;
@@ -276,7 +317,6 @@ fn run_query(
             dropped_short += 1;
             continue;
         }
-        body_sessions.insert(row.session_id.clone());
         if filters.group_by_session {
             *group_counts.entry(row.session_id.clone()).or_insert(0) += 1;
             if !seen_sessions.insert(row.session_id.clone()) {
@@ -288,17 +328,27 @@ fn run_query(
             hit.score = score;
             hit.score_kind = SCORE_KIND_BM25;
         }
-        kept.push(hit);
-        if kept.len() >= needed {
-            window_clipped = true;
-            break;
-        }
+        body_hits.push(hit);
     }
+    // Only the first `needed` body rows can reach this page. The label channel
+    // still has to see the page-sized body set so it can deduplicate against it.
+    if body_hits.len() > needed {
+        window_clipped = true;
+    }
+    body_hits.truncate(needed);
+    let mut body_sessions: std::collections::BTreeSet<String> = body_hits
+        .iter()
+        .filter_map(|hit| hit.hit.locator.session_id.clone())
+        .collect();
+    // The label channel deduplicates against exactly the body rows that can
+    // reach this page, not against candidates the page cut discarded.
+    seen_sessions = body_sessions.clone();
 
     // ---- label channel -----------------------------------------------------
-    // One representative unit per matching session, appended after the body
-    // hits: a label match is a supporting signal and never outranks (or
-    // repeats) a body match.
+    // One representative unit per matching session. Label candidates are merged
+    // with the body candidates *before* the page is cut, so a title-only session
+    // that is newer/older than the last page row is not lost to a body-only
+    // `needed` window.
     let mut title_kept = 0u64;
     let rep = RepFilters {
         session_id: filters.session_id.as_deref(),
@@ -327,6 +377,7 @@ fn run_query(
                 .then_with(|| left.row.rowid.cmp(&right.row.rowid)),
         });
     }
+    let mut title_added: Vec<SourceHit> = Vec::new();
     for TitleHit { row, score } in title_hits {
         if body_sessions.contains(&row.session_id) || !seen_sessions.insert(row.session_id.clone())
         {
@@ -341,12 +392,27 @@ fn run_query(
             hit.score = Some(score);
             hit.score_kind = SCORE_KIND_BM25;
         }
-        kept.push(hit);
+        title_added.push(hit);
         title_kept += 1;
-        if kept.len() >= needed {
-            window_clipped = true;
-            break;
-        }
+    }
+
+    let mut kept = body_hits;
+    kept.extend(title_added);
+    if filters.order != Order::Relevance {
+        kept.sort_by(|left, right| match filters.order {
+            Order::Oldest => left
+                .sort_time
+                .cmp(&right.sort_time)
+                .then_with(|| left.sort_id.cmp(&right.sort_id)),
+            _ => right
+                .sort_time
+                .cmp(&left.sort_time)
+                .then_with(|| left.sort_id.cmp(&right.sort_id)),
+        });
+    }
+    if kept.len() > needed {
+        window_clipped = true;
+        kept.truncate(needed);
     }
 
     if filters.group_by_session {
@@ -495,7 +561,8 @@ pub(crate) struct TitleChannel {
     pub(crate) matched_sessions: u64,
     /// Sessions the channel returned a representative for.
     pub(crate) sessions: u64,
-    /// The scan stopped at [`TITLE_SCAN_LIMIT`]; later rows were not looked at.
+    /// Reserved for a future scan cap; the current channel scans every label
+    /// row and bounds only the result list (`TITLE_SESSION_LIMIT`).
     pub(crate) scan_clipped: bool,
     /// The scan stopped at [`TITLE_SESSION_LIMIT`] sessions; more may exist.
     pub(crate) sessions_clipped: bool,
@@ -539,7 +606,7 @@ pub(crate) fn title_channel(
         values.push(Box::new(session_id.to_string()));
         sql.push_str(&format!(" AND session_id = ?{}", values.len()));
     }
-    sql.push_str(&format!(" ORDER BY rank LIMIT {TITLE_SCAN_LIMIT}"));
+    sql.push_str(" ORDER BY rank");
     let mut hits: Vec<TitleHit> = Vec::new();
     let mut matched_sessions = 0u64;
     let mut sessions_clipped = false;
@@ -561,22 +628,28 @@ pub(crate) fn title_channel(
                 }
             }
             let Some(row) = representative_unit(conn, &session_id, rep)? else {
+                // A label match whose whole session fails the request filters
+                // consumes no result slot: the limit is applied after this
+                // filter, not to the raw FTS row stream.
                 continue;
             };
-            hits.push(TitleHit { row, score });
-            if hits.len() >= TITLE_SESSION_LIMIT {
+            if hits.len() < TITLE_SESSION_LIMIT {
+                hits.push(TitleHit { row, score });
+            } else {
+                // A further session that would have qualified proves the page
+                // is a bounded prefix; disclose it instead of dropping it
+                // silently.
                 sessions_clipped = true;
                 break;
             }
         }
     }
-    let scan_clipped = matched_sessions as usize >= TITLE_SCAN_LIMIT;
     let sessions = hits.len() as u64;
     Ok(TitleChannel {
         hits,
         matched_sessions,
         sessions,
-        scan_clipped,
+        scan_clipped: false,
         sessions_clipped,
     })
 }
@@ -588,14 +661,11 @@ pub(crate) fn title_channel(
 /// label table can be scanned cheaply. The hit is still a real unit of the
 /// session (its representative), so the returned ref reads back like any other
 /// hit.
-fn session_label_channel(
+pub(crate) fn session_label_channel(
     conn: &Connection,
-    source: &SourceConfig,
     terms: &[Term],
     rep: &RepFilters<'_>,
-    snippet_bytes: usize,
-    mark_origin: bool,
-) -> rusqlite::Result<Vec<SourceHit>> {
+) -> rusqlite::Result<TitleChannel> {
     let needles: Vec<String> = terms.iter().map(|term| fold_ascii(&term.text)).collect();
     let mut sql = String::from(
         "SELECT session_id, title FROM sessions \
@@ -617,6 +687,8 @@ fn session_label_channel(
         }
     }
     let mut hits = Vec::new();
+    let mut scanned = 0u64;
+    let mut sessions_clipped = false;
     {
         let mut statement = conn.prepare(&sql)?;
         let params: Vec<&dyn ToSql> = values.iter().map(|value| value.as_ref()).collect();
@@ -628,16 +700,26 @@ fn session_label_channel(
             if !needles.iter().all(|needle| folded.contains(needle.as_str())) {
                 continue;
             }
+            scanned += 1;
             let Some(unit) = representative_unit(conn, &session_id, rep)? else {
                 continue;
             };
-            hits.push(unit.into_hit(source, terms, snippet_bytes, mark_origin));
-            if hits.len() >= TITLE_SESSION_LIMIT {
+            if hits.len() < TITLE_SESSION_LIMIT {
+                hits.push(TitleHit { row: unit, score: 0.0 });
+            } else {
+                sessions_clipped = true;
                 break;
             }
         }
     }
-    Ok(hits)
+    let sessions = hits.len() as u64;
+    Ok(TitleChannel {
+        hits,
+        matched_sessions: scanned,
+        sessions,
+        scan_clipped: false,
+        sessions_clipped,
+    })
 }
 
 /// One readable unit of `session_id` that satisfies the request filters.

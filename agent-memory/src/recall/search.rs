@@ -1027,12 +1027,20 @@ fn run_source_inner(
             code: crate::recall::contract::INDEX_REASON_STALE,
             detail: Some("host_instr_file_set_changed".to_string()),
             title_hits: Vec::new(),
+            title_sessions_scanned: 0,
+            title_sessions: 0,
+            title_sessions_clipped: false,
+            title_scan_clipped: false,
         });
     let mut hybrid_fallback: Option<fulltext::query::FallbackReason> =
         host_instr_stale_index.then(|| fulltext::query::FallbackReason {
             code: crate::recall::contract::INDEX_REASON_STALE,
             detail: Some("host_instr_file_set_changed".to_string()),
             title_hits: Vec::new(),
+            title_sessions_scanned: 0,
+            title_sessions: 0,
+            title_sessions_clipped: false,
+            title_scan_clipped: false,
         });
     if mode == SearchMode::Exact
         && source.kind.is_indexable()
@@ -1394,6 +1402,16 @@ fn annotate_exact_fallback(
         // key a caller cannot tell the page was extended by the label channel.
         block["title_hits"] = Value::from(title_hits);
     }
+    if reason.title_sessions_scanned > 0 {
+        block["title_sessions_scanned"] = Value::from(reason.title_sessions_scanned);
+        block["title_sessions"] = Value::from(reason.title_sessions);
+    }
+    if reason.title_sessions_clipped {
+        block["title_sessions_clipped"] = Value::Bool(true);
+    }
+    if reason.title_scan_clipped {
+        block["title_scan_clipped"] = Value::Bool(true);
+    }
     detail.insert("exact".into(), block);
     if !detail.contains_key("reason") {
         detail.insert("reason".into(), Value::String(reason.code.to_string()));
@@ -1429,6 +1447,16 @@ fn annotate_hybrid_fallback(
     }
     if title_hits > 0 {
         block["title_hits"] = Value::from(title_hits);
+    }
+    if reason.title_sessions_scanned > 0 {
+        block["title_sessions_scanned"] = Value::from(reason.title_sessions_scanned);
+        block["title_sessions"] = Value::from(reason.title_sessions);
+    }
+    if reason.title_sessions_clipped {
+        block["title_sessions_clipped"] = Value::Bool(true);
+    }
+    if reason.title_scan_clipped {
+        block["title_scan_clipped"] = Value::Bool(true);
     }
     detail.insert("hybrid".into(), block);
     if !detail.contains_key("reason") {

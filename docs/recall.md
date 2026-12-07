@@ -992,49 +992,76 @@ match by the row's total token count across every column, so a label stored in
 the unit row dilutes that unit's body score by the label's length — measured on a
 two-row fixture, adding the label column flipped a body ranking even with the
 label weighted `0.0`. Keeping labels in their own table leaves body scoring
-byte-identical to the pre-label index (`bm25(units)` over the same columns).
+identical for the same body corpus and the same matched rows (`bm25(units)` over
+the same columns); it is not a claim that two indexes with different bodies score
+the same.
 
 One query is answered by two channels:
 
 | channel | source | result |
 |---|---|---|
 | body | the three body columns of `units` (`text` / `tool_input` / `tool_output`) | unchanged: one hit per matching unit |
-| label | `session_titles MATCH …` | **one hit per session** (its representative unit), appended after the body hits in the per-source list; the final page order still follows the request |
+| label | `session_titles MATCH …` | **one hit per session** (its representative unit); merged into the page before the page limit is applied |
 
 - **One row per session, by construction.** A 300-unit session contributes one
-  label row, so the channel cannot flood a page. The scan reads at most
-  `TITLE_SCAN_LIMIT = 2 000` label rows and returns at most
-  `TITLE_SESSION_LIMIT = 50` sessions, then loads each representative unit by
-  rowid (the newest unit that satisfies the request filters, chosen through the
-  narrow `doc_keys` table). A session the body channel already returned is not
-  repeated.
+  label row, so the channel cannot flood a page. The channel scans every matching
+  label row (the table has one row per session), applies the request filters and
+  the short-term verification first, and only then keeps at most
+  `TITLE_SESSION_LIMIT = 50` sessions. A filtered-out session consumes no slot,
+  so a valid session behind any number of filtered matches is still found.
 - **The body window is protected.** The body `MATCH` never sees the label table
-  and the label scan has its own limits, so a repeated label cannot push body
+  and the label scan has its own result cap, so a repeated label cannot push body
   hits out of `CANDIDATE_WINDOW` (exact) or `HYBRID_BRANCH_WINDOW` (hybrid).
-- **Ordering.** `order: "relevance"` and the hybrid lexical branch place body
-  candidates before label candidates: the ordering is structural, not a numeric
-  weight (a label hit reports the label table's own bm25, which is a different
-  corpus and is not comparable with a body score). `newest`/`oldest` stay time
-  orders by contract: a label hit takes its representative unit's timestamp like
-  any other hit.
+- **Ordering.** `newest`/`oldest` merge body and label candidates by time
+  **before** the page is cut, so a title-only session that is actually the newest
+  (or oldest) match is on the page. In `order: "relevance"` the exact channel
+  keeps body hits in their BM25 order and appends label hits after them (the label
+  table's BM25 is a different corpus and is not compared with a body score). In
+  hybrid mode, body candidates enter the lexical candidate list ahead of label
+  candidates, but reciprocal-rank fusion still combines them with the semantic
+  rank; a label-only candidate can therefore outrank a body candidate when its
+  semantic rank is better. The earlier "body always wins" wording was too strong.
 - **Short terms.** A term shorter than the trigram minimum cannot enter `MATCH`.
   The narrow `sessions` table (one row per session, maintained by the index
   writer) answers those from the label, and the hit is that session's
   representative unit; the outcome keeps `short_terms_fallback` visible and
-  discloses the appended rows as `detail.exact.title_hits`.
+  discloses the appended rows as `detail.exact.title_hits`. A broken label table
+  is reported as a fallback cause instead of being swallowed into an empty title
+  result.
+- **Label persistence.** A Codex thread title lives outside the rollout, and a
+  Claude/WorkBuddy `ai-title` line can be the only new record in a carrier. The
+  build refreshes the label table from the observed title map on every changed
+  round even when no unit was inserted; a round whose labels and units are both
+  unchanged writes nothing.
 - **Readback.** A hit from either label path is an ordinary unit ref, so
   `memory_read` returns the body — the label itself is never the readable text.
 - **Disclosure.** `detail.exact` reports `title_sessions_scanned` (label rows
   read), `title_sessions` (sessions the channel represented), `title_hits` (rows
-  appended after the body hits) and `title_scan_clipped` /
-  `title_sessions_clipped`; `detail.hybrid` reports `title_candidates`.
+  merged into the page) and `title_sessions_clipped` when more than 50 sessions
+  qualified; the same keys are used when a short-term query is answered by the
+  legacy scan. `detail.hybrid` reports `title_sessions_scanned`,
+  `title_sessions`, `title_candidates` and `title_sessions_clipped`. The scan
+  itself is not capped, so `title_scan_clipped` is reserved and stays absent.
+- **Case folding limit.** The trigram tokenizer and the short-term verifier fold
+  ASCII case only. A title containing `Éx` does not match a query `éx` unless the
+  host wrote the same bytes; non-ASCII case folding is not supported.
 
 **Rebuild required.** `INDEX_SCHEMA_VERSION` is `4`. An FTS5 table cannot gain a
 column in place and the new label table/column has to be built, so an index
 written by version 3 is dropped and rebuilt by the next `agent-memory index`
 (`reason: index_schema_changed`); until then queries report `INDEX_STALE`
 (`detail.exact.cause = "index_schema_version"`) and fall back to the scan, which
-cannot answer from a label. The cost is exactly one ordinary full build of each
+cannot answer from a label. The layout migration is atomic: the old tables are
+dropped and a `meta(schema_version=4, migration_state=half_migrated)` marker is
+written in one transaction. An interruption before that commit leaves the
+version-3 file untouched and the next open retries; an interruption after it
+leaves the half marker, so queries report `INDEX_STALE` with
+`detail.exact.cause = "index_schema_half_migrated"` and `index-health` reports
+`schema_half_migrated` (exit 8, rebuild hint) instead of `index_meta_missing` or a
+healthy index. `index-health` also reports a version-3 index as `schema_stale`;
+it never calls an index healthy that queries would refuse.
+
+The cost is exactly one ordinary full build of each
 source (the same work as `--rebuild`), picked up by the scheduled refresh task on
 its next round; no manual step is needed. The projector versions of the sources
 whose label projection changed (Claude Code, WorkBuddy, Codex) are bumped too, so

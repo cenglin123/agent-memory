@@ -3,18 +3,18 @@
 六行摘要：
 
 1. 新增 `session_titles`（FTS5，**每会话一行**）作为会话标题索引，`units.title` 保留为展示副本；`INDEX_SCHEMA_VERSION` 3 → 4，旧索引按既有机制整源重建。
-2. 查询拆两个通道：正文（`units` 的三个正文列，评分与改前逐字节一致）+ 标签（`session_titles`，命中后按会话取一条代表条目）。
+2. 查询拆两个通道：正文（`units` 的三个正文列；同一正文语料、同一命中行下 BM25 与改前一致）+ 标签（`session_titles`，命中后按会话取一条代表条目）。
 3. 标题**不**放进 `units` 行：FTS5 `bm25()` 用整行 token 数做长度归一，标题列会按标题长度稀释正文分值——实测把 `s-main`/`s-worker` 的正文顺序反转，且把标题权重设成 0 也无法避免。
-4. 排序保证是结构性的（正文候选在前、标签候选在后），不依赖跨语料不可比的数值；标题命中在分页前折叠，50 会话 / 2000 行上限。
-5. 短于 trigram 最小长度的词由窄表 `sessions`（每会话一行）回答；Claude `ai-title`、WorkBuddy AI 标题、Codex 线程标题、DSH `session/title`、Hermes `sessions.title` 成为会话标签。
-6. 新增 6 个 exact 侧用例（含 1 个 bm25 稀释回归）+ 7 个逐源用例全绿；标题命中是普通 unit ref，`memory_read` 回读正文。
+4. 时间序先把正文与标签候选合并再切页；标签上限在过滤/去重之后才消耗，所有通道都披露 `title_sessions_clipped`。Hybrid 的正文候选先进入词法列表，但 RRF 仍可能被语义 rank 反超，文档按实际行为表述。
+5. 短于 trigram 最小长度的词由窄表 `sessions`（每会话一行）回答；Claude `ai-title`、WorkBuddy AI 标题、Codex 线程标题、DSH `session/title`、Hermes `sessions.title` 成为会话标签。标题记录即使不产生 unit 也会刷新标签；无变化轮次不写索引。
+6. 审计返工见 §7：B1 标题持久化、B2 限额与披露、B3 时间页、B4 原子迁移，均带可证伪回归用例。
 
 ## 1. 设计与改动面
 
 | 位置 | 改动 |
 |---|---|
-| `src/recall/fulltext/mod.rs` | 新表 `session_titles(title_text, session_id, title)`；`INDEX_SCHEMA_VERSION = 4`；`TITLE_TABLE` / `TITLE_TABLE_BM25` / `BODY_CHANNELS` / `column_expression` / `TITLE_SESSION_LIMIT = 50` / `TITLE_SCAN_LIMIT = 2000`；`KNOWN_TABLES` 加表；Claude/WorkBuddy/Codex projector 版本升级 |
-| `src/recall/fulltext/build.rs` | Writer 维护 `sessions`（每会话一行标签）；finalize 时把 `session_titles` 同步成 `sessions` 的纯函数（内容相同则不写）；`units` 写回 20 列原布局 |
+| `src/recall/fulltext/mod.rs` | 新表 `session_titles(title_text, session_id, title)`；`INDEX_SCHEMA_VERSION = 4`；`TITLE_TABLE` / `TITLE_TABLE_BM25` / `BODY_CHANNELS` / `column_expression` / `TITLE_SESSION_LIMIT = 50`；`KNOWN_TABLES` 加表；Claude/WorkBuddy/Codex projector 版本升级；迁移单事务 + `migration_state=half_migrated` |
+| `src/recall/fulltext/build.rs` | Writer 维护 `sessions`（每会话一行标签）；`refresh_session_labels` 在 unit 无变化时也持久化观察到的标题；finalize 时把 `session_titles` 同步成 `sessions` 的纯函数（内容相同则不写）；`units` 写回 20 列原布局 |
 | `src/recall/fulltext/query.rs` | 正文通道（列过滤 + `bm25(units)`）；`title_channel()`（`session_titles` rank 序 → 代表条目）；`session_label_channel()`（短词走 `sessions`）；`RepFilters` / `representative_unit`（过滤器作用于代表条目）；`detail.exact.title_*` |
 | `src/recall/fulltext/hybrid.rs` | 词法分支只匹配 `units`；`title_branch()` 的标签候选接在正文候选之后（RRF 排名更靠后）；门槛按候选来源取覆盖证据；`detail.hybrid.title_candidates` |
 | `src/recall/fulltext/fallback.rs` | archive-fallback 复用同一标签维护 |
@@ -27,8 +27,8 @@
 
 - **展示与检索分离**：`units.title` 永远原样返回；`session_titles.title_text` 只参与标签 `MATCH`。
 - **一条会话一条代表**：标签表本身就是每会话一行；代表条目 = 满足请求过滤器的会话 unit（默认最新），由 `doc_keys` 窄表选出，ref 与正文命中同构。
-- **正文窗口隔离**：正文 `MATCH` 看不到标签表，标签扫描有自己的上限，300 个同标题 unit 不会把正文命中挤出 `CANDIDATE_WINDOW` / `HYBRID_BRANCH_WINDOW`。
-- **正文评分不变**：`units` 回到 20 列，`bm25(units)` 与改前一致；回归测试用“同正文不同标题长度”锁死这一点。
+- **正文窗口隔离**：正文 `MATCH` 看不到标签表，标签扫描有自己的结果上限，300 个同标题 unit 不会把正文命中挤出 `CANDIDATE_WINDOW` / `HYBRID_BRANCH_WINDOW`。
+- **正文评分不变（限定条件）**：`units` 回到 20 列，同一正文语料、同一命中行下 `bm25(units)` 与改前一致；回归测试用“同正文不同标题长度”锁死这一点。不同正文语料之间不比较分值。
 
 ## 2. 实测排名对比
 
@@ -71,12 +71,22 @@
 | `workbuddy_ai_title_record_is_searchable` | AI 标题记录成为标签 |
 | `hermes_session_title_is_searchable` | `sessions.title` 成为标签 |
 | `a_repeated_title_does_not_flood_the_page` | 300 个同标题 unit → 1 条；正文命中仍在页内；页长仍受 `limit` 约束 |
+| `codex_thread_title_change_reaches_an_unchanged_rollout` | rollout 不变、外部线程标题改 → `labels_changed=1`、新标题命中、旧标题消失；再跑一轮 `unchanged` |
+| `claude_title_only_append_reaches_the_label_index` | 只追加 `ai-title`（无 unit）→ 新标题命中、旧标题消失 |
+| `workbuddy_title_only_append_reaches_the_label_index` | 只追加 AI 标题（无 unit）→ 新标题命中、旧标题消失 |
+| `a_late_valid_label_is_not_lost_to_a_raw_scan_limit` | 2001 个标签、前 2000 个被 `since` 过滤掉，第 2001 个唯一合格 → 必须命中 |
+| `short_label_cap_is_disclosed_in_exact_and_hybrid` | 51 个短词标签 → exact/hybrid 都出 50 条且 `title_sessions_clipped=true` |
+| `newest_page_keeps_a_newer_title_only_session` | `newest limit=1` 返回标题独有且最新的会话 |
+| `oldest_page_keeps_an_older_title_only_session` | `oldest limit=1` 返回标题独有且最旧的会话 |
+| `a_v3_index_is_not_healthy_and_rebuilds_explicitly` | `index-health` 报 `schema_stale`，查询报 `index_schema_version`，重建恢复 |
+| `a_half_migrated_index_is_reported_and_recovers` | `schema_half_migrated` + `index_schema_half_migrated`，重建恢复 |
 
-单元测试（`src/recall/fulltext/mod.rs`）：`the_label_index_is_its_own_table_and_units_carry_no_label_terms` 把 `units` 钉在 20 列（无 `title_text`）、`session_titles` 钉在 3 列，并断言 `bm25(session_titles, …)` 的权重个数与列数一致。
+单元测试（`src/recall/fulltext/mod.rs`）：`the_label_index_is_its_own_table_and_units_carry_no_label_terms` 把 `units` 钉在 20 列（无 `title_text`）、`session_titles` 钉在 3 列，并断言 `bm25(session_titles, …)` 的权重个数与列数一致；`layout_migration_rolls_back_when_interrupted_after_a_drop` 在第一次 `DROP` 后注入中断，断言事务回滚、版本号与表都还在。
 
 ## 4. 迁移与重建
 
 - **需要重建**：`INDEX_SCHEMA_VERSION = 4`。FTS5 表不能原地加列，`migrate_layout` 在写打开时丢弃旧表（含新增的 `session_titles`），`open_for_query` 对旧文件返回 `IndexState::Stale("index_schema_version")`；`rebuild_reason` 返回 `index_schema_changed`。
+- **原子迁移**：DROP 与 `meta(schema_version=4, migration_state=half_migrated)` 在同一事务提交；提交前中断 → 旧文件原样、下次重试；提交后中断 → 查询 `index_schema_half_migrated`、`index-health` `schema_half_migrated`，下一次 `index` 清理并重建后清除标记。v3 索引不再被 `index-health` 判健康（`schema_stale`）。
 - **谁触发**：`agent-memory index`（含 `--rebuild`、计划任务每 30 分钟一轮、`-BuildIndex` 首装）。重建前查询显式降级：`status=degraded` + `INDEX_STALE`，`detail.exact.cause = "index_schema_version"`，扫描能回答正文但回答不了标签。
 - **预计耗时**：等于该源一次普通全量构建（与 `--rebuild` 同工作量，且只发生一次，不与语料增长叠加）；计划任务通常下一轮完成，无需人工介入。构建耗时随该源行数线性增长，可用 `agent-memory index --source <id> --rebuild` 观察 `duration_ms`。
 - **projector 版本**：Claude Code、WorkBuddy、Codex 的标签投影变化各自升级（只让该源重建），其余源只受 `INDEX_SCHEMA_VERSION` 影响。
@@ -84,19 +94,54 @@
 
 ## 5. 风险与边界
 
-1. **bm25 行级长度归一**：这是本次改表结构的直接原因；`units` 不带标签，正文评分与改前逐字节一致，并由回归测试锁死。若将来有人把标签加回 `units`，该测试会立刻失败。
+1. **bm25 行级长度归一**：这是本次改表结构的直接原因；`units` 不带标签，同一正文语料、同一命中行下正文评分与改前一致，并由回归测试锁死。若将来有人把标签加回 `units`，该测试会立刻失败。
 2. **代表条目是会话级选择**：标签命中的 `timestamp`/`snippet` 来自代表 unit（默认该会话最新一条），不是“标题时间”；同一会话只出一条，宁可少而准，不铺满页面。
 3. **代表条目受过滤器约束**：`since`/`until`/`roles`/`kinds`/`session_kinds` 在选代表条目时生效（`doc_keys` + 载入后校验）；一个会话若所有 unit 都不满足过滤器则该命中缺失，这是有意为之。
 4. **短词通道成本**：`sessions` 每会话一行，扫描是 O(会话数)；代表条目按过滤器挑一条，单会话上限 64 行。
 5. **标签来源差异**：宿主没有标题时标签回落为 session id；这类会话不写标签行（与 `sessions` 的既有规则一致），只能按正文命中。
 6. **每轮写入**：`session_titles` 在 finalize 时由 `sessions` 同步；两张小表内容相同则不写，因此“无变化轮次不写索引”的既有性质保留（只多一次 O(会话数) 的读取）。
-7. **上限披露**：`title_scan_clipped` / `title_sessions_clipped` 为真时，标签命中可能少于实际匹配会话；正文命中不受影响。
+7. **上限披露**：标签通道在过滤后保留至多 50 个会话；更多合格会话时 `title_sessions_clipped=true`（exact 短词与 hybrid 都披露）。标签扫描本身不再有 2000 行硬上限，`title_scan_clipped` 保留但当前不会出现。
 8. **本机 live 索引未动**：本任务只改代码与文档，未重建、未发布、未装机；重建留在装机批次。
 
 ## 6. 验证记录
 
-- `cargo test --offline --test recall_fulltext --test recall_title --test recall_hybrid`：`recall_fulltext` 31 passed（1 ignored 为 200k 行性能用例）、`recall_hybrid` 21 passed、`recall_title` 7 passed。
+- `cargo test --offline --test recall_fulltext --test recall_title --test recall_hybrid`：`recall_fulltext` 31 passed（1 ignored 为 200k 行性能用例）、`recall_hybrid` 21 passed、`recall_title` 16 passed。
 - `cargo test --offline --test regression_matrix`：45 passed（增量索引与重建的等价性、滚动切片窗口、标签表 `session_titles` 的摘要一致）。
-- 全量 `cargo test --offline --tests`：64 个测试目标全部 `ok`，0 failed、0 error（含 `recall_fulltext` 31、`recall_title` 7、`recall_hybrid` 21、`regression_matrix` 45、`regression_matrix_archive` 5、`regression_matrix_capture` 6）。
-- 文档门禁 `python scripts/check_all.py --quiet`：通过（CHANGELOG、行数、记忆、死链）。`cargo fmt --check` 在基线即不干净（未改动的 `src/archive/mod.rs` 也有差异），未做全仓格式化，避免把无关文件卷进本次改动。
-- 说明：验证时工作树还并列着另外两条未提交工作流（call-surface 与 source-noise 的代码/文档），因此编译与测试是在“合并后的树”上做的；本任务的文件面见 §1，未回滚或改写其它工作流的改动。期间发现 `tests/recall_hybrid.rs` 的一条 `hint` 期望落后于同树代码，按其代码对齐（属另一条工作流的机械修正，已在本报告披露）。
+- 全量 `cargo test --offline --tests`：所有测试目标 `ok`，0 failed、0 error（`recall_title` 16、`recall_fulltext` 31、`recall_hybrid` 21、`regression_matrix` 45）。
+- `cargo clippy --all-targets`：通过（仅基线已有的 `GetFileInformationByHandle` 重复声明与 `hermes.rs` 未用 import 警告）。
+- 文档门禁 `python scripts/check_all.py --quiet`：通过（CHANGELOG、行数、记忆、死链）。
+- 说明：验证在 `0a4215e` 之上的独立 worktree 完成，避免主工作树里另一条未提交工作流（call-surface / source-noise）污染编译面。
+
+## 7. 审计返工（B1–B4）
+
+审计结论为 FAIL，本条逐条对应修复与回归。
+
+### B1 标题持久化缺口
+
+- 修复：新增 `refresh_session_labels`，在每个 JSONL 构建轮次结束后把本轮观察到的标签映射写回 `sessions`，与 unit 是否新增无关。Codex 从 `session_index.jsonl`/state db 读取标题后立即刷新；Claude `ai-title`、WorkBuddy AI 标题即使只追加一行、不产生 unit，也会被扫描到并刷新。比较现有 `sessions` 后只在真实变化时写，未变化轮次仍然零写。
+- 披露：`BuildReport.status` 在 `labels_changed > 0` 时为 `updated`，`detail.labels_changed` 给出条数。
+- 回归：`codex_thread_title_change_reaches_an_unchanged_rollout`（rollout 不变）、`claude_title_only_append_reaches_the_label_index`、`workbuddy_title_only_append_reaches_the_label_index`；每例都断言新标题命中、旧标题消失，Codex 例还断言下一轮 `unchanged`。
+
+### B2 限额静默漏召回
+
+- 修复：`title_channel` 去掉 `LIMIT 2000`，扫描全部匹配标签；先做短词校验、再做代表条目过滤，只有通过过滤的会话才占用 `TITLE_SESSION_LIMIT=50` 的结果槽。短词 `session_label_channel` 同样扫描全部 `sessions` 行，遇到第 51 个合格会话时置 `sessions_clipped`。
+- 披露：exact 索引路径继续写 `title_sessions_scanned` / `title_sessions` / `title_hits` / `title_sessions_clipped`；短词 exact 走 `FallbackReason` 携带 `title_sessions_scanned` / `title_sessions` / `title_sessions_clipped`，由 `annotate_exact_fallback` 合并披露；hybrid 的 `title_branch` 同时覆盖长词与短词，`detail.hybrid` 写同名键。
+- 回归：`a_late_valid_label_is_not_lost_to_a_raw_scan_limit`（2001 个标签，前 2000 个被 `since` 过滤，第 2001 个唯一合格必须命中）；`short_label_cap_is_disclosed_in_exact_and_hybrid`（51 个短词标签，exact/hybrid 都出 50 条并披露截断）。
+
+### B3 时间序丢最新/最旧标题独有会话
+
+- 修复：正文候选不再先填满 `needed` 再追加标签；正文与标签候选先合并，再按 `newest`/`oldest` 排序并截断到 `needed`。正文查询只取页所需窗口，标签通道按同一时间序选代表条目，所以标题独有且最新/最旧的会话能进入页。
+- 回归：`newest_page_keeps_a_newer_title_only_session`、`oldest_page_keeps_an_older_title_only_session`（`limit=1`，分别断言标题独有会话排第一）。
+
+### B4 v3→v4 半迁移
+
+- 修复：`migrate_layout_inner` 把全部 `DROP` 与
+  `meta(schema_version=4, migration_state=half_migrated)` 写入放在同一事务；提交前中断回滚旧文件，提交后中断留下可解释的 half 标记。`open_for_query` 对 half 标记返回 `index_schema_half_migrated`；`index_state`/`index-health` 对 v3 返回 `schema_stale`、对 half 返回 `schema_half_migrated`（exit 8 + rebuild hint），不再把查询会拒绝的 v3 判健康。下一次 `index` 清理并重建后，`IndexMeta::store` 重写 meta 清除标记。
+- 回归：单元 `layout_migration_rolls_back_when_interrupted_after_a_drop`（第一次 DROP 后中断，断言回滚）；集成 `a_v3_index_is_not_healthy_and_rebuilds_explicitly`、`a_half_migrated_index_is_reported_and_recovers`。
+
+### 建议项
+
+- 非 ASCII 大小写：trigram 与短词校验只折叠 ASCII；已在 `docs/recall.md` 与本文写明限制（`Éx` 不匹配 `éx`）。
+- 短词错误吞掉：`session_label_channel` 错误现在返回 `INDEX_CORRUPT` fallback（`title_query_failed`），不再变成空标题结果。
+- Hybrid 正文优先：文档改为“正文候选先进入词法列表，但 RRF 仍可能与语义 rank 融合后反超”，不再声称结构性保证。
+- “逐字节一致”措辞：收窄为“同一正文语料、同一命中行下正文 BM25 不变”。
