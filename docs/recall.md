@@ -1006,21 +1006,24 @@ One query is answered by two channels:
 - **One row per session, by construction.** A 300-unit session contributes one
   label row, so the channel cannot flood a page. The channel scans every matching
   label row (the table has one row per session), applies the request filters and
-  the short-term verification first, and only then keeps at most
-  `TITLE_SESSION_LIMIT = 50` sessions. A filtered-out session consumes no slot,
-  so a valid session behind any number of filtered matches is still found.
+  the short-term verification first, and returns every qualified session. There
+  is no request-independent session ceiling: `limit`/`offset` are applied only
+  after the body and label channels are merged.
 - **The body window is protected.** The body `MATCH` never sees the label table
-  and the label scan has its own result cap, so a repeated label cannot push body
+  and the label scan has no result cap, so a repeated label cannot push body
   hits out of `CANDIDATE_WINDOW` (exact) or `HYBRID_BRANCH_WINDOW` (hybrid).
 - **Ordering.** `newest`/`oldest` merge body and label candidates by time
-  **before** the page is cut, so a title-only session that is actually the newest
-  (or oldest) match is on the page. In `order: "relevance"` the exact channel
-  keeps body hits in their BM25 order and appends label hits after them (the label
-  table's BM25 is a different corpus and is not compared with a body score). In
-  hybrid mode, body candidates enter the lexical candidate list ahead of label
-  candidates, but reciprocal-rank fusion still combines them with the semantic
-  rank; a label-only candidate can therefore outrank a body candidate when its
-  semantic rank is better. The earlier "body always wins" wording was too strong.
+  **before** the page is cut; the label channel evaluates the whole qualified
+  session set, so the true newest/oldest title-only session is selected even when
+  more than 50 sessions carry the same label. `offset` pages through that merged
+  set, so sessions beyond the first page are reachable. In `order: "relevance"`
+  the exact channel keeps body hits in their BM25 order and appends label hits
+  after them (the label table's BM25 is a different corpus and is not compared
+  with a body score). In hybrid mode, body candidates enter the lexical candidate
+  list ahead of label candidates, but reciprocal-rank fusion still combines them
+  with the semantic rank; a label-only candidate can therefore outrank a body
+  candidate when its semantic rank is better. The earlier "body always wins"
+  wording was too strong.
 - **Short terms.** A term shorter than the trigram minimum cannot enter `MATCH`.
   The narrow `sessions` table (one row per session, maintained by the index
   writer) answers those from the label, and the hit is that session's
@@ -1035,7 +1038,13 @@ One query is answered by two channels:
   `detail.reason = "short_terms_unfiltered"` (distinct from the label-table
   failure `title_query_failed`) and the detail carries a hint to use a
   three-character term or remove the filter. Title hits are already filtered by
-  the label channel and may survive.
+  the label channel and may survive. The same filter pass runs when the index is
+  missing or its label tables are corrupt (`title_query_failed`), not only for a
+  successful `short_terms_fallback`; it is applied to the scan hits **before**
+  merging, so a body hit for the same session cannot suppress the title
+  representative and then be dropped itself. A `partial`/`truncated` scan keeps
+  its coverage state and `sources_incomplete` membership; only `ok`/`empty` may
+  become `degraded` or `empty`.
 - **Label persistence.** A Codex thread title lives outside the rollout, and a
   Claude/WorkBuddy `ai-title` line can be the only new record in a carrier. The
   build refreshes the label table from the observed title map on every changed
@@ -1044,12 +1053,12 @@ One query is answered by two channels:
 - **Readback.** A hit from either label path is an ordinary unit ref, so
   `memory_read` returns the body — the label itself is never the readable text.
 - **Disclosure.** `detail.exact` reports `title_sessions_scanned` (label rows
-  read), `title_sessions` (sessions the channel represented), `title_hits` (rows
-  merged into the page) and `title_sessions_clipped` when more than 50 sessions
-  qualified; the same keys are used when a short-term query is answered by the
-  legacy scan. `detail.hybrid` reports `title_sessions_scanned`,
-  `title_sessions`, `title_candidates` and `title_sessions_clipped`. The scan
-  itself is not capped, so `title_scan_clipped` is reserved and stays absent.
+  read), `title_sessions` (sessions the channel represented) and `title_hits`
+  (rows merged into the page); the same keys are used when a short-term query is
+  answered by the legacy scan. `detail.hybrid` reports
+  `title_sessions_scanned`, `title_sessions` and `title_candidates`. There is no
+  fixed session cap, so `title_sessions_clipped`/`title_scan_clipped` stay absent
+  unless a future cap is introduced. A filtered page reports `filtered_out`.
 - **Case folding limit.** The trigram tokenizer and the short-term verifier fold
   ASCII case only. A title containing `Éx` does not match a query `éx` unless the
   host wrote the same bytes; non-ASCII case folding is not supported.

@@ -188,10 +188,9 @@ pub fn column_expression(columns: &[&str], expression: &str) -> String {
 }
 
 /// Label-channel candidates kept per query (one representative per session).
-pub const TITLE_SESSION_LIMIT: usize = 50;
 // The label index has one row per session. A query scans every matching row
-// (the table is bounded by the source's session count); the result limit is
-// applied after filters, so a filtered-out session never consumes a slot.
+// (the table is bounded by the source's session count); the result page is cut
+// only after both channels are filtered and merged.
 
 // ---------------------------------------------------------------------------
 // session_kind rules (named so they can be adjusted in one place)

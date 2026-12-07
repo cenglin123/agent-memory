@@ -13,12 +13,12 @@
 
 | 位置 | 改动 |
 |---|---|
-| `src/recall/fulltext/mod.rs` | 新表 `session_titles(title_text, session_id, title)`；`INDEX_SCHEMA_VERSION = 4`；`TITLE_TABLE` / `TITLE_TABLE_BM25` / `BODY_CHANNELS` / `column_expression` / `TITLE_SESSION_LIMIT = 50`；`KNOWN_TABLES` 加表；Claude/WorkBuddy/Codex projector 版本升级；迁移单事务 + `migration_state=half_migrated` |
+| `src/recall/fulltext/mod.rs` | 新表 `session_titles(title_text, session_id, title)`；`INDEX_SCHEMA_VERSION = 4`；`TITLE_TABLE` / `TITLE_TABLE_BM25` / `BODY_CHANNELS` / `column_expression`；`KNOWN_TABLES` 加表；Claude/WorkBuddy/Codex projector 版本升级；迁移单事务 + `migration_state=half_migrated` |
 | `src/recall/fulltext/build.rs` | Writer 维护 `sessions`（每会话一行标签）；`refresh_session_labels` 在 unit 无变化时也持久化观察到的标题；finalize 时把 `session_titles` 同步成 `sessions` 的纯函数（内容相同则不写）；`units` 写回 20 列原布局 |
 | `src/recall/fulltext/query.rs` | 正文通道（列过滤 + `bm25(units)`）；`title_channel()`（`session_titles` rank 序 → 代表条目）；`session_label_channel()`（短词走 `sessions`）；`RepFilters` / `representative_unit`（过滤器作用于代表条目）；`detail.exact.title_*` |
 | `src/recall/fulltext/hybrid.rs` | 词法分支只匹配 `units`；`title_branch()` 的标签候选接在正文候选之后（RRF 排名更靠后）；门槛按候选来源取覆盖证据；`detail.hybrid.title_candidates` |
 | `src/recall/fulltext/fallback.rs` | archive-fallback 复用同一标签维护 |
-| `src/recall/search.rs` | 短词 fallback 时把标签命中并入扫描结果（`merge_title_hits`），并在 `detail.exact/hybrid.title_hits` 披露追加条数 |
+| `src/recall/search.rs` | 短词 fallback 在所有索引状态（缺失/损坏/完好）先过滤扫描命中，再并入标签结果（`merge_title_hits`）；`partial`/`truncated` 与 `sources_incomplete` 不变 |
 | `src/recall/providers/*` | 宿主标题 → 会话标签（Claude `ai-title`、WorkBuddy、Codex `load_titles`、Hermes、DSH） |
 | `src/recall/fulltext/digest.rs` | 等价性摘要包含 `session_titles` |
 | `docs/recall.md` / `docs/CHANGELOG.md` | 机制、披露键与重建要求 |
@@ -75,7 +75,12 @@
 | `claude_title_only_append_reaches_the_label_index` | 只追加 `ai-title`（无 unit）→ 新标题命中、旧标题消失 |
 | `workbuddy_title_only_append_reaches_the_label_index` | 只追加 AI 标题（无 unit）→ 新标题命中、旧标题消失 |
 | `a_late_valid_label_is_not_lost_to_a_raw_scan_limit` | 2001 个标签、前 2000 个被 `since` 过滤掉，第 2001 个唯一合格 → 必须命中 |
-| `short_label_cap_is_disclosed_in_exact_and_hybrid` | 51 个短词标签 → exact/hybrid 都出 50 条且 `title_sessions_clipped=true` |
+| `short_label_channel_returns_every_qualified_session` | 51 个短词标签 → exact/hybrid 都返回 51 条，无固定 50 上限 |
+| `title_channel_has_no_fixed_fifty_session_ceiling` | 60 会话同标签；`newest/oldest limit=1` 都取全局端点 `s-59`；`offset=50` 取到 10 条 |
+| `relevance_keeps_title_only_sessions_behind_fifty_body_hits` | 50 正文 + 10 标题独有 + `relevance limit=100` → 60 条 |
+| `short_role_filter_keeps_a_qualified_title_representative` | 标题+正文双命中 + `roles:["user"]` → 保留 1 条标题代表；`assistant` → 0 |
+| `short_filters_apply_when_the_index_is_missing_or_corrupt` | 缺失/损坏索引 × 短词 × `since`/`roles` → 0 条，`short_terms_unfiltered` 与 `title_query_failed` 分开披露 |
+| `short_filter_does_not_downgrade_a_partial_scan` | 短词 + `roles` 过滤后 `status=partial` 不变，`sources_incomplete` 保留 |
 | `newest_page_keeps_a_newer_title_only_session` | `newest limit=1` 返回标题独有且最新的会话 |
 | `oldest_page_keeps_an_older_title_only_session` | `oldest limit=1` 返回标题独有且最旧的会话 |
 | `a_v3_index_is_not_healthy_and_rebuilds_explicitly` | `index-health` 报 `schema_stale`，查询报 `index_schema_version`，重建恢复 |
@@ -100,14 +105,14 @@
 4. **短词通道成本**：`sessions` 每会话一行，扫描是 O(会话数)；代表条目按过滤器挑一条，单会话上限 64 行。
 5. **标签来源差异**：宿主没有标题时标签回落为 session id；这类会话不写标签行（与 `sessions` 的既有规则一致），只能按正文命中。
 6. **每轮写入**：`session_titles` 在 finalize 时由 `sessions` 同步；两张小表内容相同则不写，因此“无变化轮次不写索引”的既有性质保留（只多一次 O(会话数) 的读取）。
-7. **上限披露**：标签通道在过滤后保留至多 50 个会话；更多合格会话时 `title_sessions_clipped=true`（exact 短词与 hybrid 都披露）。标签扫描本身不再有 2000 行硬上限，`title_scan_clipped` 保留但当前不会出现。
+7. **无固定会话上限**：标签通道返回全部合格会话，页由 `limit`/`offset` 在合并后切；`title_sessions_clipped`/`title_scan_clipped` 当前不会出现，保留给未来显式上限。
 8. **本机 live 索引未动**：本任务只改代码与文档，未重建、未发布、未装机；重建留在装机批次。
 
 ## 6. 验证记录
 
-- `cargo test --offline --test recall_fulltext --test recall_title --test recall_hybrid`：`recall_fulltext` 31 passed（1 ignored 为 200k 行性能用例）、`recall_hybrid` 21 passed、`recall_title` 18 passed。
+- `cargo test --offline --test recall_fulltext --test recall_title --test recall_hybrid`：`recall_fulltext` 31 passed（1 ignored 为 200k 行性能用例）、`recall_hybrid` 21 passed、`recall_title` 23 passed。
 - `cargo test --offline --test regression_matrix`：45 passed（增量索引与重建的等价性、滚动切片窗口、标签表 `session_titles` 的摘要一致）。
-- 全量 `cargo test --offline --tests`：所有测试目标 `ok`，0 failed、0 error（`recall_title` 18、`recall_fulltext` 31、`recall_hybrid` 21、`regression_matrix` 45）。
+- 全量 `cargo test --offline --tests --no-fail-fast`：所有测试目标 `ok`，0 failed、0 error（`recall_title` 23、`recall_fulltext` 31、`recall_hybrid` 21、`regression_matrix` 45）。
 - `cargo clippy --offline --all-targets`：EXIT=0（仅基线已有的 `GetFileInformationByHandle` 重复声明与 `hermes.rs` 未用 import 等 warning，无 error）。
 - 真实 CLI（合成 OpenCode 夹具，脱敏）：
   - 长词 `欧阳慕白` / `order=newest`：`s-new`、`s-body`、`s-long`；`title_hits=2`。
@@ -130,14 +135,14 @@
 
 ### B2 限额静默漏召回
 
-- 修复：`title_channel` 去掉 `LIMIT 2000`，扫描全部匹配标签；先做短词校验、再做代表条目过滤，只有通过过滤的会话才占用 `TITLE_SESSION_LIMIT=50` 的结果槽。短词 `session_label_channel` 同样扫描全部 `sessions` 行，遇到第 51 个合格会话时置 `sessions_clipped`。
-- 披露：exact 索引路径继续写 `title_sessions_scanned` / `title_sessions` / `title_hits` / `title_sessions_clipped`；短词 exact 走 `FallbackReason` 携带 `title_sessions_scanned` / `title_sessions` / `title_sessions_clipped`，由 `annotate_exact_fallback` 合并披露；hybrid 的 `title_branch` 同时覆盖长词与短词，`detail.hybrid` 写同名键。
-- 回归：`a_late_valid_label_is_not_lost_to_a_raw_scan_limit`（2001 个标签，前 2000 个被 `since` 过滤，第 2001 个唯一合格必须命中）；`short_label_cap_is_disclosed_in_exact_and_hybrid`（51 个短词标签，exact/hybrid 都出 50 条并披露截断）。
+- 修复：`title_channel` 去掉 `LIMIT 2000` 与 `TITLE_SESSION_LIMIT=50`，扫描全部匹配标签；先做短词校验、再做代表条目过滤，返回全部合格会话。短词 `session_label_channel` 同样返回全部合格 `sessions` 行。页由 `limit`/`offset` 在正文与标签合并后切。
+- 披露：exact 索引路径写 `title_sessions_scanned` / `title_sessions` / `title_hits`；短词 exact 走 `FallbackReason` 携带同名键；hybrid 的 `title_branch` 同时覆盖长词与短词。无固定上限时 `title_sessions_clipped`/`title_scan_clipped` 不出现。
+- 回归：`a_late_valid_label_is_not_lost_to_a_raw_scan_limit`（2001 个标签，前 2000 个被 `since` 过滤，第 2001 个唯一合格必须命中）；`short_label_channel_returns_every_qualified_session`（51 个短词标签全部返回）；`title_channel_has_no_fixed_fifty_session_ceiling`（60 会话，`newest/oldest limit=1` 取全局端点，`offset=50` 可取第 51+）；`relevance_keeps_title_only_sessions_behind_fifty_body_hits`（50 正文 + 10 标题独有 → 60 条）。
 
 ### B3 时间序丢最新/最旧标题独有会话
 
-- 修复：正文候选不再先填满 `needed` 再追加标签；正文与标签候选先合并，再按 `newest`/`oldest` 排序并截断到 `needed`。正文查询只取页所需窗口，标签通道按同一时间序选代表条目，所以标题独有且最新/最旧的会话能进入页。
-- 回归：`newest_page_keeps_a_newer_title_only_session`、`oldest_page_keeps_an_older_title_only_session`（`limit=1`，分别断言标题独有会话排第一）。
+- 修复：正文候选不再先填满 `needed` 再追加标签；标签通道先返回全部合格会话，正文与标签再合并、按 `newest`/`oldest` 排序并截断到 `needed`。因此时间端点是全量合格候选的端点，`offset` 也能翻过任意数量的标签会话。
+- 回归：`newest_page_keeps_a_newer_title_only_session`、`oldest_page_keeps_an_older_title_only_session`；新增 `title_channel_has_no_fixed_fifty_session_ceiling`（60 会话同标签，`newest/oldest limit=1` 都断言 `s-59`，`offset=50` 取 10 条）、`relevance_keeps_title_only_sessions_behind_fifty_body_hits`（50 正文 + 10 标题独有 → 60 条）。
 
 ### B4 v3→v4 半迁移
 
@@ -147,9 +152,10 @@
 
 ### B5 短词回退绕过过滤条件
 
-- 修复：`run_source_inner` 在短词 fallback 合并标签命中后调用 `apply_short_term_filters`。`since`/`until` 用每条命中的 `sort_time` 过滤（provider 的秒/毫秒统一归一），被过滤掉的条数写入 `detail.exact.filtered_out`；`roles`/`kinds`/`session_kinds` 在扫描命中上没有可核对元数据，因此不返回这些正文命中，source 置 `degraded`，`detail.reason = "short_terms_unfiltered"` 并附改写提示。标签命中已由标签通道按同一组过滤条件选出，可以保留。
+- 修复：`run_source_inner` 在**所有索引状态**（完好、`INDEX_MISSING`、`INDEX_CORRUPT`/`title_query_failed`）对全短词查询调用 `apply_short_term_filters`，并且先过滤扫描命中、再 `merge_title_hits`。`since`/`until` 用每条命中的 `sort_time` 过滤（秒/毫秒归一），被过滤条数写入 `detail.exact.filtered_out`；`roles`/`kinds`/`session_kinds` 在扫描命中上没有可核对元数据，因此不返回这些正文命中，`detail.reason = "short_terms_unfiltered"` 并附改写提示。标题命中已由标签通道按同一组条件选出，可以保留。
+- 覆盖状态：过滤只会把 `ok`/`empty` 变成 `degraded`/`empty`；`partial`/`truncated` 与 `sources_incomplete` 保持不变。
 - 区分：标签表损坏仍是 `title_query_failed`；过滤无法执行是 `short_terms_unfiltered`，两者不混用。
-- 回归：`short_fallback_respects_since_and_explains_the_empty_page`（未来 `since` + 短词 → 0 条、`filtered_out>=1`、状态非 ok；过去 `since` → 正常命中；长词对照）、`short_fallback_refuses_role_filters_it_cannot_prove`（`roles`/`kinds` + 短词 → 0 条、`degraded`、`short_terms_unfiltered`、hint）。
+- 回归：`short_fallback_respects_since_and_explains_the_empty_page`、`short_fallback_refuses_role_filters_it_cannot_prove`、`short_role_filter_keeps_a_qualified_title_representative`（双命中 + `roles:["user"]` 保留标题代表）、`short_filters_apply_when_the_index_is_missing_or_corrupt`（缺失/损坏索引）、`short_filter_does_not_downgrade_a_partial_scan`（`partial`/`sources_incomplete` 不变）。
 
 ### 建议项
 

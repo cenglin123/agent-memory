@@ -1154,19 +1154,27 @@ fn run_source_inner(
     let mut resolved = mode.as_str();
     if resolution.index_required {
         // The default mode needed the index for the filters/order the request
-        // carried; this source has none. Answer from the scan, say why.
+        // carried; this source has none. Answer from the scan, say why. A
+        // short-term scan still has to obey the parsed filters.
+        if is_short_term_query(request) {
+            apply_short_term_filters(&mut outcome, request);
+        }
         annotate_index_required(config, source, &mut outcome, mode, config_path);
     } else {
         match mode {
             SearchMode::Exact => match fallback {
                 Some(reason) => {
-                    let title_hits =
-                        merge_title_hits(&mut outcome, reason.title_hits.clone(), request);
-                    let filter = if reason.code == SHORT_TERMS_FALLBACK {
+                    // Filters must run on the scan hits *before* title hits are
+                    // merged: otherwise a body hit for the same session can
+                    // suppress the title representative and then be removed by
+                    // its role/kind, losing a hit both channels could keep.
+                    let filter = if is_short_term_query(request) {
                         apply_short_term_filters(&mut outcome, request)
                     } else {
                         ShortTermFilter::default()
                     };
+                    let title_hits =
+                        merge_title_hits(&mut outcome, reason.title_hits.clone(), request);
                     annotate_exact_fallback(config, source, &mut outcome, reason, title_hits, filter)
                 }
                 None => {
@@ -1185,9 +1193,14 @@ fn run_source_inner(
             },
             SearchMode::Hybrid => match hybrid_fallback {
                 Some(reason) => {
+                    let filter = if is_short_term_query(request) {
+                        apply_short_term_filters(&mut outcome, request)
+                    } else {
+                        ShortTermFilter::default()
+                    };
                     let title_hits =
                         merge_title_hits(&mut outcome, reason.title_hits.clone(), request);
-                    annotate_hybrid_fallback(config, source, &mut outcome, reason, title_hits)
+                    annotate_hybrid_fallback(config, source, &mut outcome, reason, title_hits, filter)
                 }
                 None => annotate_hybrid_direct(&mut outcome),
             },
@@ -1417,6 +1430,14 @@ fn merge_title_hits(
     added
 }
 
+/// Every parsed term is shorter than the trigram minimum. The index cannot
+/// answer the body, so the scan fallback is used even when the index is missing
+/// or corrupt; the same filters still have to apply in all three states.
+fn is_short_term_query(request: &SearchRequest) -> bool {
+    let terms = fulltext::parse_terms(&request.query);
+    !terms.is_empty() && terms.iter().all(|term| !term.is_long_enough())
+}
+
 #[derive(Default)]
 struct ShortTermFilter {
     /// Hits the scan returned that the request filters excluded.
@@ -1539,14 +1560,14 @@ fn annotate_exact_fallback(
              role/kind filters"
                 .to_string(),
         );
-        outcome.status = status::DEGRADED;
-    }
-    if outcome.hits.is_empty() {
-        match outcome.status {
-            status::OK => outcome.status = status::EMPTY,
-            status::EMPTY if filter.unfiltered => outcome.status = status::DEGRADED,
-            _ => {}
+        // `partial`/`truncated` are coverage states owned by the scan; this
+        // filter may narrow the page but must not erase that coverage signal.
+        if outcome.status == status::OK || outcome.status == status::EMPTY {
+            outcome.status = status::DEGRADED;
         }
+    }
+    if outcome.hits.is_empty() && outcome.status == status::OK {
+        outcome.status = status::EMPTY;
     }
     detail.insert("exact".into(), block);
     if filter.unfiltered {
@@ -1573,6 +1594,7 @@ fn annotate_hybrid_fallback(
     outcome: &mut SourceOutcome,
     reason: fulltext::query::FallbackReason,
     title_hits: u64,
+    filter: ShortTermFilter,
 ) {
     let mut detail = match outcome.detail.take() {
         Some(Value::Object(map)) => map,
@@ -1602,8 +1624,37 @@ fn annotate_hybrid_fallback(
     if reason.title_scan_clipped {
         block["title_scan_clipped"] = Value::Bool(true);
     }
+    if filter.removed > 0 {
+        block["filtered_out"] = Value::from(filter.removed);
+    }
+    if filter.unfiltered {
+        block["reason"] = Value::String("short_terms_unfiltered".to_string());
+        block["unfiltered"] = Value::Bool(true);
+        block["hint"] = Value::String(
+            "the legacy scan cannot prove role/kind filters for a term shorter than 3 \
+             characters; use a term of at least 3 characters or remove those filters"
+                .to_string(),
+        );
+        outcome.error_message = Some(
+            "short keyword fallback cannot apply role/kind filters; no unfiltered hit is \
+             returned; rewrite the query with a term of at least 3 characters or remove the \
+             role/kind filters"
+                .to_string(),
+        );
+        if outcome.status == status::OK || outcome.status == status::EMPTY {
+            outcome.status = status::DEGRADED;
+        }
+    }
+    if outcome.hits.is_empty() && outcome.status == status::OK {
+        outcome.status = status::EMPTY;
+    }
     detail.insert("hybrid".into(), block);
-    if !detail.contains_key("reason") {
+    if filter.unfiltered {
+        detail.insert(
+            "reason".into(),
+            Value::String("short_terms_unfiltered".to_string()),
+        );
+    } else if !detail.contains_key("reason") {
         detail.insert("reason".into(), Value::String(reason.code.to_string()));
     }
     attach_coverage(&mut detail, config, source);

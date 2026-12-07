@@ -21,8 +21,9 @@
 //!   a label inside the unit row would silently change body scores.
 //!
 //! Filters, ordering and `group_by_session` run on the candidate stream, so a
-//! source never materialises more than [`CANDIDATE_WINDOW`] body rows plus
-//! [`TITLE_SESSION_LIMIT`] label rows.
+//! source never materialises more than [`CANDIDATE_WINDOW`] body rows plus the
+//! source's labelled sessions (one row per session; the result page is cut only
+//! after both channels are merged).
 
 use super::row::{Row, ROW_COLUMNS};
 
@@ -31,8 +32,7 @@ use super::row::{Row, ROW_COLUMNS};
 const ROW_COLUMNS_COUNT: usize = 20;
 use super::{
     column_expression, fts_phrase, match_expression, open_for_query, parse_terms, IndexMeta, Order,
-    Term, BODY_CHANNELS, CANDIDATE_WINDOW, TITLE_SESSION_LIMIT, TITLE_TABLE,
-    TITLE_TABLE_BM25,
+    Term, BODY_CHANNELS, CANDIDATE_WINDOW, TITLE_TABLE, TITLE_TABLE_BM25,
 };
 use crate::recall::config::{RecallConfig, SourceConfig, SourceKind};
 use crate::recall::contract::{
@@ -564,7 +564,8 @@ pub(crate) struct TitleChannel {
     /// Reserved for a future scan cap; the current channel scans every label
     /// row and bounds only the result list (`TITLE_SESSION_LIMIT`).
     pub(crate) scan_clipped: bool,
-    /// The scan stopped at [`TITLE_SESSION_LIMIT`] sessions; more may exist.
+    /// Reserved for a future cap; the current channel returns every qualified
+    /// session and lets the page merge decide the cut.
     pub(crate) sessions_clipped: bool,
 }
 
@@ -609,7 +610,6 @@ pub(crate) fn title_channel(
     sql.push_str(" ORDER BY rank");
     let mut hits: Vec<TitleHit> = Vec::new();
     let mut matched_sessions = 0u64;
-    let mut sessions_clipped = false;
     {
         let mut statement = conn.prepare(&sql)?;
         let params: Vec<&dyn ToSql> = values.iter().map(|value| value.as_ref()).collect();
@@ -629,19 +629,11 @@ pub(crate) fn title_channel(
             }
             let Some(row) = representative_unit(conn, &session_id, rep)? else {
                 // A label match whose whole session fails the request filters
-                // consumes no result slot: the limit is applied after this
+                // consumes no result slot: the page limit is applied after this
                 // filter, not to the raw FTS row stream.
                 continue;
             };
-            if hits.len() < TITLE_SESSION_LIMIT {
-                hits.push(TitleHit { row, score });
-            } else {
-                // A further session that would have qualified proves the page
-                // is a bounded prefix; disclose it instead of dropping it
-                // silently.
-                sessions_clipped = true;
-                break;
-            }
+            hits.push(TitleHit { row, score });
         }
     }
     let sessions = hits.len() as u64;
@@ -650,7 +642,7 @@ pub(crate) fn title_channel(
         matched_sessions,
         sessions,
         scan_clipped: false,
-        sessions_clipped,
+        sessions_clipped: false,
     })
 }
 
@@ -688,7 +680,6 @@ pub(crate) fn session_label_channel(
     }
     let mut hits = Vec::new();
     let mut scanned = 0u64;
-    let mut sessions_clipped = false;
     {
         let mut statement = conn.prepare(&sql)?;
         let params: Vec<&dyn ToSql> = values.iter().map(|value| value.as_ref()).collect();
@@ -704,12 +695,7 @@ pub(crate) fn session_label_channel(
             let Some(unit) = representative_unit(conn, &session_id, rep)? else {
                 continue;
             };
-            if hits.len() < TITLE_SESSION_LIMIT {
-                hits.push(TitleHit { row: unit, score: 0.0 });
-            } else {
-                sessions_clipped = true;
-                break;
-            }
+            hits.push(TitleHit { row: unit, score: 0.0 });
         }
     }
     let sessions = hits.len() as u64;
@@ -718,7 +704,7 @@ pub(crate) fn session_label_channel(
         matched_sessions: scanned,
         sessions,
         scan_clipped: false,
-        sessions_clipped,
+        sessions_clipped: false,
     })
 }
 

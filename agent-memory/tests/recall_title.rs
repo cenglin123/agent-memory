@@ -702,7 +702,7 @@ fn a_late_valid_label_is_not_lost_to_a_raw_scan_limit() {
 }
 
 #[test]
-fn short_label_cap_is_disclosed_in_exact_and_hybrid() {
+fn short_label_channel_returns_every_qualified_session() {
     let env = support::TestEnv::new();
     let root = env.root("oc-short-cap");
     let db = root.join("opencode.db");
@@ -740,11 +740,11 @@ fn short_label_cap_is_disclosed_in_exact_and_hybrid() {
 
     let exact_response = exact(&config, SHORT_NAME, "oc", 100);
     let exact_detail = &exact_response["source_status"][0]["detail"]["exact"];
-    assert_eq!(results(&exact_response).len(), 50, "{exact_response}");
-    assert_eq!(exact_detail["title_sessions"], json!(50), "{exact_response}");
-    assert_eq!(
-        exact_detail["title_sessions_clipped"], json!(true),
-        "exact short path must disclose the cap: {exact_response}"
+    assert_eq!(results(&exact_response).len(), 51, "{exact_response}");
+    assert_eq!(exact_detail["title_sessions"], json!(51), "{exact_response}");
+    assert!(
+        exact_detail.get("title_sessions_clipped").is_none(),
+        "there is no fixed session cap to clip: {exact_response}"
     );
 
     let hybrid_response = search(
@@ -755,8 +755,12 @@ fn short_label_cap_is_disclosed_in_exact_and_hybrid() {
     );
     let hybrid_detail = &hybrid_response["source_status"][0]["detail"]["hybrid"];
     assert_eq!(
-        hybrid_detail["title_sessions_clipped"], json!(true),
-        "hybrid short path must disclose the cap: {hybrid_response}"
+        hybrid_detail["title_sessions"], json!(51),
+        "hybrid must see every qualified short-label session: {hybrid_response}"
+    );
+    assert!(
+        hybrid_detail.get("title_sessions_clipped").is_none(),
+        "there is no fixed session cap to clip: {hybrid_response}"
     );
 }
 
@@ -901,8 +905,316 @@ fn a_v3_index_is_not_healthy_and_rebuilds_explicitly() {
 }
 
 // ---------------------------------------------------------------------------
-// B5: the legacy scan used by a short-term fallback must obey filters
+// Batch 3: no fixed 50-session ceiling; time endpoints and offset are global
 // ---------------------------------------------------------------------------
+
+#[test]
+fn title_channel_has_no_fixed_fifty_session_ceiling() {
+    let env = support::TestEnv::new();
+    let root = env.root("oc-no-cap");
+    let db = root.join("opencode.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(support::V2_SCHEMA).unwrap();
+    for index in 0..60i64 {
+        let session = format!("s-{index:02}");
+        conn.execute(
+            "INSERT INTO session_v2(id, title, directory, time_created, time_updated) \
+             VALUES (?1, ?2, 'C:/work', ?3, ?3)",
+            rusqlite::params![session, LONG_NAME, index * 10 + 10],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_message(id, session_id, seq, type, time_created, data) \
+             VALUES (?1, ?2, 1, 'user', ?3, ?4)",
+            rusqlite::params![
+                format!("m-{index:02}"),
+                session,
+                index * 10 + 10,
+                json!({"text": BODY}).to_string()
+            ],
+        )
+        .unwrap();
+    }
+    // s-59 is both the newest and the oldest session: it spans the whole range.
+    for ts in [0i64, 10_000] {
+        conn.execute(
+            "INSERT INTO session_message(id, session_id, seq, type, time_created, data) \
+             VALUES (?1, 's-59', ?2, 'user', ?3, ?4)",
+            rusqlite::params![format!("span-{ts}"), ts, ts, json!({"text": BODY}).to_string()],
+        )
+        .unwrap();
+    }
+    drop(conn);
+    let cache = env.root("cache");
+    let config = env.write_json(
+        "oc-no-cap.json",
+        &config_value(vec![source("oc", "opencode", &root)], vec!["oc"], &cache),
+    );
+    index_all(&load_config(&config).unwrap(), None, false).unwrap();
+
+    for order in ["newest", "oldest"] {
+        let response = search(
+            &config,
+            json!({
+                "query": LONG_NAME, "mode": "exact", "sources": ["oc"],
+                "order": order, "limit": 1
+            }),
+        );
+        assert_eq!(results(&response).len(), 1, "{order}: {response}");
+        assert_eq!(
+            session_of(&results(&response)[0]),
+            "s-59",
+            "{order} must pick the global endpoint, not the first 50: {response}"
+        );
+    }
+
+    let second_page = search(
+        &config,
+        json!({
+            "query": LONG_NAME, "mode": "exact", "sources": ["oc"],
+            "order": "newest", "limit": 10, "offset": 50
+        }),
+    );
+    assert_eq!(
+        results(&second_page).len(),
+        10,
+        "offset=50 must reach sessions 51..60: {second_page}"
+    );
+    let sessions: std::collections::BTreeSet<&str> =
+        results(&second_page).iter().map(|hit| session_of(hit)).collect();
+    assert_eq!(sessions.len(), 10, "the page must not repeat a session: {second_page}");
+}
+
+#[test]
+fn relevance_keeps_title_only_sessions_behind_fifty_body_hits() {
+    let env = support::TestEnv::new();
+    let root = env.root("oc-relevance-tail");
+    let db = root.join("opencode.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(support::V2_SCHEMA).unwrap();
+    for index in 0..50i64 {
+        let session = format!("s-body-{index:02}");
+        conn.execute(
+            "INSERT INTO session_v2(id, title, directory, time_created, time_updated) \
+             VALUES (?1, '普通标题', 'C:/work', ?2, ?2)",
+            rusqlite::params![session, 1_000 + index],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_message(id, session_id, seq, type, time_created, data) \
+             VALUES (?1, ?2, 1, 'user', ?3, ?4)",
+            rusqlite::params![
+                format!("m-body-{index:02}"),
+                session,
+                1_000 + index,
+                json!({"text": format!("{BODY} {LONG_NAME} 正文命中")}).to_string()
+            ],
+        )
+        .unwrap();
+    }
+    for index in 0..10i64 {
+        let session = format!("s-title-{index:02}");
+        conn.execute(
+            "INSERT INTO session_v2(id, title, directory, time_created, time_updated) \
+             VALUES (?1, ?2, 'C:/work', ?3, ?3)",
+            rusqlite::params![session, LONG_NAME, 2_000 + index],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_message(id, session_id, seq, type, time_created, data) \
+             VALUES (?1, ?2, 1, 'user', ?3, ?4)",
+            rusqlite::params![
+                format!("m-title-{index:02}"),
+                session,
+                2_000 + index,
+                json!({"text": BODY}).to_string()
+            ],
+        )
+        .unwrap();
+    }
+    drop(conn);
+    let cache = env.root("cache");
+    let config = env.write_json(
+        "oc-relevance-tail.json",
+        &config_value(vec![source("oc", "opencode", &root)], vec!["oc"], &cache),
+    );
+    index_all(&load_config(&config).unwrap(), None, false).unwrap();
+
+    let response = search(
+        &config,
+        json!({
+            "query": LONG_NAME, "mode": "exact", "sources": ["oc"],
+            "order": "relevance", "limit": 100
+        }),
+    );
+    assert_eq!(
+        results(&response).len(),
+        60,
+        "50 body + 10 title-only sessions must fit the page: {response}"
+    );
+    for index in 0..10i64 {
+        let session = format!("s-title-{index:02}");
+        assert_eq!(
+            hits_for(&response, &session).len(),
+            1,
+            "title-only {session} must not be cut by the body prefix: {response}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Batch 4: filters on every index state; filter before merge; keep coverage
+// ---------------------------------------------------------------------------
+
+fn double_hit_fixture(env: &support::TestEnv) -> (PathBuf, PathBuf) {
+    let root = env.root("oc-double");
+    let db = root.join("opencode.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(support::V2_SCHEMA).unwrap();
+    conn.execute(
+        "INSERT INTO session_v2(id, title, directory, time_created, time_updated) \
+         VALUES ('s-double', ?1, 'C:/work', 1000, 1000)",
+        rusqlite::params![format!("{SHORT_NAME} 标题")],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO session_message(id, session_id, seq, type, time_created, data) \
+         VALUES ('m-double', 's-double', 1, 'user', 1000, ?1)",
+        rusqlite::params![json!({"text": format!("{SHORT_NAME} 在正文里")}).to_string()],
+    )
+    .unwrap();
+    drop(conn);
+    let cache = env.root("cache");
+    let config = env.write_json(
+        "oc-double.json",
+        &config_value(vec![source("oc", "opencode", &root)], vec!["oc"], &cache),
+    );
+    index_all(&load_config(&config).unwrap(), None, false).unwrap();
+    (config, cache)
+}
+
+#[test]
+fn short_role_filter_keeps_a_qualified_title_representative() {
+    let env = support::TestEnv::new();
+    let (config, _cache) = double_hit_fixture(&env);
+
+    let response = search(
+        &config,
+        json!({
+            "query": SHORT_NAME, "mode": "exact", "sources": ["oc"],
+            "roles": ["user"], "limit": 10
+        }),
+    );
+    assert_eq!(
+        results(&response).len(),
+        1,
+        "the title representative is a legal user hit: {response}"
+    );
+    assert_eq!(session_of(&results(&response)[0]), "s-double", "{response}");
+    assert_eq!(
+        response["source_status"][0]["detail"]["reason"],
+        json!("short_terms_unfiltered"),
+        "the unprovable body hit is still disclosed: {response}"
+    );
+
+    let assistant = search(
+        &config,
+        json!({
+            "query": SHORT_NAME, "mode": "exact", "sources": ["oc"],
+            "roles": ["assistant"], "limit": 10
+        }),
+    );
+    assert!(results(&assistant).is_empty(), "{assistant}");
+}
+
+#[test]
+fn short_filters_apply_when_the_index_is_missing_or_corrupt() {
+    let env = support::TestEnv::new();
+    let (config, cache) = double_hit_fixture(&env);
+    let path = index_path(&cache, "oc");
+
+    std::fs::remove_file(&path).unwrap();
+    let missing = search(
+        &config,
+        json!({
+            "query": SHORT_NAME, "mode": "exact", "sources": ["oc"],
+            "roles": ["assistant"], "limit": 10,
+            "since": "2099-01-01T00:00:00Z"
+        }),
+    );
+    assert!(results(&missing).is_empty(), "missing index must not leak: {missing}");
+    assert_eq!(
+        missing["source_status"][0]["detail"]["reason"],
+        json!("short_terms_unfiltered"),
+        "{missing}"
+    );
+
+    let parsed = load_config(&config).unwrap();
+    index_all(&parsed, None, false).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute("DROP TABLE session_titles", []).unwrap();
+        conn.execute("DROP TABLE sessions", []).unwrap();
+    }
+    let corrupt = search(
+        &config,
+        json!({
+            "query": SHORT_NAME, "mode": "exact", "sources": ["oc"],
+            "roles": ["assistant"], "limit": 10,
+            "since": "2099-01-01T00:00:00Z"
+        }),
+    );
+    assert!(results(&corrupt).is_empty(), "corrupt label index must not leak: {corrupt}");
+    assert!(
+        corrupt["source_status"][0]["detail"]["exact"]["cause"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("title_query_failed"),
+        "{corrupt}"
+    );
+    assert_eq!(
+        corrupt["source_status"][0]["detail"]["reason"],
+        json!("short_terms_unfiltered"),
+        "the two refusal reasons stay distinct: {corrupt}"
+    );
+}
+
+#[test]
+fn short_filter_does_not_downgrade_a_partial_scan() {
+    let env = support::TestEnv::new();
+    let root = env.root("dev-partial");
+    std::fs::write(root.join("2026-01-01_ok.md"), "ab 正文\n").unwrap();
+    // An invalid date makes the device scan report `partial` (RECORD_SKIPPED).
+    std::fs::write(root.join("2026-13-99_bad.md"), "ignored\n").unwrap();
+    let cache = env.root("cache");
+    let config = env.write_json(
+        "dev-partial.json",
+        &config_value(vec![source("dev", "device", &root)], vec!["dev"], &cache),
+    );
+    index_all(&load_config(&config).unwrap(), None, false).unwrap();
+
+    let response = search(
+        &config,
+        json!({
+            "query": "ab", "mode": "exact", "sources": ["dev"],
+            "roles": ["doc"], "limit": 10
+        }),
+    );
+    assert!(results(&response).is_empty(), "{response}");
+    assert_eq!(
+        response["source_status"][0]["status"], "partial",
+        "a role refusal must not erase the scan's coverage state: {response}"
+    );
+    assert!(
+        response["pagination"]["sources_incomplete"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|source| source == "dev"),
+        "sources_incomplete must keep the partial source: {response}"
+    );
+}
+
 
 #[test]
 fn short_fallback_respects_since_and_explains_the_empty_page() {
