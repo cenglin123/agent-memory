@@ -1570,25 +1570,38 @@ fn apply_short_term_filters(
     outcome.hits.retain(|hit| {
         if has_metadata_filter && !metadata_provable {
             if let Some(meta) = &hit.scan_meta {
-                let role_ok = request
-                    .roles
-                    .as_ref()
-                    .map(|roles| roles.is_empty() || roles.iter().any(|role| role == meta.role))
-                    .unwrap_or(true);
-                let kind_ok = request
-                    .kinds
-                    .as_ref()
-                    .map(|kinds| kinds.is_empty() || kinds.iter().any(|kind| kind == meta.kind))
-                    .unwrap_or(true);
-                let session_ok = request
+                let mut unknown = false;
+                if let Some(roles) = request.roles.as_ref().filter(|roles| !roles.is_empty()) {
+                    if meta.role.is_empty() {
+                        unknown = true;
+                    } else if !roles.iter().any(|role| role == meta.role) {
+                        removed += 1;
+                        return false;
+                    }
+                }
+                if let Some(kinds) = request.kinds.as_ref().filter(|kinds| !kinds.is_empty()) {
+                    if meta.kind.is_empty() {
+                        unknown = true;
+                    } else if !kinds.iter().any(|kind| kind == meta.kind) {
+                        removed += 1;
+                        return false;
+                    }
+                }
+                if let Some(kinds) = request
                     .session_kinds
                     .as_ref()
-                    .map(|kinds| {
-                        kinds.is_empty() || kinds.iter().any(|kind| kind == meta.session_kind)
-                    })
-                    .unwrap_or(true);
-                if !(role_ok && kind_ok && session_ok) {
+                    .filter(|kinds| !kinds.is_empty())
+                {
+                    if meta.session_kind.is_empty() {
+                        unknown = true;
+                    } else if !kinds.iter().any(|kind| kind == meta.session_kind) {
+                        removed += 1;
+                        return false;
+                    }
+                }
+                if unknown {
                     removed += 1;
+                    unfiltered = true;
                     return false;
                 }
             } else if hit.exact.is_none() {

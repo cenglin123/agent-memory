@@ -190,9 +190,10 @@
 
 ### R8 扫描元数据真实性
 
-- V1/legacy 读取父消息的真实 `role`；缺失 role 标记为不可核验，不再默认 `user`。
-- OpenCode 工具 part 按真实通道拆为 `tool_input`/`tool_output`，与索引投影一致；会话 kind 复用 `opencode_session_kind`，title=NULL 顶层为 `interactive`。
-- 回归：`scan_metadata_reads_real_message_role`（V1/legacy，roles 正反）、`scan_metadata_marks_tool_channels_and_titleless_session_kind`（V2，kinds/session_kinds 索引 vs 回退一致）。
+- V1/legacy 读取父消息的真实 `role`；缺失 role 标记为不可核验，不再默认 `user`；V2 `type=''` 按索引的 `system` 规则处理。
+- OpenCode 工具 part 按真实通道拆为 `tool_input`/`tool_output`，`tool_input` 角色 assistant、`tool_output` 角色 tool；会话 kind 复用 `opencode_session_kind`，title=NULL 顶层为 `interactive`。
+- 扫描通过 `session_part` 读取与索引相同的侧表工具记录（助手 `content:[]` 时）。
+- 回归：`scan_metadata_reads_real_message_role`、`scan_metadata_marks_tool_channels_and_titleless_session_kind`、`scan_unknown_role_is_disclosed_not_defaulted`、`scan_v2_empty_message_type_matches_index_system_role`、`scan_reads_session_part_tool_channels`。
 
 ### 建议项
 

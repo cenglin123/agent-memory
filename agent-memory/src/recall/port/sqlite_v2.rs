@@ -164,28 +164,33 @@ impl V2Reader {
                     cols,
                     session_id,
                     &message_id,
-                    session_parts::Policy::TextOnly,
+                    session_parts::Policy::All,
                     |part| {
-                        if part.has_usable_text() {
-                            health.record(part.bytes.len() as u64);
-                            let value = part.value().unwrap_or(Value::Null);
-                            parts.push(self.session_part_record(
-                                Locator::v2_part(
-                                    session_id,
-                                    &message_id,
-                                    &part.id(),
-                                    "text",
-                                    "/text",
-                                ),
-                                &part,
-                                seq,
-                                time_created,
-                                value,
-                                message_type.clone(),
-                            ));
-                        } else {
+                        let Some(value) = part.value() else {
                             health.skip(part.bytes.len() as u64);
-                        }
+                            return true;
+                        };
+                        health.record(part.bytes.len() as u64);
+                        let pointer = match part.part_type.as_str() {
+                            "text" => "/text",
+                            "reasoning" => "/reasoning",
+                            "tool" => "/state/input",
+                            _ => "/text",
+                        };
+                        parts.push(self.session_part_record(
+                            Locator::v2_part(
+                                session_id,
+                                &message_id,
+                                &part.id(),
+                                &part.part_type,
+                                pointer,
+                            ),
+                            &part,
+                            seq,
+                            time_created,
+                            value,
+                            message_type.clone(),
+                        ));
                         true
                     },
                 )

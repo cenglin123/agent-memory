@@ -1164,6 +1164,149 @@ fn scan_metadata_reads_real_message_role() {
 }
 
 #[test]
+fn scan_unknown_role_is_disclosed_not_defaulted() {
+    let env = support::TestEnv::new();
+    let root = env.root("oc-v1-norole");
+    let db = root.join("opencode.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(support::V1_SCHEMA).unwrap();
+    conn.execute(
+        "INSERT INTO session(id, parent_id, title, time_created, time_updated) \
+         VALUES ('s-norole', NULL, '标题', 1000, 1000)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO message(id, session_id, time_created, time_updated, data) \
+         VALUES ('m-norole', 's-norole', 1000, 1000, '{}')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO part(id, message_id, session_id, time_created, time_updated, data) \
+         VALUES ('p-norole', 'm-norole', 's-norole', 1000, 1000, ?1)",
+        rusqlite::params![json!({"type": "text", "text": "auditneedle no role"}).to_string()],
+    )
+    .unwrap();
+    drop(conn);
+    let cache = env.root("cache");
+    let config = env.write_json(
+        "oc-norole.json",
+        &config_value(vec![source("oc", "opencode", &root)], vec!["oc"], &cache),
+    );
+    let response = search(
+        &config,
+        json!({"query": "auditneedle", "mode": "exact", "sources": ["oc"],
+               "roles": ["user"], "limit": 10}),
+    );
+    assert!(results(&response).is_empty(), "{response}");
+    assert_eq!(
+        response["source_status"][0]["detail"]["reason"],
+        json!("long_terms_unfiltered"),
+        "an unknown role must be disclosed, not treated as a known mismatch: {response}"
+    );
+}
+
+#[test]
+fn scan_v2_empty_message_type_matches_index_system_role() {
+    let env = support::TestEnv::new();
+    let root = env.root("oc-v2-emptytpe");
+    let db = root.join("opencode.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(support::V2_SCHEMA).unwrap();
+    conn.execute(
+        "INSERT INTO session_v2(id, title, directory, time_created, time_updated) \
+         VALUES ('s-emptytype', '标题', 'C:/work', 1000, 1000)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO session_message(id, session_id, seq, type, time_created, data) \
+         VALUES ('m-emptytype', 's-emptytype', 1, '', 1000, ?1)",
+        rusqlite::params![json!({"text": "auditneedle empty type"}).to_string()],
+    )
+    .unwrap();
+    drop(conn);
+    let cache = env.root("cache");
+    let config = env.write_json(
+        "oc-emptytype.json",
+        &config_value(vec![source("oc", "opencode", &root)], vec!["oc"], &cache),
+    );
+    let check = |suffix: &str| {
+        let response = search(
+            &config,
+            json!({"query": "auditneedle", "mode": "exact", "sources": ["oc"],
+                   "roles": ["system"], "limit": 10}),
+        );
+        assert_eq!(results(&response).len(), 1, "{suffix}: {response}");
+    };
+    index_all(&load_config(&config).unwrap(), None, false).unwrap();
+    check("index");
+    std::fs::remove_file(index_path(&cache, "oc")).unwrap();
+    check("fallback");
+}
+
+#[test]
+fn scan_reads_session_part_tool_channels() {
+    let env = support::TestEnv::new();
+    let root = env.root("oc-v2-parts");
+    let db = root.join("opencode.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(support::V2_SCHEMA).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE session_part (
+            message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, data TEXT);",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO session_v2(id, title, directory, time_created, time_updated) \
+         VALUES ('s-parts', '工具', 'C:/work', 1000, 1000)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO session_message(id, session_id, seq, type, time_created, data) \
+         VALUES ('m-parts', 's-parts', 1, 'assistant', 1000, '{\"content\":[]}')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO session_part(message_id, session_id, ordinal, type, data) \
+         VALUES ('m-parts', 's-parts', 1, 'tool', ?1)",
+        rusqlite::params![json!({
+            "type": "tool", "tool": "bash",
+            "state": {"input": {"q": "inputtoken"}, "output": "outputtoken"}
+        })
+        .to_string()],
+    )
+    .unwrap();
+    drop(conn);
+    let cache = env.root("cache");
+    let config = env.write_json(
+        "oc-parts.json",
+        &config_value(vec![source("oc", "opencode", &root)], vec!["oc"], &cache),
+    );
+    let check = |suffix: &str| {
+        for (query, kind) in [("inputtoken", "tool_input"), ("outputtoken", "tool_output")] {
+            let response = search(
+                &config,
+                json!({"query": query, "mode": "exact", "sources": ["oc"],
+                       "kinds": [kind], "limit": 10}),
+            );
+            assert_eq!(
+                results(&response).len(),
+                1,
+                "{suffix} {kind} {query}: {response}"
+            );
+        }
+    };
+    index_all(&load_config(&config).unwrap(), None, false).unwrap();
+    check("index");
+    std::fs::remove_file(index_path(&cache, "oc")).unwrap();
+    check("fallback");
+}
+
+#[test]
 fn scan_metadata_marks_tool_channels_and_titleless_session_kind() {
     let env = support::TestEnv::new();
     let root = env.root("oc-v2-meta");
@@ -1235,6 +1378,21 @@ fn scan_metadata_marks_tool_channels_and_titleless_session_kind() {
                    "kinds": ["tool_input"], "limit": 10}),
         );
         assert_eq!(results(&input).len(), 1, "{suffix} tool_input: {input}");
+        let tool_role = search(
+            &config,
+            json!({"query": "auditneedle", "mode": "exact", "sources": ["oc"],
+                   "roles": ["tool"], "limit": 10}),
+        );
+        assert_eq!(results(&tool_role).len(), 1, "{suffix} tool role: {tool_role}");
+        let assistant_role = search(
+            &config,
+            json!({"query": "auditneedle", "mode": "exact", "sources": ["oc"],
+                   "roles": ["assistant"], "limit": 10}),
+        );
+        assert!(
+            results(&assistant_role).is_empty(),
+            "{suffix} tool output must not be assistant: {assistant_role}"
+        );
         let interactive = search(
             &config,
             json!({"query": "auditneedle", "mode": "exact", "sources": ["oc"],
@@ -1329,6 +1487,24 @@ fn fallback_filters_keep_compliant_source_records() {
             for word in ["auditneedle", "ab"] {
                 let user = fallback_filter_count(mode, word, &config, json!({"roles": ["user"]}));
                 assert_eq!(user, 1, "{state}/{mode}/{word} user compliant");
+                if mode == "exact" {
+                    let probe = search(
+                        &config,
+                        json!({"query": word, "mode": "exact", "sources": ["oc"],
+                               "roles": ["user"], "limit": 100}),
+                    );
+                    let path = probe["source_status"][0]["detail"]["exact"]["mode"]
+                        .as_str()
+                        .unwrap_or_default();
+                    if state == "intact" && word == "auditneedle" {
+                        assert_eq!(path, "index", "{state}/{word} actual path: {probe}");
+                    } else {
+                        assert_eq!(
+                            path, "scan_fallback",
+                            "{state}/{word} actual path: {probe}"
+                        );
+                    }
+                }
                 let assistant =
                     fallback_filter_count(mode, word, &config, json!({"roles": ["assistant"]}));
                 if mode == "exact" {

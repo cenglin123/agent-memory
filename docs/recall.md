@@ -1044,7 +1044,11 @@ One query is answered by two channels:
   tool parts are classified as `tool_input`/`tool_output` (not `text`), and the
   session kind uses the same `opencode_session_kind` rule as the index (a
   titleless top-level session is `interactive`, not `unknown`). A missing
-  message role is treated as unverified, never as `user`. Only a
+  message role is treated as unverified, never as `user`; a V2 empty
+  `session_message.type` follows the index's `system` rule. Tool channels carry
+  their channel role (`tool_input` → assistant, `tool_output` → tool). The scan
+  reads the same `session_part` tool rows as the index when an assistant message
+  has an empty `content` array. Only a
   hit with neither source-record metadata nor a title representative is refused:
   the source becomes `degraded` with `short_terms_unfiltered` (or
   `long_terms_unfiltered` for a long query), distinct from the label-table

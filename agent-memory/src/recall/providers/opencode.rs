@@ -5,8 +5,8 @@
 use crate::recall::budget::Budget;
 use crate::recall::config::SourceConfig;
 use crate::recall::contract::{
-    codes, status, ROLE_ASSISTANT, ROLE_SYNTHETIC, ROLE_SYSTEM, ROLE_USER, UNIT_KIND_TEXT,
-    UNIT_KIND_TOOL_INPUT, UNIT_KIND_TOOL_OUTPUT,
+    codes, status, ROLE_ASSISTANT, ROLE_SYNTHETIC, ROLE_SYSTEM, ROLE_TOOL, ROLE_USER,
+    SCHEMA_SQLITE_V2, UNIT_KIND_TEXT, UNIT_KIND_TOOL_INPUT, UNIT_KIND_TOOL_OUTPUT,
 };
 use crate::recall::hash::{sha256_hex, TextRange, BLOCK_BYTES};
 use crate::recall::port::blocks::{prefixes_equal, PrefixDigest, PrefixFingerprint};
@@ -278,12 +278,13 @@ fn scan(
                     } else {
                         vec![(UNIT_KIND_TEXT, projection.clone())]
                     };
-                    let scan_role = match part.message_type.as_str() {
+                    let message_role = match part.message_type.as_str() {
                         "assistant" => ROLE_ASSISTANT,
                         "system" => ROLE_SYSTEM,
                         "synthetic" => ROLE_SYNTHETIC,
                         "user" => ROLE_USER,
-                        // Empty/unknown is not a license to claim `user`.
+                        "" if resolved.generation == SCHEMA_SQLITE_V2 => ROLE_SYSTEM,
+                        // Empty role in a legacy/V1 carrier is unverifiable.
                         _ => "",
                     };
                     let session_kind = crate::recall::fulltext::opencode_session_kind(
@@ -293,6 +294,11 @@ fn scan(
                     for (kind, channel_text) in channels {
                         let Some(found) = cache.lookup(&channel_text, terms) else {
                             continue;
+                        };
+                        let channel_role = match kind {
+                            UNIT_KIND_TOOL_OUTPUT => ROLE_TOOL,
+                            UNIT_KIND_TOOL_INPUT => ROLE_ASSISTANT,
+                            _ => message_role,
                         };
                         let text_bytes = projection.as_bytes();
                         let text_range = TextRange::from_span(text_bytes, 0, text_bytes.len());
@@ -335,7 +341,7 @@ fn scan(
                             related: Vec::new(),
                             exact: None,
                             scan_meta: Some(ScanMeta {
-                                role: scan_role,
+                                role: channel_role,
                                 kind,
                                 session_kind,
                             }),
