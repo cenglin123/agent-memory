@@ -1067,8 +1067,172 @@ fn relevance_keeps_title_only_sessions_behind_fifty_body_hits() {
 }
 
 // ---------------------------------------------------------------------------
-// Round 5: empty sources must not defeat global time order; roles page units
+// Round 6: long-term scan fallback must obey filters in every index state
 // ---------------------------------------------------------------------------
+
+fn long_term_fixture(env: &support::TestEnv) -> (PathBuf, PathBuf, PathBuf) {
+    let root = env.root("oc-long-filter");
+    let db = root.join("opencode.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(support::V2_SCHEMA).unwrap();
+    conn.execute(
+        "INSERT INTO session_v2(id, title, directory, time_created, time_updated) \
+         VALUES ('s-long-filter', '普通标题', 'C:/work', 1000, 1000)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO session_message(id, session_id, seq, type, time_created, data) \
+         VALUES ('m-long-filter', 's-long-filter', 1, 'user', 1000, ?1)",
+        rusqlite::params![json!({"text": "auditneedle 在正文里"}).to_string()],
+    )
+    .unwrap();
+    drop(conn);
+    let cache = env.root("cache");
+    let config = env.write_json(
+        "oc-long-filter.json",
+        &config_value(vec![source("oc", "opencode", &root)], vec!["oc"], &cache),
+    );
+    index_all(&load_config(&config).unwrap(), None, false).unwrap();
+    let path = index_path(&cache, "oc");
+    (config, cache, path)
+}
+
+#[test]
+fn long_term_fallback_honours_filters_when_the_index_is_missing() {
+    let env = support::TestEnv::new();
+    let (config, _cache, path) = long_term_fixture(&env);
+    std::fs::remove_file(&path).unwrap();
+
+    let future = search(
+        &config,
+        json!({
+            "query": "auditneedle", "mode": "exact", "sources": ["oc"],
+            "since": "2099-01-01T00:00:00Z", "limit": 10
+        }),
+    );
+    assert!(results(&future).is_empty(), "{future}");
+    assert!(
+        future["source_status"][0]["detail"]["exact"]["filtered_out"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "{future}"
+    );
+
+    let past = search(
+        &config,
+        json!({
+            "query": "auditneedle", "mode": "exact", "sources": ["oc"],
+            "since": "1960-01-01T00:00:00Z", "limit": 10
+        }),
+    );
+    assert_eq!(results(&past).len(), 1, "a compliant hit must still return: {past}");
+    assert_eq!(past["source_status"][0]["status"], "degraded", "{past}");
+
+    for (key, value) in [
+        ("roles", json!(["assistant"])),
+        ("kinds", json!(["tool_output"])),
+        ("session_kinds", json!(["worker"])),
+    ] {
+        let response = search(
+            &config,
+            json!({
+                "query": "auditneedle", "mode": "exact", "sources": ["oc"],
+                "since": "1960-01-01T00:00:00Z", key: value, "limit": 10
+            }),
+        );
+        assert!(
+            results(&response).is_empty(),
+            "{key} must not leak the user/text/interactive hit: {response}"
+        );
+        assert_eq!(
+            response["source_status"][0]["detail"]["reason"],
+            json!("long_terms_unfiltered"),
+            "{key}: {response}"
+        );
+        assert_eq!(response["source_status"][0]["status"], "degraded", "{key}");
+    }
+}
+
+#[test]
+fn long_term_fallback_honours_filters_when_the_label_index_is_corrupt() {
+    let env = support::TestEnv::new();
+    let (config, _cache, path) = long_term_fixture(&env);
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute("DROP TABLE session_titles", []).unwrap();
+    }
+
+    let future = search(
+        &config,
+        json!({
+            "query": "auditneedle", "mode": "exact", "sources": ["oc"],
+            "since": "2099-01-01T00:00:00Z", "limit": 10
+        }),
+    );
+    assert!(results(&future).is_empty(), "{future}");
+
+    for (key, value) in [
+        ("roles", json!(["assistant"])),
+        ("kinds", json!(["tool_output"])),
+        ("session_kinds", json!(["worker"])),
+    ] {
+        let response = search(
+            &config,
+            json!({
+                "query": "auditneedle", "mode": "exact", "sources": ["oc"],
+                key: value, "limit": 10
+            }),
+        );
+        assert!(
+            results(&response).is_empty(),
+            "{key} must not leak under a corrupt label index: {response}"
+        );
+        assert_eq!(
+            response["source_status"][0]["detail"]["reason"],
+            json!("long_terms_unfiltered"),
+            "{key}: {response}"
+        );
+    }
+}
+
+#[test]
+fn long_term_filter_does_not_downgrade_a_partial_scan() {
+    let env = support::TestEnv::new();
+    let root = env.root("dev-long-partial");
+    std::fs::write(root.join("2026-01-01_ok.md"), "auditneedle 正文\n").unwrap();
+    std::fs::write(root.join("2026-13-99_bad.md"), "ignored\n").unwrap();
+    let cache = env.root("cache");
+    let config = env.write_json(
+        "dev-long-partial.json",
+        &config_value(vec![source("dev", "device", &root)], vec!["dev"], &cache),
+    );
+    index_all(&load_config(&config).unwrap(), None, false).unwrap();
+    std::fs::remove_file(index_path(&cache, "dev")).unwrap();
+
+    let response = search(
+        &config,
+        json!({
+            "query": "auditneedle", "mode": "exact", "sources": ["dev"],
+            "roles": ["doc"], "limit": 10
+        }),
+    );
+    assert!(results(&response).is_empty(), "{response}");
+    assert_eq!(
+        response["source_status"][0]["status"], "partial",
+        "a long-term role refusal must not erase `partial`: {response}"
+    );
+    assert!(
+        response["pagination"]["sources_incomplete"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|source| source == "dev"),
+        "{response}"
+    );
+}
+
 
 fn one_session_source(
     env: &support::TestEnv,

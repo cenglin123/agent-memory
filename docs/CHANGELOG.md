@@ -12,7 +12,7 @@
 - 布局迁移改为单事务 DROP + `migration_state=half_migrated` 标记；v3/half 状态在查询与 `index-health` 中一致报告为需重建，不再出现 `index_meta_missing` 或假健康
 - 审计返工 B1–B5 与逐条回归见 `title-search.md` §7；文档见 `docs/recall.md`「Session labels are searchable」
 - R5：`auto` 的全局时间排序只受有命中的源影响，健康空源不再把顺序拉回轮询；标题代表条目按 `roles`/`session_kinds` 分页选取，不再有固定 64 行截断
-- 短词回退在索引缺失/损坏/完好三种状态下都遵守 `since`/`until`、`roles`/`kinds`/`session_kinds`；过滤在合并/去重之前执行，`partial`/`truncated` 与 `sources_incomplete` 不被改写
+- 长/短词回退在索引缺失/损坏/完好三种状态下都遵守 `since`/`until`、`roles`/`kinds`/`session_kinds`；过滤在合并/去重之前执行，短词 `short_terms_unfiltered` 与长词 `long_terms_unfiltered` 分开披露，`partial`/`truncated` 与 `sources_incomplete` 不被改写
 
 ### agent-memory 0.3.1
 

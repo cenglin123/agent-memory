@@ -18,7 +18,7 @@
 | `src/recall/fulltext/query.rs` | 正文通道（列过滤 + `bm25(units)`）；`title_channel()`（`session_titles` rank 序 → 代表条目）；`session_label_channel()`（短词走 `sessions`）；`RepFilters` / `representative_unit`（过滤器作用于代表条目）；`detail.exact.title_*` |
 | `src/recall/fulltext/hybrid.rs` | 词法分支只匹配 `units`；`title_branch()` 的标签候选接在正文候选之后（RRF 排名更靠后）；门槛按候选来源取覆盖证据；`detail.hybrid.title_candidates` |
 | `src/recall/fulltext/fallback.rs` | archive-fallback 复用同一标签维护 |
-| `src/recall/search.rs` | 短词 fallback 在所有索引状态（缺失/损坏/完好）先过滤扫描命中，再并入标签结果（`merge_title_hits`）；`partial`/`truncated` 与 `sources_incomplete` 不变 |
+| `src/recall/search.rs` | 长/短词 fallback 在所有索引状态（缺失/损坏/完好）先过滤扫描命中，再并入标签结果（`merge_title_hits`）；短词拒绝用 `short_terms_unfiltered`，长词用 `long_terms_unfiltered`；`partial`/`truncated` 与 `sources_incomplete` 不变 |
 | `src/recall/providers/*` | 宿主标题 → 会话标签（Claude `ai-title`、WorkBuddy、Codex `load_titles`、Hermes、DSH） |
 | `src/recall/fulltext/digest.rs` | 等价性摘要包含 `session_titles` |
 | `docs/recall.md` / `docs/CHANGELOG.md` | 机制、披露键与重建要求 |
@@ -81,6 +81,9 @@
 | `short_role_filter_keeps_a_qualified_title_representative` | 标题+正文双命中 + `roles:["user"]` → 保留 1 条标题代表；`assistant` → 0 |
 | `short_filters_apply_when_the_index_is_missing_or_corrupt` | 缺失/损坏索引 × 短词 × `since`/`roles` → 0 条，`short_terms_unfiltered` 与 `title_query_failed` 分开披露 |
 | `short_filter_does_not_downgrade_a_partial_scan` | 短词 + `roles` 过滤后 `status=partial` 不变，`sources_incomplete` 保留 |
+| `long_term_fallback_honours_filters_when_the_index_is_missing` | 缺失索引 × 长词 × `since`/`roles`/`kinds`/`session_kinds`：违规 0 条、合规命中保留、`long_terms_unfiltered` |
+| `long_term_fallback_honours_filters_when_the_label_index_is_corrupt` | 损坏标签表同样执行过滤并披露 `long_terms_unfiltered` |
+| `long_term_filter_does_not_downgrade_a_partial_scan` | 长词 + `roles` 过滤后 `partial`/`sources_incomplete` 不变 |
 | `newest_page_keeps_a_newer_title_only_session` | `newest limit=1` 返回标题独有且最新的会话 |
 | `oldest_page_keeps_an_older_title_only_session` | `oldest limit=1` 返回标题独有且最旧的会话 |
 | `a_v3_index_is_not_healthy_and_rebuilds_explicitly` | `index-health` 报 `schema_stale`，查询报 `index_schema_version`，重建恢复 |
@@ -150,12 +153,12 @@
   `meta(schema_version=4, migration_state=half_migrated)` 写入放在同一事务；提交前中断回滚旧文件，提交后中断留下可解释的 half 标记。`open_for_query` 对 half 标记返回 `index_schema_half_migrated`；`index_state`/`index-health` 对 v3 返回 `schema_stale`、对 half 返回 `schema_half_migrated`（exit 8 + rebuild hint），不再把查询会拒绝的 v3 判健康。下一次 `index` 清理并重建后，`IndexMeta::store` 重写 meta 清除标记。
 - 回归：单元 `layout_migration_rolls_back_when_interrupted_after_a_drop`（第一次 DROP 后中断，断言回滚）；集成 `a_v3_index_is_not_healthy_and_rebuilds_explicitly`、`a_half_migrated_index_is_reported_and_recovers`。
 
-### B5 短词回退绕过过滤条件
+### B5/P4 长/短词回退绕过过滤条件
 
-- 修复：`run_source_inner` 在**所有索引状态**（完好、`INDEX_MISSING`、`INDEX_CORRUPT`/`title_query_failed`）对全短词查询调用 `apply_short_term_filters`，并且先过滤扫描命中、再 `merge_title_hits`。`since`/`until` 用每条命中的 `sort_time` 过滤（秒/毫秒归一），被过滤条数写入 `detail.exact.filtered_out`；`roles`/`kinds`/`session_kinds` 在扫描命中上没有可核对元数据，因此不返回这些正文命中，`detail.reason = "short_terms_unfiltered"` 并附改写提示。标题命中已由标签通道按同一组条件选出，可以保留。
+- 修复：`run_source_inner` 在**所有索引状态**（完好、`INDEX_MISSING`、`INDEX_CORRUPT`/`title_query_failed`）对长词与短词 fallback 都调用 `apply_short_term_filters`，并且先过滤扫描命中、再 `merge_title_hits`。`since`/`until` 用每条命中的 `sort_time` 过滤（秒/毫秒归一），被过滤条数写入 `detail.exact.filtered_out`；`roles`/`kinds`/`session_kinds` 在扫描命中上没有可核对元数据，因此不返回这些正文命中，短词报 `short_terms_unfiltered`、长词报 `long_terms_unfiltered`，并附对应改写提示。标题命中已由标签通道按同一组条件选出，可以保留。
 - 覆盖状态：过滤只会把 `ok`/`empty` 变成 `degraded`/`empty`；`partial`/`truncated` 与 `sources_incomplete` 保持不变。
-- 区分：标签表损坏仍是 `title_query_failed`；过滤无法执行是 `short_terms_unfiltered`，两者不混用。
-- 回归：`short_fallback_respects_since_and_explains_the_empty_page`、`short_fallback_refuses_role_filters_it_cannot_prove`、`short_role_filter_keeps_a_qualified_title_representative`（双命中 + `roles:["user"]` 保留标题代表）、`short_filters_apply_when_the_index_is_missing_or_corrupt`（缺失/损坏索引）、`short_filter_does_not_downgrade_a_partial_scan`（`partial`/`sources_incomplete` 不变）。
+- 区分：标签表损坏仍是 `title_query_failed`；过滤无法执行按查询长度分开披露，不混用。
+- 回归：短词既有 5 例；长词新增 `long_term_fallback_honours_filters_when_the_index_is_missing`（缺失 × `since`/`roles`/`kinds`/`session_kinds`，违规 0 条、合规命中保留）、`long_term_fallback_honours_filters_when_the_label_index_is_corrupt`、`long_term_filter_does_not_downgrade_a_partial_scan`。
 
 ### R4-B1 Hybrid 跨源翻页
 

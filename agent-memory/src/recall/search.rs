@@ -1214,11 +1214,16 @@ fn run_source_inner(
     let mut resolved = mode.as_str();
     if resolution.index_required {
         // The default mode needed the index for the filters/order the request
-        // carried; this source has none. Answer from the scan, say why. A
-        // short-term scan still has to obey the parsed filters.
-        if is_short_term_query(request) {
-            apply_short_term_filters(&mut outcome, request);
-        }
+        // carried; this source has none. Answer from the scan, say why. The
+        // scan still has to obey the parsed filters.
+        let short_query = is_short_term_query(request);
+        apply_short_term_filters(
+            &mut outcome,
+            request,
+            short_query,
+            source.kind == SourceKind::Hermes,
+            source.kind == SourceKind::Device,
+        );
         annotate_index_required(config, source, &mut outcome, mode, config_path);
     } else {
         match mode {
@@ -1228,11 +1233,14 @@ fn run_source_inner(
                     // merged: otherwise a body hit for the same session can
                     // suppress the title representative and then be removed by
                     // its role/kind, losing a hit both channels could keep.
-                    let filter = if is_short_term_query(request) {
-                        apply_short_term_filters(&mut outcome, request)
-                    } else {
-                        ShortTermFilter::default()
-                    };
+                    let short_query = is_short_term_query(request);
+                    let filter = apply_short_term_filters(
+                        &mut outcome,
+                        request,
+                        short_query,
+                        source.kind == SourceKind::Hermes,
+                        source.kind == SourceKind::Device,
+                    );
                     let title_hits =
                         merge_title_hits(&mut outcome, reason.title_hits.clone(), request);
                     annotate_exact_fallback(config, source, &mut outcome, reason, title_hits, filter)
@@ -1253,11 +1261,14 @@ fn run_source_inner(
             },
             SearchMode::Hybrid => match hybrid_fallback {
                 Some(reason) => {
-                    let filter = if is_short_term_query(request) {
-                        apply_short_term_filters(&mut outcome, request)
-                    } else {
-                        ShortTermFilter::default()
-                    };
+                    let short_query = is_short_term_query(request);
+                    let filter = apply_short_term_filters(
+                        &mut outcome,
+                        request,
+                        short_query,
+                        source.kind == SourceKind::Hermes,
+                        source.kind == SourceKind::Device,
+                    );
                     let title_hits =
                         merge_title_hits(&mut outcome, reason.title_hits.clone(), request);
                     annotate_hybrid_fallback(config, source, &mut outcome, reason, title_hits, filter)
@@ -1507,6 +1518,8 @@ struct ShortTermFilter {
     /// The scan could not prove a role/kind/session-kind filter for at least
     /// one hit; those hits were discarded rather than returned unfiltered.
     unfiltered: bool,
+    /// The query was all-short; used only to name the refusal reason.
+    short_query: bool,
 }
 
 /// Apply the request filters the legacy scan does not receive.
@@ -1514,11 +1527,15 @@ struct ShortTermFilter {
 /// `since`/`until` are checked on the hit's `sort_time` (milliseconds), which
 /// every provider sets. `roles`/`kinds`/`session_kinds` are not carried by a
 /// scan hit (`exact: None`), so a body hit under those filters is discarded and
-/// flagged `short_terms_unfiltered`; a title hit (`exact: Some`) has already
-/// been filtered by the label channel and may survive.
+/// flagged `short_terms_unfiltered` / `long_terms_unfiltered`; a title hit
+/// (`exact: Some`) has already been filtered by the label channel and may
+/// survive.
 fn apply_short_term_filters(
     outcome: &mut SourceOutcome,
     request: &SearchRequest,
+    short_query: bool,
+    metadata_provable: bool,
+    sort_time_seconds: bool,
 ) -> ShortTermFilter {
     let has_metadata_filter = [
         request.roles.as_ref(),
@@ -1530,18 +1547,18 @@ fn apply_short_term_filters(
     .any(|list| !list.is_empty());
     let mut removed = 0u64;
     let mut unfiltered = false;
-    // Providers set `sort_time` in milliseconds for conversation rows and in
-    // seconds for date-named notes. Normalize the second shape before comparing
-    // with the request's millisecond bounds.
+    // Device notes use a date at midnight in seconds; every conversation
+    // provider stores milliseconds. The caller knows the unit, so no value
+    // heuristic can misread an early millisecond timestamp as seconds.
     let as_ms = |ts: i64| {
-        if ts > 0 && ts < 10_000_000_000 {
+        if sort_time_seconds {
             ts.saturating_mul(1000)
         } else {
             ts
         }
     };
     outcome.hits.retain(|hit| {
-        if has_metadata_filter && hit.exact.is_none() {
+        if has_metadata_filter && !metadata_provable && hit.exact.is_none() {
             removed += 1;
             unfiltered = true;
             return false;
@@ -1561,7 +1578,11 @@ fn apply_short_term_filters(
         }
         true
     });
-    ShortTermFilter { removed, unfiltered }
+    ShortTermFilter {
+        removed,
+        unfiltered,
+        short_query,
+    }
 }
 
 fn annotate_exact_fallback(
@@ -1605,23 +1626,36 @@ fn annotate_exact_fallback(
     if filter.removed > 0 {
         block["filtered_out"] = Value::from(filter.removed);
     }
+    let unfiltered_reason = if filter.short_query {
+        "short_terms_unfiltered"
+    } else {
+        "long_terms_unfiltered"
+    };
     if filter.unfiltered {
-        // A short-term body hit cannot be proved against roles/kinds/session
-        // kinds; returning it would silently violate the request. Only title
-        // hits (already filtered by the label channel) may survive.
-        block["reason"] = Value::String("short_terms_unfiltered".to_string());
+        // A scan body hit cannot be proved against roles/kinds/session kinds;
+        // returning it would silently violate the request. Only title hits
+        // (already filtered by the label channel) may survive.
+        block["reason"] = Value::String(unfiltered_reason.to_string());
         block["unfiltered"] = Value::Bool(true);
-        block["hint"] = Value::String(
+        block["hint"] = Value::String(if filter.short_query {
             "the legacy scan cannot prove role/kind filters for a term shorter than 3 \
              characters; use a term of at least 3 characters or remove those filters"
-                .to_string(),
-        );
-        outcome.error_message = Some(
+                .to_string()
+        } else {
+            "the legacy scan cannot prove role/kind filters without a readable index; \
+             rebuild the index or remove those filters"
+                .to_string()
+        });
+        outcome.error_message = Some(if filter.short_query {
             "short keyword fallback cannot apply role/kind filters; no unfiltered hit is \
              returned; rewrite the query with a term of at least 3 characters or remove the \
              role/kind filters"
-                .to_string(),
-        );
+                .to_string()
+        } else {
+            "long keyword fallback cannot apply role/kind filters without a readable index; \
+             no unfiltered hit is returned; rebuild the index or remove the role/kind filters"
+                .to_string()
+        });
         // `partial`/`truncated` are coverage states owned by the scan; this
         // filter may narrow the page but must not erase that coverage signal.
         if outcome.status == status::OK || outcome.status == status::EMPTY {
@@ -1635,7 +1669,7 @@ fn annotate_exact_fallback(
     if filter.unfiltered {
         detail.insert(
             "reason".into(),
-            Value::String("short_terms_unfiltered".to_string()),
+            Value::String(unfiltered_reason.to_string()),
         );
     } else if !detail.contains_key("reason") {
         detail.insert("reason".into(), Value::String(reason.code.to_string()));
@@ -1689,20 +1723,33 @@ fn annotate_hybrid_fallback(
     if filter.removed > 0 {
         block["filtered_out"] = Value::from(filter.removed);
     }
+    let unfiltered_reason = if filter.short_query {
+        "short_terms_unfiltered"
+    } else {
+        "long_terms_unfiltered"
+    };
     if filter.unfiltered {
-        block["reason"] = Value::String("short_terms_unfiltered".to_string());
+        block["reason"] = Value::String(unfiltered_reason.to_string());
         block["unfiltered"] = Value::Bool(true);
-        block["hint"] = Value::String(
+        block["hint"] = Value::String(if filter.short_query {
             "the legacy scan cannot prove role/kind filters for a term shorter than 3 \
              characters; use a term of at least 3 characters or remove those filters"
-                .to_string(),
-        );
-        outcome.error_message = Some(
+                .to_string()
+        } else {
+            "the legacy scan cannot prove role/kind filters without a readable index; \
+             rebuild the index or remove those filters"
+                .to_string()
+        });
+        outcome.error_message = Some(if filter.short_query {
             "short keyword fallback cannot apply role/kind filters; no unfiltered hit is \
              returned; rewrite the query with a term of at least 3 characters or remove the \
              role/kind filters"
-                .to_string(),
-        );
+                .to_string()
+        } else {
+            "long keyword fallback cannot apply role/kind filters without a readable index; \
+             no unfiltered hit is returned; rebuild the index or remove the role/kind filters"
+                .to_string()
+        });
         if outcome.status == status::OK || outcome.status == status::EMPTY {
             outcome.status = status::DEGRADED;
         }
@@ -1714,7 +1761,7 @@ fn annotate_hybrid_fallback(
     if filter.unfiltered {
         detail.insert(
             "reason".into(),
-            Value::String("short_terms_unfiltered".to_string()),
+            Value::String(unfiltered_reason.to_string()),
         );
     } else if !detail.contains_key("reason") {
         detail.insert("reason".into(), Value::String(reason.code.to_string()));

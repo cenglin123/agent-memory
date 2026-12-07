@@ -1047,7 +1047,10 @@ One query is answered by two channels:
   merging, so a body hit for the same session cannot suppress the title
   representative and then be dropped itself. A `partial`/`truncated` scan keeps
   its coverage state and `sources_incomplete` membership; only `ok`/`empty` may
-  become `degraded` or `empty`.
+  become `degraded` or `empty`. The identical pass runs for a **long-term**
+  query when the index is missing/corrupt and the scan answers; unfilterable
+  role/kind hits are dropped and reported as `long_terms_unfiltered`, distinct
+  from the short-term reason.
 - **Label persistence.** A Codex thread title lives outside the rollout, and a
   Claude/WorkBuddy `ai-title` line can be the only new record in a carrier. The
   build refreshes the label table from the observed title map on every changed
@@ -1575,7 +1578,9 @@ them so an exact query can include or exclude them with `session_kinds`.
   cannot be proved against `roles`/`kinds`/`session_kinds` is not returned and
   the source becomes `degraded` with `detail.reason = "short_terms_unfiltered"`
   and a rewrite hint. A filtered-empty page stays `empty` and reports
-  `detail.exact.filtered_out`.
+  `detail.exact.filtered_out`. A long-term query that falls back to the scan
+  because the index is missing/corrupt runs the same filter and reports
+  `long_terms_unfiltered` when it cannot prove role/kind filters.
 - **Filters** (exact and hybrid; elsewhere they are `INVALID_REQUEST` with reason
   `exact_only`): `since` / `until` (RFC3339 UTC, `until` exclusive), `roles`
   (`user|assistant|tool`), `kinds` (`text|tool_input|tool_output`),
