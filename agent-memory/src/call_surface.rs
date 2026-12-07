@@ -400,6 +400,21 @@ fn render_stop_parsing(args: &[String]) -> String {
     rendered
 }
 
+/// Whether the PowerShell string forms can preserve this literal. Windows
+/// PowerShell 5.1 expands `%VAR%` inside `--%`, and a trailing `\` or any
+/// double/smart quote changes the native command-line boundary; those values
+/// are argv-only. ASCII `'`, `$`, backtick, `#`, `[`/`]`, CJK and spaces are
+/// safe (verified against a native process).
+pub fn ps_safe(value: &str) -> bool {
+    !value
+        .chars()
+        .any(|ch| matches!(ch, '"' | '“' | '”' | '‘' | '’' | '%') || ch.is_control())
+        && !value.ends_with('\\')
+}
+
+/// The note carried when PowerShell string forms are omitted.
+pub const PS_UNSAFE_NOTE: &str = "this request contains characters Windows PowerShell cannot faithfully pass to a native program; exec `command_args` directly";
+
 /// Readable hint form: plain tokens carry no quotes. This is display text, not
 /// an executable command; `command_args`/`command_ps`/`command_pwsh`/`command_sh`
 /// are the authoritative forms.
@@ -763,19 +778,29 @@ pub struct IndexHint {
     pub hint: String,
     /// Shell-free argv: the primary, lossless form.
     pub command_args: Vec<String>,
-    /// Windows PowerShell 5.1 form: `--%` stop-parsing + CRT-quoted args.
-    pub command_ps: String,
-    /// PowerShell 7 form: single-quoted args with `''`/`‘‘`/`’’` doubling.
-    pub command_pwsh: String,
+    /// Windows PowerShell 5.1 form, only when every argument is `ps_safe`.
+    pub command_ps: Option<String>,
+    /// PowerShell 7 form, only when every argument is `ps_safe`.
+    pub command_pwsh: Option<String>,
     /// POSIX-sh escaped form (`'` → `'\''`), every argument quoted.
     pub command_sh: String,
-    /// Backwards-compatible alias for the PowerShell 7 form.
-    pub command: String,
+    /// Backwards-compatible alias for `command_pwsh`.
+    pub command: Option<String>,
+    /// Set when the PowerShell forms are omitted; points at `command_args`.
+    pub note: Option<&'static str>,
 }
 
 fn finish_index_hint(hint: String, command_args: Vec<String>) -> IndexHint {
-    let command_ps = render_stop_parsing(&command_args);
-    let command_pwsh = render_args(&command_args, Shell::PowerShell);
+    let safe = command_args.iter().all(|arg| ps_safe(arg));
+    let (command_ps, command_pwsh, note) = if safe {
+        (
+            Some(render_stop_parsing(&command_args)),
+            Some(render_args(&command_args, Shell::PowerShell)),
+            None,
+        )
+    } else {
+        (None, None, Some(PS_UNSAFE_NOTE))
+    };
     let command_sh = render_args(&command_args, Shell::Posix);
     IndexHint {
         hint,
@@ -784,6 +809,7 @@ fn finish_index_hint(hint: String, command_args: Vec<String>) -> IndexHint {
         command_ps,
         command_pwsh,
         command_sh,
+        note,
     }
 }
 
@@ -808,8 +834,11 @@ pub fn index_required_hint(
         source_id.to_string(),
     ];
     let all_args: Vec<String> = vec!["index".into(), "--config".into(), config];
+    let safe = command_args.iter().all(|arg| ps_safe(arg));
     let display = render_display(&command_args);
-    let hint = if index_enabled {
+    let hint = if !safe {
+        format!("{PS_UNSAFE_NOTE}; `{display}`")
+    } else if index_enabled {
         format!(
             "run `{display}` (or `{}` for every source)",
             render_display(&all_args)
@@ -841,10 +870,15 @@ pub fn index_repair_hint(
     if rebuild {
         command_args.push("--rebuild".into());
     }
+    let safe = command_args.iter().all(|arg| ps_safe(arg));
     let display = render_display(&command_args);
-    let hint = match reason {
-        Some(reason) => format!("run `{display}` ({reason})"),
-        None => format!("run `{display}`"),
+    let hint = if !safe {
+        format!("{PS_UNSAFE_NOTE}; `{display}`")
+    } else {
+        match reason {
+            Some(reason) => format!("run `{display}` ({reason})"),
+            None => format!("run `{display}`"),
+        }
     };
     finish_index_hint(hint, command_args)
 }

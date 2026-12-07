@@ -1356,12 +1356,21 @@ fn annotate_index_required(
         "mode": "scan_fallback",
         "reason": crate::recall::contract::INDEX_REQUIRED,
         "hint": index.hint,
-        "command": index.command,
         "command_args": index.command_args,
-        "command_ps": index.command_ps,
-        "command_pwsh": index.command_pwsh,
         "command_sh": index.command_sh,
     });
+    if let Some(command) = index.command {
+        block["command"] = serde_json::json!(command);
+    }
+    if let Some(command_ps) = index.command_ps {
+        block["command_ps"] = serde_json::json!(command_ps);
+    }
+    if let Some(command_pwsh) = index.command_pwsh {
+        block["command_pwsh"] = serde_json::json!(command_pwsh);
+    }
+    if let Some(note) = index.note {
+        block["command_note"] = serde_json::json!(note);
+    }
     if mode != SearchMode::Exact {
         block["semantic"] = Value::String("degraded".to_string());
     }

@@ -773,9 +773,18 @@ fn insert_index_repair(
 ) {
     let hint = crate::call_surface::index_repair_hint(config_path, source_id, rebuild, reason);
     out.insert("hint".into(), json!(hint.hint));
-    out.insert("command".into(), json!(hint.command));
     out.insert("command_args".into(), json!(hint.command_args));
-    out.insert("command_ps".into(), json!(hint.command_ps));
-    out.insert("command_pwsh".into(), json!(hint.command_pwsh));
     out.insert("command_sh".into(), json!(hint.command_sh));
+    if let Some(command) = hint.command {
+        out.insert("command".into(), json!(command));
+    }
+    if let Some(command_ps) = hint.command_ps {
+        out.insert("command_ps".into(), json!(command_ps));
+    }
+    if let Some(command_pwsh) = hint.command_pwsh {
+        out.insert("command_pwsh".into(), json!(command_pwsh));
+    }
+    if let Some(note) = hint.note {
+        out.insert("command_note".into(), json!(note));
+    }
 }

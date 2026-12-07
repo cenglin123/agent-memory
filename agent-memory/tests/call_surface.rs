@@ -1279,7 +1279,11 @@ fn index_health_repair_hint_carries_config_and_runs() {
     assert!(hint.hint.contains("--rebuild"), "{}", hint.hint);
     assert!(hint.command_args.contains(&"--config".to_string()));
     assert!(hint.command_args.contains(&config));
-    assert!(hint.command_ps.contains(&config), "{}", hint.command_ps);
+    assert!(
+        hint.command_ps.as_deref().unwrap().contains(&config),
+        "{:?}",
+        hint.command_ps
+    );
     assert!(hint.command_sh.contains(&config), "{}", hint.command_sh);
     assert_eq!(hint.command, hint.command_pwsh);
     let output = run_args(&hint.command_args);
@@ -1509,13 +1513,25 @@ fn special_source_ids_survive_every_shell() {
     ] {
         let hint = agent_memory::call_surface::index_required_hint(Some(&config), id, true);
         assert_eq!(hint.command_args[4], id, "{id}");
-        assert!(hint.command_ps.starts_with("agent-memory --% "), "{id}");
 
         #[cfg(windows)]
         {
-            // Real native process, not a .ps1 receiving $args.
-            assert_native_ps51(&env, &hint.command_ps, &hint.command_args);
-            assert_native_pwsh(&env, &hint.command_pwsh, &hint.command_args);
+            // Safe literals get both PowerShell forms and a native byte check;
+            // risky literals must have no string form and an argv fallback.
+            match (&hint.command_ps, &hint.command_pwsh) {
+                (Some(command_ps), Some(command_pwsh)) => {
+                    assert!(
+                        command_ps.starts_with("agent-memory --% "),
+                        "{id}: {command_ps}"
+                    );
+                    assert_native_ps51(&env, command_ps, &hint.command_args);
+                    assert_native_pwsh(&env, command_pwsh, &hint.command_args);
+                }
+                (None, None) => {
+                    assert!(hint.note.is_some(), "{id}: missing argv fallback note");
+                }
+                _ => panic!("inconsistent PowerShell forms for {id}"),
+            }
             assert_native_bash(&env, &hint.command_sh, &hint.command_args);
         }
     }
@@ -1563,40 +1579,55 @@ fn curly_quote_and_cjk_paths_survive_powershell() {
             .map(|value| value.as_str().unwrap().to_string())
             .collect();
         assert_eq!(args[2], expected, "{name}");
-        let command_ps = detail["command_ps"].as_str().unwrap();
-        assert!(
-            command_ps.starts_with("agent-memory --% "),
-            "PS 5.1 form: {command_ps}"
-        );
 
         #[cfg(windows)]
         {
-            assert_native_ps51(&env, command_ps, &args);
-            assert_native_pwsh(&env, detail["command_pwsh"].as_str().unwrap(), &args);
-            assert_native_bash(&env, detail["command_sh"].as_str().unwrap(), &args);
+            match (
+                detail["command_ps"].as_str(),
+                detail["command_pwsh"].as_str(),
+            ) {
+                (Some(command_ps), Some(command_pwsh)) => {
+                    assert!(
+                        command_ps.starts_with("agent-memory --% "),
+                        "PS 5.1 form: {command_ps}"
+                    );
+                    assert_native_ps51(&env, command_ps, &args);
+                    assert_native_pwsh(&env, command_pwsh, &args);
 
-            let rest = command_ps.strip_prefix("agent-memory --%").unwrap();
-            let script = format!("& \"{}\" --%{}", bin(), rest);
-            let output = run_powershell(&script, "C:");
-            assert!(
-                output.status.success(),
-                "{name} real PS 5.1 run failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+                    let rest = command_ps.strip_prefix("agent-memory --%").unwrap();
+                    let script = format!("& \"{}\" --%{}", bin(), rest);
+                    let output = run_powershell(&script, "C:");
+                    assert!(
+                        output.status.success(),
+                        "{name} real PS 5.1 run failed: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
 
-            let rest = detail["command_pwsh"]
-                .as_str()
-                .unwrap()
-                .strip_prefix("agent-memory")
-                .unwrap();
-            let script = format!("& \"{}\"{}", bin(), rest);
-            if let Some(output) = run_pwsh(&script, "C:") {
-                assert!(
-                    output.status.success(),
-                    "{name} real PS 7 run failed: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
+                    let rest = command_pwsh.strip_prefix("agent-memory").unwrap();
+                    let script = format!("& \"{}\"{}", bin(), rest);
+                    if let Some(output) = run_pwsh(&script, "C:") {
+                        assert!(
+                            output.status.success(),
+                            "{name} real PS 7 run failed: {}",
+                            String::from_utf8_lossy(&output.stderr)
+                        );
+                    }
+                }
+                (None, None) => {
+                    assert!(
+                        detail["command_note"].is_string(),
+                        "{name}: risky path must carry the argv fallback note: {detail}"
+                    );
+                    let output = run_args(&args);
+                    assert!(
+                        output.status.success(),
+                        "{name} argv fallback failed: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                }
+                _ => panic!("inconsistent PowerShell forms for {name}"),
             }
+            assert_native_bash(&env, detail["command_sh"].as_str().unwrap(), &args);
         }
     }
 }
@@ -1691,6 +1722,58 @@ fn unknown_source_corrected_request_is_lossless() {
         retried["results"].as_array().unwrap().is_empty(),
         "the 2099 filter must survive the rewrite: {retried}"
     );
+}
+
+#[test]
+fn powershell_forms_only_for_verified_safe_literals() {
+    // PS 5.1 expands `%VAR%`, a trailing `\` changes the quote boundary, and
+    // double/smart quotes cannot be passed faithfully; those literals must not
+    // get a PowerShell string form, only the argv fallback.
+    for value in [
+        "%AM_X%",
+        "ends\\",
+        "A\"B",
+        "A\\\"B",
+        "O’Brien",
+        "A“B",
+        "A”B",
+        "A‘B",
+    ] {
+        assert!(!agent_memory::call_surface::ps_safe(value), "{value:?}");
+        let hint = agent_memory::call_surface::index_required_hint(
+            Some(Path::new("C:/tmp/cfg.json")),
+            value,
+            true,
+        );
+        assert_eq!(hint.command_args[4], value, "{value:?}");
+        assert!(hint.command_ps.is_none(), "{value:?}");
+        assert!(hint.command_pwsh.is_none(), "{value:?}");
+        assert!(hint.note.is_some(), "{value:?}");
+        assert!(!hint.command_sh.is_empty(), "{value:?}");
+    }
+    for value in [
+        "audit[1]",
+        "a b",
+        "#audit",
+        "O'Brien",
+        "$(cmd)",
+        "`audit`",
+        "<audit>",
+        "",
+        "中文 源",
+        "trail ",
+        "ends\\mid",
+    ] {
+        assert!(agent_memory::call_surface::ps_safe(value), "{value:?}");
+        let hint = agent_memory::call_surface::index_required_hint(
+            Some(Path::new("C:/tmp/cfg.json")),
+            value,
+            true,
+        );
+        assert!(hint.command_ps.is_some(), "{value:?}");
+        assert!(hint.command_pwsh.is_some(), "{value:?}");
+        assert!(hint.note.is_none(), "{value:?}");
+    }
 }
 
 #[test]

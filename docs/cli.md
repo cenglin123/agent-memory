@@ -66,22 +66,24 @@ agent-memory surface       [--json]
   - `command_args` — the authoritative lossless argv array; exec it directly,
     no shell;
   - `command_ps` — Windows PowerShell **5.1** form: `--%` stop-parsing plus
-    CRT-quoted arguments. PS 5.1's normal argument binder drops ASCII `"` and
-    empty arguments when calling a native program, so do not use
-    `command_pwsh` in 5.1;
+    CRT-quoted arguments. Emitted only for literals verified safe; PS 5.1
+    still expands `%VAR%`, and a trailing `\` or any double/smart quote
+    changes the native boundary.
   - `command_pwsh` — PowerShell **7** form: single-quoted arguments with
-    `''` / `‘‘` / `’’` doubling; ASCII/smart quotes, CJK and trailing spaces
-    survive;
+    `''` / `‘‘` / `’’` doubling. Emitted only for the same verified-safe
+    literals.
   - `command_sh` — POSIX sh single-quoted form: **every** argument is quoted,
     `'` → `'\''`, so `audit[1]` cannot glob, `#audit` cannot comment, and
     `$(cmd)`/backticks cannot execute.
-  Runtime parameters are always quoted; `<...>` is treated as a placeholder
-  only in static examples, never in a runtime command. `command_args` is the
-  authority; the shell strings are generated (and tested) renderings, so
-  compare the argv after pasting. Known limitation: `command_ps` and
-  `command_pwsh` target different PowerShell families; when the version is
-  unknown, use `command_args`. Documentation and tests should quote these
-  fields instead of hand-writing invocation strings.
+  Risk characters (`%VAR%`, a trailing `\`, ASCII `"`, smart quotes `‘’“”`,
+  control characters) mean **no** `command_ps`/`command_pwsh` is emitted: the
+  detail carries `command_args` plus `command_note` telling the caller to exec
+  the argv directly. Runtime parameters are always quoted; `<...>` is treated
+  as a placeholder only in static examples, never in a runtime command.
+  `command_args` is the preferred form for every caller; the shell strings are
+  generated renderings for the safe subset, so compare the argv after pasting.
+  Documentation and tests should quote these fields instead of hand-writing
+  invocation strings.
 - The three names are distinct layers:
   - **MCP wire name**: `memory_recent` — the bare `name` returned by
     `tools/list`, and the value `tools/call.params.name` accepts. Example:
