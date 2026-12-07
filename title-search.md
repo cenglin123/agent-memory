@@ -115,7 +115,7 @@
   - 短词 `苏黎` / hybrid：`s-short`，`detail.hybrid.title_candidates=1`、`title_candidates` 披露。
   - 长词 `newest limit=1`：`s-new`（标题独有且最新）；`oldest limit=1`：`s-long`（标题独有且最旧）。
   - 对长词命中的 `memory_read`：`ok=true`，回读正文 `普通正文，不含标题中的名字。`。
-- 文档门禁 `python scripts/check_all.py --quiet`：见最终提交记录。
+- 文档门禁 `python scripts/check_all.py --quiet`：EXIT=0（CHANGELOG、行数、记忆、死链）。
 - 说明：验证在 `0a4215e` 之上的独立 worktree 完成，避免主工作树里另一条未提交工作流（call-surface / source-noise）污染编译面。
 
 ## 7. 审计返工（B1–B4）
