@@ -79,11 +79,12 @@
 | `title_channel_has_no_fixed_fifty_session_ceiling` | 60 会话同标签；`newest/oldest limit=1` 都取全局端点 `s-59`；`offset=50` 取到 10 条 |
 | `relevance_keeps_title_only_sessions_behind_fifty_body_hits` | 50 正文 + 10 标题独有 + `relevance limit=100` → 60 条 |
 | `short_role_filter_keeps_a_qualified_title_representative` | 标题+正文双命中 + `roles:["user"]` → 保留 1 条标题代表；`assistant` → 0 |
-| `short_filters_apply_when_the_index_is_missing_or_corrupt` | 缺失/损坏索引 × 短词 × `since`/`roles` → 0 条，`short_terms_unfiltered` 与 `title_query_failed` 分开披露 |
+| `short_filters_apply_when_the_index_is_missing_or_corrupt` | 缺失/损坏索引 × 短词 × `since`/`roles`：合规源记录保留、违规排除；标签表损坏仍披露 `title_query_failed` |
 | `short_filter_does_not_downgrade_a_partial_scan` | 短词 + `roles` 过滤后 `status=partial` 不变，`sources_incomplete` 保留 |
-| `long_term_fallback_honours_filters_when_the_index_is_missing` | 缺失索引 × 长词 × `since`/`roles`/`kinds`/`session_kinds`：违规 0 条、合规命中保留、`long_terms_unfiltered` |
-| `long_term_fallback_honours_filters_when_the_label_index_is_corrupt` | 损坏标签表同样执行过滤并披露 `long_terms_unfiltered` |
+| `long_term_fallback_honours_filters_when_the_index_is_missing` | 缺失索引 × 长词 × `since`/`roles`/`kinds`/`session_kinds`：违规 0 条、合规命中保留 |
+| `long_term_fallback_honours_filters_when_the_label_index_is_corrupt` | 损坏标签表同样按源记录核验并保留合规命中 |
 | `long_term_filter_does_not_downgrade_a_partial_scan` | 长词 + `roles` 过滤后 `partial`/`sources_incomplete` 不变 |
+| `fallback_filters_keep_compliant_source_records` | 完好/缺失/损坏 × 长短词 × 第 1/64/65 条 × roles/kinds/session_kinds/since 正反矩阵：合规保留、违规排除 |
 | `newest_page_keeps_a_newer_title_only_session` | `newest limit=1` 返回标题独有且最新的会话 |
 | `oldest_page_keeps_an_older_title_only_session` | `oldest limit=1` 返回标题独有且最旧的会话 |
 | `a_v3_index_is_not_healthy_and_rebuilds_explicitly` | `index-health` 报 `schema_stale`，查询报 `index_schema_version`，重建恢复 |
@@ -155,10 +156,10 @@
 
 ### B5/P4 长/短词回退绕过过滤条件
 
-- 修复：`run_source_inner` 在**所有索引状态**（完好、`INDEX_MISSING`、`INDEX_CORRUPT`/`title_query_failed`）对长词与短词 fallback 都调用 `apply_short_term_filters`，并且先过滤扫描命中、再 `merge_title_hits`。`since`/`until` 用每条命中的 `sort_time` 过滤（秒/毫秒归一），被过滤条数写入 `detail.exact.filtered_out`；`roles`/`kinds`/`session_kinds` 在扫描命中上没有可核对元数据，因此不返回这些正文命中，短词报 `short_terms_unfiltered`、长词报 `long_terms_unfiltered`，并附对应改写提示。标题命中已由标签通道按同一组条件选出，可以保留。
+- 修复：`run_source_inner` 在**所有索引状态**（完好、`INDEX_MISSING`、`INDEX_CORRUPT`/`title_query_failed`）对长词与短词 fallback 都调用 `apply_short_term_filters`，并且先过滤扫描命中、再 `merge_title_hits`。`since`/`until` 用每条命中的 `sort_time` 按来源单位（会话毫秒、设备秒）过滤，被过滤条数写入 `detail.exact.filtered_out`。`roles`/`kinds`/`session_kinds` 优先按 `SourceHit.scan_meta`（源记录里的 role/kind/session_kind）核验：合规保留、违规排除；只有既无源记录元数据、也无标题代表条目时才拒绝，短词报 `short_terms_unfiltered`、长词报 `long_terms_unfiltered`，并附改写提示。Hermes 的扫描器自行应用过滤，不重复拒绝。
 - 覆盖状态：过滤只会把 `ok`/`empty` 变成 `degraded`/`empty`；`partial`/`truncated` 与 `sources_incomplete` 保持不变。
-- 区分：标签表损坏仍是 `title_query_failed`；过滤无法执行按查询长度分开披露，不混用。
-- 回归：短词既有 5 例；长词新增 `long_term_fallback_honours_filters_when_the_index_is_missing`（缺失 × `since`/`roles`/`kinds`/`session_kinds`，违规 0 条、合规命中保留）、`long_term_fallback_honours_filters_when_the_label_index_is_corrupt`、`long_term_filter_does_not_downgrade_a_partial_scan`。
+- 区分：标签表损坏仍是 `title_query_failed`；确实无法核验的命中按查询长度分开披露，不混用。
+- 回归：`fallback_filters_keep_compliant_source_records`（完好/缺失/损坏 × 长短词 × 第 1/64/65 条 × roles/kinds/session_kinds/since 正反矩阵）、短/长词各自的缺失/损坏索引用例、`long_term_filter_does_not_downgrade_a_partial_scan`。
 
 ### R4-B1 Hybrid 跨源翻页
 

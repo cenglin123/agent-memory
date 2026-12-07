@@ -1559,10 +1559,37 @@ fn apply_short_term_filters(
         }
     };
     outcome.hits.retain(|hit| {
-        if has_metadata_filter && !metadata_provable && hit.exact.is_none() {
-            removed += 1;
-            unfiltered = true;
-            return false;
+        if has_metadata_filter && !metadata_provable {
+            if let Some(meta) = &hit.scan_meta {
+                let role_ok = request
+                    .roles
+                    .as_ref()
+                    .map(|roles| roles.is_empty() || roles.iter().any(|role| role == meta.role))
+                    .unwrap_or(true);
+                let kind_ok = request
+                    .kinds
+                    .as_ref()
+                    .map(|kinds| kinds.is_empty() || kinds.iter().any(|kind| kind == meta.kind))
+                    .unwrap_or(true);
+                let session_ok = request
+                    .session_kinds
+                    .as_ref()
+                    .map(|kinds| {
+                        kinds.is_empty() || kinds.iter().any(|kind| kind == meta.session_kind)
+                    })
+                    .unwrap_or(true);
+                if !(role_ok && kind_ok && session_ok) {
+                    removed += 1;
+                    return false;
+                }
+            } else if hit.exact.is_none() {
+                // A scan hit with neither source-record metadata nor a title
+                // representative cannot prove the filters: refuse it rather
+                // than return a hit that may violate them.
+                removed += 1;
+                unfiltered = true;
+                return false;
+            }
         }
         let ts = as_ms(hit.sort_time);
         if let Some(since) = request.since_ms {

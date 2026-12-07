@@ -67,6 +67,16 @@ pub fn port_detail(error: &PortError) -> Option<Value> {
     }
 }
 
+/// Source-record facts a scan hit can use to prove request filters even when
+/// the index is missing. Populated by providers whose scan knows the unit's
+/// role/kind/session kind; absent when the scan cannot prove them.
+#[derive(Debug, Clone)]
+pub struct ScanMeta {
+    pub role: &'static str,
+    pub kind: &'static str,
+    pub session_kind: &'static str,
+}
+
 /// One ranked hit produced by a source adapter.
 #[derive(Debug, Clone)]
 pub struct SourceHit {
@@ -88,6 +98,8 @@ pub struct SourceHit {
     pub related: Vec<crate::recall::graph::RelatedItem>,
     /// Exact-mode extras; `None` on every other path.
     pub exact: Option<ExactMeta>,
+    /// Filters this scan hit can prove from its source record.
+    pub scan_meta: Option<ScanMeta>,
 }
 
 /// Per-source outcome of one search call.

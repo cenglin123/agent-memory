@@ -196,6 +196,7 @@ impl Row {
             sort_time: self.ts,
             sort_id: format!("{}:{}", self.session_id, self.kind),
             related: Vec::new(),
+            scan_meta: None,
             exact: Some(ExactMeta {
                 timestamp_ms: self.ts,
                 role: self.role,

@@ -4,11 +4,16 @@
 
 use crate::recall::budget::Budget;
 use crate::recall::config::SourceConfig;
-use crate::recall::contract::{codes, status};
+use crate::recall::contract::{
+    codes, status, ROLE_ASSISTANT, ROLE_SYNTHETIC, ROLE_SYSTEM, ROLE_USER,
+    SESSION_KIND_INTERACTIVE, SESSION_KIND_UNKNOWN, SESSION_KIND_WORKER, UNIT_KIND_TEXT,
+};
 use crate::recall::hash::{sha256_hex, TextRange, BLOCK_BYTES};
 use crate::recall::port::blocks::{prefixes_equal, PrefixDigest, PrefixFingerprint};
 use crate::recall::port::{classify_part, resolve, Health, PartOutcome};
-use crate::recall::providers::{rank_hits, searchable_sessions, SourceHit, SourceOutcome};
+use crate::recall::providers::{
+    rank_hits, searchable_sessions, ScanMeta, SourceHit, SourceOutcome,
+};
 use crate::recall::refs::{Fingerprint, HitRef};
 use crate::recall::snapshot::Window;
 use crate::recall::text::{fold_ascii, lexical_match, snippet, LexMatch};
@@ -272,6 +277,30 @@ fn scan(
                         },
                         text_range,
                     };
+                    let scan_role = match part.message_type.as_str() {
+                        "assistant" => ROLE_ASSISTANT,
+                        "system" => ROLE_SYSTEM,
+                        "synthetic" => ROLE_SYNTHETIC,
+                        "user" => ROLE_USER,
+                        _ => ROLE_USER,
+                    };
+                    let session_kind = if session
+                        .parent_id
+                        .as_deref()
+                        .map(|parent| !parent.is_empty())
+                        .unwrap_or(false)
+                        || session
+                            .title
+                            .as_deref()
+                            .map(|title| title.starts_with("ocsr-") || title.contains("subagent)"))
+                            .unwrap_or(false)
+                    {
+                        SESSION_KIND_WORKER
+                    } else if session.title.is_some() {
+                        SESSION_KIND_INTERACTIVE
+                    } else {
+                        SESSION_KIND_UNKNOWN
+                    };
                     hits.push(SourceHit {
                         hit,
                         title: session.display_title(),
@@ -290,6 +319,11 @@ fn scan(
                         sort_id: format!("{}:{}", session.session_id, part.sort_id),
                         related: Vec::new(),
                         exact: None,
+                        scan_meta: Some(ScanMeta {
+                            role: scan_role,
+                            kind: UNIT_KIND_TEXT,
+                            session_kind,
+                        }),
                     });
                 }
             }

@@ -1067,8 +1067,146 @@ fn relevance_keeps_title_only_sessions_behind_fifty_body_hits() {
 }
 
 // ---------------------------------------------------------------------------
-// Round 6: long-term scan fallback must obey filters in every index state
+// Round 7: fallback filters keep compliant source records, reject violations
 // ---------------------------------------------------------------------------
+
+fn fallback_filter_config(env: &support::TestEnv) -> (PathBuf, PathBuf) {
+    let root = env.root("oc-fallback-verify");
+    let db = root.join("opencode.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(support::V2_SCHEMA).unwrap();
+    conn.execute(
+        "INSERT INTO session_v2(id, title, directory, time_created, time_updated) \
+         VALUES ('s-verify', 'auditneedle ab 普通标题', 'C:/work', 1, 1)",
+        [],
+    )
+    .unwrap();
+    for index in 0..64i64 {
+        conn.execute(
+            "INSERT INTO session_message(id, session_id, seq, type, time_created, data) \
+             VALUES (?1, 's-verify', ?2, 'assistant', ?3, ?4)",
+            rusqlite::params![
+                format!("va-{index:02}"),
+                index,
+                1_000 + index,
+                json!({"text": format!("auditneedle ab assistant {index}")}).to_string()
+            ],
+        )
+        .unwrap();
+    }
+    // The 65th (oldest) record is the only user turn.
+    conn.execute(
+        "INSERT INTO session_message(id, session_id, seq, type, time_created, data) \
+         VALUES ('vu-tail', 's-verify', 100, 'user', 500, ?1)",
+        rusqlite::params![json!({"text": "auditneedle ab user"}).to_string()],
+    )
+    .unwrap();
+    drop(conn);
+    let cache = env.root("cache");
+    let config = env.write_json(
+        "oc-fallback-verify.json",
+        &config_value(vec![source("oc", "opencode", &root)], vec!["oc"], &cache),
+    );
+    index_all(&load_config(&config).unwrap(), None, false).unwrap();
+    (config, index_path(&cache, "oc"))
+}
+
+fn fallback_filter_count(mode: &str, word: &str, config: &Path, extra: Value) -> usize {
+    let mut request = json!({
+        "query": word, "mode": mode, "sources": ["oc"], "limit": 100
+    });
+    for (key, value) in extra.as_object().unwrap() {
+        request[key] = value.clone();
+    }
+    results(&search(config, request)).len()
+}
+
+#[test]
+fn fallback_filters_keep_compliant_source_records() {
+    for state in ["intact", "missing", "corrupt"] {
+        let env = support::TestEnv::new();
+        let (config, path) = fallback_filter_config(&env);
+        match state {
+            "missing" => {
+                std::fs::remove_file(&path).unwrap();
+            }
+            "corrupt" => {
+                let conn = rusqlite::Connection::open(&path).unwrap();
+                conn.execute("DROP TABLE session_titles", []).unwrap();
+                conn.execute("DROP TABLE sessions", []).unwrap();
+            }
+            _ => {}
+        }
+        for mode in ["exact", "auto", "hybrid"] {
+            for word in ["auditneedle", "ab"] {
+                let user = fallback_filter_count(mode, word, &config, json!({"roles": ["user"]}));
+                assert_eq!(user, 1, "{state}/{mode}/{word} user compliant");
+                let assistant =
+                    fallback_filter_count(mode, word, &config, json!({"roles": ["assistant"]}));
+                if mode == "exact" {
+                    assert_eq!(assistant, 64, "{state}/{mode}/{word} assistant compliant");
+                } else {
+                    assert!(assistant >= 1, "{state}/{mode}/{word} assistant compliant");
+                }
+                assert_eq!(
+                    fallback_filter_count(mode, word, &config, json!({"kinds": ["tool_output"]})),
+                    0,
+                    "{state}/{mode}/{word} violating kind"
+                );
+                let text_kinds =
+                    fallback_filter_count(mode, word, &config, json!({"kinds": ["text"]}));
+                if mode == "exact" {
+                    assert_eq!(text_kinds, 65, "{state}/{mode}/{word} compliant kind");
+                } else {
+                    assert!(text_kinds >= 1, "{state}/{mode}/{word} compliant kind");
+                }
+                assert_eq!(
+                    fallback_filter_count(
+                        mode,
+                        word,
+                        &config,
+                        json!({"session_kinds": ["worker"]})
+                    ),
+                    0,
+                    "{state}/{mode}/{word} violating session kind"
+                );
+                let interactive = fallback_filter_count(
+                    mode,
+                    word,
+                    &config,
+                    json!({"session_kinds": ["interactive"]}),
+                );
+                if mode == "exact" {
+                    assert_eq!(interactive, 65, "{state}/{mode}/{word} compliant session kind");
+                } else {
+                    assert!(interactive >= 1, "{state}/{mode}/{word} compliant session kind");
+                }
+                assert_eq!(
+                    fallback_filter_count(
+                        mode,
+                        word,
+                        &config,
+                        json!({"since": "2099-01-01T00:00:00Z"})
+                    ),
+                    0,
+                    "{state}/{mode}/{word} future since"
+                );
+                let past = fallback_filter_count(
+                    mode,
+                    word,
+                    &config,
+                    json!({"since": "1960-01-01T00:00:00Z"}),
+                );
+                if mode == "exact" {
+                    assert_eq!(past, 65, "{state}/{mode}/{word} past since");
+                } else {
+                    assert!(past >= 1, "{state}/{mode}/{word} past since");
+                }
+            }
+        }
+    }
+}
+
 
 fn long_term_fixture(env: &support::TestEnv) -> (PathBuf, PathBuf, PathBuf) {
     let root = env.root("oc-long-filter");
@@ -1146,10 +1284,10 @@ fn long_term_fallback_honours_filters_when_the_index_is_missing() {
             results(&response).is_empty(),
             "{key} must not leak the user/text/interactive hit: {response}"
         );
-        assert_eq!(
+        assert_ne!(
             response["source_status"][0]["detail"]["reason"],
             json!("long_terms_unfiltered"),
-            "{key}: {response}"
+            "{key}: source metadata can prove this filter: {response}"
         );
         assert_eq!(response["source_status"][0]["status"], "degraded", "{key}");
     }
@@ -1189,10 +1327,10 @@ fn long_term_fallback_honours_filters_when_the_label_index_is_corrupt() {
             results(&response).is_empty(),
             "{key} must not leak under a corrupt label index: {response}"
         );
-        assert_eq!(
+        assert_ne!(
             response["source_status"][0]["detail"]["reason"],
             json!("long_terms_unfiltered"),
-            "{key}: {response}"
+            "{key}: source metadata can prove this filter: {response}"
         );
     }
 }
@@ -1752,10 +1890,10 @@ fn short_role_filter_keeps_a_qualified_title_representative() {
         "the title representative is a legal user hit: {response}"
     );
     assert_eq!(session_of(&results(&response)[0]), "s-double", "{response}");
-    assert_eq!(
+    assert_ne!(
         response["source_status"][0]["detail"]["reason"],
         json!("short_terms_unfiltered"),
-        "the unprovable body hit is still disclosed: {response}"
+        "the source record proves this user role: {response}"
     );
 
     let assistant = search(
@@ -1784,10 +1922,10 @@ fn short_filters_apply_when_the_index_is_missing_or_corrupt() {
         }),
     );
     assert!(results(&missing).is_empty(), "missing index must not leak: {missing}");
-    assert_eq!(
+    assert_ne!(
         missing["source_status"][0]["detail"]["reason"],
         json!("short_terms_unfiltered"),
-        "{missing}"
+        "the source record can prove this role: {missing}"
     );
 
     let parsed = load_config(&config).unwrap();
@@ -1806,17 +1944,18 @@ fn short_filters_apply_when_the_index_is_missing_or_corrupt() {
         }),
     );
     assert!(results(&corrupt).is_empty(), "corrupt label index must not leak: {corrupt}");
-    assert!(
+    assert_eq!(
         corrupt["source_status"][0]["detail"]["exact"]["cause"]
             .as_str()
             .unwrap_or_default()
             .starts_with("title_query_failed"),
+        true,
         "{corrupt}"
     );
-    assert_eq!(
+    assert_ne!(
         corrupt["source_status"][0]["detail"]["reason"],
         json!("short_terms_unfiltered"),
-        "the two refusal reasons stay distinct: {corrupt}"
+        "the source record can prove this role: {corrupt}"
     );
 }
 
@@ -1947,8 +2086,8 @@ fn short_fallback_refuses_role_filters_it_cannot_prove() {
     let plain = exact(&config, "ab", "oc", 10);
     assert_eq!(results(&plain).len(), 1, "{plain}");
 
-    // The scan hit carries no role metadata, so a role filter must not be
-    // silently ignored: no body hit, explicit `short_terms_unfiltered`.
+    // The scan hit carries source metadata, so a role filter keeps the
+    // compliant user turn and rejects an assistant-only request.
     let role = search(
         &config,
         json!({
@@ -1956,22 +2095,22 @@ fn short_fallback_refuses_role_filters_it_cannot_prove() {
             "roles": ["user"]
         }),
     );
-    assert!(results(&role).is_empty(), "unprovable role filter must not leak: {role}");
-    let detail = &role["source_status"][0]["detail"];
-    assert_eq!(
-        detail["reason"], "short_terms_unfiltered",
-        "the refusal must be distinct from title_query_failed: {role}"
-    );
-    assert_eq!(role["source_status"][0]["status"], "degraded", "{role}");
-    assert!(
-        detail["exact"]["hint"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("role/kind"),
+    assert_eq!(results(&role).len(), 1, "compliant role must survive: {role}");
+    assert_eq!(role["source_status"][0]["status"], "ok", "{role}");
+    assert_ne!(
+        role["source_status"][0]["detail"]["reason"],
+        json!("short_terms_unfiltered"),
         "{role}"
     );
+    let assistant = search(
+        &config,
+        json!({
+            "query": "ab", "mode": "exact", "sources": ["oc"], "limit": 10,
+            "roles": ["assistant"]
+        }),
+    );
+    assert!(results(&assistant).is_empty(), "{assistant}");
 
-    // `kinds` is the same unprovable class for a scan hit.
     let kinds = search(
         &config,
         json!({
@@ -1979,12 +2118,15 @@ fn short_fallback_refuses_role_filters_it_cannot_prove() {
             "kinds": ["text"]
         }),
     );
-    assert!(results(&kinds).is_empty(), "{kinds}");
-    assert_eq!(
-        kinds["source_status"][0]["detail"]["reason"],
-        "short_terms_unfiltered",
-        "{kinds}"
+    assert_eq!(results(&kinds).len(), 1, "compliant kind must survive: {kinds}");
+    let wrong_kind = search(
+        &config,
+        json!({
+            "query": "ab", "mode": "exact", "sources": ["oc"], "limit": 10,
+            "kinds": ["tool_output"]
+        }),
     );
+    assert!(results(&wrong_kind).is_empty(), "{wrong_kind}");
 }
 
 #[test]

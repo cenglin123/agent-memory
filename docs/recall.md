@@ -773,7 +773,9 @@ store: a read-only search cannot create an `applied` or `confirmed` event.
   authority, `pagination.sources_incomplete` for the six incomplete states,
   `errors[]` only for the failure states (`truncated` budget stops are not
   errors) and `next_offset` only when the page is non-empty, every requested
-  source is `ok|empty` and the next page exists.
+  source is `ok|empty` and the next page exists. When an unknown or otherwise
+  unhealthy source is present `next_offset` is `null` by contract; use an
+  explicit `offset` to continue paging.
 - **Transports**: `agent-memory memory_search|memory_read --config <file>
   [--strict-snapshot] [--request <json|@file>]` and
   `agent-memory mcp --config <file> [--strict-snapshot]` share
@@ -1034,23 +1036,25 @@ One query is answered by two channels:
   discloses the appended rows as `detail.exact.title_hits`. A broken label table
   is reported as a fallback cause instead of being swallowed into an empty title
   result. When the legacy scan answers a short-term query, `since`/`until` are
-  applied to each hit's `sort_time` (seconds and milliseconds are normalized);
-  hits that fail the bound are dropped and counted as `filtered_out`. The scan
-  hit carries no role/kind metadata, so a `roles`/`kinds`/`session_kinds` filter
-  is never silently ignored: body hits are dropped, the source is `degraded`,
-  `detail.reason = "short_terms_unfiltered"` (distinct from the label-table
-  failure `title_query_failed`) and the detail carries a hint to use a
-  three-character term or remove the filter. Title hits are already filtered by
-  the label channel and may survive. The same filter pass runs when the index is
-  missing or its label tables are corrupt (`title_query_failed`), not only for a
-  successful `short_terms_fallback`; it is applied to the scan hits **before**
-  merging, so a body hit for the same session cannot suppress the title
-  representative and then be dropped itself. A `partial`/`truncated` scan keeps
-  its coverage state and `sources_incomplete` membership; only `ok`/`empty` may
-  become `degraded` or `empty`. The identical pass runs for a **long-term**
-  query when the index is missing/corrupt and the scan answers; unfilterable
-  role/kind hits are dropped and reported as `long_terms_unfiltered`, distinct
-  from the short-term reason.
+  applied to each hit's `sort_time` with the source's unit (conversation rows are
+  milliseconds, device notes seconds); hits that fail the bound are dropped and
+  counted as `filtered_out`. A scan hit from a source that knows its record
+  metadata (`role`/`kind`/`session_kind`, e.g. OpenCode, device, docs) is checked
+  against `roles`/`kinds`/`session_kinds` and kept only when compliant. Only a
+  hit with neither source-record metadata nor a title representative is refused:
+  the source becomes `degraded` with `short_terms_unfiltered` (or
+  `long_terms_unfiltered` for a long query), distinct from the label-table
+  failure `title_query_failed`, plus a rewrite hint. Title hits are already
+  filtered by the label channel and may survive. The same filter pass runs when
+  the index is missing or its label tables are corrupt (`title_query_failed`),
+  not only for a successful `short_terms_fallback`; it is applied to the scan
+  hits **before** merging, so a body hit for the same session cannot suppress
+  the title representative and then be dropped itself. A `partial`/`truncated`
+  scan keeps its coverage state and `sources_incomplete` membership; only
+  `ok`/`empty` may become `degraded` or `empty`. The identical pass runs for a
+  **long-term** query when the index is missing/corrupt and the scan answers;
+  compliant source records are kept, unprovable ones are refused with
+  `long_terms_unfiltered`.
 - **Label persistence.** A Codex thread title lives outside the rollout, and a
   Claude/WorkBuddy `ai-title` line can be the only new record in a carrier. The
   build refreshes the label table from the observed title map on every changed
@@ -1574,13 +1578,15 @@ them so an exact query can include or exclude them with `session_kinds`.
   `MATCH` (`"a" AND "b"`); shorter terms are verified as substrings on the
   candidates. A query made only of short terms cannot use trigram and falls
   back to the scan with `detail.reason = "short_terms_fallback"`. The scan
-  applies `since`/`until` from each hit's `sort_time`; a short-term hit that
-  cannot be proved against `roles`/`kinds`/`session_kinds` is not returned and
-  the source becomes `degraded` with `detail.reason = "short_terms_unfiltered"`
-  and a rewrite hint. A filtered-empty page stays `empty` and reports
-  `detail.exact.filtered_out`. A long-term query that falls back to the scan
-  because the index is missing/corrupt runs the same filter and reports
-  `long_terms_unfiltered` when it cannot prove role/kind filters.
+  applies `since`/`until` from each hit's `sort_time`; `roles`/`kinds`/
+  `session_kinds` are checked against the source record's metadata when it is
+  available, so compliant hits are kept and only violating hits are dropped. A
+  hit with no provable metadata is not returned and the source becomes
+  `degraded` with `detail.reason = "short_terms_unfiltered"` and a rewrite hint.
+  A filtered-empty page stays `empty` and reports `detail.exact.filtered_out`.
+  A long-term query that falls back to the scan because the index is
+  missing/corrupt runs the same check and reports `long_terms_unfiltered` only
+  when it cannot prove the filters.
 - **Filters** (exact and hybrid; elsewhere they are `INVALID_REQUEST` with reason
   `exact_only`): `since` / `until` (RFC3339 UTC, `until` exclusive), `roles`
   (`user|assistant|tool`), `kinds` (`text|tool_input|tool_output`),

@@ -12,10 +12,11 @@
 use crate::recall::budget::Budget;
 use crate::recall::config::SourceConfig;
 use crate::recall::contract::{
-    codes, status, RANK_BASIS_LEXICAL_WINDOW, SCORE_KIND_NONE,
+    codes, status, RANK_BASIS_LEXICAL_WINDOW, ROLE_DOC, SCORE_KIND_NONE, SESSION_KIND_UNKNOWN,
+    UNIT_KIND_TEXT,
 };
 use crate::recall::hash::{file_sha256_streaming, root_sha256, sha256_hex, TextRange};
-use crate::recall::providers::{rank_hits, SourceHit, SourceOutcome};
+use crate::recall::providers::{rank_hits, ScanMeta, SourceHit, SourceOutcome};
 use crate::recall::refs::{Fingerprint, HitRef, Locator};
 use crate::recall::snapshot::Window;
 use crate::recall::text::{fold_ascii, snippet};
@@ -212,6 +213,11 @@ fn scan(request: &DocsRequest<'_>) -> SourceOutcome {
                 sort_id: format!("{rel}#{}", chunk.start),
                 related: Vec::new(),
                 exact: None,
+                        scan_meta: Some(ScanMeta {
+                            role: ROLE_DOC,
+                            kind: UNIT_KIND_TEXT,
+                            session_kind: SESSION_KIND_UNKNOWN,
+                        }),
             });
         }
     }

@@ -936,6 +936,7 @@ pub fn search(request: &ArchiveRequest<'_>) -> SourceOutcome {
                     sort_id: format!("{}:{}", unit.source, unit.record.sha256),
                     related: Vec::new(),
                         exact: None,
+                        scan_meta: None,
                 });
             }
         }
@@ -987,6 +988,7 @@ pub fn search(request: &ArchiveRequest<'_>) -> SourceOutcome {
                             sort_id: format!("{}:{}", unit.source, unit.record.sha256),
                             related: Vec::new(),
                         exact: None,
+                        scan_meta: None,
                         },
                     },
                 );

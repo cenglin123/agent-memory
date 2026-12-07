@@ -111,6 +111,9 @@ pub struct PartRecord {
     pub time_created: i64,
     pub sort_id: String,
     pub raw_bytes: u64,
+    /// `session_message.type` / legacy message role, when the port knows it.
+    /// Empty for carriers that do not carry a per-part role.
+    pub message_type: String,
 }
 
 impl PartRecord {

@@ -9,12 +9,13 @@ use crate::recall::budget::Budget;
 use crate::recall::config::SourceConfig;
 use crate::recall::contract::{
     codes, status, DEVICE_FILENAME_BLOCK_MAX_BYTES, DEVICE_FILE_PATTERN, RANK_BASIS_LEXICAL_WINDOW,
-    SCHEMA_MD_V1, SCORE_KIND_NONE, SOURCE_KIND_DEVICE,
+    ROLE_USER, SCHEMA_MD_V1, SCORE_KIND_NONE, SESSION_KIND_UNKNOWN, SOURCE_KIND_DEVICE,
+    UNIT_KIND_TEXT,
 };
 use crate::recall::device_meta;
 use crate::recall::graph::RelatedItem;
 use crate::recall::hash::{file_sha256_streaming, root_sha256, sha256_hex, TextRange};
-use crate::recall::providers::{rank_hits, SourceHit, SourceOutcome};
+use crate::recall::providers::{rank_hits, ScanMeta, SourceHit, SourceOutcome};
 use crate::recall::refs::{hit_id, Fingerprint, HitRef, Locator};
 use crate::recall::snapshot::Window;
 use crate::recall::text::{fold_ascii, snippet, utf8_floor};
@@ -230,6 +231,11 @@ fn scan(request: &DeviceRequest<'_>) -> SourceOutcome {
             sort_id: name,
             related: Vec::new(),
                         exact: None,
+                        scan_meta: Some(ScanMeta {
+                            role: ROLE_USER,
+                            kind: UNIT_KIND_TEXT,
+                            session_kind: SESSION_KIND_UNKNOWN,
+                        }),
         });
     }
 

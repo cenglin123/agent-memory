@@ -1069,6 +1069,7 @@ fn hit_for(
         sort_id: format!("{}:{}", session.id, message.id),
         related: Vec::new(),
         exact: None,
+                        scan_meta: None,
     })
 }
 

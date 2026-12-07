@@ -516,6 +516,7 @@ fn build_hit(
         sort_id: format!("{chunk_index}:{rel_path}"),
         related: Vec::new(),
                         exact: None,
+                        scan_meta: None,
     })
 }
 

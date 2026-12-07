@@ -181,6 +181,7 @@ impl V2Reader {
                                 seq,
                                 time_created,
                                 value,
+                                message_type.clone(),
                             ));
                         } else {
                             health.skip(part.bytes.len() as u64);
@@ -207,6 +208,7 @@ impl V2Reader {
                             rel_path: self.db_rel_path.clone(),
                             schema_gen: SCHEMA_SQLITE_V2,
                             data: PartData::Block(item.clone()),
+                            message_type: message_type.clone(),
                             row_sha256: row_sha256.clone(),
                             time_created,
                             sort_id: format!("{seq:020}:{index:06}"),
@@ -229,6 +231,7 @@ impl V2Reader {
                             rel_path: self.db_rel_path.clone(),
                             schema_gen: SCHEMA_SQLITE_V2,
                             data: PartData::SessionText(text.clone()),
+                            message_type: message_type.clone(),
                             row_sha256,
                             time_created,
                             sort_id: format!("{seq:020}:000000"),
@@ -284,7 +287,14 @@ impl V2Reader {
             // Even malformed or oversized rewrites must reach the raw row
             // fingerprint check before projection rejects their new content.
             let data = part.value().unwrap_or(Value::Null);
-            return Ok(self.session_part_record(locator.clone(), &part, seq, time_created, data));
+            return Ok(self.session_part_record(
+                locator.clone(),
+                &part,
+                seq,
+                time_created,
+                data,
+                String::new(),
+            ));
         }
         let index = parse_content_pointer(pointer)
             .ok_or_else(|| PortError::NotFound(format!("unsupported pointer {pointer}")))?;
@@ -341,6 +351,7 @@ impl V2Reader {
                     rel_path: self.db_rel_path.clone(),
                     schema_gen: SCHEMA_SQLITE_V2,
                     data,
+                    message_type: String::new(),
                     row_sha256: crate::recall::hash::sha256_hex(&bytes),
                     time_created,
                     sort_id: format!("{seq:020}:{sort_suffix:06}"),
@@ -357,12 +368,14 @@ impl V2Reader {
         seq: i64,
         time_created: i64,
         value: Value,
+        message_type: String,
     ) -> PartRecord {
         PartRecord {
             locator,
             rel_path: self.db_rel_path.clone(),
             schema_gen: SCHEMA_SQLITE_V2,
             data: PartData::Block(value),
+            message_type,
             row_sha256: crate::recall::hash::sha256_hex(&part.bytes),
             time_created,
             sort_id: format!(
