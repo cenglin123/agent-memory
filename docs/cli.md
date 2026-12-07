@@ -55,20 +55,30 @@ agent-memory surface       [--json]
 ```
 
 - `agent-memory surface --json` is the generated call-surface contract. For
-  every MCP tool it prints the exact MCP name (`mcp__agent-memory__<tool>`),
-  host-JS form (`tools["agent-memory"].<tool>`), CLI form/example,
-  `required`/`optional` fields, output keys, and the full `properties` object
-  with `enum` / `minimum` / `maximum` / `default`. The same payload carries the
-  executable fix hints; copying an index hint yields
-  `agent-memory index --config <recall.json> --source <id>` (never the bare
-  `agent-memory index --source <id>`). Documentation and tests should quote this
-  output instead of hand-writing invocation strings. The command reads no
-  configuration and performs no I/O outside stdout.
-- The three names are distinct layers: `mcp__agent-memory__<tool>` is the MCP
-  wire name in `tools/call`; `tools["agent-memory"].<tool>` is the host
-  code-execution form; a bare `tools.<tool>` is a host-layer mistake that never
-  reaches the server, so the server cannot validate it (the stdio test can only
-  show the server answer for a simulated wire name, not the host interception).
+  every MCP tool it prints the complete `inputSchema` (top-level `type`,
+  `additionalProperties`, `$schema` when present, and `properties` with
+  `enum` / `minimum` / `maximum` / `default`), the three call forms, CLI
+  example/args, required/optional fields, output keys, and the executable fix
+  hints. Hints render bounds from that same schema: if a `maximum` is absent,
+  the hint omits it rather than repeating a stale constant. Copying an index
+  hint yields `agent-memory index --config <recall.json> --source <id>`
+  (never the bare `agent-memory index --source <id>`), with PowerShell-safe
+  quoting (`'O''Brien config.json'`) plus a `command_args` array for callers
+  that do not use a shell. Documentation and tests should quote this output
+  instead of hand-writing invocation strings.
+- The three names are distinct layers:
+  - **MCP wire name**: `memory_recent` — the bare `name` returned by
+    `tools/list`, and the value `tools/call.params.name` accepts. Example:
+    `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"memory_recent","arguments":{}}}`.
+    Passing `mcp__agent-memory__memory_recent` here returns `-32601`.
+  - **Host registration name**: `mcp__agent-memory__memory_recent` — how hosts
+    such as Hermes/Claude register this server's tools for the model. It is
+    not a stdio wire name.
+  - **Host code execution**: `tools["agent-memory"].memory_recent({...})` —
+    only inside the host's JS sandbox. A bare `tools.memory_recent` is a
+    host-layer mistake that never reaches the server, so the server cannot
+    validate it (the stdio test can only show the server answer for a
+    simulated wire name, not the host interception).
 - All commands print machine-readable JSON on stdout. `read`,
   `attachment-read` and `derived-read` without `--out` write raw bytes to stdout
   and the JSON report to stderr; `events export` writes JSON Lines to stdout and

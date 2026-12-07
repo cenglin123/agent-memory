@@ -613,6 +613,17 @@ pub fn health_report(
     source: &SourceConfig,
     index_path: &Path,
 ) -> (String, u8, Value) {
+    health_report_with_path(config, source, index_path, None)
+}
+
+/// Like [`health_report`], with the configuration path that produced `config`
+/// so every repair hint is directly executable (`--config` included).
+pub fn health_report_with_path(
+    config: &RecallConfig,
+    source: &SourceConfig,
+    index_path: &Path,
+    config_path: Option<&Path>,
+) -> (String, u8, Value) {
     let mut out = Map::new();
     out.insert("source_id".into(), json!(source.source_id));
     out.insert("source_kind".into(), json!(source.kind.as_str()));
@@ -647,24 +658,30 @@ pub fn health_report(
         Ok(Some(meta)) => meta,
         _ => {
             out.insert("status".into(), json!("metadata_unavailable"));
-            out.insert("hint".into(), json!("run agent-memory index"));
+            insert_index_repair(&mut out, config_path, &source.source_id, false, None);
             return ("metadata_unavailable".into(), 8, Value::Object(out));
         }
     };
     let expected = super::projector_version(source.kind);
     if meta.schema_version != super::INDEX_SCHEMA_VERSION {
         out.insert("status".into(), json!("schema_stale"));
-        out.insert(
-            "hint".into(),
-            json!("run agent-memory index --rebuild (schema_version is stale)"),
+        insert_index_repair(
+            &mut out,
+            config_path,
+            &source.source_id,
+            true,
+            Some("schema_version is stale"),
         );
         return ("schema_stale".into(), 8, Value::Object(out));
     }
     if super::schema_migration_state(&index).as_deref() == Some(super::MIGRATION_HALF) {
         out.insert("status".into(), json!("schema_half_migrated"));
-        out.insert(
-            "hint".into(),
-            json!("run agent-memory index --rebuild (layout migration did not finish)"),
+        insert_index_repair(
+            &mut out,
+            config_path,
+            &source.source_id,
+            true,
+            Some("layout migration did not finish"),
         );
         return ("schema_half_migrated".into(), 8, Value::Object(out));
     }
@@ -674,7 +691,7 @@ pub fn health_report(
     );
     if meta.projector_version != expected || meta.kind_stats.is_empty() {
         out.insert("status".into(), json!("migrated_only"));
-        out.insert("hint".into(), json!("run agent-memory index --rebuild"));
+        insert_index_repair(&mut out, config_path, &source.source_id, true, None);
         return ("migrated_only".into(), 8, Value::Object(out));
     }
     let state = super::index_state(&index, expected);
@@ -745,4 +762,17 @@ pub fn health_report(
     }
     out.insert("status".into(), json!("ok"));
     ("ok".into(), 0, Value::Object(out))
+}
+
+fn insert_index_repair(
+    out: &mut Map<String, Value>,
+    config_path: Option<&Path>,
+    source_id: &str,
+    rebuild: bool,
+    reason: Option<&str>,
+) {
+    let hint = crate::call_surface::index_repair_hint(config_path, source_id, rebuild, reason);
+    out.insert("hint".into(), json!(hint.hint));
+    out.insert("command".into(), json!(hint.command));
+    out.insert("command_args".into(), json!(hint.command_args));
 }

@@ -49,16 +49,17 @@ PowerShell 里中文输出出现乱码时，先执行一次 `[Console]::OutputEn
 stdout 是 JSON 信封（`results` / `sessions` / `source_status` / `errors` / `warnings`）；字段与上限见 `references/requests.md`。
 
 **调用串不要手写。** 三个表面的准确形式由
-`agent-memory surface --json` 生成：MCP 名 `mcp__agent-memory__<tool>`、宿主
-JS `tools["agent-memory"].<tool>`、CLI `agent-memory <tool> ...`，并列出每个
-工具的必填/可选字段。代码执行里不要写 `tools.memory_recent(...)`（宿主没有
-这个工具）；`memory_read` 只接受 `ref`，不要传 `session_id` 代替。错误
-`errors[].message`（MCP 为 `error.message`）带可执行 hint；`INDEX_REQUIRED`
-会给出可直接照抄的
-`agent-memory index --config <recall.json> --source <id>` 命令（用本次配置的
-实际路径）。三个名字是不同层：`mcp__agent-memory__<tool>` 是 MCP 线上名、
-`tools["agent-memory"].<tool>` 是宿主代码执行形式、裸 `tools.<tool>` 是宿主层
-错误（不会发到服务端，服务端无法验证）。
+`agent-memory surface --json` 生成：MCP 线上名是裸名 `memory_recent`（即
+`tools/list` 的 `name`，`tools/call` 直接用它）、宿主注册名是
+`mcp__agent-memory__memory_recent`（Hermes/Claude 注册给模型的形式）、宿主
+JS 是 `tools["agent-memory"].memory_recent`、CLI 是
+`agent-memory <tool> ...`；每个工具的必填/可选字段、`enum` /
+`minimum` / `maximum` / `default` 也由它列出。代码执行里不要写
+`tools.memory_recent(...)`（宿主层错误，不会发到服务端）；`memory_read` 只
+接受 `ref`，不要传 `session_id` 代替。错误 `errors[].message`（MCP 为
+`error.message`）带可执行 hint；`INDEX_REQUIRED` 会给出可直接照抄的
+`agent-memory index --config <recall.json> --source <id>` 命令（实际配置
+路径，PowerShell 下路径中的单引号写作 `''`）。
 
 ## 最小示例
 

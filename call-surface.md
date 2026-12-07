@@ -1,51 +1,40 @@
-# AM call-surface hardening (audit rework)
+# AM call-surface hardening (final batch audit A/F)
 
 ## 6-line summary
 
-1. `agent-memory surface --json` now derives every tool's full `properties` object from the live `tools_list()` schema, including `enum`, `minimum`, `maximum`, `default`, `minItems` and nested `items.enum`; the test deep-compares it with a real stdio `tools/list`.
-2. The live `inputSchema` now publishes the defaults and bounds the parsers apply: `memory_recent.limit` `1..=20` default `5`, `memory_qualified.limit` default `50`, `memory_search.limit` default `10`, `budget.max_bytes_per_source` `8192..=1073741824` default `33554432`, plus read/tasks defaults.
-3. Request-failure hints are rendered by the same `call_surface` module that builds the surface: `memory_read` missing `ref`, unknown tool, and `memory_recent` `limit=25` have one source, asserted by equality against `surface.tools[...].fixes`.
-4. `INDEX_REQUIRED` now carries the complete command with the real config path (`agent-memory index --config <actual> --source <id>`) plus `command`/`command_args`; the test executes those args and re-runs the original query successfully.
-5. Unknown source and unknown key hints include a literal corrected JSON request; the tests parse and execute it. Surface examples are executable: every `cli_args` row runs in the sandbox, including a real `ref` and a real task id.
-6. Docs and the Skill distinguish the three name layers (MCP wire name, host-JS form, bare `tools.<tool>` host-layer error) and use the `--config` index form; `docs/recall.md` and `source-noise.md` attribution are corrected.
+1. `surface` now carries the complete `inputSchema` per tool (`input_schema`, top-level `type`, `additionalProperties`, `$schema` when present) in addition to `properties`; the stdio test asserts byte equality with `tools/list`.
+2. Every readable limit hint is rendered from the live schema with no fallback constants: delete `memory_recent.limit.maximum` and the hint says `at least 1` with no `20`/retry value; the delete-constraint experiment is a test.
+3. Command hints are PowerShell-safe: single quotes are doubled (`'O''Brien config.json'`), the same argv is available as `command_args`, and a real quoted/space path is executed both through `command_args` and through `powershell -Command`.
+4. `index-health` repair hints now carry `agent-memory index --config <path> --source <id> [--rebuild]` plus `command`/`command_args`; the CLI threads its actual `--config` into `health_report_with_path`.
+5. The three name layers are documented and tested: MCP wire name is the bare `memory_recent` from `tools/list`; `mcp__agent-memory__memory_recent` is only the host registration name and returns `-32601` if used as a wire name; `tools["agent-memory"].memory_recent` is host JS.
+6. Docs (CLI + Skill + requests) were corrected accordingly; no version bump, release or install.
 
-## Audit blocker → fix → falsifiable test
+## Blocker → fix → test
 
 | blocker | fix | test |
 |---|---|---|
-| B1 surface loses enum/range/default | `surface()` copies `inputSchema.properties` verbatim; schemas gained the missing defaults/bounds | `surface_exports_full_constraints_from_the_live_schema`, `surface_properties_match_the_live_mcp_schema_exactly` |
-| B1 real 8191/8192 behaviour | schema publishes `8192..=1073741824`; real calls checked | `budget_byte_boundary_matches_the_schema` |
-| B1 `limit=5` default | schema publishes `default: 5`; real call returns exactly 5 of 6 sessions | `recent_limit_default_is_five_and_25_is_rejected` |
-| B2 three hints written twice | `missing_ref_message`, `unknown_tool_message`, `recent_limit_message` live in `call_surface` and are exported as `fixes` | `every_tool_accepts_a_legal_sample_and_rejects_an_illegal_one`, `unknown_source_and_unknown_key_hints_are_executable` |
-| B2 `limit=25` regression | dedicated rejection case | `recent_limit_default_is_five_and_25_is_rejected`, `every_tool...` |
-| B2 name-layer boundary | `surface.name_layers` + `HOST_BARE_IS_ERROR`; docs state the host layer cannot be verified server-side | `an_unknown_tool_explains_the_host_js_and_mcp_forms`, `surface_lists_every_tool_in_all_three_forms` |
-| B3 index hint not executable | real `--config` path + `command`/`command_args` | `index_required_hint_is_executable_with_the_real_config` |
-| B3 unknown source/key not executable | corrected JSON request in the message | `unknown_source_and_unknown_key_hints_are_executable` |
-| Suggestion: docs index example | `--config <recall.json>` in `docs/cli.md`, `SKILL.md`, `references/requests.md`, `docs/recall.md` | `surface_examples_are_executable_in_the_sandbox` (surface examples) |
+| surface missing top-level `type` / `additionalProperties` | row carries `input_schema` (full), `type`, `additionalProperties`, `$schema` | `surface_exports_full_constraints_from_the_live_schema`, `surface_properties_match_the_live_mcp_schema_exactly`, `surface_lists_every_tool_in_all_three_forms` |
+| hint hardcodes `1..=20` when `maximum` deleted | `recent_limit_message_for` renders only present `minimum`/`maximum`/`default`; no fallback | `deleted_constraint_disappears_from_the_hint` |
+| quoted/space config path breaks PowerShell | `shell_token` doubles `'` and quotes spaces/quotes/JSON; `command_args` remains authoritative | `quoted_config_path_hint_is_executable` (runs `command_args` and `powershell -Command`) |
+| `index-health` hint lacks `--config` | `index_repair_hint` + `health_report_with_path`; CLI passes the real path | `index_health_repair_hint_carries_config_and_runs` |
+| docs call `mcp__agent-memory__*` the stdio wire name | docs + `surface.name_layers` distinguish bare wire / host registration / host JS | `the_registered_name_is_not_the_stdio_wire_name`, `an_unknown_tool_explains_the_host_js_and_mcp_forms` |
 
 ## Falsifiability
 
-- Deleting any exported `enum` / `minimum` / `maximum` / `default` makes
-  `surface_exports_full_constraints_from_the_live_schema` or the deep comparison
-  fail; the deep comparison would still pass if both sides lost the field, so
-  the hard-coded assertions pin the values.
-- Making `ref` optional changes `required` and the missing-ref fix, failing
-  `every_tool...` and the surface/fix equality test.
-- Removing the real config path from the index hint fails
-  `index_required_hint_is_executable_with_the_real_config` (the command would
-  exit 2, and the hint would no longer contain the fixture path).
-- Removing the corrected request fails the executable retry tests.
+- Delete a schema constraint in a test copy → `recent_limit_message_for` omits it; the test asserts no `20` and no stale retry.
+- Remove the complete `inputSchema` projection → the deep `input_schema` equality fails.
+- Remove the quote escaping → `quoted_config_path_hint_is_executable` fails in PowerShell.
+- Remove `--config` from the repair hint → `index_health_repair_hint_carries_config_and_runs` fails (and the CLI hint no longer contains the fixture path).
 
-## Verification (on the committed tree)
+## Verification (independent target)
 
-- `cargo test --offline --test call_surface` — 11/11.
-- `cargo test --offline --tests --no-fail-fast` — green (independent target dir).
+- `cargo test --offline --tests --no-fail-fast` — green.
+- `cargo test --offline --test call_surface` — 15/15.
 - `cargo test --offline --test p6_cli_surface` — 4/4.
-- `cargo test --offline --test recall_kb_device` — green.
+- `cargo test --offline --test recall_kb_device` — 33/33.
 - `cargo clippy --offline --all-targets` — exit 0 (pre-existing warnings only).
 
-Host-level interception of a bare `tools.<tool>` name is **not verified**: no
-host sandbox is attached to this suite. The server-side evidence is that a
-simulated wire name `tools.memory_recent` returns `-32601` with the host-JS and
-MCP forms; the host layer that would reject the bare name before transport is
-outside this process.
+Host interception of a bare `tools.<tool>` is still **not verified**: no host
+sandbox is attached. The server-side evidence is the `-32601` answered for the
+host registration name and for `tools.memory_recent`; the host layer that would
+reject a bare `tools.<tool>` before transport is outside this process.

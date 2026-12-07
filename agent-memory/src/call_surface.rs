@@ -271,17 +271,29 @@ pub fn host_js_name(tool: &str) -> String {
     format!("tools[\"agent-memory\"].{tool}")
 }
 
+/// PowerShell single-quoted literal: embedded `'` is written as `''`, which is
+/// what `powershell -Command` accepts. Paths with spaces or quotes are quoted;
+/// plain tokens stay bare. `command_args` remains authoritative for callers
+/// that do not go through a shell.
+fn shell_token(arg: &str) -> String {
+    let needs_quotes = arg.is_empty()
+        || arg.contains(' ')
+        || arg.contains('\'')
+        || arg.contains('"')
+        || arg.contains('{')
+        || arg.contains('}');
+    if needs_quotes {
+        format!("'{}'", arg.replace('\'', "''"))
+    } else {
+        arg.to_string()
+    }
+}
+
 fn render_args(args: &[String]) -> String {
     let mut rendered = String::from("agent-memory");
     for arg in args {
         rendered.push(' ');
-        if arg.contains(' ') || arg.contains('\'') {
-            rendered.push('\'');
-            rendered.push_str(arg);
-            rendered.push('\'');
-        } else {
-            rendered.push_str(arg);
-        }
+        rendered.push_str(&shell_token(arg));
     }
     rendered
 }
@@ -418,31 +430,52 @@ pub fn surface() -> Value {
             }
             _ => {}
         }
-        rows.push(json!({
+        let mut row = json!({
             "tool": name,
+            // `tools/list` returns the bare wire name; it is also what
+            // `tools/call.params.name` takes.
+            "mcp_wire": name,
+            // Host registration name (what Hermes/Claude expose to the model).
             "mcp": mcp_name(&name),
+            "mcp_registered": mcp_name(&name),
             "host_js": host_js_name(&name),
             "cli": render_args(&args),
             "cli_example": render_args(&args),
             "cli_args": args,
+            // The complete inputSchema, not only its properties.
+            "input_schema": schema.clone(),
+            "type": schema.get("type").cloned().unwrap_or(Value::Null),
+            "additionalProperties": schema
+                .get("additionalProperties")
+                .cloned()
+                .unwrap_or(Value::Null),
             "required": required,
             "optional": optional,
             "properties": properties,
             "output_keys": output_keys,
             "note": note,
             "fixes": Value::Object(fixes),
-        }));
+        });
+        if let Some(uri) = schema.get("$schema") {
+            row["$schema"] = uri.clone();
+        }
+        rows.push(row);
     }
     json!({
         "schema": "agent-memory/call-surface@1",
         "contract_version": CONTRACT_VERSION,
         "surfaces": {
-            "mcp": "mcp__agent-memory__<tool>",
+            "mcp_wire": "<tool>",
+            "host_registered": "mcp__agent-memory__<tool>",
             "host_js": "tools[\"agent-memory\"].<tool>",
             "cli": "agent-memory <tool> ...",
         },
         "name_layers": {
-            "mcp_wire": "mcp__agent-memory__<tool>",
+            // `tools/call.params.name` takes this bare name (the value from
+            // `tools/list`); `mcp__agent-memory__<tool>` is the host
+            // registration form and is rejected by the stdio server.
+            "mcp_wire": "<tool>",
+            "host_registered": "mcp__agent-memory__<tool>",
             "host_js": "tools[\"agent-memory\"].<tool>",
             "host_bare": HOST_BARE_IS_ERROR,
         },
@@ -470,16 +503,35 @@ pub fn required_key_message(key: &str) -> String {
 
 pub fn recent_limit_message(got: Option<i64>) -> String {
     let limit = property("memory_recent", "limit").unwrap_or_else(|| json!({}));
-    let min = limit["minimum"].as_i64().unwrap_or(1);
-    let max = limit["maximum"].as_i64().unwrap_or(20);
-    let default = limit["default"].as_i64().unwrap_or(5);
-    let base = format!("limit must be an integer in {min}..={max} (default {default})");
-    match got {
-        Some(value) => format!(
-            "{base}; got {value}. Retry with {{\"limit\":{max}}} and run `agent-memory surface --json` for the full schema"
-        ),
-        None => base,
+    recent_limit_message_for(&limit, got)
+}
+
+/// Render the limit fix from whatever constraints the schema actually has.
+/// Missing bounds are omitted; there is deliberately no fallback constant, so
+/// deleting `maximum` from the schema also deletes it from the hint (the
+/// audit's delete-constraint experiment).
+pub fn recent_limit_message_for(limit: &Value, got: Option<i64>) -> String {
+    let min = limit.get("minimum").and_then(Value::as_i64);
+    let max = limit.get("maximum").and_then(Value::as_i64);
+    let default = limit.get("default").and_then(Value::as_i64);
+    let range = match (min, max) {
+        (Some(min), Some(max)) => format!("between {min} and {max}"),
+        (Some(min), None) => format!("at least {min}"),
+        (None, Some(max)) => format!("at most {max}"),
+        (None, None) => "an integer".to_string(),
+    };
+    let mut message = format!("limit must be {range}");
+    if let Some(default) = default {
+        message.push_str(&format!(" (default {default})"));
     }
+    if let Some(value) = got {
+        message.push_str(&format!("; got {value}"));
+        if let Some(max) = max {
+            message.push_str(&format!("; retry with {{\"limit\":{max}}}"));
+        }
+    }
+    message.push_str("; run `agent-memory surface --json` for the schema");
+    message
 }
 
 pub fn unknown_source_message(
@@ -524,19 +576,20 @@ pub fn unknown_tool_message(name: &str) -> String {
         .iter()
         .find(|tool| {
             name == tool.as_str()
+                || name == mcp_name(tool)
                 || name.ends_with(&format!(".{tool}"))
                 || name.ends_with(&format!("[\"{tool}\"]"))
         })
         .map(|tool| {
             format!(
-                "use the MCP wire name `{}` or the host-JS form `{}`; {HOST_BARE_IS_ERROR}",
+                "`tools/call.params.name` uses the bare wire name `{tool}` (from `tools/list`); the host registration name is `{}`; host JS uses `{}`; {HOST_BARE_IS_ERROR}",
                 mcp_name(tool),
                 host_js_name(tool)
             )
         })
         .unwrap_or_else(|| {
             format!(
-                "MCP calls use `mcp__agent-memory__<tool>`; host JS calls use `tools[\"agent-memory\"].<tool>`; {HOST_BARE_IS_ERROR}"
+                "`tools/call.params.name` uses the bare wire name from `tools/list`; hosts may register it as `mcp__agent-memory__<tool>`; host JS uses `tools[\"agent-memory\"].<tool>`; {HOST_BARE_IS_ERROR}"
             )
         });
     format!(
@@ -579,6 +632,39 @@ pub fn index_required_hint(
         )
     } else {
         format!("source {source_id} has index=false; set \"index\": true and run `{command}`")
+    };
+    IndexHint {
+        hint,
+        command,
+        command_args,
+    }
+}
+
+/// `index-health` repair hint. It carries the same executable `--config` path
+/// as `INDEX_REQUIRED`, plus the explicit `--source` and optional `--rebuild`.
+pub fn index_repair_hint(
+    config_path: Option<&Path>,
+    source_id: &str,
+    rebuild: bool,
+    reason: Option<&str>,
+) -> IndexHint {
+    let config = config_path
+        .map(friendly_path)
+        .unwrap_or_else(|| "<recall.json>".to_string());
+    let mut command_args: Vec<String> = vec![
+        "index".into(),
+        "--config".into(),
+        config,
+        "--source".into(),
+        source_id.to_string(),
+    ];
+    if rebuild {
+        command_args.push("--rebuild".into());
+    }
+    let command = render_args(&command_args);
+    let hint = match reason {
+        Some(reason) => format!("run `{command}` ({reason})"),
+        None => format!("run `{command}`"),
     };
     IndexHint {
         hint,

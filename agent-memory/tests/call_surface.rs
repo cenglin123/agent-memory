@@ -238,8 +238,9 @@ fn surface_exports_full_constraints_from_the_live_schema() {
     let surface = surface();
     assert_eq!(surface["schema"], json!("agent-memory/call-surface@1"));
     assert_eq!(surface["contract_version"], json!(4));
+    assert_eq!(surface["name_layers"]["mcp_wire"], json!("<tool>"));
     assert_eq!(
-        surface["name_layers"]["mcp_wire"],
+        surface["name_layers"]["host_registered"],
         json!("mcp__agent-memory__<tool>")
     );
     assert_eq!(
@@ -260,9 +261,18 @@ fn surface_exports_full_constraints_from_the_live_schema() {
         recent["properties"]["session_kinds"]["default"],
         json!(["interactive"])
     );
-    assert_eq!(recent["fixes"]["limit_out_of_range_25"], json!(
-        "limit must be an integer in 1..=20 (default 5); got 25. Retry with {\"limit\":20} and run `agent-memory surface --json` for the full schema"
-    ));
+    assert_eq!(
+        recent["fixes"]["limit_out_of_range_25"],
+        json!(
+            "limit must be between 1 and 20 (default 5); got 25; retry with {\"limit\":20}; run `agent-memory surface --json` for the schema"
+        )
+    );
+    // The complete inputSchema travels with every row, not only properties.
+    assert_eq!(recent["type"], json!("object"));
+    assert_eq!(recent["additionalProperties"], json!(false));
+    assert_eq!(recent["input_schema"]["type"], json!("object"));
+    assert_eq!(recent["input_schema"]["additionalProperties"], json!(false));
+    assert_eq!(recent["input_schema"]["properties"], recent["properties"]);
 
     let qualified = row(&surface, "memory_qualified");
     assert_eq!(
@@ -309,11 +319,19 @@ fn surface_lists_every_tool_in_all_three_forms() {
     );
     for tool in tools {
         let name = tool["tool"].as_str().unwrap();
+        assert_eq!(tool["mcp_wire"], json!(name));
         assert_eq!(tool["mcp"], json!(format!("mcp__agent-memory__{name}")));
+        assert_eq!(
+            tool["mcp_registered"],
+            json!(format!("mcp__agent-memory__{name}"))
+        );
         assert_eq!(
             tool["host_js"],
             json!(format!("tools[\"agent-memory\"].{name}"))
         );
+        assert_eq!(tool["type"], json!("object"));
+        assert_eq!(tool["additionalProperties"], json!(false));
+        assert!(tool["input_schema"].is_object());
         assert!(tool["cli"].as_str().unwrap().starts_with("agent-memory "));
         assert!(tool["cli_example"]
             .as_str()
@@ -369,6 +387,16 @@ fn surface_properties_match_the_live_mcp_schema_exactly() {
         assert_eq!(
             row["properties"], schema["properties"],
             "{name} properties differ from the live inputSchema"
+        );
+        // The complete inputSchema, including top-level type/additionalProperties.
+        assert_eq!(
+            row["input_schema"], *schema,
+            "{name} input_schema differs from the live inputSchema"
+        );
+        assert_eq!(row["type"], schema["type"], "{name} type");
+        assert_eq!(
+            row["additionalProperties"], schema["additionalProperties"],
+            "{name} additionalProperties"
         );
     }
 }
@@ -756,13 +784,149 @@ fn an_unknown_tool_explains_the_host_js_and_mcp_forms() {
         "{message}"
     );
     assert!(
-        message.contains(expected["mcp"].as_str().unwrap()),
+        message.contains(expected["mcp_registered"].as_str().unwrap()),
         "{message}"
     );
+    assert!(
+        message.contains(&format!("`{}`", expected["mcp_wire"].as_str().unwrap())),
+        "{message}"
+    );
+    assert!(message.contains("bare wire name"), "{message}");
     assert!(
         message.contains(surface["name_layers"]["host_bare"].as_str().unwrap()),
         "{message}"
     );
     assert!(message.contains("available tools"), "{message}");
     assert!(message.contains("surface --json"), "{message}");
+}
+
+#[test]
+fn the_registered_name_is_not_the_stdio_wire_name() {
+    let env = support::TestEnv::new();
+    let fixture = fixture(&env);
+    let mut mcp = McpSession::start(&fixture.config);
+    // `tools/list` returns the bare name; the host-registered form is rejected.
+    let list = mcp.request("tools/list", json!({}));
+    let names: Vec<&str> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"memory_recent"));
+    let registered = mcp.call("mcp__agent-memory__memory_recent", json!({}));
+    assert_eq!(registered["error"]["code"], json!(-32601), "{registered}");
+    let message = mcp_error_message(&registered);
+    assert!(message.contains("bare wire name"), "{message}");
+    assert!(message.contains("memory_recent"), "{message}");
+    let wire = mcp.call("memory_recent", json!({}));
+    assert!(wire.get("error").is_none(), "{wire}");
+}
+
+#[test]
+fn deleted_constraint_disappears_from_the_hint() {
+    // The audit experiment: remove `maximum` from the schema; the rendered hint
+    // must not repeat the old 1..=20 range or a stale retry value.
+    let without_max = json!({"type": "integer", "minimum": 1, "default": 5});
+    let message = agent_memory::call_surface::recent_limit_message_for(&without_max, Some(25));
+    assert!(!message.contains("20"), "{message}");
+    assert!(!message.contains("1..=20"), "{message}");
+    assert!(!message.contains("retry with"), "{message}");
+    assert!(message.contains("at least 1"), "{message}");
+    assert!(message.contains("default 5"), "{message}");
+
+    // And with the live schema the bound is present exactly once.
+    let live = row(&surface(), "memory_recent")["properties"]["limit"].clone();
+    let live_message = agent_memory::call_surface::recent_limit_message_for(&live, Some(25));
+    assert!(live_message.contains("between 1 and 20"), "{live_message}");
+}
+
+#[test]
+fn quoted_config_path_hint_is_executable() {
+    let env = support::TestEnv::new();
+    let fixture = fixture(&env);
+    let quoted_dir = env.path().join("O'Brien dir");
+    std::fs::create_dir_all(&quoted_dir).unwrap();
+    let quoted_config = quoted_dir.join("O'Brien config.json");
+    std::fs::copy(&fixture.config, &quoted_config).unwrap();
+
+    let (_, response) = run_request(
+        "memory_search",
+        &quoted_config,
+        json!({"query": "surface", "sources": ["cc"], "order": "newest"}),
+    );
+    let status = &response["source_status"][0];
+    assert_eq!(status["code"], json!("INDEX_REQUIRED"), "{response}");
+    let detail = &status["detail"]["exact"];
+    let hint = detail["hint"].as_str().unwrap();
+    assert!(hint.contains("O''Brien config.json"), "{hint}");
+    assert!(!hint.contains("O'Brien"), "unescaped quote: {hint}");
+
+    let args: Vec<String> = detail["command_args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(args[2], quoted_config.to_string_lossy(), "{args:?}");
+    let output = run_args(&args);
+    assert!(
+        output.status.success(),
+        "command_args failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    #[cfg(windows)]
+    {
+        // Copy the rendered command into PowerShell itself; the doubled quote
+        // is the part that used to raise TerminatorExpectedAtEndOfString.
+        let command = detail["command"].as_str().unwrap();
+        let rest = command.strip_prefix("agent-memory").unwrap();
+        let script = format!("& \"{}\"{}", bin(), rest);
+        // `TestEnv` clears the process environment; PowerShell needs the drive
+        // to exist, or it materialises a literal `%SystemDrive%` cache under
+        // the current directory.
+        let drive = quoted_config
+            .to_string_lossy()
+            .chars()
+            .next()
+            .map(|ch| format!("{ch}:"))
+            .unwrap_or_else(|| "C:".to_string());
+        let output = Command::new("powershell")
+            .env("SystemDrive", &drive)
+            .args(["-NoProfile", "-Command", &script])
+            .output()
+            .expect("run powershell");
+        assert!(
+            output.status.success(),
+            "PowerShell failed for {script}: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn index_health_repair_hint_carries_config_and_runs() {
+    let env = support::TestEnv::new();
+    let fixture = fixture(&env);
+    let hint = agent_memory::call_surface::index_repair_hint(
+        Some(&fixture.config),
+        "cc",
+        true,
+        Some("schema_version is stale"),
+    );
+    let config = fixture.config.to_string_lossy().to_string();
+    assert!(hint.hint.contains("--config"), "{}", hint.hint);
+    assert!(hint.hint.contains(&config), "{}", hint.hint);
+    assert!(hint.hint.contains("--source cc"), "{}", hint.hint);
+    assert!(hint.hint.contains("--rebuild"), "{}", hint.hint);
+    assert!(hint.command_args.contains(&"--config".to_string()));
+    assert!(hint.command_args.contains(&config));
+    let output = run_args(&hint.command_args);
+    assert!(
+        output.status.success(),
+        "repair command failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

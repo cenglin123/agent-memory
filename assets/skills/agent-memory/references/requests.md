@@ -101,15 +101,18 @@
 
 `ref` 的固定八个键：`source_id`、`source_kind`、`root_sha256`、`rel_path`、`schema_gen`、`locator`、`fingerprint`、`text_range`。不要手写或改写这些值：指纹与区间由检索端给出，回读时按字节校验，失配是 `REF_*` 错误（exit 5），不是空结果。
 
-调用串（MCP / 宿主 JS / CLI）、每个工具的必填/可选字段，以及
+调用串（MCP / 宿主 JS / CLI）、每个工具的完整 `inputSchema` 以及
 `enum` / `minimum` / `maximum` / `default` 约束，以
-`agent-memory surface --json` 为准，不要手写：MCP 线上名是
-`mcp__agent-memory__<tool>`，宿主代码执行是
-`tools["agent-memory"].<tool>`；裸 `tools.<tool>` 是宿主层错误，不会发到
-服务端，服务端无法验证。`memory_read` 只接受 `ref`；把 `session_id` 当
+`agent-memory surface --json` 为准，不要手写。三层名字不同：MCP 线上名是
+裸名 `memory_recent`（`tools/list` 的 `name`，`tools/call` 直接用它；
+`mcp__agent-memory__memory_recent` 会返回 `-32601`）、宿主注册名是
+`mcp__agent-memory__memory_recent`（Hermes/Claude 的注册形式）、宿主代码
+执行是 `tools["agent-memory"].memory_recent`；裸 `tools.memory_recent` 是
+宿主层错误，不会发到服务端。`memory_read` 只接受 `ref`；把 `session_id` 当
 `ref` 会被拒绝并提示先用 `memory_search` / `memory_recent` 取 ref。
 `INDEX_REQUIRED` 会给出可直接照抄的
-`agent-memory index --config <recall.json> --source <id>`（实际配置路径）。
+`agent-memory index --config <recall.json> --source <id>`（实际配置路径；
+PowerShell 单引号路径写作 `''`）。
 
 ## memory_recent
 

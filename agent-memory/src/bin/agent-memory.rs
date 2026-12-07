@@ -2380,7 +2380,12 @@ fn run(args: &[String]) -> CliResult<u8> {
             };
             let path = agent_memory::recall::fulltext::index_path(&cache_root, &source.source_id);
             let (status, code, value) =
-                agent_memory::recall::fulltext::freshness::health_report(&config, source, &path);
+                agent_memory::recall::fulltext::freshness::health_report_with_path(
+                    &config,
+                    source,
+                    &path,
+                    Some(Path::new(&config_path)),
+                );
             if as_json {
                 print_json(&value);
             } else {
