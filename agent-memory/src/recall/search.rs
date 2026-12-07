@@ -1162,7 +1162,12 @@ fn run_source_inner(
                 Some(reason) => {
                     let title_hits =
                         merge_title_hits(&mut outcome, reason.title_hits.clone(), request);
-                    annotate_exact_fallback(config, source, &mut outcome, reason, title_hits)
+                    let filter = if reason.code == SHORT_TERMS_FALLBACK {
+                        apply_short_term_filters(&mut outcome, request)
+                    } else {
+                        ShortTermFilter::default()
+                    };
+                    annotate_exact_fallback(config, source, &mut outcome, reason, title_hits, filter)
                 }
                 None => {
                     // S5.1: KB answers an explicit exact request through its
@@ -1412,12 +1417,77 @@ fn merge_title_hits(
     added
 }
 
+#[derive(Default)]
+struct ShortTermFilter {
+    /// Hits the scan returned that the request filters excluded.
+    removed: u64,
+    /// The scan could not prove a role/kind/session-kind filter for at least
+    /// one hit; those hits were discarded rather than returned unfiltered.
+    unfiltered: bool,
+}
+
+/// Apply the request filters the legacy scan does not receive.
+///
+/// `since`/`until` are checked on the hit's `sort_time` (milliseconds), which
+/// every provider sets. `roles`/`kinds`/`session_kinds` are not carried by a
+/// scan hit (`exact: None`), so a body hit under those filters is discarded and
+/// flagged `short_terms_unfiltered`; a title hit (`exact: Some`) has already
+/// been filtered by the label channel and may survive.
+fn apply_short_term_filters(
+    outcome: &mut SourceOutcome,
+    request: &SearchRequest,
+) -> ShortTermFilter {
+    let has_metadata_filter = [
+        request.roles.as_ref(),
+        request.kinds.as_ref(),
+        request.session_kinds.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|list| !list.is_empty());
+    let mut removed = 0u64;
+    let mut unfiltered = false;
+    // Providers set `sort_time` in milliseconds for conversation rows and in
+    // seconds for date-named notes. Normalize the second shape before comparing
+    // with the request's millisecond bounds.
+    let as_ms = |ts: i64| {
+        if ts > 0 && ts < 10_000_000_000 {
+            ts.saturating_mul(1000)
+        } else {
+            ts
+        }
+    };
+    outcome.hits.retain(|hit| {
+        if has_metadata_filter && hit.exact.is_none() {
+            removed += 1;
+            unfiltered = true;
+            return false;
+        }
+        let ts = as_ms(hit.sort_time);
+        if let Some(since) = request.since_ms {
+            if ts <= 0 || ts < since {
+                removed += 1;
+                return false;
+            }
+        }
+        if let Some(until) = request.until_ms {
+            if ts <= 0 || ts >= until {
+                removed += 1;
+                return false;
+            }
+        }
+        true
+    });
+    ShortTermFilter { removed, unfiltered }
+}
+
 fn annotate_exact_fallback(
     config: &RecallConfig,
     source: &SourceConfig,
     outcome: &mut SourceOutcome,
     reason: fulltext::query::FallbackReason,
     title_hits: u64,
+    filter: ShortTermFilter,
 ) {
     let short_terms = reason.code == SHORT_TERMS_FALLBACK;
     let mut detail = match outcome.detail.take() {
@@ -1449,8 +1519,42 @@ fn annotate_exact_fallback(
     if reason.title_scan_clipped {
         block["title_scan_clipped"] = Value::Bool(true);
     }
+    if filter.removed > 0 {
+        block["filtered_out"] = Value::from(filter.removed);
+    }
+    if filter.unfiltered {
+        // A short-term body hit cannot be proved against roles/kinds/session
+        // kinds; returning it would silently violate the request. Only title
+        // hits (already filtered by the label channel) may survive.
+        block["reason"] = Value::String("short_terms_unfiltered".to_string());
+        block["unfiltered"] = Value::Bool(true);
+        block["hint"] = Value::String(
+            "the legacy scan cannot prove role/kind filters for a term shorter than 3 \
+             characters; use a term of at least 3 characters or remove those filters"
+                .to_string(),
+        );
+        outcome.error_message = Some(
+            "short keyword fallback cannot apply role/kind filters; no unfiltered hit is \
+             returned; rewrite the query with a term of at least 3 characters or remove the \
+             role/kind filters"
+                .to_string(),
+        );
+        outcome.status = status::DEGRADED;
+    }
+    if outcome.hits.is_empty() {
+        match outcome.status {
+            status::OK => outcome.status = status::EMPTY,
+            status::EMPTY if filter.unfiltered => outcome.status = status::DEGRADED,
+            _ => {}
+        }
+    }
     detail.insert("exact".into(), block);
-    if !detail.contains_key("reason") {
+    if filter.unfiltered {
+        detail.insert(
+            "reason".into(),
+            Value::String("short_terms_unfiltered".to_string()),
+        );
+    } else if !detail.contains_key("reason") {
         detail.insert("reason".into(), Value::String(reason.code.to_string()));
     }
     attach_coverage(&mut detail, config, source);

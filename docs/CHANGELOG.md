@@ -10,7 +10,8 @@
 - 标题不放进 `units` 行：FTS5 的 bm25 用整行 token 数做长度归一，标题列会按标题长度稀释正文分值（实测把 `s-main`/`s-worker` 的顺序反转，权重 0 也避免不了），因此同一正文语料、同一命中行下正文评分与改前一致
 - 短于 trigram 最小长度的词由窄表 `sessions`（每会话一行，索引写入时维护）回答；Claude Code `ai-title`、WorkBuddy AI 标题、Codex 线程标题等宿主标题成为会话标签。标题记录即使不产生 unit 也会刷新标签；无变化轮次不写索引
 - 布局迁移改为单事务 DROP + `migration_state=half_migrated` 标记；v3/half 状态在查询与 `index-health` 中一致报告为需重建，不再出现 `index_meta_missing` 或假健康
-- 审计返工 B1–B4 与逐条回归见 `title-search.md` §7；文档见 `docs/recall.md`「Session labels are searchable」
+- 审计返工 B1–B5 与逐条回归见 `title-search.md` §7；文档见 `docs/recall.md`「Session labels are searchable」
+- 短词回退遵守 `since`/`until`（按命中时间过滤并披露 `filtered_out`）；`roles`/`kinds`/`session_kinds` 无法在扫描命中上核对时不返回正文命中，状态 `degraded` + `short_terms_unfiltered` + 改写提示
 
 ### agent-memory 0.3.1
 

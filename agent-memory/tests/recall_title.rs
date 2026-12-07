@@ -900,6 +900,140 @@ fn a_v3_index_is_not_healthy_and_rebuilds_explicitly() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// B5: the legacy scan used by a short-term fallback must obey filters
+// ---------------------------------------------------------------------------
+
+#[test]
+fn short_fallback_respects_since_and_explains_the_empty_page() {
+    let env = support::TestEnv::new();
+    let root = env.root("dev-short");
+    std::fs::write(
+        root.join("2026-01-01_note.md"),
+        "开头 abc 与 ab 都在正文里。\n",
+    )
+    .unwrap();
+    let cache = env.root("cache");
+    let config = env.write_json(
+        "dev-short.json",
+        &config_value(vec![source("dev", "device", &root)], vec!["dev"], &cache),
+    );
+    index_all(&load_config(&config).unwrap(), None, false).unwrap();
+
+    let future = search(
+        &config,
+        json!({
+            "query": "ab", "mode": "exact", "sources": ["dev"], "limit": 10,
+            "since": "2099-01-01T00:00:00Z"
+        }),
+    );
+    assert!(results(&future).is_empty(), "future since must exclude the hit: {future}");
+    assert_ne!(
+        future["source_status"][0]["status"], "ok",
+        "a filtered-empty page must not claim ok: {future}"
+    );
+    let detail = &future["source_status"][0]["detail"];
+    assert_eq!(
+        detail["exact"]["reason"], "short_terms_fallback",
+        "the short-term cause stays visible: {future}"
+    );
+    assert!(
+        detail["exact"]["filtered_out"].as_u64().unwrap_or(0) >= 1,
+        "the hit dropped by the filter must be disclosed: {future}"
+    );
+
+    let past = search(
+        &config,
+        json!({
+            "query": "ab", "mode": "exact", "sources": ["dev"], "limit": 10,
+            "since": "2000-01-01T00:00:00Z"
+        }),
+    );
+    assert_eq!(results(&past).len(), 1, "past since must keep the hit: {past}");
+    assert_eq!(past["source_status"][0]["status"], "ok", "{past}");
+
+    // The long-term index path already obeyed the filter; keep it as contrast.
+    let long_future = search(
+        &config,
+        json!({
+            "query": "abc", "mode": "exact", "sources": ["dev"], "limit": 10,
+            "since": "2099-01-01T00:00:00Z"
+        }),
+    );
+    assert!(results(&long_future).is_empty(), "{long_future}");
+}
+
+#[test]
+fn short_fallback_refuses_role_filters_it_cannot_prove() {
+    let env = support::TestEnv::new();
+    let root = env.root("oc-short-role");
+    let db = root.join("opencode.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(support::V2_SCHEMA).unwrap();
+    conn.execute(
+        "INSERT INTO session_v2(id, title, directory, time_created, time_updated) \
+         VALUES ('s-role', '普通标题', 'C:/work', 1000, 1000)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO session_message(id, session_id, seq, type, time_created, data) \
+         VALUES ('m-role', 's-role', 1, 'user', 1000, ?1)",
+        rusqlite::params![json!({"text": "ab 在正文里"}).to_string()],
+    )
+    .unwrap();
+    drop(conn);
+    let cache = env.root("cache");
+    let config = env.write_json(
+        "oc-short-role.json",
+        &config_value(vec![source("oc", "opencode", &root)], vec!["oc"], &cache),
+    );
+    index_all(&load_config(&config).unwrap(), None, false).unwrap();
+
+    // Without the filter the short term is found.
+    let plain = exact(&config, "ab", "oc", 10);
+    assert_eq!(results(&plain).len(), 1, "{plain}");
+
+    // The scan hit carries no role metadata, so a role filter must not be
+    // silently ignored: no body hit, explicit `short_terms_unfiltered`.
+    let role = search(
+        &config,
+        json!({
+            "query": "ab", "mode": "exact", "sources": ["oc"], "limit": 10,
+            "roles": ["user"]
+        }),
+    );
+    assert!(results(&role).is_empty(), "unprovable role filter must not leak: {role}");
+    let detail = &role["source_status"][0]["detail"];
+    assert_eq!(
+        detail["reason"], "short_terms_unfiltered",
+        "the refusal must be distinct from title_query_failed: {role}"
+    );
+    assert_eq!(role["source_status"][0]["status"], "degraded", "{role}");
+    assert!(
+        detail["exact"]["hint"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("role/kind"),
+        "{role}"
+    );
+
+    // `kinds` is the same unprovable class for a scan hit.
+    let kinds = search(
+        &config,
+        json!({
+            "query": "ab", "mode": "exact", "sources": ["oc"], "limit": 10,
+            "kinds": ["text"]
+        }),
+    );
+    assert!(results(&kinds).is_empty(), "{kinds}");
+    assert_eq!(
+        kinds["source_status"][0]["detail"]["reason"],
+        "short_terms_unfiltered",
+        "{kinds}"
+    );
+}
+
 #[test]
 fn a_half_migrated_index_is_reported_and_recovers() {
     let env = support::TestEnv::new();

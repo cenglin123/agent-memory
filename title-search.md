@@ -105,9 +105,9 @@
 
 ## 6. 验证记录
 
-- `cargo test --offline --test recall_fulltext --test recall_title --test recall_hybrid`：`recall_fulltext` 31 passed（1 ignored 为 200k 行性能用例）、`recall_hybrid` 21 passed、`recall_title` 16 passed。
+- `cargo test --offline --test recall_fulltext --test recall_title --test recall_hybrid`：`recall_fulltext` 31 passed（1 ignored 为 200k 行性能用例）、`recall_hybrid` 21 passed、`recall_title` 18 passed。
 - `cargo test --offline --test regression_matrix`：45 passed（增量索引与重建的等价性、滚动切片窗口、标签表 `session_titles` 的摘要一致）。
-- 全量 `cargo test --offline --tests`：所有测试目标 `ok`，0 failed、0 error（`recall_title` 16、`recall_fulltext` 31、`recall_hybrid` 21、`regression_matrix` 45）。
+- 全量 `cargo test --offline --tests`：所有测试目标 `ok`，0 failed、0 error（`recall_title` 18、`recall_fulltext` 31、`recall_hybrid` 21、`regression_matrix` 45）。
 - `cargo clippy --offline --all-targets`：EXIT=0（仅基线已有的 `GetFileInformationByHandle` 重复声明与 `hermes.rs` 未用 import 等 warning，无 error）。
 - 真实 CLI（合成 OpenCode 夹具，脱敏）：
   - 长词 `欧阳慕白` / `order=newest`：`s-new`、`s-body`、`s-long`；`title_hits=2`。
@@ -144,6 +144,12 @@
 - 修复：`migrate_layout_inner` 把全部 `DROP` 与
   `meta(schema_version=4, migration_state=half_migrated)` 写入放在同一事务；提交前中断回滚旧文件，提交后中断留下可解释的 half 标记。`open_for_query` 对 half 标记返回 `index_schema_half_migrated`；`index_state`/`index-health` 对 v3 返回 `schema_stale`、对 half 返回 `schema_half_migrated`（exit 8 + rebuild hint），不再把查询会拒绝的 v3 判健康。下一次 `index` 清理并重建后，`IndexMeta::store` 重写 meta 清除标记。
 - 回归：单元 `layout_migration_rolls_back_when_interrupted_after_a_drop`（第一次 DROP 后中断，断言回滚）；集成 `a_v3_index_is_not_healthy_and_rebuilds_explicitly`、`a_half_migrated_index_is_reported_and_recovers`。
+
+### B5 短词回退绕过过滤条件
+
+- 修复：`run_source_inner` 在短词 fallback 合并标签命中后调用 `apply_short_term_filters`。`since`/`until` 用每条命中的 `sort_time` 过滤（provider 的秒/毫秒统一归一），被过滤掉的条数写入 `detail.exact.filtered_out`；`roles`/`kinds`/`session_kinds` 在扫描命中上没有可核对元数据，因此不返回这些正文命中，source 置 `degraded`，`detail.reason = "short_terms_unfiltered"` 并附改写提示。标签命中已由标签通道按同一组过滤条件选出，可以保留。
+- 区分：标签表损坏仍是 `title_query_failed`；过滤无法执行是 `short_terms_unfiltered`，两者不混用。
+- 回归：`short_fallback_respects_since_and_explains_the_empty_page`（未来 `since` + 短词 → 0 条、`filtered_out>=1`、状态非 ok；过去 `since` → 正常命中；长词对照）、`short_fallback_refuses_role_filters_it_cannot_prove`（`roles`/`kinds` + 短词 → 0 条、`degraded`、`short_terms_unfiltered`、hint）。
 
 ### 建议项
 

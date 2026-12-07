@@ -1027,7 +1027,15 @@ One query is answered by two channels:
   representative unit; the outcome keeps `short_terms_fallback` visible and
   discloses the appended rows as `detail.exact.title_hits`. A broken label table
   is reported as a fallback cause instead of being swallowed into an empty title
-  result.
+  result. When the legacy scan answers a short-term query, `since`/`until` are
+  applied to each hit's `sort_time` (seconds and milliseconds are normalized);
+  hits that fail the bound are dropped and counted as `filtered_out`. The scan
+  hit carries no role/kind metadata, so a `roles`/`kinds`/`session_kinds` filter
+  is never silently ignored: body hits are dropped, the source is `degraded`,
+  `detail.reason = "short_terms_unfiltered"` (distinct from the label-table
+  failure `title_query_failed`) and the detail carries a hint to use a
+  three-character term or remove the filter. Title hits are already filtered by
+  the label channel and may survive.
 - **Label persistence.** A Codex thread title lives outside the rollout, and a
   Claude/WorkBuddy `ai-title` line can be the only new record in a carrier. The
   build refreshes the label table from the observed title map on every changed
@@ -1550,8 +1558,12 @@ them so an exact query can include or exclude them with `session_kinds`.
   phrase. All terms are AND-ed. Terms of at least 3 characters go into one FTS5
   `MATCH` (`"a" AND "b"`); shorter terms are verified as substrings on the
   candidates. A query made only of short terms cannot use trigram and falls
-  back to the scan with `detail.reason = "short_terms_fallback"` (status stays
-  `ok`/`empty`).
+  back to the scan with `detail.reason = "short_terms_fallback"`. The scan
+  applies `since`/`until` from each hit's `sort_time`; a short-term hit that
+  cannot be proved against `roles`/`kinds`/`session_kinds` is not returned and
+  the source becomes `degraded` with `detail.reason = "short_terms_unfiltered"`
+  and a rewrite hint. A filtered-empty page stays `empty` and reports
+  `detail.exact.filtered_out`.
 - **Filters** (exact and hybrid; elsewhere they are `INVALID_REQUEST` with reason
   `exact_only`): `since` / `until` (RFC3339 UTC, `until` exclusive), `roles`
   (`user|assistant|tool`), `kinds` (`text|tool_input|tool_output`),
