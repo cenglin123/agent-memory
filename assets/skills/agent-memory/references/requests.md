@@ -99,6 +99,13 @@
 
 `ref` 的固定八个键：`source_id`、`source_kind`、`root_sha256`、`rel_path`、`schema_gen`、`locator`、`fingerprint`、`text_range`。不要手写或改写这些值：指纹与区间由检索端给出，回读时按字节校验，失配是 `REF_*` 错误（exit 5），不是空结果。
 
+调用串（MCP / 宿主 JS / CLI）和每个工具的必填/可选字段以
+`agent-memory surface --json` 为准，不要手写：MCP 是
+`mcp__agent-memory__<tool>`，宿主 JS 是 `tools["agent-memory"].<tool>`。
+`memory_read` 只接受 `ref`；把 `session_id` 当 `ref` 会被拒绝并提示先用
+`memory_search` / `memory_recent` 取 ref。`INDEX_REQUIRED` 会提示
+`agent-memory index --source <id>`。
+
 ## memory_recent
 
 全部字段可选，省略整个请求体即默认值。

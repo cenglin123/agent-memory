@@ -182,6 +182,7 @@ fn usage_text() -> String {
          --opencode-active-json <file> [--opencode-bindings-json <file>])\n       \
          agent-memory tasks show <task_id> [source flags as above]\n       \
          agent-memory mcp --config <file> [--strict-snapshot]\n       \
+         agent-memory surface [--json]\n       \
          agent-memory audit-grounding [--kb-summaries <vault-root>] \
          [--learning-root <absolute-learning-root> [--archive <absolute-archive-root> \
          --domain <access-domain>]] [--conflicts --config <file> [--since <rfc3339>]] \
@@ -214,6 +215,62 @@ fn opt_value(args: &[String], name: &str) -> CliResult<Option<String>> {
 
 fn required_opt(args: &[String], name: &str) -> CliResult<String> {
     opt_value(args, name)?.ok_or_else(usage)
+}
+
+/// Reject unknown or misplaced arguments on the three memory commands instead
+/// of silently ignoring them; a typo (`--task`, `--source`, an extra path) must
+/// never look like a valid request.
+fn validate_memory_invocation(cmd: &str, args: &[String]) -> CliResult<()> {
+    let mut index = 0;
+    while index < args.len() {
+        let token = &args[index];
+        match token.as_str() {
+            "--config" | "--request" => {
+                if index + 1 >= args.len() {
+                    return Err((
+                        EX_USAGE,
+                        format!(
+                            "{token} requires a value for {cmd}; run `agent-memory surface --json` \
+                             for an exact example"
+                        ),
+                    ));
+                }
+                index += 2;
+            }
+            "--strict-snapshot" => index += 1,
+            "--task" => {
+                return Err((
+                    EX_USAGE,
+                    format!(
+                        "--task is not a {cmd} option; it belongs to `agent-memory tasks` / \
+                         `agent-memory learning task`. Use --config/--request for {cmd}, or run \
+                         `agent-memory surface --json`"
+                    ),
+                ))
+            }
+            other if other.starts_with("--") => {
+                return Err((
+                    EX_USAGE,
+                    format!(
+                        "unknown option {other:?} for {cmd}; allowed options: --config, --request, \
+                         --strict-snapshot. Run `agent-memory surface --json` for exact invocation \
+                         strings"
+                    ),
+                ))
+            }
+            other => {
+                return Err((
+                    EX_USAGE,
+                    format!(
+                        "unexpected argument {other:?} for {cmd}; pass the request with \
+                         `--request <json|@file>`. Run `agent-memory surface --json` for an exact \
+                         example"
+                    ),
+                ))
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Strip one leading UTF-8 BOM (U+FEFF) from a payload the CLI parses.
@@ -1969,6 +2026,7 @@ fn run(args: &[String]) -> CliResult<u8> {
             {
                 return Err(usage());
             }
+            validate_memory_invocation(cmd, &args[1..])?;
             let op = match cmd.as_str() {
                 "memory_search" => Op::Search,
                 "memory_read" => Op::Read,
@@ -2062,6 +2120,21 @@ fn run(args: &[String]) -> CliResult<u8> {
             let strict = args.iter().any(|arg| arg == "--strict-snapshot");
             let code = agent_memory::mcp::run_stdio(Path::new(&config_path), strict);
             Ok(code as u8)
+        }
+        "surface" => {
+            for arg in &args[1..] {
+                if arg != "--json" {
+                    return Err((
+                        EX_USAGE,
+                        format!(
+                            "surface accepts only --json; got {arg:?}. \
+                             Use `agent-memory surface --json` for the MCP, host-JS and CLI call strings"
+                        ),
+                    ));
+                }
+            }
+            print_json(&agent_memory::mcp::call_surface());
+            Ok(0)
         }
         "index" => {
             // `index` is the only command that writes the live full-text cache.

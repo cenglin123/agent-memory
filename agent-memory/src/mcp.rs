@@ -13,9 +13,7 @@
 //! (`<user-home>/.agent-memory/learning` in production); no other path is
 //! guessed. A missing or unreadable store is a tool error with a stable code.
 
-use crate::recall::contract::{
-    codes, is_error_code, CONTRACT_VERSION, MCP_TOOL_NAMES,
-};
+use crate::recall::contract::{codes, is_error_code, CONTRACT_VERSION, MCP_TOOL_NAMES};
 use crate::recall::{execute, load_config, ExecutionOptions, Op};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -50,7 +48,10 @@ pub fn run_stdio(config_path: &Path, strict_snapshot: bool) -> i32 {
             )),
         };
         if let Some(response) = response {
-            if writeln!(stdout, "{response}").and_then(|_| stdout.flush()).is_err() {
+            if writeln!(stdout, "{response}")
+                .and_then(|_| stdout.flush())
+                .is_err()
+            {
                 return 0;
             }
         }
@@ -64,7 +65,10 @@ fn handle_message(
     options: &ExecutionOptions,
 ) -> Option<Value> {
     let id = message.get("id").cloned();
-    let method = message.get("method").and_then(Value::as_str).unwrap_or_default();
+    let method = message
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     let params = message.get("params").cloned().unwrap_or(Value::Null);
 
     // Notifications (no id) never get a response.
@@ -89,7 +93,10 @@ fn handle_message(
         other => Some(error_response(
             &id,
             UNKNOWN_METHOD,
-            &format!("unknown method: {other}"),
+            &format!(
+                "unknown method: {other}; supported methods: initialize, ping, shutdown, \
+                 tools/list, tools/call"
+            ),
             None,
         )),
     }
@@ -126,11 +133,7 @@ fn tasks_schema(show: bool) -> Value {
         properties["task_id"] = json!({"type": "string", "minLength": 1,
             "description": "The task id (exact id or alias first; a suffix applies only when exactly one task matches — ambiguity answers TASK_NOT_FOUND) to show."});
     }
-    let required: Vec<&str> = if show {
-        vec!["task_id"]
-    } else {
-        Vec::new()
-    };
+    let required: Vec<&str> = if show { vec!["task_id"] } else { Vec::new() };
     let mut schema = json!({
         "type": "object",
         "properties": properties,
@@ -140,6 +143,130 @@ fn tasks_schema(show: bool) -> Value {
         schema["required"] = json!(required);
     }
     schema
+}
+
+fn tool_names() -> Vec<String> {
+    tools_list()["tools"]
+        .as_array()
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|tool| tool["name"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The machine-readable call surface for every MCP tool. It is generated from
+/// the same `tools_list()` schemas the server exposes, so the MCP name, host-JS
+/// form and CLI form cannot drift from the live tool list.
+pub fn call_surface() -> Value {
+    let list = tools_list();
+    let tools = list["tools"].as_array().cloned().unwrap_or_default();
+    let mut rows = Vec::new();
+    for tool in &tools {
+        let name = tool["name"].as_str().unwrap_or_default().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let schema = &tool["inputSchema"];
+        let required: Vec<String> = schema
+            .get("required")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let optional: Vec<String> = schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .map(|properties| {
+                properties
+                    .keys()
+                    .filter(|key| !required.iter().any(|required| required == *key))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let (cli, cli_example, output_keys, note) = cli_surface(&name);
+        rows.push(json!({
+            "tool": name,
+            "mcp": format!("mcp__agent-memory__{name}"),
+            "host_js": format!("tools[\"agent-memory\"].{name}"),
+            "cli": cli,
+            "cli_example": cli_example,
+            "required": required,
+            "optional": optional,
+            "output_keys": output_keys,
+            "note": note,
+        }));
+    }
+    json!({
+        "schema": "agent-memory/call-surface@1",
+        "contract_version": CONTRACT_VERSION,
+        "surfaces": {
+            "mcp": "mcp__agent-memory__<tool>",
+            "host_js": "tools[\"agent-memory\"].<tool>",
+            "cli": "agent-memory <tool> ...",
+        },
+        "tools": rows,
+    })
+}
+
+fn cli_surface(name: &str) -> (String, String, Vec<&'static str>, &'static str) {
+    match name {
+        "memory_search" => (
+            "agent-memory memory_search --config <recall.json> --request '<json>'".to_string(),
+            "agent-memory memory_search --config <recall.json> --request '{\"query\":\"...\"}'"
+                .to_string(),
+            vec!["results", "source_status", "errors", "warnings", "pagination"],
+            "mode \"legacy\" rejects since/until/roles/kinds/session_kinds/order/group_by_session; mode \"hybrid\" rejects order/group_by_session; default mode accepts all keys.",
+        ),
+        "memory_read" => (
+            "agent-memory memory_read --config <recall.json> --request '<json>'".to_string(),
+            "agent-memory memory_read --config <recall.json> --request '{\"ref\": <ref from memory_search or memory_recent>}'"
+                .to_string(),
+            vec!["segments", "text", "text_range", "range_sha256", "truncated", "warnings"],
+            "takes a returned `ref` object; session_id is only a device reuse hint, never a substitute for ref.",
+        ),
+        "memory_recent" => (
+            "agent-memory memory_recent --config <recall.json> --request '<json>'".to_string(),
+            "agent-memory memory_recent --config <recall.json> --request '{\"limit\":5,\"tail_turns\":2}'"
+                .to_string(),
+            vec!["sessions", "source_status", "errors", "warnings"],
+            "request is optional; omitted --request with empty stdin means the documented defaults.",
+        ),
+        "memory_qualified" => (
+            "agent-memory learning qualified --root <recall-dir>/learning --json".to_string(),
+            "agent-memory learning qualified --root <recall-dir>/learning --state rejected --json"
+                .to_string(),
+            vec!["qualified", "total", "count", "root", "ok"],
+            "CLI equivalent of the MCP tool; the MCP root is always <recall-dir>/learning.",
+        ),
+        "tasks_list" => (
+            "agent-memory tasks --json <source flags>".to_string(),
+            "agent-memory tasks --json --am-learning-root <learning-root>".to_string(),
+            vec!["tasks", "unbound_activities", "sources", "observer"],
+            "at least one explicit source flag is required (--am-learning-root, --kanban-db, --ocsr-log, or --opencode-active-json).",
+        ),
+        "tasks_show" => (
+            "agent-memory tasks show <task_id> --json <source flags>".to_string(),
+            "agent-memory tasks show <task_id> --json --am-learning-root <learning-root>"
+                .to_string(),
+            vec!["task", "observer"],
+            "at least one explicit source flag is required; unknown/ambiguous ids return task=null and exit 1.",
+        ),
+        _ => (
+            format!("agent-memory {name} ..."),
+            format!("agent-memory {name} ..."),
+            Vec::new(),
+            "",
+        ),
+    }
 }
 
 fn tools_list() -> Value {
@@ -298,14 +425,14 @@ fn tools_list() -> Value {
     })
 }
 
-fn call_tool(
-    id: &Value,
-    params: &Value,
-    config_path: &Path,
-    options: &ExecutionOptions,
-) -> Value {
+fn call_tool(id: &Value, params: &Value, config_path: &Path, options: &ExecutionOptions) -> Value {
     let Some(name) = params.get("name").and_then(Value::as_str) else {
-        return error_response(id, INVALID_PARAMS, "tools/call requires a tool name", None);
+        return error_response(
+            id,
+            INVALID_PARAMS,
+            "tools/call requires a tool name; call tools/list first, or run `agent-memory surface --json` for the exact MCP/host-JS/CLI invocation strings",
+            None,
+        );
     };
     let arguments = params
         .get("arguments")
@@ -318,11 +445,21 @@ fn call_tool(
         return call_tasks(id, &arguments, name == TASKS_TOOL_SHOW);
     }
     let Some(op) = Op::parse(name) else {
+        let available = tool_names().join(", ");
+        let host_hint = if name.starts_with("tools.") || name.starts_with("tools[") {
+            format!("host JS calls use tools[\"agent-memory\"].<tool>, not {name}; ")
+        } else {
+            String::new()
+        };
         return error_response(
             id,
             UNKNOWN_METHOD,
-            &format!("unknown tool: {name}"),
-            None,
+            &format!(
+                "{host_hint}unknown tool: {name}; available tools: {available}; \
+                 MCP calls use mcp__agent-memory__<tool>; run `agent-memory surface --json` \
+                 for exact strings"
+            ),
+            Some(json!({"available_tools": tool_names()})),
         );
     };
 
@@ -343,10 +480,11 @@ fn call_tool(
     {
         // `INVALID_REQUEST` / `INVALID_OFFSET`: protocol-level invalid params
         // *and* `isError:true`, with the frozen envelope in `data`.
+        let hint = first_error_message(&executed.value).unwrap_or_default();
         return error_response(
             id,
             INVALID_PARAMS,
-            &format!("invalid params: {code}"),
+            &format!("invalid params: {code}: {hint}"),
             Some(json!({
                 "code": code,
                 "isError": true,
@@ -419,16 +557,14 @@ fn call_qualified(id: &Value, arguments: &Value, config_path: &Path) -> Value {
                 )
             }
         },
-        Some(_) => {
-            return qualified_error(id, "INVALID_USAGE", "limit must be an integer")
-        }
+        Some(_) => return qualified_error(id, "INVALID_USAGE", "limit must be an integer"),
     };
 
     // `--config` may be relative. Resolve it against the process cwd first so
     // the derived root is always absolute (the learning store rejects relative
     // roots on purpose).
-    let config_path = std::path::absolute(config_path)
-        .unwrap_or_else(|_| config_path.to_path_buf());
+    let config_path =
+        std::path::absolute(config_path).unwrap_or_else(|_| config_path.to_path_buf());
     let learning_root = config_path
         .parent()
         .unwrap_or_else(|| Path::new("."))
@@ -502,14 +638,21 @@ fn call_tasks(id: &Value, arguments: &Value, show: bool) -> Value {
     const TASKS_ERROR_NO_SOURCES: &str = tasks_module::TASKS_ERROR_NO_SOURCES;
     const TASKS_ERROR_INVALID_PARAM: &str = tasks_module::TASKS_ERROR_INVALID_PARAM;
     let tasks_usage = |message: String| -> Value {
+        let hint = format!(
+            "{message}; run `agent-memory surface --json` for the tasks_list/tasks_show \
+             required and optional fields"
+        );
         error_response(
             id,
             INVALID_PARAMS,
-            &format!("invalid params: {}", tasks_module::TASKS_ERROR_INVALID_PARAM),
+            &format!(
+                "invalid params: {}: {hint}",
+                tasks_module::TASKS_ERROR_INVALID_PARAM
+            ),
             Some(json!({
                 "code": TASKS_ERROR_INVALID_PARAM,
                 "isError": true,
-                "message": message,
+                "message": hint,
             })),
         )
     };
@@ -707,6 +850,29 @@ fn first_error_code(value: &Value) -> String {
         .to_string()
 }
 
+fn first_error_message(value: &Value) -> Option<String> {
+    value
+        .get("errors")
+        .and_then(Value::as_array)
+        .and_then(|errors| errors.first())
+        .and_then(|entry| entry.get("message"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| {
+            value
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            value
+                .get("detail")
+                .and_then(|detail| detail.get("message"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+}
+
 fn success_response(id: &Value, result: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "result": result})
 }
@@ -851,7 +1017,10 @@ mod tests {
         assert_eq!(view["tasks"].as_array().unwrap().len(), 1);
         assert_eq!(view["tasks"][0]["task_id"], json!("kanban:kp"));
         assert_eq!(view["tasks"][0]["acceptance"], json!("accepted"));
-        assert_eq!(view["tasks"][0]["observation"]["authority"], json!("self-reported"));
+        assert_eq!(
+            view["tasks"][0]["observation"]["authority"],
+            json!("self-reported")
+        );
         let _ = std::fs::remove_file(&db);
         let _ = std::fs::remove_dir_all(&tmp);
     }

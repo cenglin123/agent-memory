@@ -51,8 +51,15 @@ agent-memory learning gate   --root <absolute-learning-root> --archive <absolute
 agent-memory learning gate-target --root <absolute-learning-root> --candidate-id <id> [--archive <absolute-archive-root> --domain <d>]
 agent-memory learning export --root <absolute-learning-root> --candidate-id <id> [--out <file>] [--archive <absolute-archive-root> --domain <d>]
 agent-memory mcp           --config <recall.json> [--strict-snapshot]
+agent-memory surface       [--json]
 ```
 
+- `agent-memory surface --json` is the generated call-surface contract. For
+  every MCP tool it prints the exact MCP name (`mcp__agent-memory__<tool>`),
+  host-JS form (`tools["agent-memory"].<tool>`), CLI form/example,
+  `required`/`optional` fields and output keys. Documentation and tests should
+  quote this output instead of hand-writing invocation strings. The command
+  reads no configuration and performs no I/O outside stdout.
 - All commands print machine-readable JSON on stdout. `read`,
   `attachment-read` and `derived-read` without `--out` write raw bytes to stdout
   and the JSON report to stderr; `events export` writes JSON Lines to stdout and

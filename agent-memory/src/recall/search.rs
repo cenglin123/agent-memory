@@ -301,12 +301,19 @@ impl SearchRequest {
             SearchMode::Exact | SearchMode::Auto => {}
             SearchMode::Hybrid => {
                 if let Some(key) = exact_only_keys.iter().find(|key| map.contains_key(**key)) {
+                    let allowed: Vec<&str> = SEARCH_KEYS
+                        .iter()
+                        .copied()
+                        .filter(|candidate| !exact_only_keys.contains(candidate))
+                        .collect();
                     return Err(RecallError::invalid(
                         key,
                         "hybrid_fixed_order",
                         format!(
                             "{key} is not valid with mode \"hybrid\": hybrid orders by \
-                             reciprocal-rank fusion and always groups by session"
+                             reciprocal-rank fusion and always groups by session; mode \"hybrid\" \
+                             accepts: {}",
+                            allowed.join(", ")
                         ),
                     ));
                 }
@@ -317,12 +324,20 @@ impl SearchRequest {
                     .chain(exact_only_keys.iter())
                     .find(|key| map.contains_key(**key));
                 if let Some(key) = rejected {
+                    let allowed: Vec<&str> = SEARCH_KEYS
+                        .iter()
+                        .copied()
+                        .filter(|candidate| {
+                            !filter_keys.contains(candidate) && !exact_only_keys.contains(candidate)
+                        })
+                        .collect();
                     return Err(RecallError::invalid(
                         key,
                         "exact_only",
                         format!(
                             "{key} is not valid with mode \"legacy\": use the default mode \
-                             (auto) or \"exact\""
+                             (auto) or \"exact\"; mode \"legacy\" accepts: {}",
+                            allowed.join(", ")
                         ),
                     ));
                 }
@@ -692,10 +707,25 @@ pub fn memory_search_with(
             }
         }
     }
-    let outcomes: Vec<SourceOutcome> = slots
+    let mut outcomes: Vec<SourceOutcome> = slots
         .into_iter()
         .map(|slot| slot.expect("every requested source produced an outcome"))
         .collect();
+    let configured_sources = config.enabled_sources();
+    for outcome in &mut outcomes {
+        if outcome.code == Some(codes::SOURCE_NOT_CONFIGURED) {
+            let list = if configured_sources.is_empty() {
+                "(none)".to_string()
+            } else {
+                configured_sources.join(", ")
+            };
+            outcome.error_message = Some(format!(
+                "source {} is not configured or is disabled; configured sources: {list}; \
+                 use {{\"sources\": [\"<source_id>\"]}} or omit sources for every enabled source",
+                outcome.source_id
+            ));
+        }
+    }
 
     // Merge order: `source_order`, then request order for ids outside it.
     let mut merge_order: Vec<usize> = (0..outcomes.len()).collect();
@@ -1187,9 +1217,16 @@ fn annotate_index_required(
         "mode": "scan_fallback",
         "reason": crate::recall::contract::INDEX_REQUIRED,
         "hint": if source.index {
-            "run agent-memory index"
+            format!(
+                "run `agent-memory index --source {}` (or `agent-memory index` for every source)",
+                source.source_id
+            )
         } else {
-            "source has index=false; enable indexing before building its cache"
+            format!(
+                "source {} has index=false; set \"index\": true and run \
+                 `agent-memory index --source {}`",
+                source.source_id, source.source_id
+            )
         },
     });
     if mode != SearchMode::Exact {
@@ -2083,15 +2120,25 @@ pub(crate) fn reject_unknown(
         return Err(RecallError::invalid(
             &path,
             "unknown_key",
-            format!("unknown request key: {path}"),
+            format!(
+                "unknown request key: {path}; allowed keys: {}",
+                allowed.join(", ")
+            ),
         ));
     }
     Ok(())
 }
 
 fn require<'a>(map: &'a Map<String, Value>, key: &str) -> Result<&'a Value, RecallError> {
-    map.get(key)
-        .ok_or_else(|| RecallError::invalid(key, "missing_key", format!("{key} is required")))
+    map.get(key).ok_or_else(|| {
+        RecallError::invalid(
+            key,
+            "missing_key",
+            format!(
+                "{key} is required; run `agent-memory surface --json` for required/optional parameters"
+            ),
+        )
+    })
 }
 
 pub(crate) fn invalid_type(path: &str, expected: &str) -> RecallError {

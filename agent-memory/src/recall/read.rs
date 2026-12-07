@@ -86,10 +86,19 @@ impl ReadRequest {
             .as_object()
             .ok_or_else(|| invalid_type("request", "object"))?;
         reject_unknown(map, &READ_KEYS, "")?;
-        let reference = parse_ref(
-            map.get("ref")
-                .ok_or_else(|| RecallError::invalid("ref", "missing_key", "ref is required"))?,
-        )?;
+        let reference = match map.get("ref") {
+            Some(value) => parse_ref(value)?,
+            None => {
+                let hint = if map.contains_key("session_id") {
+                    "ref is required; session_id is not a reference. Call memory_search or \
+                     memory_recent first, then pass the returned hit/tail `ref` object as \"ref\""
+                } else {
+                    "ref is required; call memory_search or memory_recent and pass a returned \
+                     `ref` object (memory_read never accepts a raw session_id)"
+                };
+                return Err(RecallError::invalid("ref", "missing_key", hint));
+            }
+        };
         let context_before =
             optional_integer(map.get("context_before"), "context_before", 0, 1_000, 0)?;
         let context_after =
@@ -201,7 +210,17 @@ pub struct ReadOutcome {
 impl ReadResponse {
     /// Request-level failure in the frozen `memory_read` shape.
     pub fn request_failure(error: &RecallError) -> Self {
-        ReadResponse::failure(error, Vec::new())
+        let mut response = ReadResponse::failure(error, Vec::new());
+        // `memory_read` has no top-level `message` key (frozen response shape);
+        // carry the actionable hint in the optional `detail` block so CLI and
+        // MCP callers see why the ref was rejected.
+        response.detail = Some(serde_json::json!({
+            "message": error.message,
+            "hint": error.message,
+            "path": error.detail.as_ref().and_then(|detail| detail.get("path")).cloned(),
+            "reason": error.detail.as_ref().and_then(|detail| detail.get("reason")).cloned(),
+        }));
+        response
     }
 
     fn failure(error: &RecallError, side_effects: Vec<SideEffect>) -> Self {
@@ -4645,7 +4664,7 @@ fn reject_unknown(
         return Err(RecallError::invalid(
             &path,
             "unknown_key",
-            format!("unknown key: {path}"),
+            format!("unknown key: {path}; allowed keys: {}", allowed.join(", ")),
         ));
     }
     Ok(())

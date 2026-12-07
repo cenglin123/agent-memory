@@ -48,6 +48,14 @@ PowerShell 里中文输出出现乱码时，先执行一次 `[Console]::OutputEn
 
 stdout 是 JSON 信封（`results` / `sessions` / `source_status` / `errors` / `warnings`）；字段与上限见 `references/requests.md`。
 
+**调用串不要手写。** 三个表面的准确形式由
+`agent-memory surface --json` 生成：MCP 名 `mcp__agent-memory__<tool>`、宿主
+JS `tools["agent-memory"].<tool>`、CLI `agent-memory <tool> ...`，并列出每个
+工具的必填/可选字段。代码执行里不要写 `tools.memory_recent(...)`（宿主没有
+这个工具）；`memory_read` 只接受 `ref`，不要传 `session_id` 代替。错误
+`errors[].message`（MCP 为 `error.message`）带可执行 hint；`INDEX_REQUIRED`
+会给出具体 `agent-memory index --source <id>` 命令。
+
 ## 最小示例
 
 检索：
