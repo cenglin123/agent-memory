@@ -253,6 +253,8 @@ impl RecentRequest {
             map.get("session_kinds"),
             "session_kinds",
             &ALL_SESSION_KINDS,
+            "memory_recent",
+            "session_kinds",
         )?
         .unwrap_or_else(|| vec![crate::recall::contract::SESSION_KIND_INTERACTIVE.to_string()]);
 
@@ -300,8 +302,14 @@ impl RecentRequest {
             None => RECENT_DEFAULT_TAIL_TURNS,
             Some(value) => checked_integer(value, "tail_turns", 0, RECENT_MAX_TAIL_TURNS as i64)?,
         };
-        let tail_roles = parse_enum_array(map.get("tail_roles"), "tail_roles", &ALL_ROLES)?
-            .unwrap_or_else(|| {
+        let tail_roles = parse_enum_array(
+            map.get("tail_roles"),
+            "tail_roles",
+            &ALL_ROLES,
+            "memory_recent",
+            "tail_roles",
+        )?
+        .unwrap_or_else(|| {
                 vec![
                     crate::recall::contract::ROLE_USER.to_string(),
                     crate::recall::contract::ROLE_ASSISTANT.to_string(),

@@ -697,7 +697,7 @@ pub fn health_report_with_path(
     let state = super::index_state(&index, expected);
     if state == "old" {
         out.insert("status".into(), json!("metadata_unavailable"));
-        out.insert("hint".into(), json!("run agent-memory index"));
+        insert_index_repair(&mut out, config_path, &source.source_id, false, None);
         return ("metadata_unavailable".into(), 8, Value::Object(out));
     }
     if state == "rebuild_failed" {
@@ -706,7 +706,7 @@ pub fn health_report_with_path(
     }
     if !metadata_columns(&index) {
         out.insert("status".into(), json!("metadata_unavailable"));
-        out.insert("hint".into(), json!("run agent-memory index"));
+        insert_index_repair(&mut out, config_path, &source.source_id, false, None);
         return ("metadata_unavailable".into(), 8, Value::Object(out));
     }
     let db_path = opencode_db_path(source);
@@ -775,4 +775,6 @@ fn insert_index_repair(
     out.insert("hint".into(), json!(hint.hint));
     out.insert("command".into(), json!(hint.command));
     out.insert("command_args".into(), json!(hint.command_args));
+    out.insert("command_ps".into(), json!(hint.command_ps));
+    out.insert("command_sh".into(), json!(hint.command_sh));
 }

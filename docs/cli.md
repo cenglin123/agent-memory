@@ -59,13 +59,16 @@ agent-memory surface       [--json]
   `additionalProperties`, `$schema` when present, and `properties` with
   `enum` / `minimum` / `maximum` / `default`), the three call forms, CLI
   example/args, required/optional fields, output keys, and the executable fix
-  hints. Hints render bounds from that same schema: if a `maximum` is absent,
-  the hint omits it rather than repeating a stale constant. Copying an index
-  hint yields `agent-memory index --config <recall.json> --source <id>`
-  (never the bare `agent-memory index --source <id>`), with PowerShell-safe
-  quoting (`'O''Brien config.json'`) plus a `command_args` array for callers
-  that do not use a shell. Documentation and tests should quote this output
-  instead of hand-writing invocation strings.
+  hints. Hints render bounds and enums from that same schema: if a `maximum`
+  or `enum` is absent, the hint omits it rather than repeating a stale
+  constant. An index hint gives `agent-memory index --config <recall.json>
+  --source <id>` (never the bare `agent-memory index --source <id>`) as three
+  forms:
+  - `command_args` — the lossless argv array; exec it directly, no shell;
+  - `command_ps` — PowerShell escaping (`'` → `''`);
+  - `command_sh` — POSIX sh escaping (`'` → `'\''`).
+  Documentation and tests should quote these fields instead of hand-writing
+  invocation strings.
 - The three names are distinct layers:
   - **MCP wire name**: `memory_recent` — the bare `name` returned by
     `tools/list`, and the value `tools/call.params.name` accepts. Example:

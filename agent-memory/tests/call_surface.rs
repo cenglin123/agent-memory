@@ -2,6 +2,7 @@
 //! host-JS / CLI strings, executable misuse hints, and a real stdio MCP round
 //! trip for every tool.
 
+use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -231,6 +232,184 @@ fn substitute(
 
 fn body_limit(row: &Value) -> &Value {
     &row["properties"]["budget"]["properties"]["max_bytes_per_source"]
+}
+
+fn sh_quote(arg: &str) -> String {
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
+fn posix_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn read_argv(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+        .lines()
+        .enumerate()
+        .map(|(index, line)| {
+            let line = line.trim_end_matches('\r');
+            if index == 0 {
+                line.trim_start_matches('\u{feff}').to_string()
+            } else {
+                line.to_string()
+            }
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+fn run_powershell(script: &str, drive: &str) -> Output {
+    Command::new("powershell")
+        .env("SystemDrive", drive)
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            script,
+        ])
+        .output()
+        .expect("run powershell")
+}
+
+/// `bash` on PATH may be the WSL stub (`System32\bash.exe`); the audit's Git
+/// Bash is a different binary. Pick the first non-WSL match from `where`.
+#[cfg(windows)]
+fn git_bash() -> PathBuf {
+    static BASH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BASH.get_or_init(|| {
+        if let Ok(output) = Command::new("where").arg("bash").output() {
+            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                let line = line.trim();
+                let lower = line.to_ascii_lowercase();
+                if lower.contains("\\system32\\") || lower.contains("windowsapps") {
+                    continue;
+                }
+                if Path::new(line).is_file() {
+                    return PathBuf::from(line);
+                }
+            }
+        }
+        for candidate in [
+            r"C:\Program Files\Git\bin\bash.exe",
+            r"C:\Program Files\Git\usr\bin\bash.exe",
+        ] {
+            if Path::new(candidate).is_file() {
+                return PathBuf::from(candidate);
+            }
+        }
+        panic!("Git Bash not found");
+    })
+    .clone()
+}
+
+#[cfg(windows)]
+fn run_bash(script: &str) -> Output {
+    Command::new(git_bash())
+        .args(["-c", script])
+        .output()
+        .expect("run bash")
+}
+
+fn write_ps_shim(env: &support::TestEnv, out: &Path) -> PathBuf {
+    let out = out.to_string_lossy().replace('\'', "''");
+    env.write(
+        "argv-shim.ps1",
+        format!("$args | Set-Content -Encoding utf8 '{out}'\n").as_bytes(),
+    )
+}
+
+fn write_sh_shim(env: &support::TestEnv, out: &Path) -> PathBuf {
+    let out = out.to_string_lossy().replace('\'', "'\\''");
+    env.write(
+        "argv-shim.sh",
+        format!("printf '%s\\n' \"$@\" > '{out}'\n").as_bytes(),
+    )
+}
+
+/// A minimal OpenCode source that `index` can build, for the `index-health`
+/// repair branches.
+fn opencode_fixture(env: &support::TestEnv) -> (PathBuf, PathBuf) {
+    let root = env.root("call-surface-oc");
+    let db = root.join("opencode.db");
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(support::V2_SCHEMA).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE session_part (
+             message_id TEXT NOT NULL, session_id TEXT NOT NULL,
+             ordinal INTEGER NOT NULL, type TEXT NOT NULL, call_id TEXT,
+             time_created INTEGER, time_updated INTEGER, data TEXT,
+             PRIMARY KEY (message_id, session_id, ordinal, type)
+         );",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO session_v2 (id, title, directory, time_created, time_updated)
+         VALUES ('ses_r3', 'Health repair', 'C:/work', 1000, 5000)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO session_message (id, session_id, seq, type, time_created, data)
+         VALUES ('sm-r3', 'ses_r3', 1, 'user', 1100, ?1)",
+        params![json!({"text": "healthneedle"}).to_string()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data)
+         VALUES ('sm-r3', 'ses_r3', 0, 'text', NULL, 1200, 1200, ?1)",
+        params![json!({"type": "text", "text": "healthanswer"}).to_string()],
+    )
+    .unwrap();
+    drop(conn);
+    let cache = env.path().join("call-surface-oc-cache");
+    let config = env.write_json(
+        "call-surface-oc.json",
+        &json!({
+            "version": 2,
+            "sources": [env.opencode_source("oc", &root)],
+            "source_order": ["oc"],
+            "interpreter": {"kb": {"command": "C:/python/python.exe"}},
+            "domain": "default",
+            "cache_root": cache.to_string_lossy(),
+            "telemetry": {"enabled": false},
+            "freshness": {"min_kind_rows": 1, "established_days": 0},
+        }),
+    );
+    (config, cache)
+}
+
+fn build_opencode_index(config: &Path) {
+    let config = config.to_string_lossy().to_string();
+    let output = run_cli(&["index", "--config", &config, "--source", "oc"]);
+    assert!(
+        output.status.success(),
+        "index failed: {}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn index_health(config: &Path) -> (i32, Value) {
+    let config = config.to_string_lossy().to_string();
+    run_json(&[
+        "index-health",
+        "--config",
+        &config,
+        "--source",
+        "oc",
+        "--json",
+    ])
+}
+
+fn command_args(value: &Value) -> Vec<String> {
+    value["command_args"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no command_args in {value}"))
+        .iter()
+        .map(|value| value.as_str().unwrap().to_string())
+        .collect()
 }
 
 #[test]
@@ -842,13 +1021,14 @@ fn deleted_constraint_disappears_from_the_hint() {
 }
 
 #[test]
-fn quoted_config_path_hint_is_executable() {
+fn quoted_config_path_hint_is_executable_in_both_shells() {
     let env = support::TestEnv::new();
     let fixture = fixture(&env);
     let quoted_dir = env.path().join("O'Brien dir");
     std::fs::create_dir_all(&quoted_dir).unwrap();
     let quoted_config = quoted_dir.join("O'Brien config.json");
     std::fs::copy(&fixture.config, &quoted_config).unwrap();
+    let expected = quoted_config.to_string_lossy().to_string();
 
     let (_, response) = run_request(
         "memory_search",
@@ -858,17 +1038,18 @@ fn quoted_config_path_hint_is_executable() {
     let status = &response["source_status"][0];
     assert_eq!(status["code"], json!("INDEX_REQUIRED"), "{response}");
     let detail = &status["detail"]["exact"];
-    let hint = detail["hint"].as_str().unwrap();
-    assert!(hint.contains("O''Brien config.json"), "{hint}");
-    assert!(!hint.contains("O'Brien"), "unescaped quote: {hint}");
+    let args = command_args(detail);
+    assert_eq!(args[2], expected, "{args:?}");
 
-    let args: Vec<String> = detail["command_args"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|value| value.as_str().unwrap().to_string())
-        .collect();
-    assert_eq!(args[2], quoted_config.to_string_lossy(), "{args:?}");
+    let command_ps = detail["command_ps"].as_str().unwrap();
+    let command_sh = detail["command_sh"].as_str().unwrap();
+    // PowerShell doubles the quote; POSIX closes and reopens it.
+    assert!(command_ps.contains("O''Brien config.json"), "{command_ps}");
+    assert!(
+        command_sh.contains("O'\\''Brien config.json"),
+        "{command_sh}"
+    );
+
     let output = run_args(&args);
     assert!(
         output.status.success(),
@@ -878,11 +1059,8 @@ fn quoted_config_path_hint_is_executable() {
 
     #[cfg(windows)]
     {
-        // Copy the rendered command into PowerShell itself; the doubled quote
-        // is the part that used to raise TerminatorExpectedAtEndOfString.
-        let command = detail["command"].as_str().unwrap();
-        let rest = command.strip_prefix("agent-memory").unwrap();
-        let script = format!("& \"{}\"{}", bin(), rest);
+        let rest_ps = command_ps.strip_prefix("agent-memory").unwrap();
+        let rest_sh = command_sh.strip_prefix("agent-memory").unwrap();
         // `TestEnv` clears the process environment; PowerShell needs the drive
         // to exist, or it materialises a literal `%SystemDrive%` cache under
         // the current directory.
@@ -892,16 +1070,57 @@ fn quoted_config_path_hint_is_executable() {
             .next()
             .map(|ch| format!("{ch}:"))
             .unwrap_or_else(|| "C:".to_string());
-        let output = Command::new("powershell")
-            .env("SystemDrive", &drive)
-            .args(["-NoProfile", "-Command", &script])
-            .output()
-            .expect("run powershell");
+
+        // The real binary through each shell.
+        let script = format!("& \"{}\"{}", bin(), rest_ps);
+        let output = run_powershell(&script, &drive);
         assert!(
             output.status.success(),
             "PowerShell failed for {script}: {}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
+        );
+        let script = format!("{} {}", sh_quote(&posix_path(Path::new(bin()))), rest_sh);
+        let output = run_bash(&script);
+        assert!(
+            output.status.success(),
+            "bash failed for {script}: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        // Shims record the argv each shell actually delivered; the config path
+        // must be byte-identical to the original.
+        let ps_argv = env.path().join("ps-argv.txt");
+        let ps_shim = write_ps_shim(&env, &ps_argv);
+        let script = format!("& \"{}\"{}", ps_shim.display(), rest_ps);
+        let output = run_powershell(&script, &drive);
+        assert!(
+            output.status.success(),
+            "PowerShell shim failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let argv = read_argv(&ps_argv);
+        assert_eq!(
+            argv.get(2).map(String::as_str),
+            Some(expected.as_str()),
+            "PowerShell argv: {argv:?}"
+        );
+
+        let sh_argv = env.path().join("sh-argv.txt");
+        let sh_shim = write_sh_shim(&env, &sh_argv);
+        let script = format!("bash {} {}", sh_quote(&posix_path(&sh_shim)), rest_sh);
+        let output = run_bash(&script);
+        assert!(
+            output.status.success(),
+            "bash shim failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let argv = read_argv(&sh_argv);
+        assert_eq!(
+            argv.get(2).map(String::as_str),
+            Some(expected.as_str()),
+            "bash argv: {argv:?}"
         );
     }
 }
@@ -923,10 +1142,202 @@ fn index_health_repair_hint_carries_config_and_runs() {
     assert!(hint.hint.contains("--rebuild"), "{}", hint.hint);
     assert!(hint.command_args.contains(&"--config".to_string()));
     assert!(hint.command_args.contains(&config));
+    assert!(hint.command_ps.contains(&config), "{}", hint.command_ps);
+    assert!(hint.command_sh.contains(&config), "{}", hint.command_sh);
+    assert_eq!(hint.command, hint.command_ps);
     let output = run_args(&hint.command_args);
     assert!(
         output.status.success(),
         "repair command failed: {}",
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn index_health_metadata_unavailable_hint_is_executable() {
+    let env = support::TestEnv::new();
+    let (config, cache) = opencode_fixture(&env);
+    build_opencode_index(&config);
+
+    // The audit's "remove doc_keys" case: the old layout hits
+    // metadata_unavailable and must still yield a complete repair command.
+    let index = agent_memory::recall::fulltext::index_path(&cache, "oc");
+    let conn = Connection::open(&index).unwrap();
+    conn.execute("DROP TABLE doc_keys", []).unwrap();
+    drop(conn);
+
+    let (code, value) = index_health(&config);
+    assert_eq!(code, 8, "{value}");
+    assert_eq!(value["status"], json!("metadata_unavailable"), "{value}");
+    assert!(
+        value["hint"].as_str().unwrap().contains("--config"),
+        "{value}"
+    );
+    assert!(value["command_ps"].is_string(), "{value}");
+    assert!(value["command_sh"].is_string(), "{value}");
+    let args = command_args(&value);
+    assert!(args.contains(&"--config".to_string()), "{args:?}");
+    assert!(args.contains(&"--source".to_string()), "{args:?}");
+    let output = run_args(&args);
+    assert!(
+        output.status.success(),
+        "metadata_unavailable repair failed: {}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let (_, after) = index_health(&config);
+    assert_ne!(
+        after["status"],
+        json!("metadata_unavailable"),
+        "index-health still broken after the hinted repair: {after}"
+    );
+}
+
+#[test]
+fn index_health_schema_stale_hint_is_executable() {
+    let env = support::TestEnv::new();
+    let (config, cache) = opencode_fixture(&env);
+    build_opencode_index(&config);
+
+    let index = agent_memory::recall::fulltext::index_path(&cache, "oc");
+    let conn = Connection::open(&index).unwrap();
+    conn.execute("UPDATE meta SET value='1' WHERE key='schema_version'", [])
+        .unwrap();
+    drop(conn);
+
+    let (code, value) = index_health(&config);
+    assert_eq!(code, 8, "{value}");
+    assert_eq!(value["status"], json!("schema_stale"), "{value}");
+    assert!(
+        value["hint"].as_str().unwrap().contains("--config"),
+        "{value}"
+    );
+    assert!(value["command_ps"].is_string(), "{value}");
+    assert!(value["command_sh"].is_string(), "{value}");
+    let args = command_args(&value);
+    assert!(args.contains(&"--rebuild".to_string()), "{args:?}");
+    let output = run_args(&args);
+    assert!(
+        output.status.success(),
+        "schema_stale repair failed: {}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let (_, after) = index_health(&config);
+    assert_ne!(
+        after["status"],
+        json!("schema_stale"),
+        "index-health still stale after the hinted repair: {after}"
+    );
+}
+
+#[test]
+fn deleted_enum_disappears_from_the_hint() {
+    // The audit experiment: when the schema enum is gone, the hint must not
+    // list the removed values from a constant table.
+    let mode = agent_memory::call_surface::enum_values("memory_search", "mode");
+    assert!(mode.contains(&"legacy".to_string()), "{mode:?}");
+    let live = agent_memory::call_surface::enum_message("mode", &mode);
+    assert!(live.contains("legacy"), "{live}");
+    let empty = agent_memory::call_surface::enum_message("mode", &[]);
+    for value in ["auto", "exact", "hybrid", "legacy"] {
+        assert!(!empty.contains(value), "{empty}");
+    }
+    assert!(empty.contains("surface --json"), "{empty}");
+
+    for (tool, key, values) in [
+        (
+            "memory_qualified",
+            "state",
+            vec!["rejected", "deferred", "cleared"],
+        ),
+        ("memory_read", "context", vec!["turn"]),
+        (
+            "memory_search",
+            "roles",
+            vec!["user", "assistant", "tool", "doc", "system", "synthetic"],
+        ),
+        (
+            "memory_recent",
+            "session_kinds",
+            vec!["interactive", "worker", "unknown"],
+        ),
+    ] {
+        let live = agent_memory::call_surface::enum_values(tool, key);
+        assert_eq!(live, values, "{tool}.{key}");
+        let empty = agent_memory::call_surface::enum_message(key, &[]);
+        for value in values {
+            assert!(!empty.contains(value), "{empty}");
+        }
+        assert!(empty.contains("surface --json"), "{empty}");
+    }
+}
+
+#[test]
+fn runtime_enum_errors_equal_the_surface_hint() {
+    let env = support::TestEnv::new();
+    let fixture = fixture(&env);
+
+    let (_, mode) = run_request(
+        "memory_search",
+        &fixture.config,
+        json!({"query": "surface", "mode": "bogus"}),
+    );
+    assert_eq!(
+        error_message(&mode),
+        agent_memory::call_surface::enum_message(
+            "mode",
+            &agent_memory::call_surface::enum_values("memory_search", "mode")
+        ),
+        "{mode}"
+    );
+
+    let (_, roles) = run_request(
+        "memory_search",
+        &fixture.config,
+        json!({"query": "surface", "roles": ["bogus"]}),
+    );
+    assert_eq!(
+        error_message(&roles),
+        agent_memory::call_surface::enum_message(
+            "roles[0]",
+            &agent_memory::call_surface::enum_values("memory_search", "roles")
+        ),
+        "{roles}"
+    );
+
+    // `context` is validated after the ref, so use a real hit.
+    let (_, search) = run_request(
+        "memory_search",
+        &fixture.config,
+        json!({"query": "surface", "sources": ["dev"]}),
+    );
+    let reference = search["results"][0]["ref"].clone();
+    let reference = serde_json::to_string(&reference).unwrap();
+    let (_, context) = run_json(&[
+        "memory_read",
+        "--config",
+        &fixture.config.to_string_lossy(),
+        "--request",
+        &format!("{{\"ref\":{reference},\"context\":\"bogus\"}}"),
+    ]);
+    assert_eq!(
+        context["detail"]["message"],
+        json!(agent_memory::call_surface::enum_message(
+            "context",
+            &agent_memory::call_surface::enum_values("memory_read", "context")
+        )),
+        "{context}"
+    );
+
+    let mut mcp = McpSession::start(&fixture.config);
+    let state = mcp.call("memory_qualified", json!({"state": "bogus"}));
+    assert_eq!(
+        state["result"]["structuredContent"]["error"]["message"],
+        json!(agent_memory::call_surface::enum_message(
+            "state",
+            &agent_memory::call_surface::enum_values("memory_qualified", "state")
+        )),
+        "{state}"
     );
 }

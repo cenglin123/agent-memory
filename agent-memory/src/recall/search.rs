@@ -274,11 +274,12 @@ impl SearchRequest {
             Some(Value::String(value)) if value == SEARCH_MODE_HYBRID => SearchMode::Hybrid,
             Some(Value::String(value)) if value == SEARCH_MODE_LEGACY => SearchMode::Legacy,
             Some(_) => {
+                let values = crate::call_surface::enum_values("memory_search", "mode");
                 return Err(RecallError::invalid(
                     SEARCH_REQUEST_KEY_MODE,
                     "unsupported_mode",
-                    "mode must be \"auto\", \"exact\", \"hybrid\" or \"legacy\"",
-                ))
+                    crate::call_surface::enum_message("mode", &values),
+                ));
             }
         };
         // Filters are meaningful on both indexed paths; `order` and
@@ -361,24 +362,31 @@ impl SearchRequest {
             map.get(SEARCH_REQUEST_KEY_ROLES),
             SEARCH_REQUEST_KEY_ROLES,
             &crate::recall::contract::ALL_ROLES,
+            "memory_search",
+            "roles",
         )?;
         let kinds = parse_enum_array(
             map.get(SEARCH_REQUEST_KEY_KINDS),
             SEARCH_REQUEST_KEY_KINDS,
             &crate::recall::contract::ALL_UNIT_KINDS,
+            "memory_search",
+            "kinds",
         )?;
         let session_kinds = parse_enum_array(
             map.get(SEARCH_REQUEST_KEY_SESSION_KINDS),
             SEARCH_REQUEST_KEY_SESSION_KINDS,
             &crate::recall::contract::ALL_SESSION_KINDS,
+            "memory_search",
+            "session_kinds",
         )?;
         let order = match map.get(SEARCH_REQUEST_KEY_ORDER) {
             None => Order::Newest,
             Some(Value::String(value)) => Order::parse(value).ok_or_else(|| {
+                let values = crate::call_surface::enum_values("memory_search", "order");
                 RecallError::invalid(
                     SEARCH_REQUEST_KEY_ORDER,
                     "unsupported_order",
-                    "order must be \"newest\", \"oldest\" or \"relevance\"",
+                    crate::call_surface::enum_message("order", &values),
                 )
             })?,
             Some(_) => return Err(invalid_type(SEARCH_REQUEST_KEY_ORDER, "string")),
@@ -438,6 +446,8 @@ pub(crate) fn parse_enum_array(
     value: Option<&Value>,
     path: &str,
     allowed: &[&str],
+    tool: &str,
+    key: &str,
 ) -> Result<Option<Vec<String>>, RecallError> {
     let Some(value) = value else {
         return Ok(None);
@@ -458,10 +468,11 @@ pub(crate) fn parse_enum_array(
             return Err(invalid_type(&format!("{path}[{index}]"), "string"));
         };
         if !allowed.contains(&text.as_str()) {
+            let values = crate::call_surface::enum_values(tool, key);
             return Err(RecallError::invalid(
                 &format!("{path}[{index}]"),
                 "unsupported_value",
-                format!("{path} values must be one of {}", allowed.join(", ")),
+                crate::call_surface::enum_message(&format!("{path}[{index}]"), &values),
             ));
         }
         if out.iter().any(|existing| existing == text) {
@@ -1287,6 +1298,8 @@ fn annotate_index_required(
         "hint": index.hint,
         "command": index.command,
         "command_args": index.command_args,
+        "command_ps": index.command_ps,
+        "command_sh": index.command_sh,
     });
     if mode != SearchMode::Exact {
         block["semantic"] = Value::String("degraded".to_string());

@@ -210,13 +210,11 @@ fn call_qualified(id: &Value, arguments: &Value, config_path: &Path) -> Value {
         None => None,
         Some(Value::String(value)) => {
             if !crate::learning::QUALIFY_STATES.contains(&value.as_str()) {
+                let values = crate::call_surface::enum_values("memory_qualified", "state");
                 return qualified_error(
                     id,
                     "INVALID_USAGE",
-                    &format!(
-                        "state must be one of {:?}, got {value:?}",
-                        crate::learning::QUALIFY_STATES
-                    ),
+                    &crate::call_surface::enum_message("state", &values),
                 );
             }
             Some(value.clone())

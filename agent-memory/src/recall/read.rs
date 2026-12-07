@@ -109,11 +109,12 @@ impl ReadRequest {
             None => ContextMode::Window,
             Some(Value::String(value)) if value == READ_CONTEXT_TURN => ContextMode::Turn,
             Some(_) => {
+                let values = crate::call_surface::enum_values("memory_read", "context");
                 return Err(RecallError::invalid(
                     READ_REQUEST_KEY_CONTEXT,
                     "unsupported_context",
-                    "context must be \"turn\" (the only non-default mode)",
-                ))
+                    crate::call_surface::enum_message("context", &values),
+                ));
             }
         };
         if context == ContextMode::Turn && (context_before > 0 || context_after > 0) {

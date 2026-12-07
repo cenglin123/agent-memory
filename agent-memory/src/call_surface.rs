@@ -263,6 +263,43 @@ fn required_fields(tool: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The live schema's enum for a top-level field or its array `items.enum`.
+/// Empty means the schema declares no fixed values (the caller must not
+/// invent a list).
+pub fn enum_values(tool: &str, key: &str) -> Vec<String> {
+    let Some(property) = property(tool, key) else {
+        return Vec::new();
+    };
+    let values = property
+        .get("enum")
+        .or_else(|| property.get("items").and_then(|items| items.get("enum")));
+    values
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// One enum hint for every request field. With no schema values it points at
+/// `surface` instead of listing a constant table.
+pub fn enum_message(label: &str, values: &[String]) -> String {
+    if values.is_empty() {
+        format!(
+            "{label}: the live schema declares no value list; run `agent-memory surface --json` for the current constraint"
+        )
+    } else {
+        format!(
+            "{label} must be one of {}; run `agent-memory surface --json` for the schema",
+            values.join(", ")
+        )
+    }
+}
+
 pub fn mcp_name(tool: &str) -> String {
     format!("mcp__agent-memory__{tool}")
 }
@@ -271,29 +308,56 @@ pub fn host_js_name(tool: &str) -> String {
     format!("tools[\"agent-memory\"].{tool}")
 }
 
-/// PowerShell single-quoted literal: embedded `'` is written as `''`, which is
-/// what `powershell -Command` accepts. Paths with spaces or quotes are quoted;
-/// plain tokens stay bare. `command_args` remains authoritative for callers
-/// that do not go through a shell.
-fn shell_token(arg: &str) -> String {
-    let needs_quotes = arg.is_empty()
-        || arg.contains(' ')
-        || arg.contains('\'')
-        || arg.contains('"')
-        || arg.contains('{')
-        || arg.contains('}');
-    if needs_quotes {
-        format!("'{}'", arg.replace('\'', "''"))
-    } else {
-        arg.to_string()
+#[derive(Clone, Copy)]
+enum Shell {
+    PowerShell,
+    Posix,
+}
+
+/// Quote one argv token for the target shell. PowerShell doubles `'` inside a
+/// single-quoted string; POSIX closes the quote, emits an escaped `'`, and
+/// reopens it (`'\''`). Tokens with no shell metacharacters stay bare.
+/// `command_args` remains the authoritative form for callers that exec
+/// directly and never go through a shell.
+fn shell_token(arg: &str, shell: Shell) -> String {
+    // `<recall.json>` / `<ref>` are documentation placeholders, not shell
+    // text; leave them bare so the hint stays readable.
+    let placeholder = arg.len() > 2 && arg.starts_with('<') && arg.ends_with('>');
+    let needs_quotes = !placeholder
+        && (arg.is_empty()
+            || arg.chars().any(|ch| {
+                ch.is_whitespace()
+                    || matches!(
+                        ch,
+                        '\'' | '"'
+                            | '{'
+                            | '}'
+                            | '$'
+                            | '`'
+                            | '\\'
+                            | ';'
+                            | '&'
+                            | '|'
+                            | '<'
+                            | '>'
+                            | '('
+                            | ')'
+                    )
+            }));
+    if !needs_quotes {
+        return arg.to_string();
+    }
+    match shell {
+        Shell::PowerShell => format!("'{}'", arg.replace('\'', "''")),
+        Shell::Posix => format!("'{}'", arg.replace('\'', "'\\''")),
     }
 }
 
-fn render_args(args: &[String]) -> String {
+fn render_args(args: &[String], shell: Shell) -> String {
     let mut rendered = String::from("agent-memory");
     for arg in args {
         rendered.push(' ');
-        rendered.push_str(&shell_token(arg));
+        rendered.push_str(&shell_token(arg, shell));
     }
     rendered
 }
@@ -439,8 +503,8 @@ pub fn surface() -> Value {
             "mcp": mcp_name(&name),
             "mcp_registered": mcp_name(&name),
             "host_js": host_js_name(&name),
-            "cli": render_args(&args),
-            "cli_example": render_args(&args),
+            "cli": render_args(&args, Shell::Posix),
+            "cli_example": render_args(&args, Shell::Posix),
             "cli_args": args,
             // The complete inputSchema, not only its properties.
             "input_schema": schema.clone(),
@@ -599,8 +663,26 @@ pub fn unknown_tool_message(name: &str) -> String {
 
 pub struct IndexHint {
     pub hint: String,
-    pub command: String,
+    /// Shell-free argv: the primary, lossless form.
     pub command_args: Vec<String>,
+    /// PowerShell-escaped form (`'` → `''`).
+    pub command_ps: String,
+    /// POSIX-sh escaped form (`'` → `'\''`).
+    pub command_sh: String,
+    /// Backwards-compatible alias for `command_ps`.
+    pub command: String,
+}
+
+fn finish_index_hint(hint: String, command_args: Vec<String>) -> IndexHint {
+    let command_ps = render_args(&command_args, Shell::PowerShell);
+    let command_sh = render_args(&command_args, Shell::Posix);
+    IndexHint {
+        hint,
+        command_args,
+        command: command_ps.clone(),
+        command_ps,
+        command_sh,
+    }
 }
 
 fn friendly_path(path: &Path) -> String {
@@ -624,20 +706,16 @@ pub fn index_required_hint(
         source_id.to_string(),
     ];
     let all_args: Vec<String> = vec!["index".into(), "--config".into(), config];
-    let command = render_args(&command_args);
+    let command_ps = render_args(&command_args, Shell::PowerShell);
     let hint = if index_enabled {
         format!(
-            "run `{command}` (or `{}` for every source)",
-            render_args(&all_args)
+            "run `{command_ps}` (or `{}` for every source)",
+            render_args(&all_args, Shell::PowerShell)
         )
     } else {
-        format!("source {source_id} has index=false; set \"index\": true and run `{command}`")
+        format!("source {source_id} has index=false; set \"index\": true and run `{command_ps}`")
     };
-    IndexHint {
-        hint,
-        command,
-        command_args,
-    }
+    finish_index_hint(hint, command_args)
 }
 
 /// `index-health` repair hint. It carries the same executable `--config` path
@@ -661,14 +739,10 @@ pub fn index_repair_hint(
     if rebuild {
         command_args.push("--rebuild".into());
     }
-    let command = render_args(&command_args);
+    let command_ps = render_args(&command_args, Shell::PowerShell);
     let hint = match reason {
-        Some(reason) => format!("run `{command}` ({reason})"),
-        None => format!("run `{command}`"),
+        Some(reason) => format!("run `{command_ps}` ({reason})"),
+        None => format!("run `{command_ps}`"),
     };
-    IndexHint {
-        hint,
-        command,
-        command_args,
-    }
+    finish_index_hint(hint, command_args)
 }

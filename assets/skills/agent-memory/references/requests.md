@@ -110,9 +110,10 @@
 执行是 `tools["agent-memory"].memory_recent`；裸 `tools.memory_recent` 是
 宿主层错误，不会发到服务端。`memory_read` 只接受 `ref`；把 `session_id` 当
 `ref` 会被拒绝并提示先用 `memory_search` / `memory_recent` 取 ref。
-`INDEX_REQUIRED` 会给出可直接照抄的
-`agent-memory index --config <recall.json> --source <id>`（实际配置路径；
-PowerShell 单引号路径写作 `''`）。
+`INDEX_REQUIRED` 会给出 `agent-memory index --config <recall.json>
+--source <id>` 的三种形式：`command_args`（argv 数组，直接 exec）、
+`command_ps`（PowerShell，`'`→`''`）、`command_sh`（POSIX，`'`→`'\''`）。
+区间/枚举/默认值提示与 `surface` 同源；schema 缺失的约束不会在提示里出现。
 
 ## memory_recent
 

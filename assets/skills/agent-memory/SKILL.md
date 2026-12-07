@@ -57,9 +57,11 @@ JS 是 `tools["agent-memory"].memory_recent`、CLI 是
 `minimum` / `maximum` / `default` 也由它列出。代码执行里不要写
 `tools.memory_recent(...)`（宿主层错误，不会发到服务端）；`memory_read` 只
 接受 `ref`，不要传 `session_id` 代替。错误 `errors[].message`（MCP 为
-`error.message`）带可执行 hint；`INDEX_REQUIRED` 会给出可直接照抄的
-`agent-memory index --config <recall.json> --source <id>` 命令（实际配置
-路径，PowerShell 下路径中的单引号写作 `''`）。
+`error.message`）带可执行 hint；`INDEX_REQUIRED` 会给出
+`agent-memory index --config <recall.json> --source <id>` 的三种形式：
+`command_args`（argv 数组，直接 exec，最可靠）、`command_ps`
+（PowerShell，`'` 写作 `''`）、`command_sh`（POSIX，`'` 写作 `'\''`）。
+枚举/范围/默认值提示与 `surface` 同源，schema 没有的值不会出现在提示里。
 
 ## 最小示例
 
