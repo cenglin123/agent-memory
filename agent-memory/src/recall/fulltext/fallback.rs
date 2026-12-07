@@ -1017,6 +1017,7 @@ pub(super) fn apply_jsonl(
     context: &FallbackContext,
     source: &SourceConfig,
     writer: &mut Writer<'_>,
+    titles: &mut BTreeMap<String, String>,
 ) -> Result<Report, String> {
     let mut report = Report::new();
     if !context.available() {
@@ -1154,6 +1155,7 @@ pub(super) fn apply_jsonl(
                 writer,
                 ORIGIN_ARCHIVE,
                 Some(&whitelist),
+                titles,
             )
             .map_err(|error| error.message())?;
         }

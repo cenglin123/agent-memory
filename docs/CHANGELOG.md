@@ -2,6 +2,15 @@
 
 ## 2026-12-07
 
+### 会话标题参与全文检索
+
+#### 变更内容
+- 新增 `session_titles`（FTS5，每会话一行）作为会话标题索引，`units.title` 保留为展示副本；`INDEX_SCHEMA_VERSION` 升到 4，旧索引按既有机制整源重建（`index_schema_changed`），重建前查询报 `INDEX_STALE` 并回落扫描
+- 查询拆正文通道（`units` 的三个正文列）与标签通道（`session_titles`），标题命中在分页前按会话取一条代表条目（50 会话 / 2000 行上限），正文窗口不受重复标题挤占；排序上正文命中在前（结构性，不依赖数值权重）
+- 标题不放进 `units` 行：FTS5 的 bm25 用整行 token 数做长度归一，标题列会按标题长度稀释正文分值（实测把 `s-main`/`s-worker` 的顺序反转，权重 0 也避免不了），因此正文评分与改前逐字节一致
+- 短于 trigram 最小长度的词由窄表 `sessions`（每会话一行，索引写入时维护）回答；Claude Code `ai-title`、WorkBuddy AI 标题、Codex 线程标题等宿主标题成为会话标签
+- 文档见 `docs/recall.md`「Session labels are searchable」，实测与测试矩阵见 `title-search.md`
+
 ### agent-memory 0.3.1
 
 #### 变更内容

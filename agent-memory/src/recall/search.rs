@@ -995,11 +995,13 @@ fn run_source_inner(
         host_instr_stale_index.then(|| fulltext::query::FallbackReason {
             code: crate::recall::contract::INDEX_REASON_STALE,
             detail: Some("host_instr_file_set_changed".to_string()),
+            title_hits: Vec::new(),
         });
     let mut hybrid_fallback: Option<fulltext::query::FallbackReason> =
         host_instr_stale_index.then(|| fulltext::query::FallbackReason {
             code: crate::recall::contract::INDEX_REASON_STALE,
             detail: Some("host_instr_file_set_changed".to_string()),
+            title_hits: Vec::new(),
         });
     if mode == SearchMode::Exact
         && source.kind.is_indexable()
@@ -1082,7 +1084,11 @@ fn run_source_inner(
     } else {
         match mode {
             SearchMode::Exact => match fallback {
-                Some(reason) => annotate_exact_fallback(config, source, &mut outcome, reason),
+                Some(reason) => {
+                    let title_hits =
+                        merge_title_hits(&mut outcome, reason.title_hits.clone(), request);
+                    annotate_exact_fallback(config, source, &mut outcome, reason, title_hits)
+                }
                 None => {
                     // S5.1: KB answers an explicit exact request through its
                     // own lexical entry point (`ask.py --bm25` + the Rust-side
@@ -1098,7 +1104,11 @@ fn run_source_inner(
                 }
             },
             SearchMode::Hybrid => match hybrid_fallback {
-                Some(reason) => annotate_hybrid_fallback(config, source, &mut outcome, reason),
+                Some(reason) => {
+                    let title_hits =
+                        merge_title_hits(&mut outcome, reason.title_hits.clone(), request);
+                    annotate_hybrid_fallback(config, source, &mut outcome, reason, title_hits)
+                }
                 None => annotate_hybrid_direct(&mut outcome),
             },
             _ => {}
@@ -1272,11 +1282,64 @@ fn effective_mode(
 
 /// Exact mode could not use this source's index: the scan answered instead.
 /// The degradation is explicit (`status = degraded` + `INDEX_*`), never silent.
+///
+/// Merge title-channel hits into a scan outcome.
+///
+/// The scan answers the body for a short-term query; the title hits come from
+/// the index's narrow label table. A session the scan already returned keeps
+/// its body hit (the label adds no second row), and the merged list follows the
+/// request's ordering. Returns how many label hits were appended.
+fn merge_title_hits(
+    outcome: &mut SourceOutcome,
+    title_hits: Vec<SourceHit>,
+    request: &SearchRequest,
+) -> u64 {
+    if title_hits.is_empty() {
+        return 0;
+    }
+    let mut sessions: std::collections::BTreeSet<String> = outcome
+        .hits
+        .iter()
+        .filter_map(|hit| hit.hit.locator.session_id.clone())
+        .collect();
+    let mut merged = std::mem::take(&mut outcome.hits);
+    let before = merged.len();
+    for hit in title_hits {
+        let Some(session_id) = hit.hit.locator.session_id.clone() else {
+            continue;
+        };
+        if !sessions.insert(session_id) {
+            continue;
+        }
+        merged.push(hit);
+    }
+    match request.order {
+        Order::Newest => merged.sort_by(|left, right| {
+            right
+                .sort_time
+                .cmp(&left.sort_time)
+                .then_with(|| left.sort_id.cmp(&right.sort_id))
+        }),
+        Order::Oldest => merged.sort_by(|left, right| {
+            left.sort_time
+                .cmp(&right.sort_time)
+                .then_with(|| left.sort_id.cmp(&right.sort_id))
+        }),
+        // The scan's body order is the lexical-window rank; title hits are a
+        // supporting signal and stay after it.
+        Order::Relevance => {}
+    }
+    let added = merged.len().saturating_sub(before) as u64;
+    outcome.hits = merged;
+    added
+}
+
 fn annotate_exact_fallback(
     config: &RecallConfig,
     source: &SourceConfig,
     outcome: &mut SourceOutcome,
     reason: fulltext::query::FallbackReason,
+    title_hits: u64,
 ) {
     let short_terms = reason.code == SHORT_TERMS_FALLBACK;
     let mut detail = match outcome.detail.take() {
@@ -1286,6 +1349,12 @@ fn annotate_exact_fallback(
     let mut block = serde_json::json!({ "mode": "scan_fallback", "reason": reason.code });
     if let Some(cause) = reason.detail {
         block["cause"] = Value::String(cause);
+    }
+    if title_hits > 0 {
+        // The scan answered the body; these rows came from the narrow session
+        // label table (a term shorter than the trigram minimum). Without this
+        // key a caller cannot tell the page was extended by the label channel.
+        block["title_hits"] = Value::from(title_hits);
     }
     detail.insert("exact".into(), block);
     if !detail.contains_key("reason") {
@@ -1306,6 +1375,7 @@ fn annotate_hybrid_fallback(
     source: &SourceConfig,
     outcome: &mut SourceOutcome,
     reason: fulltext::query::FallbackReason,
+    title_hits: u64,
 ) {
     let mut detail = match outcome.detail.take() {
         Some(Value::Object(map)) => map,
@@ -1318,6 +1388,9 @@ fn annotate_hybrid_fallback(
     });
     if let Some(cause) = reason.detail {
         block["cause"] = Value::String(cause);
+    }
+    if title_hits > 0 {
+        block["title_hits"] = Value::from(title_hits);
     }
     detail.insert("hybrid".into(), block);
     if !detail.contains_key("reason") {

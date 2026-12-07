@@ -3,10 +3,12 @@
 //! Two branches answer the same query and are fused with reciprocal-rank
 //! fusion (`k = 60`):
 //!
-//! * **lexical** — FTS5 `bm25` over every indexed channel. Query terms of at
+//! * **lexical** — FTS5 `bm25` over the three body channels. Query terms of at
 //!   least [`super::TRIGRAM_MIN_CHARS`] characters are OR-ed, so a natural
 //!   question does not require every word to occur in one unit; shorter terms
-//!   cannot use the trigram index and do not enter `MATCH`.
+//!   cannot use the trigram index and do not enter `MATCH`. A second, collapsed
+//!   pass over the title channel adds one candidate per session whose label
+//!   matches; those candidates rank after every body candidate.
 //! * **semantic** — cosine between the query vector and the conversation units
 //!   of [`super::vectors`]. Filters (source, `session_id`, `since`/`until`,
 //!   `roles`, `kinds`, `session_kinds`) are applied in SQL before a candidate is
@@ -18,10 +20,10 @@
 //! semantic branch the gate is skipped and the lexical branch answers alone
 //! (`detail.hybrid.semantic = "degraded"`).
 
-use super::query::FallbackReason;
+use super::query::{title_channel, FallbackReason, TitleHit};
 use super::row::{Row, ROW_COLUMNS};
 use super::vectors::{Similarity, VectorCache};
-use super::{open_for_query, parse_terms, IndexMeta, IndexState, Term};
+use super::{open_for_query, parse_terms, IndexMeta, IndexState, Order, Term};
 use crate::recall::config::{RecallConfig, SourceConfig, SourceKind};
 use crate::recall::contract::{
     status, INDEX_REASON_CORRUPT, RANK_BASIS_RRF, SCORE_KIND_RRF, UNIT_KIND_TEXT,
@@ -228,13 +230,16 @@ fn lexical_branch(
     let Some(expression) = or_expression(parts) else {
         return Ok(Vec::new());
     };
-    let mut values: Vec<Box<dyn ToSql>> = vec![Box::new(expression)];
+    let body_expression = expression.clone();
+    let mut values: Vec<Box<dyn ToSql>> = vec![Box::new(body_expression)];
     let filter = filter_sql(&mut values, filters, "", true);
     // `ORDER BY rank` is the one ordering FTS5 answers from its own accumulator;
     // adding `ts`/`rowid` as SQL tie-breakers instead makes SQLite build a temp
     // B-tree over every match (a natural question matches hundreds of thousands
     // of units). The tie-break is applied to the fetched window below, which is
-    // the same rule over the same rows.
+    // the same rule over the same rows. Restricting the match to the body
+    // channels keeps title rows out of this window entirely, so a repeated
+    // session label can never crowd body hits out of it.
     let sql = format!(
         "SELECT {ROW_COLUMNS}, bm25(units) AS score FROM units WHERE units MATCH ?1{filter} \
          ORDER BY rank LIMIT {HYBRID_BRANCH_WINDOW}"
@@ -253,6 +258,32 @@ fn lexical_branch(
             .then_with(|| left.0.rowid.cmp(&right.0.rowid))
     });
     Ok(scored.into_iter().map(|(row, _)| row).collect())
+}
+
+/// The label channel of a hybrid query: one candidate per session whose label
+/// matches, ordered by the label table's own bm25.
+fn title_branch(
+    conn: &Connection,
+    parts: &[String],
+    filters: &HybridFilters<'_>,
+) -> rusqlite::Result<Option<super::query::TitleChannel>> {
+    let Some(expression) = or_expression(parts) else {
+        return Ok(None);
+    };
+    let rep = super::query::RepFilters {
+        session_id: filters.session_id,
+        since_ms: filters.since_ms,
+        until_ms: filters.until_ms,
+        roles: filters.roles,
+        kinds: filters.kinds,
+        session_kinds: filters.session_kinds,
+        // The representative unit is the session's newest one; fusion decides
+        // the page order, not this choice.
+        order: Order::Relevance,
+    };
+    // Hybrid does not verify short terms (they never enter `MATCH`), so the
+    // label channel does not filter on them either.
+    title_channel(conn, &expression, &rep, &[]).map(Some)
 }
 
 struct SemanticCandidate {
@@ -370,6 +401,9 @@ struct Candidate {
     lexical_rank: Option<usize>,
     semantic_rank: Option<usize>,
     similarity: f64,
+    /// The candidate came from the title channel: its lexical evidence is the
+    /// session label, not the unit body.
+    from_title: bool,
 }
 
 impl Candidate {
@@ -414,6 +448,7 @@ pub fn search(
         return HybridSearch::Fallback(FallbackReason {
             code: crate::recall::contract::SHORT_TERMS_FALLBACK,
             detail: None,
+            title_hits: Vec::new(),
         });
     }
     let (conn, _path, state) = open_for_query(config, source);
@@ -421,6 +456,7 @@ pub fn search(
         return HybridSearch::Fallback(FallbackReason {
             code: state.reason().unwrap_or(INDEX_REASON_CORRUPT),
             detail: state.detail().map(str::to_string),
+            title_hits: Vec::new(),
         });
     }
     let meta = IndexMeta::load(&conn).ok().flatten();
@@ -431,10 +467,21 @@ pub fn search(
             return HybridSearch::Fallback(FallbackReason {
                 code: INDEX_REASON_CORRUPT,
                 detail: Some(format!("index_query_failed: {error}")),
+                title_hits: Vec::new(),
             })
         }
     };
     let lexical_count = lexical_rows.len();
+    let title = match title_branch(&conn, &lexical.parts, filters) {
+        Ok(channel) => channel,
+        Err(error) => {
+            return HybridSearch::Fallback(FallbackReason {
+                code: INDEX_REASON_CORRUPT,
+                detail: Some(format!("index_query_failed: {error}")),
+                title_hits: Vec::new(),
+            })
+        }
+    };
 
     // ---- semantic branch ---------------------------------------------------
     let plan = semantic_query.plan();
@@ -487,17 +534,47 @@ pub fn search(
 
     // ---- fuse --------------------------------------------------------------
     let mut candidates: BTreeMap<i64, Candidate> = BTreeMap::new();
-    for (rank, row) in lexical_rows.into_iter().enumerate() {
+    let mut lexical_sessions: std::collections::BTreeSet<String> = Default::default();
+    let mut lexical_rank = 0usize;
+    for row in lexical_rows.into_iter() {
         let rowid = row.rowid;
+        lexical_sessions.insert(row.session_id.clone());
         candidates.insert(
             rowid,
             Candidate {
                 row,
-                lexical_rank: Some(rank),
+                lexical_rank: Some(lexical_rank),
                 semantic_rank: None,
                 similarity: 0.0,
+                from_title: false,
             },
         );
+        lexical_rank += 1;
+    }
+    // Title candidates join the lexical branch *after* every body candidate:
+    // their ranks are larger, so their reciprocal-rank contribution is smaller,
+    // and a session the body branch already found is not repeated.
+    let mut title_sessions = 0u64;
+    if let Some(channel) = title {
+        for TitleHit { row, score: _ } in channel.hits {
+            if lexical_sessions.contains(&row.session_id) || candidates.contains_key(&row.rowid) {
+                continue;
+            }
+            let rowid = row.rowid;
+            lexical_sessions.insert(row.session_id.clone());
+            candidates.insert(
+                rowid,
+                Candidate {
+                    row,
+                    lexical_rank: Some(lexical_rank),
+                    semantic_rank: None,
+                    similarity: 0.0,
+                    from_title: true,
+                },
+            );
+            lexical_rank += 1;
+            title_sessions += 1;
+        }
     }
     let mut similarity_by_rowid: BTreeMap<i64, f64> = BTreeMap::new();
     let mut ranks: BTreeMap<i64, usize> = BTreeMap::new();
@@ -527,6 +604,7 @@ pub fn search(
                             row,
                             lexical_rank: None,
                             semantic_rank: ranks.get(&rowid).copied(),
+                            from_title: false,
                         },
                     );
                 }
@@ -554,8 +632,16 @@ pub fn search(
                 .count();
             let rule_a = candidate.similarity >= SEMANTIC_ACCEPT_SIMILARITY
                 || turn_max >= SEMANTIC_ACCEPT_SIMILARITY;
+            // Acceptance speaks about the channel that produced the candidate: a
+            // title candidate is accepted on its label's coverage, a body
+            // candidate on its body's.
+            let evidence: &str = if candidate.from_title {
+                &candidate.row.title
+            } else {
+                candidate.row.unit_text()
+            };
             let rule_b = lexical_accepts(
-                distinct_terms(candidate.row.unit_text(), &lexical.parts),
+                distinct_terms(evidence, &lexical.parts),
                 query_terms,
             );
             let rule_c =
@@ -641,6 +727,9 @@ pub fn search(
     detail.insert("fusion".into(), json!("rrf"));
     detail.insert("rrf_k".into(), json!(RRF_K as u64));
     detail.insert("lexical_candidates".into(), json!(lexical_count));
+    if title_sessions > 0 {
+        detail.insert("title_candidates".into(), json!(title_sessions));
+    }
     if lexical.truncated > 0 {
         detail.insert("lexical_terms_truncated".into(), json!(lexical.truncated));
     }

@@ -9,12 +9,13 @@
 //! key; `agent-memory index` refuses to run without it, and
 //! `memory_search`/`memory_read` only ever open an existing file read-only.
 //!
-//! Layout (`schema_version = 3`):
+//! Layout (`schema_version = 4`):
 //!
 //! ```text
 //! meta(key, value)                     schema/source identity + watermark
 //! doc_keys(doc_key, rowid, …, ts)      incremental delete index + narrow `ts`
 //! sessions(session_id, title, kind)    one row per source session
+//! session_titles(...)                  FTS5 label index, one row per session
 //! archive_sessions(session_id)         sessions currently backed by archive rows
 //! units(...)                           FTS5 trigram table, one row per unit
 //! conversation_units(rowid, doc_key, …, title) the user/assistant text subset
@@ -28,8 +29,14 @@
 //!
 //! One *unit* is one searchable projection: a user/assistant text block, one
 //! tool input (`name` + arguments) or one tool output. `text`, `tool_input`
-//! and `tool_output` are the three indexed channels; every row fills exactly
-//! one of them and names it in `kind`.
+//! and `tool_output` are the three indexed body channels; every row fills
+//! exactly one of them and names it in `kind`.
+//!
+//! `session_titles` is a second FTS5 table holding one row per session: the
+//! label. A query reaches a session by its title through that table alone —
+//! never through the unit row — so a label can neither pollute a body snippet
+//! nor change a body's bm25 score. See [`TITLE_TABLE`] for why the label is not
+//! a column of `units`.
 
 pub mod build;
 pub mod coverage;
@@ -54,11 +61,15 @@ use std::time::Duration;
 
 /// Version of the index layout. A different value is a stale index, never a
 /// silent re-interpretation. Version 2 added the `conversation_units` ownership
-/// table that the hybrid semantic branch scans. Version 3 (stage-2 S5) adds
+/// table that the hybrid semantic branch scans. Version 3 (stage-2 S5) added
 /// the `origin` column (`live` / `archive`) to `units` and `doc_keys` plus the
 /// `archive_sessions` registry, so an index can hold archive-fallback units
 /// that are replaced wholesale when the session reappears in the live source.
-pub const INDEX_SCHEMA_VERSION: u32 = 3;
+/// Version 4 indexes the session label: `session_titles` is a second FTS5
+/// table, one row per session, next to the `title UNINDEXED` display copy in
+/// `units`. FTS5 tables cannot gain a column in place, so an index built by
+/// version 3 is dropped and rebuilt like any other layout change.
+pub const INDEX_SCHEMA_VERSION: u32 = 4;
 
 /// Version of the **archive fallback rules** that add evidence-backed units for
 /// sessions missing from the live source. A different value means archive rows
@@ -81,14 +92,18 @@ pub const FALLBACK_RULE_VERSION: &str = "fallback-1";
 /// input (title + preceding user turn, `ctx-v2`).
 pub const PROJECTOR_VERSION: &str = "projector-2";
 
+/// Codex: the session label now comes from `session_index.jsonl` / the state
+/// database instead of being the session id.
+pub const CODEX_PROJECTOR_VERSION: &str = "projector-3-codex-titles";
+
 /// Claude Code: mid-turn prompts (`queued_command` attachments) are user text.
-/// A Claude Code index built by `projector-2` is missing those units.
-pub const CLAUDE_PROJECTOR_VERSION: &str = "projector-3-claude-qcmd";
+/// A Claude Code index built by `projector-2` is missing those units. The
+/// `ai-title` record is the session label, not a body line.
+pub const CLAUDE_PROJECTOR_VERSION: &str = "projector-4-claude-titles";
 
 /// WorkBuddy: the first projection generation (messages, reasoning, tool
-/// input and tool output). A future projection fix for this source bumps only
-/// this value.
-pub const WORKBUDDY_PROJECTOR_VERSION: &str = "projector-1-workbuddy";
+/// input and tool output). The AI session title is now the unit label.
+pub const WORKBUDDY_PROJECTOR_VERSION: &str = "projector-2-workbuddy-titles";
 
 /// OpenCode V2: old live indexes did not include assistant side-table text.
 pub const OPENCODE_PROJECTOR_VERSION: &str = "projector-4-opencode-parts";
@@ -115,6 +130,7 @@ pub fn projector_version(kind: SourceKind) -> &'static str {
         SourceKind::ClaudeCode => CLAUDE_PROJECTOR_VERSION,
         SourceKind::Workbuddy => WORKBUDDY_PROJECTOR_VERSION,
         SourceKind::Opencode => OPENCODE_PROJECTOR_VERSION,
+        SourceKind::Codex => CODEX_PROJECTOR_VERSION,
         SourceKind::Device => DEVICE_PROJECTOR_VERSION,
         _ => PROJECTOR_VERSION,
     }
@@ -138,6 +154,44 @@ pub const TRIGRAM_MIN_CHARS: usize = 3;
 /// scanning an unbounded match set.
 pub const CANDIDATE_WINDOW: usize = 4_000;
 pub const CANDIDATE_WINDOW_MAX: usize = 20_000;
+
+// ---------------------------------------------------------------------------
+// Searchable columns
+// ---------------------------------------------------------------------------
+
+/// The three body channels, in the order the `MATCH` column filter names them.
+pub const BODY_CHANNELS: [&str; 3] = ["text", "tool_input", "tool_output"];
+
+/// The session-label index. One row per session, so a label repeats nowhere.
+///
+/// It is a **separate FTS5 table** and not a column of `units` on purpose:
+/// FTS5 `bm25()` normalizes a match by the row's total token count across every
+/// column, so a label stored in the unit row would dilute that unit's body
+/// score by the label's length — measured on a two-row fixture, adding the
+/// label flipped the body ranking (`…e-06` vs `…e-07`) even with the label
+/// column weighted `0.0`. Keeping labels out of `units` leaves body scoring
+/// byte-identical to the pre-label index and makes "a body match outranks a
+/// label match" structural instead of numeric.
+pub const TITLE_TABLE: &str = "session_titles";
+
+/// The `bm25()` call of the label table: `title_text` is its only searchable
+/// column; `session_id` / `title` are `UNINDEXED` metadata.
+pub const TITLE_TABLE_BM25: &str = "bm25(session_titles, 1.0, 0.0, 0.0)";
+
+/// Restrict an FTS5 query to a set of columns: `{a b} : (expr)`.
+///
+/// The expression is already tokenized/quoted by the caller; the column filter
+/// only decides which columns may satisfy it. The body channel names its three
+/// columns explicitly so a future column can never silently join the match.
+pub fn column_expression(columns: &[&str], expression: &str) -> String {
+    format!("{{{}}} : ({expression})", columns.join(" "))
+}
+
+/// Label-channel candidates kept per query (one representative per session).
+pub const TITLE_SESSION_LIMIT: usize = 50;
+/// Label-table rows one query may read. One row is one session, so this is a
+/// session count, not a unit count.
+pub const TITLE_SCAN_LIMIT: usize = 2_000;
 
 // ---------------------------------------------------------------------------
 // session_kind rules (named so they can be adjusted in one place)
@@ -723,6 +777,14 @@ CREATE VIRTUAL TABLE IF NOT EXISTS units USING fts5(
     origin UNINDEXED,
     tokenize = 'trigram'
 );
+-- One row per session: the label index. Kept out of `units` so a label can
+-- never dilute a body's bm25 through FTS5's row-level length normalization.
+CREATE VIRTUAL TABLE IF NOT EXISTS session_titles USING fts5(
+    title_text,
+    session_id UNINDEXED,
+    title UNINDEXED,
+    tokenize = 'trigram'
+);
 ";
 
 pub fn create_schema(conn: &Connection) -> rusqlite::Result<()> {
@@ -1292,13 +1354,14 @@ fn is_duplicate_column(error: &rusqlite::Error) -> bool {
 /// Drop every table of an index written by an older layout. The index is a
 /// deletable cache: a layout change rebuilds instead of re-interpreting, and
 /// FTS5 tables cannot gain columns in place.
-const KNOWN_TABLES: [&str; 6] = [
+const KNOWN_TABLES: [&str; 7] = [
     "meta",
     "doc_keys",
     "sessions",
     "archive_sessions",
     "conversation_units",
     "units",
+    "session_titles",
 ];
 
 fn migrate_layout(conn: &Connection) -> rusqlite::Result<()> {
@@ -1315,6 +1378,18 @@ fn migrate_layout(conn: &Connection) -> rusqlite::Result<()> {
         conn.execute(&format!("DROP TABLE IF EXISTS {table}"), [])?;
     }
     Ok(())
+}
+
+/// Schema generation stored in an existing index, if it has one. Read before a
+/// build so a layout change is still reportable after [`migrate_layout`] drops
+/// the old tables.
+pub fn stored_schema_version(path: &Path) -> Option<u32> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    meta_schema_version(&conn)
 }
 
 fn meta_schema_version(conn: &Connection) -> Option<u32> {
@@ -2080,6 +2155,63 @@ mod tests {
         assert_eq!(codex_session_kind(Some("cli")), SESSION_KIND_INTERACTIVE);
         assert_eq!(codex_session_kind(None), SESSION_KIND_UNKNOWN);
         assert_eq!(codex_session_kind(Some("weird")), SESSION_KIND_UNKNOWN);
+    }
+
+    /// The label index must stay a separate table. FTS5 `bm25()` normalizes by
+    /// the row's total token count, so a label column in `units` would change
+    /// body scores by title length (measured: it flipped a body ranking). This
+    /// pin fails if the label ever moves back into the unit row.
+    #[test]
+    fn the_label_index_is_its_own_table_and_units_carry_no_label_terms() {
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory db");
+        create_schema(&conn).expect("schema");
+        let columns = |table: &str| -> Vec<String> {
+            let mut statement = conn
+                .prepare(&format!("PRAGMA table_info({table})"))
+                .expect("pragma");
+            let rows = statement
+                .query_map([], |row| row.get::<_, String>(1))
+                .expect("columns");
+            rows.flatten().collect()
+        };
+        let units = columns("units");
+        assert!(!units.iter().any(|name| name == "title_text"), "{units:?}");
+        assert!(units.iter().any(|name| name == "title"), "{units:?}");
+        // The display copy is metadata, not a searchable column, and the body
+        // table keeps exactly the pre-label column set.
+        assert_eq!(
+            units,
+            vec![
+                "text",
+                "tool_input",
+                "tool_output",
+                "source_id",
+                "session_id",
+                "message_id",
+                "record_index",
+                "pointer",
+                "locator",
+                "rel_path",
+                "ts",
+                "role",
+                "kind",
+                "session_kind",
+                "title",
+                "range_len",
+                "range_lines",
+                "range_sha256",
+                "row_sha256",
+                "origin",
+            ]
+        );
+        assert_eq!(columns("session_titles"), vec!["title_text", "session_id", "title"]);
+        // One weight per label-table column, or `bm25()` would be rejected.
+        let weights = TITLE_TABLE_BM25
+            .trim_start_matches("bm25(session_titles, ")
+            .trim_end_matches(')')
+            .split(", ")
+            .count();
+        assert_eq!(weights, columns("session_titles").len());
     }
 
     #[test]

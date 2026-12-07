@@ -943,8 +943,8 @@ never contacts the internet.
 ### Index units
 
 One *unit* is one searchable projection. Rows store `text`, `tool_input` and
-`tool_output` as three FTS5 columns (`tokenize='trigram'`) and fill exactly one
-of them, named by `kind`:
+`tool_output` as three body FTS5 columns (`tokenize='trigram'`) and fill exactly
+one of them, named by `kind`:
 
 | kind | content | role |
 |---|---|---|
@@ -959,6 +959,70 @@ Each row also stores `source_id`, `session_id`, `message_id`, `record_index`,
 would produce, so `memory_read` verifies it the same way. OpenCode tool units
 index the input/output channels separately while their ref still points at the
 whole part projection (`/content/{i}`).
+
+### Session labels are searchable (`session_titles`)
+
+A query answered by the index reaches a session through its **label** as well as
+its body. `session_titles` is a second FTS5 table (`title_text`, plus the
+`session_id` / `title` metadata) holding **one row per session**: the label the
+projector recorded for that session — the host's own title where one exists
+(OpenCode `session_v2.title`, DSH `session/title`, Claude Code `ai-title`,
+WorkBuddy's AI title, the Codex thread title from the state database /
+`session_index.jsonl`, Hermes `sessions.title`), falling back to the session id.
+`units.title` stays the display copy of the same label.
+
+The label is deliberately **not** a column of `units`. FTS5 `bm25()` normalizes a
+match by the row's total token count across every column, so a label stored in
+the unit row dilutes that unit's body score by the label's length — measured on a
+two-row fixture, adding the label column flipped a body ranking even with the
+label weighted `0.0`. Keeping labels in their own table leaves body scoring
+byte-identical to the pre-label index (`bm25(units)` over the same columns).
+
+One query is answered by two channels:
+
+| channel | source | result |
+|---|---|---|
+| body | the three body columns of `units` (`text` / `tool_input` / `tool_output`) | unchanged: one hit per matching unit |
+| label | `session_titles MATCH …` | **one hit per session** (its representative unit), appended after the body hits in the per-source list; the final page order still follows the request |
+
+- **One row per session, by construction.** A 300-unit session contributes one
+  label row, so the channel cannot flood a page. The scan reads at most
+  `TITLE_SCAN_LIMIT = 2 000` label rows and returns at most
+  `TITLE_SESSION_LIMIT = 50` sessions, then loads each representative unit by
+  rowid (the newest unit that satisfies the request filters, chosen through the
+  narrow `doc_keys` table). A session the body channel already returned is not
+  repeated.
+- **The body window is protected.** The body `MATCH` never sees the label table
+  and the label scan has its own limits, so a repeated label cannot push body
+  hits out of `CANDIDATE_WINDOW` (exact) or `HYBRID_BRANCH_WINDOW` (hybrid).
+- **Ordering.** `order: "relevance"` and the hybrid lexical branch place body
+  candidates before label candidates: the ordering is structural, not a numeric
+  weight (a label hit reports the label table's own bm25, which is a different
+  corpus and is not comparable with a body score). `newest`/`oldest` stay time
+  orders by contract: a label hit takes its representative unit's timestamp like
+  any other hit.
+- **Short terms.** A term shorter than the trigram minimum cannot enter `MATCH`.
+  The narrow `sessions` table (one row per session, maintained by the index
+  writer) answers those from the label, and the hit is that session's
+  representative unit; the outcome keeps `short_terms_fallback` visible and
+  discloses the appended rows as `detail.exact.title_hits`.
+- **Readback.** A hit from either label path is an ordinary unit ref, so
+  `memory_read` returns the body — the label itself is never the readable text.
+- **Disclosure.** `detail.exact` reports `title_sessions_scanned` (label rows
+  read), `title_sessions` (sessions the channel represented), `title_hits` (rows
+  appended after the body hits) and `title_scan_clipped` /
+  `title_sessions_clipped`; `detail.hybrid` reports `title_candidates`.
+
+**Rebuild required.** `INDEX_SCHEMA_VERSION` is `4`. An FTS5 table cannot gain a
+column in place and the new label table/column has to be built, so an index
+written by version 3 is dropped and rebuilt by the next `agent-memory index`
+(`reason: index_schema_changed`); until then queries report `INDEX_STALE`
+(`detail.exact.cause = "index_schema_version"`) and fall back to the scan, which
+cannot answer from a label. The cost is exactly one ordinary full build of each
+source (the same work as `--rebuild`), picked up by the scheduled refresh task on
+its next round; no manual step is needed. The projector versions of the sources
+whose label projection changed (Claude Code, WorkBuddy, Codex) are bumped too, so
+their indexes rebuild for the same reason.
 
 ### Incrementality
 

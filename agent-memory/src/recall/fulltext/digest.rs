@@ -20,8 +20,9 @@
 //! * **vector floats** — vectors are compared through their quantised bytes and
 //!   their `doc_key → input_sha256` mapping, never through raw `f32` values.
 //!
-//! Everything else is content: `units` (every column), `doc_keys`,
-//! `conversation_units`, `sessions`, `archive_sessions`, and the vector rows.
+//! Everything else is content: `units` (every column), `session_titles` (the
+//! label index), `doc_keys`, `conversation_units`, `sessions`,
+//! `archive_sessions`, and the vector rows.
 //!
 //! # Shape
 //!
@@ -74,6 +75,10 @@ pub struct SourceDigest {
     pub reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub units: Option<TableDigest>,
+    /// The label index (one row per session). A label is content: it must match
+    /// between an increment and a rebuild like any body row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_titles: Option<TableDigest>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub doc_keys: Option<TableDigest>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -93,6 +98,7 @@ impl SourceDigest {
             status: status.to_string(),
             reason: Some(reason.to_string()),
             units: None,
+            session_titles: None,
             doc_keys: None,
             conversation_units: None,
             sessions: None,
@@ -105,6 +111,7 @@ impl SourceDigest {
     pub fn tables(&self) -> Vec<(&'static str, Option<&TableDigest>)> {
         vec![
             ("units", self.units.as_ref()),
+            ("session_titles", self.session_titles.as_ref()),
             ("doc_keys", self.doc_keys.as_ref()),
             ("conversation_units", self.conversation_units.as_ref()),
             ("sessions", self.sessions.as_ref()),
@@ -207,6 +214,7 @@ pub fn source_digest(config: &RecallConfig, source: &SourceConfig) -> SourceDige
             status: status.to_string(),
             reason: reason.map(str::to_string),
             units: None,
+            session_titles: None,
             doc_keys: None,
             conversation_units: None,
             sessions: None,
@@ -222,6 +230,8 @@ pub fn source_digest(config: &RecallConfig, source: &SourceConfig) -> SourceDige
          range_lines, range_sha256, row_sha256, origin",
     )
     .map_err(|error| format!("{}: units: {error}", path.display()));
+    let session_titles = table_digest(&conn, "session_titles", "title_text, session_id, title")
+        .map_err(|error| format!("{}: session_titles: {error}", path.display()));
     let doc_keys = table_digest(
         &conn,
         "doc_keys",
@@ -253,24 +263,48 @@ pub fn source_digest(config: &RecallConfig, source: &SourceConfig) -> SourceDige
         status: "ready".to_string(),
         reason: None,
         units: None,
+        session_titles: None,
         doc_keys: None,
         conversation_units: None,
         sessions: None,
         archive_sessions: None,
         vectors,
     };
-    match (units, doc_keys, conversation_units, sessions, archive_sessions) {
-        (Ok(units), Ok(doc_keys), Ok(conversation_units), Ok(sessions), Ok(archive_sessions)) => {
+    match (
+        units,
+        session_titles,
+        doc_keys,
+        conversation_units,
+        sessions,
+        archive_sessions,
+    ) {
+        (
+            Ok(units),
+            Ok(session_titles),
+            Ok(doc_keys),
+            Ok(conversation_units),
+            Ok(sessions),
+            Ok(archive_sessions),
+        ) => {
             result.units = Some(units);
+            result.session_titles = Some(session_titles);
             result.doc_keys = Some(doc_keys);
             result.conversation_units = Some(conversation_units);
             result.sessions = Some(sessions);
             result.archive_sessions = Some(archive_sessions);
         }
-        (units, doc_keys, conversation_units, sessions, archive_sessions) => {
+        (
+            units,
+            session_titles,
+            doc_keys,
+            conversation_units,
+            sessions,
+            archive_sessions,
+        ) => {
             result.status = "corrupt".to_string();
             result.reason = [
                 units.err(),
+                session_titles.err(),
                 doc_keys.err(),
                 conversation_units.err(),
                 sessions.err(),

@@ -327,7 +327,7 @@ fn remap_child(read_root: &Path, config_root: &str, value: &str) -> Option<PathB
         .map(|rel| read_root.join(rel))
 }
 
-fn load_titles(read_root: &Path, source: &SourceConfig) -> HashMap<String, String> {
+pub(crate) fn load_titles(read_root: &Path, source: &SourceConfig) -> HashMap<String, String> {
     let index = read_root.join("session_index.jsonl");
     let dbs: Vec<PathBuf> = codex_db_path(source, read_root).into_iter().collect();
     load_thread_titles_from_paths(&index, &dbs)

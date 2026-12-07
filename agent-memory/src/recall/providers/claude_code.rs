@@ -91,6 +91,26 @@ pub fn record_meta(value: &Value) -> RecordMeta {
     }
 }
 
+/// The session label record Claude Code writes into a transcript:
+/// `{"type":"ai-title","aiTitle":"…","sessionId":"…"}`. It is metadata, never a
+/// searchable body line.
+pub fn record_title(value: &Value) -> Option<(Option<String>, String)> {
+    if value.get("type").and_then(Value::as_str) != Some("ai-title") {
+        return None;
+    }
+    let title = value
+        .get("aiTitle")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|title| !title.is_empty())?;
+    let session_id = value
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    Some((session_id, title.to_string()))
+}
+
 /// Projection outcome for one transcript line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClaudeRecordOutcome {

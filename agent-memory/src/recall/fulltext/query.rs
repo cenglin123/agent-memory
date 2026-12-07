@@ -7,17 +7,32 @@
 //! A query made only of short terms cannot use the index at all and falls back
 //! to the existing scan (`short_terms_fallback`).
 //!
+//! Two channels answer one query:
+//!
+//! * **body** — `{text tool_input tool_output} : (…)`, every channel the pre-4
+//!   index searched. This is the only channel that can produce more than one
+//!   hit per session, and its scoring is byte-identical to the pre-label index
+//!   (`bm25(units)` over the same 20 columns).
+//! * **label** — `session_titles`, one FTS row per session. The channel keeps
+//!   one representative unit per session *before* it reaches the result list: a
+//!   session with hundreds of units can never flood the page, and a session the
+//!   body channel already returned is not repeated. The label lives in its own
+//!   table because an FTS5 row's bm25 is normalized by its total token count —
+//!   a label inside the unit row would silently change body scores.
+//!
 //! Filters, ordering and `group_by_session` run on the candidate stream, so a
-//! source never materialises more than [`CANDIDATE_WINDOW`] rows.
+//! source never materialises more than [`CANDIDATE_WINDOW`] body rows plus
+//! [`TITLE_SESSION_LIMIT`] label rows.
 
 use super::row::{Row, ROW_COLUMNS};
 
 /// Column ordinal just past [`ROW_COLUMNS`] — where a trailing computed score
-/// column lands (`bm25(units) AS score`).
+/// column lands (`bm25(units, …) AS score`).
 const ROW_COLUMNS_COUNT: usize = 20;
 use super::{
-    fts_phrase, match_expression, open_for_query, parse_terms, IndexMeta, Order, Term,
-    CANDIDATE_WINDOW,
+    column_expression, fts_phrase, match_expression, open_for_query, parse_terms, IndexMeta, Order,
+    Term, BODY_CHANNELS, CANDIDATE_WINDOW, TITLE_SCAN_LIMIT, TITLE_SESSION_LIMIT, TITLE_TABLE,
+    TITLE_TABLE_BM25,
 };
 use crate::recall::config::{RecallConfig, SourceConfig, SourceKind};
 use crate::recall::contract::{
@@ -81,6 +96,11 @@ pub enum ExactSearch {
 pub struct FallbackReason {
     pub code: &'static str,
     pub detail: Option<String>,
+    /// Title-channel hits answered from the narrow `sessions` table when the
+    /// query has no trigram-sized body term (the body is then answered by the
+    /// legacy scan). The caller merges these into the scan outcome; they are
+    /// never a reason to skip the scan.
+    pub title_hits: Vec<SourceHit>,
 }
 
 impl FallbackReason {
@@ -88,6 +108,7 @@ impl FallbackReason {
         FallbackReason {
             code: state.reason().unwrap_or(INDEX_REASON_CORRUPT),
             detail: state.detail().map(str::to_string),
+            title_hits: Vec::new(),
         }
     }
 
@@ -95,6 +116,7 @@ impl FallbackReason {
         FallbackReason {
             code: SHORT_TERMS_FALLBACK,
             detail: None,
+            title_hits: Vec::new(),
         }
     }
 }
@@ -113,11 +135,6 @@ pub fn search(
     if terms.is_empty() {
         return ExactSearch::Fallback(FallbackReason::short_terms());
     }
-    let Some(expression) = match_expression(&terms) else {
-        // Every term is shorter than the trigram minimum: the index cannot
-        // narrow anything, so the existing scan answers and the status says so.
-        return ExactSearch::Fallback(FallbackReason::short_terms());
-    };
     let (conn, _path, state) = open_for_query(config, source);
     if state != super::IndexState::Ready {
         return ExactSearch::Fallback(FallbackReason::of(&state));
@@ -129,6 +146,27 @@ pub fn search(
         .flatten()
         .map(|meta| meta.fallback.is_some())
         .unwrap_or(false);
+    let Some(expression) = match_expression(&terms) else {
+        // Every term is shorter than the trigram minimum: the body must be
+        // answered by the existing scan. The session-label store is narrow
+        // enough to scan, so a name that exists only in a title still answers
+        // here instead of being lost with the body.
+        let rep = RepFilters {
+            session_id: filters.session_id.as_deref(),
+            since_ms: filters.since_ms,
+            until_ms: filters.until_ms,
+            roles: filters.roles.as_deref(),
+            kinds: filters.kinds.as_deref(),
+            session_kinds: filters.session_kinds.as_deref(),
+            order: filters.order,
+        };
+        let title_hits =
+            session_label_channel(&conn, source, &terms, &rep, snippet_bytes, mark_origin)
+                .unwrap_or_default();
+        let mut reason = FallbackReason::short_terms();
+        reason.title_hits = title_hits;
+        return ExactSearch::Fallback(reason);
+    };
     let short: Vec<String> = terms
         .iter()
         .filter(|term| !term.is_long_enough())
@@ -154,6 +192,7 @@ pub fn search(
             ExactSearch::Fallback(FallbackReason {
                 code: INDEX_REASON_CORRUPT,
                 detail: Some(format!("index_query_failed: {error}")),
+                title_hits: Vec::new(),
             })
         }
     }
@@ -181,42 +220,22 @@ fn run_query(
         needed.min(CANDIDATE_WINDOW)
     };
 
-    let mut values: Vec<Box<dyn ToSql>> = vec![Box::new(expression.to_string())];
-    let mut where_sql = String::from("units MATCH ?1");
+    // Placeholders of one query are `?1` (the FTS5 expression) followed by the
+    // request filters from `?2`. Both channels hand the same filter arguments to
+    // their own statement, so the filter numbering is built once per query.
+    let (filter_sql, body_filter_values) = filter_arguments(filters);
+    let body_expression = column_expression(&BODY_CHANNELS, expression);
+    let body_values: Vec<Box<dyn ToSql>> = std::iter::once(Box::new(body_expression) as Box<dyn ToSql>)
+        .chain(body_filter_values)
+        .collect();
     // Reasoning is indexed but hidden unless the caller names it explicitly,
     // across exact and hybrid lexical channels alike.
     let reasoning_excluded = filters.kinds.is_none();
+    let mut where_sql = String::from("units MATCH ?1");
     if reasoning_excluded {
         where_sql.push_str(" AND kind <> 'reasoning'");
     }
-    if let Some(since) = filters.since_ms {
-        values.push(Box::new(since));
-        where_sql.push_str(&format!(" AND ts >= ?{}", values.len()));
-    }
-    if let Some(until) = filters.until_ms {
-        values.push(Box::new(until));
-        where_sql.push_str(&format!(" AND ts < ?{}", values.len()));
-    }
-    if let Some(session_id) = &filters.session_id {
-        values.push(Box::new(session_id.clone()));
-        where_sql.push_str(&format!(" AND session_id = ?{}", values.len()));
-    }
-    for (column, list) in [
-        ("role", &filters.roles),
-        ("kind", &filters.kinds),
-        ("session_kind", &filters.session_kinds),
-    ] {
-        let Some(list) = list else { continue };
-        if list.is_empty() {
-            continue;
-        }
-        let mut placeholders = Vec::new();
-        for item in list {
-            values.push(Box::new(item.clone()));
-            placeholders.push(format!("?{}", values.len()));
-        }
-        where_sql.push_str(&format!(" AND {column} IN ({})", placeholders.join(", ")));
-    }
+    where_sql.push_str(&filter_sql);
 
     let (order_sql, score_sql) = match filters.order {
         Order::Newest => ("ts DESC, rowid ASC", "NULL"),
@@ -229,7 +248,7 @@ fn run_query(
     );
 
     let mut statement = conn.prepare(&sql)?;
-    let params: Vec<&dyn ToSql> = values.iter().map(|value| value.as_ref()).collect();
+    let params: Vec<&dyn ToSql> = body_values.iter().map(|value| value.as_ref()).collect();
     let rows = statement.query_map(params.as_slice(), |row| {
         Ok((
             Row::from_query_row(row)?,
@@ -240,6 +259,7 @@ fn run_query(
     let mut kept: Vec<SourceHit> = Vec::new();
     let mut group_counts: std::collections::BTreeMap<String, u64> = Default::default();
     let mut seen_sessions: std::collections::BTreeSet<String> = Default::default();
+    let mut body_sessions: std::collections::BTreeSet<String> = Default::default();
     let mut considered = 0u64;
     let mut dropped_short = 0u64;
     let mut window_clipped = false;
@@ -256,6 +276,7 @@ fn run_query(
             dropped_short += 1;
             continue;
         }
+        body_sessions.insert(row.session_id.clone());
         if filters.group_by_session {
             *group_counts.entry(row.session_id.clone()).or_insert(0) += 1;
             if !seen_sessions.insert(row.session_id.clone()) {
@@ -268,6 +289,60 @@ fn run_query(
             hit.score_kind = SCORE_KIND_BM25;
         }
         kept.push(hit);
+        if kept.len() >= needed {
+            window_clipped = true;
+            break;
+        }
+    }
+
+    // ---- label channel -----------------------------------------------------
+    // One representative unit per matching session, appended after the body
+    // hits: a label match is a supporting signal and never outranks (or
+    // repeats) a body match.
+    let mut title_kept = 0u64;
+    let rep = RepFilters {
+        session_id: filters.session_id.as_deref(),
+        since_ms: filters.since_ms,
+        until_ms: filters.until_ms,
+        roles: filters.roles.as_deref(),
+        kinds: filters.kinds.as_deref(),
+        session_kinds: filters.session_kinds.as_deref(),
+        order: filters.order,
+    };
+    let title = title_channel(conn, expression, &rep, &short)?;
+    let mut title_hits: Vec<TitleHit> = title.hits;
+    if filters.order != Order::Relevance {
+        // The label channel keeps the request's time order so a page is not a
+        // rank heap followed by a time heap.
+        title_hits.sort_by(|left, right| match filters.order {
+            Order::Oldest => left
+                .row
+                .ts
+                .cmp(&right.row.ts)
+                .then_with(|| left.row.rowid.cmp(&right.row.rowid)),
+            _ => right
+                .row
+                .ts
+                .cmp(&left.row.ts)
+                .then_with(|| left.row.rowid.cmp(&right.row.rowid)),
+        });
+    }
+    for TitleHit { row, score } in title_hits {
+        if body_sessions.contains(&row.session_id) || !seen_sessions.insert(row.session_id.clone())
+        {
+            continue;
+        }
+        if filters.group_by_session {
+            *group_counts.entry(row.session_id.clone()).or_insert(0) += 1;
+        }
+        body_sessions.insert(row.session_id.clone());
+        let mut hit = row.into_hit(source, terms, snippet_bytes, mark_origin);
+        if filters.order == Order::Relevance {
+            hit.score = Some(score);
+            hit.score_kind = SCORE_KIND_BM25;
+        }
+        kept.push(hit);
+        title_kept += 1;
         if kept.len() >= needed {
             window_clipped = true;
             break;
@@ -305,6 +380,17 @@ fn run_query(
     }
     if window_clipped {
         detail.insert("candidate_window".into(), json!(window));
+    }
+    if title.matched_sessions > 0 {
+        detail.insert("title_sessions_scanned".into(), json!(title.matched_sessions));
+        detail.insert("title_sessions".into(), json!(title.sessions));
+        detail.insert("title_hits".into(), json!(title_kept));
+    }
+    if title.scan_clipped {
+        detail.insert("title_scan_clipped".into(), json!(true));
+    }
+    if title.sessions_clipped {
+        detail.insert("title_sessions_clipped".into(), json!(true));
     }
     // Records dropped at build time because they exceeded the per-record
     // ceiling: the index is not a superset of the lexical scan for those.
@@ -354,6 +440,274 @@ fn run_query(
         side_effects: Vec::new(),
         violations: Vec::new(),
     })
+}
+
+/// Request filters as one ` AND …` fragment whose placeholders start at `?2`
+/// (`?1` is the caller's FTS5 expression in both channels).
+fn filter_arguments(filters: &ExactFilters) -> (String, Vec<Box<dyn ToSql>>) {
+    let mut values: Vec<Box<dyn ToSql>> = Vec::new();
+    let mut sql = String::new();
+    if let Some(since) = filters.since_ms {
+        let slot = values.len() + 2;
+        values.push(Box::new(since));
+        sql.push_str(&format!(" AND ts >= ?{slot}"));
+    }
+    if let Some(until) = filters.until_ms {
+        let slot = values.len() + 2;
+        values.push(Box::new(until));
+        sql.push_str(&format!(" AND ts < ?{slot}"));
+    }
+    if let Some(session_id) = &filters.session_id {
+        let slot = values.len() + 2;
+        values.push(Box::new(session_id.clone()));
+        sql.push_str(&format!(" AND session_id = ?{slot}"));
+    }
+    for (column, list) in [
+        ("role", &filters.roles),
+        ("kind", &filters.kinds),
+        ("session_kind", &filters.session_kinds),
+    ] {
+        let Some(list) = list else { continue };
+        if list.is_empty() {
+            continue;
+        }
+        let mut placeholders = Vec::new();
+        for item in list {
+            let slot = values.len() + 2;
+            values.push(Box::new(item.clone()));
+            placeholders.push(format!("?{slot}"));
+        }
+        sql.push_str(&format!(" AND {column} IN ({})", placeholders.join(", ")));
+    }
+    (sql, values)
+}
+
+/// One label-channel hit: the unit that represents a session whose label
+/// matched, plus that label's bm25 score.
+pub(crate) struct TitleHit {
+    pub(crate) row: Row,
+    pub(crate) score: f64,
+}
+
+pub(crate) struct TitleChannel {
+    pub(crate) hits: Vec<TitleHit>,
+    /// Label rows read: one per candidate session, by construction.
+    pub(crate) matched_sessions: u64,
+    /// Sessions the channel returned a representative for.
+    pub(crate) sessions: u64,
+    /// The scan stopped at [`TITLE_SCAN_LIMIT`]; later rows were not looked at.
+    pub(crate) scan_clipped: bool,
+    /// The scan stopped at [`TITLE_SESSION_LIMIT`] sessions; more may exist.
+    pub(crate) sessions_clipped: bool,
+}
+
+/// The request filters that decide which unit represents a session.
+///
+/// A label hit points at a *session*, so every request filter has to be applied
+/// when choosing the representative unit: `since`/`until` bound its timestamp,
+/// `roles`/`kinds`/`session_kinds` the unit it comes from, and `order` which end
+/// of the session is shown.
+pub(crate) struct RepFilters<'a> {
+    pub(crate) session_id: Option<&'a str>,
+    pub(crate) since_ms: Option<i64>,
+    pub(crate) until_ms: Option<i64>,
+    pub(crate) roles: Option<&'a [String]>,
+    pub(crate) kinds: Option<&'a [String]>,
+    pub(crate) session_kinds: Option<&'a [String]>,
+    pub(crate) order: Order,
+}
+
+/// Sessions whose label matches the query, one representative unit each.
+///
+/// The label table already holds exactly one row per session, so the channel is
+/// deduplicated by construction: a session with hundreds of units contributes
+/// one row here, and the representative unit is chosen from `doc_keys` (the
+/// narrow table) rather than from the label row, so the returned ref reads back
+/// like any other hit.
+pub(crate) fn title_channel(
+    conn: &Connection,
+    expression: &str,
+    rep: &RepFilters<'_>,
+    short: &[String],
+) -> rusqlite::Result<TitleChannel> {
+    let mut sql = format!(
+        "SELECT session_id, title, {TITLE_TABLE_BM25} AS score FROM {TITLE_TABLE} \
+         WHERE {TITLE_TABLE} MATCH ?1"
+    );
+    let mut values: Vec<Box<dyn ToSql>> = vec![Box::new(expression.to_string())];
+    if let Some(session_id) = rep.session_id {
+        values.push(Box::new(session_id.to_string()));
+        sql.push_str(&format!(" AND session_id = ?{}", values.len()));
+    }
+    sql.push_str(&format!(" ORDER BY rank LIMIT {TITLE_SCAN_LIMIT}"));
+    let mut hits: Vec<TitleHit> = Vec::new();
+    let mut matched_sessions = 0u64;
+    let mut sessions_clipped = false;
+    {
+        let mut statement = conn.prepare(&sql)?;
+        let params: Vec<&dyn ToSql> = values.iter().map(|value| value.as_ref()).collect();
+        let mut rows = statement.query(params.as_slice())?;
+        while let Some(row) = rows.next()? {
+            matched_sessions += 1;
+            let session_id: String = row.get(0)?;
+            let label: Option<String> = row.get(1)?;
+            let score: f64 = row.get(2)?;
+            if !short.is_empty() {
+                // A short term cannot enter `MATCH`; it is verified on the same
+                // label the channel speaks about.
+                let folded = fold_ascii(label.as_deref().unwrap_or_default());
+                if !short.iter().all(|term| folded.contains(term.as_str())) {
+                    continue;
+                }
+            }
+            let Some(row) = representative_unit(conn, &session_id, rep)? else {
+                continue;
+            };
+            hits.push(TitleHit { row, score });
+            if hits.len() >= TITLE_SESSION_LIMIT {
+                sessions_clipped = true;
+                break;
+            }
+        }
+    }
+    let scan_clipped = matched_sessions as usize >= TITLE_SCAN_LIMIT;
+    let sessions = hits.len() as u64;
+    Ok(TitleChannel {
+        hits,
+        matched_sessions,
+        sessions,
+        scan_clipped,
+        sessions_clipped,
+    })
+}
+
+/// Title hits from the narrow `sessions` table.
+///
+/// The path is used when every query term is shorter than the trigram minimum:
+/// the label index cannot answer such a query, but the one-row-per-session
+/// label table can be scanned cheaply. The hit is still a real unit of the
+/// session (its representative), so the returned ref reads back like any other
+/// hit.
+fn session_label_channel(
+    conn: &Connection,
+    source: &SourceConfig,
+    terms: &[Term],
+    rep: &RepFilters<'_>,
+    snippet_bytes: usize,
+    mark_origin: bool,
+) -> rusqlite::Result<Vec<SourceHit>> {
+    let needles: Vec<String> = terms.iter().map(|term| fold_ascii(&term.text)).collect();
+    let mut sql = String::from(
+        "SELECT session_id, title FROM sessions \
+         WHERE title IS NOT NULL AND title <> ''",
+    );
+    let mut values: Vec<Box<dyn ToSql>> = Vec::new();
+    if let Some(session_id) = rep.session_id {
+        values.push(Box::new(session_id.to_string()));
+        sql.push_str(&format!(" AND session_id = ?{}", values.len()));
+    }
+    if let Some(list) = rep.session_kinds {
+        if !list.is_empty() {
+            let mut placeholders = Vec::new();
+            for item in list {
+                values.push(Box::new(item.clone()));
+                placeholders.push(format!("?{}", values.len()));
+            }
+            sql.push_str(&format!(" AND session_kind IN ({})", placeholders.join(", ")));
+        }
+    }
+    let mut hits = Vec::new();
+    {
+        let mut statement = conn.prepare(&sql)?;
+        let params: Vec<&dyn ToSql> = values.iter().map(|value| value.as_ref()).collect();
+        let mut rows = statement.query(params.as_slice())?;
+        while let Some(row) = rows.next()? {
+            let session_id: String = row.get(0)?;
+            let label: String = row.get(1)?;
+            let folded = fold_ascii(&label);
+            if !needles.iter().all(|needle| folded.contains(needle.as_str())) {
+                continue;
+            }
+            let Some(unit) = representative_unit(conn, &session_id, rep)? else {
+                continue;
+            };
+            hits.push(unit.into_hit(source, terms, snippet_bytes, mark_origin));
+            if hits.len() >= TITLE_SESSION_LIMIT {
+                break;
+            }
+        }
+    }
+    Ok(hits)
+}
+
+/// One readable unit of `session_id` that satisfies the request filters.
+///
+/// `doc_keys` is the narrow table: it can order by time without reading any
+/// FTS5 body. The loaded row carries `role`/`session_kind`, which `doc_keys`
+/// does not, so those two filters are checked after loading. A session whose
+/// units all fail the filters contributes no hit.
+fn representative_unit(
+    conn: &Connection,
+    session_id: &str,
+    filters: &RepFilters<'_>,
+) -> rusqlite::Result<Option<Row>> {
+    let mut sql = String::from("SELECT rowid FROM doc_keys WHERE session_id = ?1");
+    let mut values: Vec<Box<dyn ToSql>> = vec![Box::new(session_id.to_string())];
+    if let Some(since) = filters.since_ms {
+        values.push(Box::new(since));
+        sql.push_str(&format!(" AND ts >= ?{}", values.len()));
+    }
+    if let Some(until) = filters.until_ms {
+        values.push(Box::new(until));
+        sql.push_str(&format!(" AND ts < ?{}", values.len()));
+    }
+    if filters.kinds.is_none() {
+        sql.push_str(" AND kind <> 'reasoning'");
+    }
+    if let Some(list) = filters.kinds {
+        if !list.is_empty() {
+            let mut placeholders = Vec::new();
+            for item in list {
+                values.push(Box::new(item.clone()));
+                placeholders.push(format!("?{}", values.len()));
+            }
+            sql.push_str(&format!(" AND kind IN ({})", placeholders.join(", ")));
+        }
+    }
+    let order = match filters.order {
+        Order::Oldest => "ts ASC, rowid ASC",
+        _ => "ts DESC, rowid ASC",
+    };
+    sql.push_str(&format!(" ORDER BY {order} LIMIT 64"));
+    let rowids: Vec<i64> = {
+        let mut statement = conn.prepare(&sql)?;
+        let params: Vec<&dyn ToSql> = values.iter().map(|value| value.as_ref()).collect();
+        let rows = statement.query_map(params.as_slice(), |row| row.get::<_, i64>(0))?;
+        rows.collect::<rusqlite::Result<Vec<i64>>>()?
+    };
+    if rowids.is_empty() {
+        return Ok(None);
+    }
+    let loaded = Row::load_by_rowids(conn, &rowids)?;
+    let mut by_rowid: std::collections::BTreeMap<i64, Row> =
+        loaded.into_iter().map(|row| (row.rowid, row)).collect();
+    for rowid in rowids {
+        let Some(unit) = by_rowid.remove(&rowid) else {
+            continue;
+        };
+        if let Some(roles) = filters.roles {
+            if !roles.is_empty() && !roles.iter().any(|role| role == &unit.role) {
+                continue;
+            }
+        }
+        if let Some(kinds) = filters.session_kinds {
+            if !kinds.is_empty() && !kinds.iter().any(|kind| kind == &unit.session_kind) {
+                continue;
+            }
+        }
+        return Ok(Some(unit));
+    }
+    Ok(None)
 }
 
 /// The schema generation a ref of this source must carry.

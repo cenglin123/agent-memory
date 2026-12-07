@@ -1727,3 +1727,416 @@ fn large_fixture_exact_query_latency() {
     assert_eq!(reports[0].rows, 200_000);
     assert!(p95 <= 1_000, "p95 {p95} ms exceeds 1 s");
 }
+
+// ---------------------------------------------------------------------------
+// The session label is searchable (`title_text`)
+// ---------------------------------------------------------------------------
+
+/// Three sessions over one OpenCode fixture:
+///
+/// * `s-body`  — the marker sits in one body turn; the label is unrelated;
+/// * `s-title` — the marker is **only** in the label, which 30 units carry;
+/// * `s-both`  — the marker is in the label *and* in one body turn.
+fn build_title_fixture(env: &support::TestEnv, cache: &Path) -> PathBuf {
+    let root = env.root("title-oc");
+    let db = root.join("opencode.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(OPENCODE_SCHEMA).unwrap();
+    for (id, title, created, updated) in [
+        ("s-body", "unrelated label", 1_000i64, 9_000i64),
+        ("s-title", "zebrakey 复盘记录", 900, 8_000),
+        ("s-both", "zebrakey 双通道", 800, 7_000),
+    ] {
+        conn.execute(
+            "INSERT INTO session_v2(id, title, directory, time_created, time_updated, parent_id) \
+             VALUES (?1, ?2, 'C:/work', ?3, ?4, NULL)",
+            rusqlite::params![id, title, created, updated],
+        )
+        .unwrap();
+    }
+    let insert = |id: &str, session: &str, seq: i64, ts: i64, text: String| {
+        conn.execute(
+            "INSERT INTO session_message(id, session_id, seq, type, time_created, time_updated, data) \
+             VALUES (?1, ?2, ?3, 'user', ?4, ?4, ?5)",
+            rusqlite::params![
+                id,
+                session,
+                seq,
+                ts,
+                serde_json::to_string(&json!({"text": text})).unwrap()
+            ],
+        )
+        .unwrap();
+    };
+    insert(
+        "m-body",
+        "s-body",
+        1,
+        1_700_000_000_000,
+        "the marker zebrakey appears in this body turn".to_string(),
+    );
+    for index in 0..30i64 {
+        insert(
+            &format!("m-title-{index}"),
+            "s-title",
+            index + 1,
+            1_700_000_001_000 + index,
+            format!("unrelated body text {index}"),
+        );
+    }
+    insert(
+        "m-both",
+        "s-both",
+        1,
+        1_700_000_002_000,
+        "zebrakey sits in the label and in this body turn".to_string(),
+    );
+    drop(conn);
+    env.write_json(
+        "title-config.json",
+        &v2_config(vec![source("oc", "opencode", &root)], vec!["oc"], Some(cache)),
+    )
+}
+
+fn hit_sessions(response: &Value) -> Vec<String> {
+    response["results"]
+        .as_array()
+        .expect("results")
+        .iter()
+        .map(|hit| {
+            hit["ref"]["locator"]["session_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect()
+}
+
+/// A session is reachable through its label, and 30 label-carrying units
+/// produce exactly one result row for that session.
+#[test]
+fn exact_finds_a_session_by_its_title_without_flooding_it() {
+    let env = support::TestEnv::new();
+    let cache = cache_of(&env);
+    let config_path = build_title_fixture(&env, &cache);
+    let config = load_config(&config_path).unwrap();
+    index_all(&config, None, false).unwrap();
+
+    let response = search_request(
+        &config_path,
+        json!({"query": "zebrakey", "mode": "exact", "sources": ["oc"], "limit": 20}),
+    );
+    assert_eq!(status_of(&response, "oc"), "ok", "{response}");
+    let sessions = hit_sessions(&response);
+    assert_eq!(
+        sessions.len(),
+        3,
+        "one row per matching session (body or label): {response}"
+    );
+    let mut sorted = sessions.clone();
+    sorted.sort();
+    assert_eq!(
+        sorted,
+        vec!["s-body".to_string(), "s-both".to_string(), "s-title".to_string()],
+        "{response}"
+    );
+    // `newest` (the default exact order) is a time order by contract: the label
+    // hit takes its representative's timestamp, exactly like a body hit.
+    assert_eq!(
+        sessions,
+        vec!["s-both".to_string(), "s-title".to_string(), "s-body".to_string()],
+        "newest = representative timestamps: {response}"
+    );
+    assert_eq!(
+        sessions.iter().filter(|session| *session == "s-title").count(),
+        1,
+        "one row for the 30-unit session: {response}"
+    );
+
+    // The title hit carries the matched label and a readable body slice.
+    let title_hit = response["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|hit| hit["ref"]["locator"]["session_id"] == json!("s-title"))
+        .expect("title hit");
+    assert_eq!(title_hit["title"], json!("zebrakey 复盘记录"));
+    assert!(
+        title_hit["snippet"]
+            .as_str()
+            .unwrap()
+            .contains("unrelated body text"),
+        "the snippet is the representative body, not the label: {title_hit}"
+    );
+
+    // The label index holds one row per session (not one per unit): two
+    // sessions carry the marker in their label, and only the one the body
+    // channel did not already answer is appended.
+    let detail = detail_of(&response, "oc");
+    assert_eq!(detail["exact"]["title_sessions_scanned"], json!(2), "{detail}");
+    assert_eq!(detail["exact"]["title_sessions"], json!(2), "{detail}");
+    assert_eq!(detail["exact"]["title_hits"], json!(1), "{detail}");
+}
+
+/// A label-only hit is an ordinary ref: `memory_read` returns the
+/// representative unit's body (the label itself is not the readable text).
+#[test]
+fn a_title_only_hit_reads_back_through_memory_read() {
+    let env = support::TestEnv::new();
+    let cache = cache_of(&env);
+    let config_path = build_title_fixture(&env, &cache);
+    let config = load_config(&config_path).unwrap();
+    index_all(&config, None, false).unwrap();
+
+    let response = search_request(
+        &config_path,
+        json!({"query": "zebrakey", "mode": "exact", "sources": ["oc"]}),
+    );
+    let title_hit = response["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|hit| hit["ref"]["locator"]["session_id"] == json!("s-title"))
+        .expect("title hit");
+    let request = agent_memory::recall::read::ReadRequest::parse(
+        &json!({"ref": title_hit["ref"].clone()}),
+    )
+    .expect("ref parses");
+    let read = agent_memory::recall::read::memory_read(&config, &request);
+    assert!(read.ok, "{:?}", serde_json::to_value(&read).unwrap());
+    let value = serde_json::to_value(&read).unwrap();
+    let text = value["text"]
+        .as_str()
+        .or_else(|| value["segments"][0]["text"].as_str())
+        .expect("readable text");
+    assert!(
+        text.contains("unrelated body text"),
+        "the label does not leak into the readable text: {value}"
+    );
+}
+
+/// `order = "relevance"` keeps a two-level order: the body channel first (its
+/// bm25 is byte-identical to the pre-label index), then the label channel. The
+/// label hit reports the label table's own bm25, which is a different corpus and
+/// therefore not comparable numerically with a body score.
+#[test]
+fn relevance_ranks_body_matches_above_a_label_match() {
+    let env = support::TestEnv::new();
+    let cache = cache_of(&env);
+    let config_path = build_title_fixture(&env, &cache);
+    let config = load_config(&config_path).unwrap();
+    index_all(&config, None, false).unwrap();
+
+    let response = search_request(
+        &config_path,
+        json!({"query": "zebrakey", "mode": "exact", "sources": ["oc"], "order": "relevance"}),
+    );
+    let sessions = hit_sessions(&response);
+    assert_eq!(sessions.last().unwrap(), "s-title", "{response}");
+    assert!(
+        !sessions[..sessions.len() - 1].contains(&"s-title".to_string()),
+        "the label hit is outside the body group: {response}"
+    );
+    let scores: Vec<(String, f64)> = response["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| {
+            (
+                hit["ref"]["locator"]["session_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+                hit["score"].as_f64().expect("bm25 score"),
+            )
+        })
+        .collect();
+    println!("RELEVANCE {scores:?}");
+    for (session, score) in &scores {
+        assert!(
+            *score < 0.0,
+            "{session}: bm25 must be negative (smaller is better)"
+        );
+        assert_eq!(
+            response["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|hit| hit["ref"]["locator"]["session_id"] == json!(session))
+                .unwrap()["score_kind"],
+            json!("bm25")
+        );
+    }
+}
+
+/// The regression the separate label table exists for: FTS5 `bm25()` normalizes
+/// by a row's total token count, so a label column inside `units` made a body
+/// match depend on how long its session title was. Two sessions with the *same*
+/// body must score the same whatever their titles are.
+#[test]
+fn a_body_score_does_not_depend_on_its_session_title_length() {
+    let env = support::TestEnv::new();
+    let cache = cache_of(&env);
+    let root = env.root("title-len-oc");
+    let db = root.join("opencode.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(OPENCODE_SCHEMA).unwrap();
+    for (id, title) in [
+        ("s-short", "tiny"),
+        ("s-long", "a very long session label that has nothing to do with the body"),
+    ] {
+        conn.execute(
+            "INSERT INTO session_v2(id, title, directory, time_created, time_updated, parent_id) \
+             VALUES (?1, ?2, 'C:/work', 1, 2, NULL)",
+            rusqlite::params![id, title],
+        )
+        .unwrap();
+    }
+    for (id, session) in [("m-short", "s-short"), ("m-long", "s-long")] {
+        conn.execute(
+            "INSERT INTO session_message(id, session_id, seq, type, time_created, time_updated, data) \
+             VALUES (?1, ?2, 1, 'user', 10, 10, ?3)",
+            rusqlite::params![
+                id,
+                session,
+                serde_json::to_string(&json!({"text": "the marker zebrakey in an identical body"})).unwrap()
+            ],
+        )
+        .unwrap();
+    }
+    drop(conn);
+    let config_path = env.write_json(
+        "title-len.json",
+        &v2_config(vec![source("oc", "opencode", &root)], vec!["oc"], Some(&cache)),
+    );
+    let config = load_config(&config_path).unwrap();
+    index_all(&config, None, false).unwrap();
+
+    let response = search_request(
+        &config_path,
+        json!({"query": "zebrakey", "mode": "exact", "sources": ["oc"], "order": "relevance"}),
+    );
+    let scores: Vec<(String, f64)> = response["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|hit| hit["score"].as_f64().is_some())
+        .map(|hit| {
+            (
+                hit["ref"]["locator"]["session_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+                hit["score"].as_f64().unwrap(),
+            )
+        })
+        .collect();
+    let short = scores
+        .iter()
+        .find(|(session, _)| session == "s-short")
+        .map(|(_, score)| *score)
+        .expect("short-title body hit");
+    let long = scores
+        .iter()
+        .find(|(session, _)| session == "s-long")
+        .map(|(_, score)| *score)
+        .expect("long-title body hit");
+    assert!(
+        (short - long).abs() < 1e-9,
+        "identical bodies must score identically ({short} vs {long}); {scores:?}"
+    );
+}
+
+/// A label hit does not duplicate a session the body channel already returned,
+/// and `group_by_session` still yields one row per session.
+#[test]
+fn title_matches_respect_group_by_session_and_never_repeat_a_session() {
+    let env = support::TestEnv::new();
+    let cache = cache_of(&env);
+    let config_path = build_title_fixture(&env, &cache);
+    let config = load_config(&config_path).unwrap();
+    index_all(&config, None, false).unwrap();
+
+    let grouped = search_request(
+        &config_path,
+        json!({
+            "query": "zebrakey", "mode": "exact", "sources": ["oc"],
+            "group_by_session": true, "limit": 20
+        }),
+    );
+    let sessions = hit_sessions(&grouped);
+    let mut unique = sessions.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(sessions.len(), unique.len(), "{grouped}");
+    assert_eq!(
+        sessions.len(),
+        3,
+        "one row per matching session (body or label): {grouped}"
+    );
+    let title_row = grouped["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|hit| hit["ref"]["locator"]["session_id"] == json!("s-title"))
+        .expect("title row");
+    assert_eq!(title_row["session_hits"], json!(1), "{title_row}");
+}
+
+/// An index written by the previous layout is refused (never re-interpreted)
+/// and a rebuild restores the label channel.
+#[test]
+fn an_index_from_the_previous_layout_is_stale_and_rebuilt() {
+    let env = support::TestEnv::new();
+    let cache = cache_of(&env);
+    let config_path = build_title_fixture(&env, &cache);
+    let config = load_config(&config_path).unwrap();
+    let reports = index_all(&config, None, false).unwrap();
+    assert_eq!(reports[0].status, "built", "{:?}", reports[0]);
+
+    // Version 3 is the layout without the session-label table.
+    let index = index_path(&cache, "oc");
+    {
+        let conn = rusqlite::Connection::open(&index).unwrap();
+        conn.execute(
+            "UPDATE meta SET value = '3' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+    }
+    let stale = search_request(
+        &config_path,
+        json!({"query": "zebrakey", "mode": "exact", "sources": ["oc"]}),
+    );
+    assert_eq!(status_of(&stale, "oc"), "degraded", "{stale}");
+    assert_eq!(
+        detail_of(&stale, "oc")["exact"]["cause"],
+        json!("index_schema_version"),
+        "{stale}"
+    );
+    assert!(
+        !hit_sessions(&stale).contains(&"s-title".to_string()),
+        "the pre-4 scan cannot answer from the label: {stale}"
+    );
+
+    let reports = index_all(&config, None, false).unwrap();
+    assert_eq!(reports[0].status, "built", "{:?}", reports[0]);
+    assert!(reports[0].rebuilt, "{:?}", reports[0]);
+    assert_eq!(
+        reports[0].reason.as_deref(),
+        Some("index_schema_changed"),
+        "{:?}",
+        reports[0]
+    );
+
+    let fresh = search_request(
+        &config_path,
+        json!({"query": "zebrakey", "mode": "exact", "sources": ["oc"]}),
+    );
+    assert!(
+        hit_sessions(&fresh).contains(&"s-title".to_string()),
+        "the rebuilt index answers from the label: {fresh}"
+    );
+}
+
+

@@ -60,7 +60,7 @@ use crate::recall::port::reader::{read_line_bounded, rel_from_root, BoundedLine}
 use crate::recall::port::sqlite_v2::session_parts;
 use crate::recall::port::PartOutcome;
 use crate::recall::providers::claude_code::{self, ClaudeRecordOutcome, ClaudeUnit};
-use crate::recall::providers::codex::{project_record, RecordOutcome};
+use crate::recall::providers::codex::{self, project_record, RecordOutcome};
 use crate::recall::providers::dsh::{self, DshEventOutcome, DshSessionMeta};
 use crate::recall::providers::hermes;
 use crate::recall::providers::workbuddy::{self, WorkbuddyRecordOutcome, WorkbuddyUnit};
@@ -252,6 +252,10 @@ pub fn index_source(
     cost::begin_recording();
     let manifests_before = crate::archive::manifest_parse_count();
     let path = index_path(cache_root, &source.source_id);
+    // `open_writable` drops the tables of a stale layout before the builder can
+    // compare `meta`, so the report reads the generation first.
+    let stale_layout = super::stored_schema_version(&path)
+        .is_some_and(|version| version != INDEX_SCHEMA_VERSION);
     // Archive fallback preparation happens once per source build. Failures are
     // reported in the detail block, never fatal: the live index stays usable.
     let fallback = {
@@ -322,7 +326,7 @@ pub fn index_source(
                 rebuilt: stats.rebuilt,
                 duration_ms: started.elapsed().as_millis() as u64,
                 index_bytes,
-                reason: stats.reason.map(str::to_string),
+                reason: stats.reason.or(stale_layout.then_some("index_schema_changed")).map(str::to_string),
                 detail: stats.detail,
                 error: None,
                 cost: {
@@ -394,6 +398,10 @@ pub(crate) struct Writer<'a> {
     added: u64,
     removed: u64,
     rebuilt: bool,
+    /// `session_id` -> label already stored in `sessions`, so one build writes
+    /// each session label once instead of once per unit. `None` means the
+    /// session has no row yet. Seeded lazily from the index.
+    titles: BTreeMap<String, Option<String>>,
 }
 
 impl<'a> Writer<'a> {
@@ -404,6 +412,7 @@ impl<'a> Writer<'a> {
             added: 0,
             removed: 0,
             rebuilt: false,
+            titles: BTreeMap::new(),
         }
     }
 
@@ -538,7 +547,52 @@ impl<'a> Writer<'a> {
         rows.collect()
     }
 
+    /// Mirror the unit's session label into the narrow `sessions` table.
+    ///
+    /// `sessions` is the one-row-per-session label store: the short-term query
+    /// path scans it (a term shorter than the trigram minimum cannot enter
+    /// `MATCH`) and the build derives the `session_titles` FTS rows from it when
+    /// a round changed the index (see [`rebuild_session_titles`]). A unit that
+    /// carries no label (or only its session id as a fallback) never overwrites
+    /// a real one.
+    fn remember_session_label(&mut self, unit: &Unit) -> rusqlite::Result<()> {
+        let label = unit.title.trim();
+        if label.is_empty() || label == unit.session_id {
+            return Ok(());
+        }
+        let current = match self.titles.get(&unit.session_id) {
+            Some(current) => current.clone(),
+            None => {
+                let current: Option<String> = self
+                    .conn
+                    .query_row(
+                        "SELECT title FROM sessions WHERE session_id = ?1",
+                        [&unit.session_id],
+                        |row| row.get::<_, Option<String>>(0),
+                    )
+                    .ok()
+                    .flatten()
+                    .filter(|title| !title.is_empty());
+                self.titles.insert(unit.session_id.clone(), current.clone());
+                current
+            }
+        };
+        if current.as_deref() == Some(label) {
+            return Ok(());
+        }
+        self.conn.execute(
+            "INSERT INTO sessions(session_id, title, session_kind) VALUES (?1, ?2, ?3) \
+             ON CONFLICT(session_id) DO UPDATE SET title = excluded.title, \
+             session_kind = excluded.session_kind",
+            params![unit.session_id, label, unit.session_kind],
+        )?;
+        self.titles
+            .insert(unit.session_id.clone(), Some(label.to_string()));
+        Ok(())
+    }
+
     pub(crate) fn insert(&mut self, unit: &Unit) -> rusqlite::Result<()> {
+        self.remember_session_label(unit)?;
         let key = unit.doc_key(self.source_id);
         let digest = unit.doc_digest(self.source_id);
         let stored: Option<String> = self
@@ -644,8 +698,10 @@ impl<'a> Writer<'a> {
         self.conn.execute("DELETE FROM doc_keys", [])?;
         self.conn.execute("DELETE FROM conversation_units", [])?;
         self.conn.execute("DELETE FROM sessions", [])?;
+        self.conn.execute("DELETE FROM session_titles", [])?;
         self.conn.execute("DELETE FROM archive_sessions", [])?;
         self.conn.execute("DELETE FROM meta", [])?;
+        self.titles.clear();
         self.rebuilt = true;
         Ok(())
     }
@@ -828,6 +884,12 @@ fn newest_floor(previous: Option<&IndexMeta>) -> i64 {
 }
 
 fn finish_counts(conn: &Connection, floor: i64) -> rusqlite::Result<FinalCounts> {
+    // The label index is a pure function of `sessions`: one FTS row per labelled
+    // session. Comparing the two small tables (one pass each, no write) and
+    // rewriting only on a real difference keeps a 300-unit session at one label
+    // row, makes a rename a single pass, leaves a round that changed nothing free
+    // of writes, and can never drift from the state a rebuild would produce.
+    sync_session_titles(conn)?;
     Ok(FinalCounts {
         rows: count_units(conn)?,
         // Monotonic guard: the reported newest time never goes backwards. A row
@@ -838,6 +900,46 @@ fn finish_counts(conn: &Connection, floor: i64) -> rusqlite::Result<FinalCounts>
         newest_unit_ts: newest_unit_ts(conn)?.max(floor),
     })
 }
+
+/// Make `session_titles` equal `sessions` (the label source of truth).
+///
+/// One labelled FTS row per session, in `session_id` order so two builds write
+/// the same content. Returns whether anything was rewritten.
+fn sync_session_titles(conn: &Connection) -> rusqlite::Result<bool> {
+    use std::collections::BTreeSet;
+    let wanted: BTreeSet<(String, String)> = {
+        let mut statement = conn.prepare(
+            "SELECT session_id, title FROM sessions \
+              WHERE title IS NOT NULL AND title <> ''",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.collect::<rusqlite::Result<BTreeSet<_>>>()?
+    };
+    let current: BTreeSet<(String, String)> = {
+        let mut statement = conn.prepare("SELECT session_id, title FROM session_titles")?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<BTreeSet<_>>>()?
+    };
+    if wanted == current {
+        return Ok(false);
+    }
+    conn.execute("DELETE FROM session_titles", [])?;
+    let mut insert = conn.prepare(
+        "INSERT INTO session_titles(title_text, session_id, title) VALUES (?1, ?2, ?3)",
+    )?;
+    for (session_id, title) in &wanted {
+        insert.execute(params![title, session_id, title])?;
+    }
+    Ok(true)
+}
+
 
 /// Why the stored index cannot be reused, or `None` when it can.
 ///
@@ -3498,6 +3600,22 @@ fn note_rescan_reason(reason: &'static str) {
     }
 }
 
+/// Labels the index already holds, keyed by session. A JSONL append round only
+/// sees the new tail; the label was written by an earlier round.
+fn load_session_titles(conn: &Connection) -> rusqlite::Result<BTreeMap<String, String>> {
+    let mut statement =
+        conn.prepare("SELECT session_id, title FROM sessions WHERE title IS NOT NULL AND title <> ''")?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut titles = BTreeMap::new();
+    for row in rows {
+        let (session_id, title) = row?;
+        titles.insert(session_id, title);
+    }
+    Ok(titles)
+}
+
 fn build_jsonl(
     source: &SourceConfig,
     index_path: &Path,
@@ -3537,6 +3655,22 @@ fn build_jsonl(
         writer
             .reset()
             .map_err(|error| BuildError::Failed(format!("index clear failed: {error}")))?;
+    }
+    // Labels already indexed: an append round sees only the new tail, so a
+    // title written in an earlier round has to come from the index, not from
+    // the bytes this round reads.
+    let mut titles = load_session_titles(&tx)
+        .map_err(|error| BuildError::Failed(format!("session labels unreadable: {error}")))?;
+    if source.kind == SourceKind::Codex {
+        for (session_id, title) in codex::load_titles(Path::new(&source.root), source) {
+            titles.insert(
+                session_id,
+                crate::providers::utils::truncate_summary(
+                    &title,
+                    crate::providers::utils::TITLE_MAX_CHARS,
+                ),
+            );
+        }
     }
 
     let mut seen: Vec<String> = Vec::new();
@@ -3642,6 +3776,7 @@ fn build_jsonl(
             marker.as_ref(),
             &mut writer,
             opened.as_mut(),
+            &mut titles,
         );
         let (offset, lines, oversize) = match scanned {
             Ok(value) => value,
@@ -3702,7 +3837,7 @@ fn build_jsonl(
     // block, never the live build.
     let mut archive_report = super::fallback::Report::new();
     if let Some(context) = fallback {
-        archive_report = super::fallback::apply_jsonl(context, source, &mut writer)
+        archive_report = super::fallback::apply_jsonl(context, source, &mut writer, &mut titles)
             .unwrap_or_else(|error| super::fallback::Report::failed(error));
     }
 
@@ -3819,6 +3954,7 @@ fn scan_jsonl_file(
     marker: Option<&CodexMarker>,
     writer: &mut Writer<'_>,
     opened: Option<&mut File>,
+    titles: &mut BTreeMap<String, String>,
 ) -> Result<(u64, u64, u64), BuildError> {
     // A compressed carrier is immutable and has no seekable logical offset: read
     // it whole through the transparent decoder and record its *physical* size as
@@ -3840,6 +3976,7 @@ fn scan_jsonl_file(
             writer,
             ORIGIN_LIVE,
             None,
+            titles,
         )?;
         crate::cost::counter("index.scan_bytes", size);
         return Ok((size, scanned.1, scanned.2));
@@ -3874,6 +4011,7 @@ fn scan_jsonl_file(
         writer,
         ORIGIN_LIVE,
         None,
+        titles,
     )?;
     // §A: carrier bytes this round consumed (a resume counts only the tail, a
     // full read counts the file). This is the platform-independent proof that a
@@ -3901,6 +4039,9 @@ pub(crate) fn scan_jsonl_reader<R: std::io::BufRead>(
     // carrier rebuild can never write rows for a session the live source
     // still serves (verifier B3).
     session_filter: Option<&BTreeSet<String>>,
+    // `session_id` -> latest label seen (Codex: loaded from the thread index;
+    // Claude/WorkBuddy: updated from label records while the carrier is read).
+    titles: &mut BTreeMap<String, String>,
 ) -> Result<(u64, u64, u64), BuildError> {
     let mut buffer: Vec<u8> = Vec::new();
     let mut offset = start_offset;
@@ -3950,6 +4091,40 @@ pub(crate) fn scan_jsonl_reader<R: std::io::BufRead>(
             continue;
         };
         let row_sha256 = sha256_hex(&buffer);
+        // A label record is metadata: it updates the session's label and yields
+        // no unit. Claude Code writes `ai-title`, WorkBuddy carries the label
+        // on its session records.
+        let observed_title: Option<(String, String)> = match source.kind {
+            SourceKind::ClaudeCode => claude_code::record_title(&value).map(|(session, title)| {
+                (
+                    session
+                        .or_else(|| claude_code::infer_session_id(rel_path))
+                        .unwrap_or_default(),
+                    title,
+                )
+            }),
+            SourceKind::Workbuddy => workbuddy::session_title(&value).map(|title| {
+                (
+                    workbuddy::record_meta(&value)
+                        .session_id
+                        .or_else(|| workbuddy::infer_session_id(rel_path))
+                        .unwrap_or_default(),
+                    title,
+                )
+            }),
+            _ => None,
+        };
+        if let Some((session_id, title)) = observed_title {
+            if !session_id.is_empty() {
+                titles.insert(
+                    session_id,
+                    crate::providers::utils::truncate_summary(
+                        &title,
+                        crate::providers::utils::TITLE_MAX_CHARS,
+                    ),
+                );
+            }
+        }
         let units = match source.kind {
             SourceKind::Codex => {
                 codex_record_units(rel_path, line_index, &value, &row_sha256, marker)
@@ -3964,6 +4139,11 @@ pub(crate) fn scan_jsonl_reader<R: std::io::BufRead>(
             _ => claude_record_units(rel_path, line_index, &value, &row_sha256),
         };
         for mut unit in units {
+            if let Some(title) = titles.get(&unit.session_id) {
+                if !title.is_empty() {
+                    unit.title = title.clone();
+                }
+            }
             if origin != ORIGIN_LIVE {
                 if let Some(filter) = session_filter {
                     if !filter.contains(&unit.session_id) {
