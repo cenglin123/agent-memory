@@ -252,6 +252,19 @@ pub fn index_source(
     cost::begin_recording();
     let manifests_before = crate::archive::manifest_parse_count();
     let path = index_path(cache_root, &source.source_id);
+    // A cache file replaced by non-SQLite bytes cannot be opened, migrated or
+    // rebuilt in place. Move it aside so the hinted `index` command succeeds;
+    // the new file is derived again from the source below.
+    let quarantined = match super::quarantine_non_sqlite(&path) {
+        Ok(moved) => moved,
+        Err(error) => {
+            return BuildReport::skipped(
+                source,
+                "failed",
+                &format!("cannot quarantine corrupt index {}: {error}", path.display()),
+            )
+        }
+    };
     // `open_writable` drops the tables of a stale layout before the builder can
     // compare `meta`, so the report reads the generation first.
     let stale_layout = super::stored_schema_version(&path)
@@ -313,6 +326,14 @@ pub fn index_source(
                     let mut map = serde_json::Map::new();
                     map.insert("vectors".into(), vector_value);
                     stats.detail = Some(Value::Object(map));
+                }
+            }
+            if let Some(moved) = &quarantined {
+                if let Some(Value::Object(map)) = stats.detail.as_mut() {
+                    map.insert(
+                        "quarantined".into(),
+                        json!(moved.to_string_lossy().to_string()),
+                    );
                 }
             }
             BuildReport {

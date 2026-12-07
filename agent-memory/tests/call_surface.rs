@@ -1373,6 +1373,50 @@ fn index_health_schema_stale_hint_is_executable() {
 }
 
 #[test]
+fn index_health_corrupt_index_hint_quarantines_and_rebuilds() {
+    let env = support::TestEnv::new();
+    let (config, cache) = opencode_fixture(&env);
+    build_opencode_index(&config);
+
+    // Replace the cache with bytes SQLite cannot open ("file is not a
+    // database"). The hinted repair must move it aside and recreate it.
+    let index = agent_memory::recall::fulltext::index_path(&cache, "oc");
+    std::fs::write(&index, b"this is not a sqlite database").unwrap();
+
+    let (code, value) = index_health(&config);
+    assert_eq!(code, 3, "{value}");
+    assert_eq!(value["status"], json!("index_unreadable"), "{value}");
+    let hint = value["hint"].as_str().unwrap_or_default();
+    assert!(hint.contains("--config"), "{value}");
+    assert!(hint.contains("--source oc"), "{value}");
+    assert!(hint.contains("--rebuild"), "{value}");
+    let args = command_args(&value);
+    assert!(args.contains(&"--config".to_string()), "{args:?}");
+    assert!(args.contains(&"--source".to_string()), "{args:?}");
+    assert!(args.contains(&"--rebuild".to_string()), "{args:?}");
+
+    let output = run_args(&args);
+    assert!(
+        output.status.success(),
+        "corrupt-index repair failed: {}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let (_, after) = index_health(&config);
+    assert_eq!(after["status"], json!("ok"), "{after}");
+    let name = index.file_name().unwrap().to_string_lossy().to_string();
+    let prefix = format!("{name}.corrupt-");
+    let quarantined = std::fs::read_dir(index.parent().unwrap())
+        .unwrap()
+        .filter_map(Result::ok)
+        .any(|entry| entry.file_name().to_string_lossy().starts_with(&prefix));
+    assert!(
+        quarantined,
+        "the corrupt cache must be preserved aside: {after}"
+    );
+}
+
+#[test]
 fn deleted_enum_disappears_from_the_hint() {
     // The audit experiment: when the schema enum is gone, the hint must not
     // list the removed values from a constant table.

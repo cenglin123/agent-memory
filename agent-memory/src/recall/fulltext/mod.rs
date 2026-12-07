@@ -57,7 +57,7 @@ use crate::recall::refs::Locator;
 use rusqlite::{params, Connection, OpenFlags};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Version of the index layout. A different value is a stale index, never a
 /// silent re-interpretation. Version 2 added the `conversation_units` ownership
@@ -1470,6 +1470,65 @@ pub fn schema_migration_state(conn: &Connection) -> Option<String> {
         |row| row.get::<_, String>(0),
     )
     .ok()
+}
+
+/// SQLite's on-disk header. A cache file with any other prefix is not a
+/// database and cannot be repaired in place.
+const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
+
+/// `true` for a missing or empty file (SQLite creates a fresh database) and for
+/// a file that starts with the SQLite header. Any other bytes mean the cache
+/// cannot be opened as a database.
+pub fn sqlite_header_ok(path: &Path) -> std::io::Result<bool> {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() && meta.len() > 0 => {}
+        _ => return Ok(true),
+    }
+    let mut header = [0u8; 16];
+    let read = {
+        use std::io::Read;
+        let mut file = std::fs::File::open(path)?;
+        let mut total = 0;
+        while total < header.len() {
+            let count = file.read(&mut header[total..])?;
+            if count == 0 {
+                break;
+            }
+            total += count;
+        }
+        total
+    };
+    Ok(read == header.len() && &header == SQLITE_HEADER)
+}
+
+/// Move a non-SQLite cache file aside before a rebuild opens it. A corrupt
+/// `fts.sqlite` is derived state: preserving the bytes under
+/// `<name>.corrupt-<unix-ms>` keeps the evidence while letting the hinted
+/// `agent-memory index` command recreate a working database. `-wal`/`-shm`
+/// sidecars move with it.
+pub fn quarantine_non_sqlite(path: &Path) -> std::io::Result<Option<PathBuf>> {
+    if sqlite_header_ok(path)? {
+        return Ok(None);
+    }
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0);
+    let mut target_name = path.as_os_str().to_os_string();
+    target_name.push(format!(".corrupt-{stamp}"));
+    let target = PathBuf::from(target_name);
+    std::fs::rename(path, &target)?;
+    for suffix in ["-wal", "-shm"] {
+        let mut side_name = path.as_os_str().to_os_string();
+        side_name.push(suffix);
+        let side = PathBuf::from(side_name);
+        if side.is_file() {
+            let mut side_target_name = target.as_os_str().to_os_string();
+            side_target_name.push(suffix);
+            let _ = std::fs::rename(&side, PathBuf::from(side_target_name));
+        }
+    }
+    Ok(Some(target))
 }
 
 /// A writable index handle. The caller owns the transaction. An existing file

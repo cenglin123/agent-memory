@@ -647,10 +647,29 @@ pub fn health_report_with_path(
         out.insert("status".into(), json!("missing_index"));
         return ("missing_index".into(), 3, Value::Object(out));
     }
+    let header_ok = super::sqlite_header_ok(index_path).unwrap_or(false);
+    if !header_ok {
+        out.insert("status".into(), json!("index_unreadable"));
+        insert_index_repair(
+            &mut out,
+            config_path,
+            &source.source_id,
+            true,
+            Some("index is not a SQLite database"),
+        );
+        return ("index_unreadable".into(), 3, Value::Object(out));
+    }
     let index = match open_readonly(index_path) {
         Ok(connection) => connection,
         Err(_) => {
             out.insert("status".into(), json!("index_unreadable"));
+            insert_index_repair(
+                &mut out,
+                config_path,
+                &source.source_id,
+                true,
+                Some("index is not a readable SQLite database"),
+            );
             return ("index_unreadable".into(), 3, Value::Object(out));
         }
     };

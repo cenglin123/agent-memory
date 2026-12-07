@@ -1787,6 +1787,32 @@ lexical entry point (`ask.py --bm25` plus the whole-term filter) and marked
 Archive is answered directly in exact mode
 (`detail.exact = {mode: "direct", reason: "not_indexed"}`).
 
+### scan_fallback 已知限制
+
+自动回退（`detail.exact`/`detail.hybrid` 的 `mode: "scan_fallback"`）沿用源码
+扫描投影，**不保证与索引逐条一致**。以下差异已知，属于回退的覆盖限制，不改变
+索引路径行为：
+
+- 工具/思考角色：源记录缺少消息 `role` 时无法核验，回退不会猜测为 `user`；
+  个别载体上工具通道的角色可能与索引不一致。
+- 侧表工具：OpenCode V2 的部分 `session_part` 工具行在特定组合下可能漏读，
+  回退可能少于索引结果。
+- 预算：大 `reasoning` 或工具行会占用 `BUDGET_BYTES`，正文命中可能因此提前
+  截断（`truncated`）。
+- legacy 扫描不检索 `reasoning`；Codex 工具输出的投影也可能与索引不同。
+
+因此，**索引缺失/损坏时的自动回退可能漏召工具或思考类内容，也可能受大
+reasoning 字节影响**。需要完整检索时请先建索引，并复用响应里的可执行提示：
+
+```text
+agent-memory index --config <recall.json> --source <id>
+```
+
+缓存文件已被覆盖为非 SQLite 内容时，同一条 `index`（或 `--rebuild`）会先把
+损坏文件移为 `<fts.sqlite>.corrupt-<时间戳>`，再重建可用索引；`index-health`
+在 `index_unreadable` 状态给出的 `command_args` 可直接执行。损坏缓存是派生
+状态，移走后原始会话证据不受影响。
+
 ### Measured performance (synthetic, release build)
 
 200 000 synthetic Claude Code records (≈130-character bodies, 20 distinct
