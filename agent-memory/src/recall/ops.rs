@@ -9,7 +9,7 @@ use crate::recall::contract::{codes, is_error_code, RecallError};
 use crate::recall::read::{memory_read_with, ReadOptions, ReadRequest, ReadResponse};
 use crate::recall::recent::{memory_recent_with, RecentOptions, RecentRequest, RecentResponse};
 use crate::recall::search::{
-    memory_search_with_path, SearchOptions, SearchRequest, SearchResponse,
+    memory_search_with_path_and_request, SearchOptions, SearchRequest, SearchResponse,
 };
 use serde_json::Value;
 
@@ -75,7 +75,7 @@ pub fn execute(
         Op::Search => {
             let (response, is_error) = match SearchRequest::parse(request) {
                 Ok(parsed) => {
-                    let response = memory_search_with_path(
+                    let response = memory_search_with_path_and_request(
                         config,
                         &parsed,
                         &SearchOptions {

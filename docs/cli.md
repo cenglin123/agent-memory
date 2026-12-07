@@ -64,14 +64,19 @@ agent-memory surface       [--json]
   constant. An index hint gives `agent-memory index --config <recall.json>
   --source <id>` (never the bare `agent-memory index --source <id>`) as three
   forms:
-  - `command_args` — the lossless argv array; exec it directly, no shell;
-  - `command_ps` — PowerShell double-quoted form, with backtick-escaped
-    backtick / `$` / `"`; smart quotes, CJK and spaces stay literal;
+  - `command_args` — the authoritative lossless argv array; exec it directly,
+    no shell;
+  - `command_ps` — PowerShell single-quoted form; ASCII `'` and smart single
+    quotes become `''` / `‘‘` / `’’`, so U+2018/U+2019/U+201C/U+201D and CJK
+    stay literal;
   - `command_sh` — POSIX sh single-quoted form: **every** argument is quoted,
     `'` → `'\''`, so `audit[1]` cannot glob, `#audit` cannot comment, and
     `$(cmd)`/backticks cannot execute.
-  Documentation and tests should quote these fields instead of hand-writing
-  invocation strings.
+  Runtime parameters are always quoted; `<...>` is treated as a placeholder
+  only in static examples, never in a runtime command. `command_args` is the
+  authority; the two shell strings are generated (and tested) renderings, so
+  compare the argv after pasting. Documentation and tests should quote these
+  fields instead of hand-writing invocation strings.
 - The three names are distinct layers:
   - **MCP wire name**: `memory_recent` — the bare `name` returned by
     `tools/list`, and the value `tools/call.params.name` accepts. Example:

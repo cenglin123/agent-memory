@@ -318,16 +318,18 @@ fn is_placeholder(arg: &str) -> bool {
     arg.len() > 2 && arg.starts_with('<') && arg.ends_with('>')
 }
 
-/// PowerShell double-quoted literal. Double quotes keep smart quotes (U+2018 /
-/// U+2019), CJK and spaces literal; backtick, `$` and `"` are escaped with the
-/// PowerShell backtick. Curly quotes in a single-quoted string would be parsed
-/// as quotes by PowerShell 5.1, which is the C2 failure.
+/// PowerShell single-quoted literal. PowerShell 5.1 and 7 treat ASCII `'` and
+/// the smart single quotes U+2018/U+2019 as single-quote delimiters, so all
+/// three are doubled (`''`, `‘‘`, `’’`). Smart double quotes U+201C/U+201D are
+/// literal inside this form; double-quoted literals would treat them as
+/// delimiters (P1).
 fn ps_quote(arg: &str) -> String {
-    let escaped = arg
-        .replace('`', "``")
-        .replace('$', "`$")
-        .replace('"', "`\"");
-    format!("\"{escaped}\"")
+    format!(
+        "'{}'",
+        arg.replace('\'', "''")
+            .replace('‘', "‘‘")
+            .replace('’', "’’")
+    )
 }
 
 /// POSIX single-quoted literal. Every argument is quoted unconditionally:
@@ -337,18 +339,16 @@ fn sh_quote(arg: &str) -> String {
     format!("'{}'", arg.replace('\'', "'\\''"))
 }
 
+/// Machine command form: **every** argument is quoted, including values that
+/// look like documentation placeholders (`<audit>` is a legal source id).
 fn render_args(args: &[String], shell: Shell) -> String {
     let mut rendered = String::from("agent-memory");
     for arg in args {
         rendered.push(' ');
-        if is_placeholder(arg) {
-            rendered.push_str(arg);
-        } else {
-            rendered.push_str(&match shell {
-                Shell::PowerShell => ps_quote(arg),
-                Shell::Posix => sh_quote(arg),
-            });
-        }
+        rendered.push_str(&match shell {
+            Shell::PowerShell => ps_quote(arg),
+            Shell::Posix => sh_quote(arg),
+        });
     }
     rendered
 }

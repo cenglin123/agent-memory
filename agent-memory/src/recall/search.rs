@@ -631,13 +631,25 @@ pub fn memory_search_with(
     request: &SearchRequest,
     options: &SearchOptions,
 ) -> SearchResponse {
-    memory_search_with_path(config, request, options, None, None)
+    memory_search_with_path(config, request, options, None)
 }
 
 /// Like [`memory_search_with`], but with the configuration path that produced
 /// `config`. It is used only to render the executable `agent-memory index
 /// --config … --source …` hint; library callers may omit it.
 pub fn memory_search_with_path(
+    config: &RecallConfig,
+    request: &SearchRequest,
+    options: &SearchOptions,
+    config_path: Option<&Path>,
+) -> SearchResponse {
+    memory_search_with_path_and_request(config, request, options, config_path, None)
+}
+
+/// Compatibility-preserving variant that also receives the original JSON
+/// document, so an unknown-source hint can be a lossless rewrite. The
+/// four-argument [`memory_search_with_path`] remains the public entry point.
+pub fn memory_search_with_path_and_request(
     config: &RecallConfig,
     request: &SearchRequest,
     options: &SearchOptions,

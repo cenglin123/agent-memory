@@ -273,6 +273,23 @@ fn run_powershell(script: &str, drive: &str) -> Output {
         .expect("run powershell")
 }
 
+/// PowerShell 7 when installed; the matrix runs it alongside Windows
+/// PowerShell 5.1 so a smart-quote fix cannot regress on either tokenizer.
+#[cfg(windows)]
+fn run_pwsh(script: &str, drive: &str) -> Option<Output> {
+    Command::new("pwsh")
+        .env("SystemDrive", drive)
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            script,
+        ])
+        .output()
+        .ok()
+}
+
 /// `bash` on PATH may be the WSL stub (`System32\bash.exe`); the audit's Git
 /// Bash is a different binary. Pick the first non-WSL match from `where`.
 #[cfg(windows)]
@@ -1043,9 +1060,8 @@ fn quoted_config_path_hint_is_executable_in_both_shells() {
 
     let command_ps = detail["command_ps"].as_str().unwrap();
     let command_sh = detail["command_sh"].as_str().unwrap();
-    // PowerShell uses double quotes (ASCII `'` is literal there); POSIX closes
-    // and reopens the single quote.
-    assert!(command_ps.contains("O'Brien config.json"), "{command_ps}");
+    // PowerShell doubles the ASCII quote; POSIX closes and reopens it.
+    assert!(command_ps.contains("O''Brien config.json"), "{command_ps}");
     assert!(
         command_sh.contains("O'\\''Brien config.json"),
         "{command_sh}"
@@ -1347,20 +1363,41 @@ fn runtime_enum_errors_equal_the_surface_hint() {
 fn special_source_ids_survive_every_shell() {
     let env = support::TestEnv::new();
     let config = env.path().join("cfg.json");
-    for id in ["audit[1]", "a b", "#audit", "O'Brien", "$(cmd)", "`audit`"] {
+    // Shell metacharacters, placeholder-looking values, smart quotes (both
+    // single and double), and a mix of straight/curly quotes.
+    for id in [
+        "audit[1]",
+        "a b",
+        "#audit",
+        "O'Brien",
+        "$(cmd)",
+        "`audit`",
+        "<audit>",
+        "{x}",
+        "$x",
+        "%x%",
+        "!x",
+        "A\"B",
+        "A“B",
+        "A”B",
+        "A‘B",
+        "A’B",
+        "A'B“C’D",
+    ] {
         let hint = agent_memory::call_surface::index_required_hint(Some(&config), id, true);
         assert_eq!(hint.command_args[4], id, "{id}");
+        assert!(hint.command_ps.starts_with("agent-memory '"), "{id}");
 
         #[cfg(windows)]
         {
-            let ps_argv = env.path().join("ps-argv.txt");
+            let ps_argv = env.path().join("ps5-argv.txt");
             let ps_shim = write_ps_shim(&env, &ps_argv);
             let rest = hint.command_ps.strip_prefix("agent-memory").unwrap();
             let script = format!("& \"{}\"{}", ps_shim.display(), rest);
             let output = run_powershell(&script, "C:");
             assert!(
                 output.status.success(),
-                "{id} PowerShell shim failed: {}",
+                "{id} PowerShell 5.1 shim failed: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
             assert_eq!(
@@ -1368,6 +1405,22 @@ fn special_source_ids_survive_every_shell() {
                 Some(id),
                 "{id}"
             );
+
+            let pwsh_argv = env.path().join("ps7-argv.txt");
+            let pwsh_shim = write_ps_shim(&env, &pwsh_argv);
+            let script = format!("& \"{}\"{}", pwsh_shim.display(), rest);
+            if let Some(output) = run_pwsh(&script, "C:") {
+                assert!(
+                    output.status.success(),
+                    "{id} PowerShell 7 shim failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert_eq!(
+                    read_argv(&pwsh_argv).get(4).map(String::as_str),
+                    Some(id),
+                    "{id} (pwsh 7)"
+                );
+            }
 
             let sh_argv = env.path().join("sh-argv.txt");
             let sh_shim = write_sh_shim(&env, &sh_argv);
@@ -1395,6 +1448,8 @@ fn curly_quote_and_cjk_paths_survive_powershell() {
     for (index, name) in [
         "O’Brien config.json",
         "O‘Brien config.json",
+        "A“B config.json",
+        "A”B config.json",
         "中文 配置$`cfg`.json",
     ]
     .into_iter()
@@ -1407,10 +1462,7 @@ fn curly_quote_and_cjk_paths_survive_powershell() {
             serde_json::from_slice(&std::fs::read(&fixture.config).unwrap()).unwrap();
         // A fresh cache per copy, or the first iteration's index would make the
         // later ones answer instead of emitting INDEX_REQUIRED.
-        document["cache_root"] = json!(env
-            .path()
-            .join(format!("cache-{index}"))
-            .to_string_lossy());
+        document["cache_root"] = json!(env.path().join(format!("cache-{index}")).to_string_lossy());
         std::fs::write(&config, serde_json::to_string(&document).unwrap()).unwrap();
         let expected = config.to_string_lossy().to_string();
         let (_, response) = run_request(
@@ -1427,8 +1479,8 @@ fn curly_quote_and_cjk_paths_survive_powershell() {
             .as_str()
             .unwrap();
         assert!(
-            !command.contains('\''),
-            "PowerShell form must not use single-quote delimiters: {command}"
+            command.starts_with("agent-memory '"),
+            "PowerShell form must use single-quote delimiters: {command}"
         );
 
         #[cfg(windows)]
@@ -1448,6 +1500,22 @@ fn curly_quote_and_cjk_paths_survive_powershell() {
                 Some(expected.as_str()),
                 "{name}"
             );
+
+            let pwsh_argv = env.path().join(format!("pwsh-argv-{index}.txt"));
+            let pwsh_shim = write_ps_shim(&env, &pwsh_argv);
+            let script = format!("& \"{}\"{}", pwsh_shim.display(), rest);
+            if let Some(output) = run_pwsh(&script, "C:") {
+                assert!(
+                    output.status.success(),
+                    "{name} PowerShell 7 shim failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert_eq!(
+                    read_argv(&pwsh_argv).get(2).map(String::as_str),
+                    Some(expected.as_str()),
+                    "{name} (pwsh 7)"
+                );
+            }
 
             let script = format!("& \"{}\"{}", bin(), rest);
             let output = run_powershell(&script, "C:");
@@ -1551,4 +1619,24 @@ fn unknown_source_corrected_request_is_lossless() {
         retried["results"].as_array().unwrap().is_empty(),
         "the 2099 filter must survive the rewrite: {retried}"
     );
+}
+
+#[test]
+fn four_argument_memory_search_with_path_stays_compatible() {
+    let env = support::TestEnv::new();
+    let fixture = fixture(&env);
+    let config = agent_memory::recall::config::load_config(&fixture.config).unwrap();
+    let request = agent_memory::recall::search::SearchRequest::parse(
+        &json!({"query": "surface", "sources": ["dev"]}),
+    )
+    .unwrap();
+    // The pre-1bb1454 public signature: four arguments, no raw request.
+    let response = agent_memory::recall::search::memory_search_with_path(
+        &config,
+        &request,
+        &agent_memory::recall::search::SearchOptions::default(),
+        Some(&fixture.config),
+    );
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    assert!(!response.results.is_empty());
 }
