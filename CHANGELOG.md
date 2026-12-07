@@ -1,5 +1,57 @@
 # Changelog
 
+## 0.3.2 — 2026-12-07
+
+Session-title retrieval, a self-describing call surface, fallback/pagination
+correctness, truncation/error separation, archive gap closeout and corrupt-index
+quarantine. `CONTRACT_VERSION` remains `4`. The OpenCode full-text schema moves
+to `INDEX_SCHEMA_VERSION = 4` (the session-title label index), so the first
+`index` after upgrading reports `index_schema_changed` and rebuilds
+automatically; searches that need the index keep returning `INDEX_REQUIRED`
+until that rebuild completes.
+
+- **Session titles participate in recall.** A separate `session_titles` FTS5
+  label index holds one row per session; the body and title branches are fused
+  before pagination, `units.title` becomes display-only, and body BM25 is not
+  diluted by title length. A title-only hit is a successful result with its
+  own `title` channel, not an empty hit. The title branch has no fixed
+  50-session cap, and title hits participate in `newest`/`oldest` ordering and
+  `offset` paging.
+- **Self-describing call surface.** `agent-memory surface --json` derives the
+  complete `inputSchema` (top-level `type`/`additionalProperties`, enums,
+  bounds and defaults) from the live tool list. Request errors carry
+  executable hints; `command_args` is the authoritative argv, with
+  `command_ps`/`command_pwsh`/`command_sh` emitted only for verified-safe
+  literals (PowerShell cannot preserve `%VAR%`, a trailing `\`, ASCII `"` or
+  smart quotes; those cases return the argv plus `command_note`). Unknown
+  sources and keys return the original request with only the offending field
+  replaced.
+- **Fallback correctness.** Short-term and long-term scan fallbacks honor
+  `since`/`until`/`roles`/`kinds`/`session_kinds`; when the source cannot prove
+  a filter, the response discloses `short_terms_unfiltered` /
+  `long_terms_unfiltered` instead of silently claiming coverage. Scan
+  projection aligns roles and `session_part` records with the indexed
+  projection.
+- **Pagination and ordering.** `next_offset` is emitted consistently; `auto`
+  orders by each source's effective mode; empty sources no longer disturb the
+  global time order or page representatives.
+- **Truncation is not an error.** `truncated`/`BUDGET_*`/`KB_TIMEOUT` are
+  reported in `source_status` and `pagination.sources_incomplete`, not
+  `errors[]`; `isError` is unchanged. The KB child hard timeout is configurable
+  with `interpreter.kb.timeout_ms` (default 18000, range 1000–120000), still
+  bounded by `max_elapsed_ms_per_source - 2000`. A `partial` source with
+  unresolved content remains an error.
+- **Archive gap closeout.** Empty archive carriers are labelled
+  `empty_carrier`; cache-only rebuilds are `live_metadata_only`; duplicate
+  projections are 0, and gap accounting is carried through coverage.
+- **Corrupt index quarantine.** A non-SQLite index is renamed to
+  `<fts.sqlite>.corrupt-<timestamp>` before a rebuild; `index-health` points at
+  an executable `index --config … --source … --rebuild` repair.
+- **Known limitations.** Under `scan_fallback`, tool/reasoning content and
+  side-table body text may be missed; a very large reasoning payload can still
+  affect the byte budget; `legacy` never searches reasoning. See
+  `docs/recall.md` for the exact conditions.
+
 ## 0.3.1 — 2026-12-07
 
 First-class WorkBuddy session source plus carrier/readback hardening, the IAD

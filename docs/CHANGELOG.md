@@ -2,6 +2,19 @@
 
 ## 2026-12-07
 
+### agent-memory 0.3.2
+
+#### 主要内容
+- **会话标题参与检索**：独立 `session_titles` 标签索引 + 正文/标题双通道，融合后再分页；`units.title` 仅为展示副本，正文 BM25 不受标题长度影响；标题独有命中返回 `ok`。
+- **调用面自解释**：`surface --json` 从真实 `inputSchema` 派生完整约束；错误带可执行 hint；`command_args` 优先，PowerShell 无法保真的字面量（`%VAR%`、尾随 `\`、`"`、弯引号）不输出 shell 形式，改给 argv + `command_note`。
+- **回退正确性**：短词/长词回退遵守 `since/until/roles/kinds/session_kinds`；无法核验时披露 `short_terms_unfiltered` / `long_terms_unfiltered`，不静默声称覆盖。
+- **分页与排序**：`next_offset` 一致；`auto` 按源内有效模式排序；空源不影响全局时间序与分页代表项。
+- **截断不是错误**：`truncated`/`BUDGET_*`/`KB_TIMEOUT` 只进 `source_status` 与 `sources_incomplete`，不进 `errors[]`；KB 超时可用 `interpreter.kb.timeout_ms`（1000–120000）配置；`partial` 且内容未解析仍算错误。
+- **archive 缺口收尾**：空载体标记 `empty_carrier`、仅缓存重建标记 `live_metadata_only`，重复投影为 0。
+- **损坏索引隔离**：非 SQLite 索引先改名为 `.corrupt-<时间戳>` 再重建；`index-health` 给出可执行修复命令。
+- **索引迁移**：`INDEX_SCHEMA_VERSION` 升到 4（`session_titles`），升级后首次 `index` 自动整源重建；详见 `docs/releases/0.3.2.md` 与 `am-release-0.3.2.md`。
+- **已知限制**：`scan_fallback` 下工具/思考内容与侧表正文可能漏召；大 reasoning 可能影响预算；`legacy` 不检索 reasoning。
+
 ### 会话标题参与全文检索
 
 #### 变更内容
