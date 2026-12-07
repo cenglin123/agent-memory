@@ -1797,20 +1797,26 @@ Archive is answered directly in exact mode
   个别载体上工具通道的角色可能与索引不一致。
 - 侧表工具：OpenCode V2 的部分 `session_part` 工具行在特定组合下可能漏读，
   回退可能少于索引结果。
+- 侧表正文：消息含内联正文且 `session_part` 另有独立序号 `type='text'` 段落时，
+  回退只读内联正文，侧表正文段落会漏召；健康索引可以命中这些段落，缺失/损坏
+  索引的回退（exit 4）则返回 0 条。
 - 预算：大 `reasoning` 或工具行会占用 `BUDGET_BYTES`，正文命中可能因此提前
   截断（`truncated`）。
 - legacy 扫描不检索 `reasoning`；Codex 工具输出的投影也可能与索引不同。
 
-因此，**索引缺失/损坏时的自动回退可能漏召工具或思考类内容，也可能受大
-reasoning 字节影响**。需要完整检索时请先建索引，并复用响应里的可执行提示：
+因此，**索引缺失/损坏时的自动回退可能漏召工具、思考或侧表正文内容，也可能受
+大 reasoning 字节影响**。需要完整检索时请先建索引：
 
 ```text
 agent-memory index --config <recall.json> --source <id>
 ```
 
+损坏索引的修复请**复用 `index-health` 返回的 `command_args`**：普通
+`memory_search` 的损坏回退响应只给 `mode`/`reason`/`cause`，没有可执行命令；
+`index-health` 的 `index_unreadable` 响应才带完整的 `hint`/`command_args`。
+
 缓存文件已被覆盖为非 SQLite 内容时，同一条 `index`（或 `--rebuild`）会先把
-损坏文件移为 `<fts.sqlite>.corrupt-<时间戳>`，再重建可用索引；`index-health`
-在 `index_unreadable` 状态给出的 `command_args` 可直接执行。损坏缓存是派生
+损坏文件移为 `<fts.sqlite>.corrupt-<时间戳>`，再重建可用索引。损坏缓存是派生
 状态，移走后原始会话证据不受影响。
 
 ### Measured performance (synthetic, release build)

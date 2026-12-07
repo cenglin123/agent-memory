@@ -14,7 +14,7 @@
 - R5：`auto` 的全局时间排序只受有命中的源影响，健康空源不再把顺序拉回轮询；标题代表条目按 `roles`/`session_kinds` 分页选取，不再有固定 64 行截断
 - 长/短词回退在索引缺失/损坏/完好三种状态下都遵守 `since`/`until`、`roles`/`kinds`/`session_kinds`；过滤按源记录元数据核验，合规命中保留、违规排除，仅无法核验时披露 `short_terms_unfiltered`/`long_terms_unfiltered`，`partial`/`truncated` 与 `sources_incomplete` 不被改写
 - 扫描元数据与索引投影对齐：V1/legacy 读取真实 `role`（缺失不默认 user），OpenCode 工具通道按 `tool_input`/`tool_output` 分类并区分 `tool_output` 的 tool 角色，V2 `session_part` 工具记录参与回退扫描，title=NULL 顶层会话复用 `interactive` 分类
-- 回退扫描维持完整扫描投影（不引入 `fallback_scope="text_only"`）；索引缺失/损坏时可能漏召工具/思考内容、可能受大 reasoning 字节影响，已知限制见 `docs/recall.md`「scan_fallback 已知限制」
+- 回退扫描维持完整扫描投影（不引入 `fallback_scope="text_only"`）；索引缺失/损坏时可能漏召工具/思考内容、内联正文之外独立序号的侧表 `type='text'` 正文，且可能受大 reasoning 字节影响；已知限制见 `docs/recall.md`「scan_fallback 已知限制」
 - 损坏索引可修复：`index` 打开缓存前把非 SQLite 内容移为 `<fts.sqlite>.corrupt-<时间戳>` 后重建；`index-health` 的 `index_unreadable` 给出带 `--config`/`--source`/`--rebuild` 的可执行提示，实跑退出 0 并恢复索引
 
 ### agent-memory 0.3.1
