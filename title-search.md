@@ -108,8 +108,14 @@
 - `cargo test --offline --test recall_fulltext --test recall_title --test recall_hybrid`：`recall_fulltext` 31 passed（1 ignored 为 200k 行性能用例）、`recall_hybrid` 21 passed、`recall_title` 16 passed。
 - `cargo test --offline --test regression_matrix`：45 passed（增量索引与重建的等价性、滚动切片窗口、标签表 `session_titles` 的摘要一致）。
 - 全量 `cargo test --offline --tests`：所有测试目标 `ok`，0 failed、0 error（`recall_title` 16、`recall_fulltext` 31、`recall_hybrid` 21、`regression_matrix` 45）。
-- `cargo clippy --all-targets`：通过（仅基线已有的 `GetFileInformationByHandle` 重复声明与 `hermes.rs` 未用 import 警告）。
-- 文档门禁 `python scripts/check_all.py --quiet`：通过（CHANGELOG、行数、记忆、死链）。
+- `cargo clippy --offline --all-targets`：EXIT=0（仅基线已有的 `GetFileInformationByHandle` 重复声明与 `hermes.rs` 未用 import 等 warning，无 error）。
+- 真实 CLI（合成 OpenCode 夹具，脱敏）：
+  - 长词 `欧阳慕白` / `order=newest`：`s-new`、`s-body`、`s-long`；`title_hits=2`。
+  - 短词 `苏黎` / exact：`s-short`，`status=ok`，`detail.exact.mode=scan_fallback`、`title_hits=1`。
+  - 短词 `苏黎` / hybrid：`s-short`，`detail.hybrid.title_candidates=1`、`title_candidates` 披露。
+  - 长词 `newest limit=1`：`s-new`（标题独有且最新）；`oldest limit=1`：`s-long`（标题独有且最旧）。
+  - 对长词命中的 `memory_read`：`ok=true`，回读正文 `普通正文，不含标题中的名字。`。
+- 文档门禁 `python scripts/check_all.py --quiet`：见最终提交记录。
 - 说明：验证在 `0a4215e` 之上的独立 worktree 完成，避免主工作树里另一条未提交工作流（call-surface / source-noise）污染编译面。
 
 ## 7. 审计返工（B1–B4）

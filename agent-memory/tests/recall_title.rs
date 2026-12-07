@@ -180,6 +180,10 @@ fn opencode_title_only_hit_reads_back_and_short_name_is_found() {
     let short = exact(&config, SHORT_NAME, "oc", 20);
     let short_hits = hits_for(&short, "s-short");
     assert_eq!(short_hits.len(), 1, "short title-only name must be found: {short}");
+    assert_eq!(
+        short["source_status"][0]["status"], "ok",
+        "a title hit must not leave the source `empty`: {short}"
+    );
     assert_ref_reads_back(&config, &short_hits[0]);
     assert_eq!(
         short["source_status"][0]["detail"]["exact"]["reason"],

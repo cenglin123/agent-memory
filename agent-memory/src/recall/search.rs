@@ -1401,6 +1401,11 @@ fn annotate_exact_fallback(
         // label table (a term shorter than the trigram minimum). Without this
         // key a caller cannot tell the page was extended by the label channel.
         block["title_hits"] = Value::from(title_hits);
+        if outcome.status == status::EMPTY {
+            // The body scan found nothing but the label channel added a real
+            // hit: `empty` with a result row would contradict the page.
+            outcome.status = status::OK;
+        }
     }
     if reason.title_sessions_scanned > 0 {
         block["title_sessions_scanned"] = Value::from(reason.title_sessions_scanned);
@@ -1447,6 +1452,9 @@ fn annotate_hybrid_fallback(
     }
     if title_hits > 0 {
         block["title_hits"] = Value::from(title_hits);
+        if outcome.status == status::EMPTY {
+            outcome.status = status::OK;
+        }
     }
     if reason.title_sessions_scanned > 0 {
         block["title_sessions_scanned"] = Value::from(reason.title_sessions_scanned);
