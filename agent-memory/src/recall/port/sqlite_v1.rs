@@ -82,7 +82,7 @@ impl V1Reader {
         let mut statement = self
             .conn
             .prepare(
-                "SELECT p.id, p.message_id, p.session_id, p.time_created, p.data \
+                "SELECT p.id, p.message_id, p.session_id, p.time_created, p.data, m.data \
                  FROM part p LEFT JOIN message m ON m.id = p.message_id \
                  WHERE p.session_id = ?1 AND (p.data IS NULL OR length(p.data) <= ?2) \
                  ORDER BY COALESCE(m.time_created, 0), p.message_id, p.time_created, p.id",
@@ -96,13 +96,23 @@ impl V1Reader {
                     row.get::<_, String>(2)?,
                     row.get::<_, Option<i64>>(3)?.unwrap_or(0),
                     raw_bytes(row.get_ref(4)?).to_vec(),
+                    row.get::<_, Option<String>>(5)?,
                 ))
             })
             .map_err(map_sqlite_error)?;
         let mut parts = Vec::new();
         for row in rows {
-            let (part_id, message_id, row_session_id, time_created, bytes) =
+            let (part_id, message_id, row_session_id, time_created, bytes, message_data) =
                 row.map_err(map_sqlite_error)?;
+            let message_type = message_data
+                .and_then(|data| serde_json::from_str::<serde_json::Value>(&data).ok())
+                .and_then(|value| {
+                    value
+                        .get("role")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or_default();
             let raw_len = bytes.len() as u64;
             if part_id.is_empty() || row_session_id != session_id {
                 health.skip(raw_len);
@@ -116,7 +126,7 @@ impl V1Reader {
                         rel_path: self.db_rel_path.clone(),
                         schema_gen: SCHEMA_SQLITE_V1,
                         data: PartData::Block(value),
-                        message_type: String::new(),
+                        message_type: message_type.clone(),
                         row_sha256: crate::recall::hash::sha256_hex(&bytes),
                         time_created,
                         sort_id: part_id,

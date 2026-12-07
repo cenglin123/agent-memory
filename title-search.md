@@ -85,6 +85,8 @@
 | `long_term_fallback_honours_filters_when_the_label_index_is_corrupt` | 损坏标签表同样按源记录核验并保留合规命中 |
 | `long_term_filter_does_not_downgrade_a_partial_scan` | 长词 + `roles` 过滤后 `partial`/`sources_incomplete` 不变 |
 | `fallback_filters_keep_compliant_source_records` | 完好/缺失/损坏 × 长短词 × 第 1/64/65 条 × roles/kinds/session_kinds/since 正反矩阵：合规保留、违规排除 |
+| `scan_metadata_reads_real_message_role` | V1/legacy 读取父消息 `role`；缺失索引时 user 0、assistant 1，不得默认 user |
+| `scan_metadata_marks_tool_channels_and_titleless_session_kind` | V2 工具 input/output 分别为 `tool_input`/`tool_output`；title=NULL 顶层会话为 `interactive`；索引与回退结论一致 |
 | `newest_page_keeps_a_newer_title_only_session` | `newest limit=1` 返回标题独有且最新的会话 |
 | `oldest_page_keeps_an_older_title_only_session` | `oldest limit=1` 返回标题独有且最旧的会话 |
 | `a_v3_index_is_not_healthy_and_rebuilds_explicitly` | `index-health` 报 `schema_stale`，查询报 `index_schema_version`，重建恢复 |
@@ -185,6 +187,12 @@
 
 - 修复：`representative_unit` 不再 `LIMIT 64` 后筛角色/session kind；改为每批 64 行继续分页，直到找到满足 `roles`/`session_kinds` 的 unit 或会话耗尽。第 65 条才合格的 `user` 仍能命中；`kinds` 仍在 SQL 中先过滤。
 - 回归：`title_role_filter_reaches_a_representative_past_sixty_four`（长标题，exact/auto/hybrid）、`two_character_title_role_filter_reaches_a_representative_past_sixty_four`、`title_kind_filter_reaches_a_representative_past_sixty_four`。
+
+### R8 扫描元数据真实性
+
+- V1/legacy 读取父消息的真实 `role`；缺失 role 标记为不可核验，不再默认 `user`。
+- OpenCode 工具 part 按真实通道拆为 `tool_input`/`tool_output`，与索引投影一致；会话 kind 复用 `opencode_session_kind`，title=NULL 顶层为 `interactive`。
+- 回归：`scan_metadata_reads_real_message_role`（V1/legacy，roles 正反）、`scan_metadata_marks_tool_channels_and_titleless_session_kind`（V2，kinds/session_kinds 索引 vs 回退一致）。
 
 ### 建议项
 

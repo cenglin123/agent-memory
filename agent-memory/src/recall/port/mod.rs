@@ -15,6 +15,6 @@ pub mod sqlite_v2;
 pub use blocks::{PrefixDigest, PrefixFingerprint};
 pub use model::{Health, PartData, PartRecord, PortError, SessionMeta};
 pub use project::{
-    classify_part, compact_json, is_injected, PartOutcome,
+    classify_part, compact_json, is_injected, tool_input_projection, tool_part_output, PartOutcome,
 };
 pub use reader::{read_line_bounded, resolve, BoundedLine, Reader, Resolved};

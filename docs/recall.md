@@ -1040,7 +1040,11 @@ One query is answered by two channels:
   milliseconds, device notes seconds); hits that fail the bound are dropped and
   counted as `filtered_out`. A scan hit from a source that knows its record
   metadata (`role`/`kind`/`session_kind`, e.g. OpenCode, device, docs) is checked
-  against `roles`/`kinds`/`session_kinds` and kept only when compliant. Only a
+  against `roles`/`kinds`/`session_kinds` and kept only when compliant. OpenCode
+  tool parts are classified as `tool_input`/`tool_output` (not `text`), and the
+  session kind uses the same `opencode_session_kind` rule as the index (a
+  titleless top-level session is `interactive`, not `unknown`). A missing
+  message role is treated as unverified, never as `user`. Only a
   hit with neither source-record metadata nor a title representative is refused:
   the source becomes `degraded` with `short_terms_unfiltered` (or
   `long_terms_unfiltered` for a long query), distinct from the label-table

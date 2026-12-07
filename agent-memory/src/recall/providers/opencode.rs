@@ -5,12 +5,14 @@
 use crate::recall::budget::Budget;
 use crate::recall::config::SourceConfig;
 use crate::recall::contract::{
-    codes, status, ROLE_ASSISTANT, ROLE_SYNTHETIC, ROLE_SYSTEM, ROLE_USER,
-    SESSION_KIND_INTERACTIVE, SESSION_KIND_UNKNOWN, SESSION_KIND_WORKER, UNIT_KIND_TEXT,
+    codes, status, ROLE_ASSISTANT, ROLE_SYNTHETIC, ROLE_SYSTEM, ROLE_USER, UNIT_KIND_TEXT,
+    UNIT_KIND_TOOL_INPUT, UNIT_KIND_TOOL_OUTPUT,
 };
 use crate::recall::hash::{sha256_hex, TextRange, BLOCK_BYTES};
 use crate::recall::port::blocks::{prefixes_equal, PrefixDigest, PrefixFingerprint};
-use crate::recall::port::{classify_part, resolve, Health, PartOutcome};
+use crate::recall::port::{
+    classify_part, resolve, tool_input_projection, tool_part_output, Health, PartOutcome,
+};
 use crate::recall::providers::{
     rank_hits, searchable_sessions, ScanMeta, SourceHit, SourceOutcome,
 };
@@ -247,84 +249,98 @@ fn scan(
                 // The legacy scan is text-only: reasoning is indexed but only
                 // reachable through an explicit exact request.
                 PartOutcome::Thinking { .. } => continue,
-                PartOutcome::Text { projection, .. } => {
+                PartOutcome::Text {
+                    projection,
+                    is_tool,
+                } => {
                     if projection.is_empty() {
                         // Legal empty block: no unit, no segment, no error.
                         continue;
                     }
-                    let Some(found) = cache.lookup(&projection, terms) else {
-                        continue;
-                    };
-                    let text_bytes = projection.as_bytes();
-                    let text_range = TextRange::from_span(text_bytes, 0, text_bytes.len());
-                    let (display, truncated) = snippet(
-                        &projection,
-                        found.first_byte,
-                        found.first_term_len,
-                        snippet_bytes,
-                    );
-                    let hit = HitRef {
-                        source_id: source.source_id.clone(),
-                        source_kind: "opencode".to_string(),
-                        root_sha256: crate::recall::hash::root_sha256(&source.root),
-                        rel_path: part.rel_path.clone(),
-                        schema_gen: resolved.generation.to_string(),
-                        locator: part.locator.clone(),
-                        fingerprint: Fingerprint {
-                            range_sha256: sha256_hex(text_bytes),
-                            file_sha256: None,
-                            row_sha256: Some(part.row_sha256.clone()),
-                        },
-                        text_range,
+                    let channels: Vec<(&'static str, String)> = if is_tool {
+                        match &part.data {
+                            crate::recall::port::PartData::Block(block) => {
+                                let mut channels = Vec::new();
+                                if let Some(input) = tool_input_projection(block) {
+                                    if !input.trim().is_empty() {
+                                        channels.push((UNIT_KIND_TOOL_INPUT, input));
+                                    }
+                                }
+                                if let Ok(output) = tool_part_output(block.get("state")) {
+                                    if !output.trim().is_empty() {
+                                        channels.push((UNIT_KIND_TOOL_OUTPUT, output));
+                                    }
+                                }
+                                channels
+                            }
+                            _ => vec![(UNIT_KIND_TEXT, projection.clone())],
+                        }
+                    } else {
+                        vec![(UNIT_KIND_TEXT, projection.clone())]
                     };
                     let scan_role = match part.message_type.as_str() {
                         "assistant" => ROLE_ASSISTANT,
                         "system" => ROLE_SYSTEM,
                         "synthetic" => ROLE_SYNTHETIC,
                         "user" => ROLE_USER,
-                        _ => ROLE_USER,
+                        // Empty/unknown is not a license to claim `user`.
+                        _ => "",
                     };
-                    let session_kind = if session
-                        .parent_id
-                        .as_deref()
-                        .map(|parent| !parent.is_empty())
-                        .unwrap_or(false)
-                        || session
-                            .title
-                            .as_deref()
-                            .map(|title| title.starts_with("ocsr-") || title.contains("subagent)"))
-                            .unwrap_or(false)
-                    {
-                        SESSION_KIND_WORKER
-                    } else if session.title.is_some() {
-                        SESSION_KIND_INTERACTIVE
-                    } else {
-                        SESSION_KIND_UNKNOWN
-                    };
-                    hits.push(SourceHit {
-                        hit,
-                        title: session.display_title(),
-                        snippet: display,
-                        snippet_truncated: truncated,
-                        score: None,
-                        score_kind: crate::recall::contract::SCORE_KIND_NONE,
-                        rank_basis: crate::recall::contract::RANK_BASIS_LEXICAL_WINDOW,
-                        distinct_terms: found.distinct_terms,
-                        first_byte: found.first_byte,
-                        sort_time: if part.time_created != 0 {
-                            part.time_created
-                        } else {
-                            session.time_updated
-                        },
-                        sort_id: format!("{}:{}", session.session_id, part.sort_id),
-                        related: Vec::new(),
-                        exact: None,
-                        scan_meta: Some(ScanMeta {
-                            role: scan_role,
-                            kind: UNIT_KIND_TEXT,
-                            session_kind,
-                        }),
-                    });
+                    let session_kind = crate::recall::fulltext::opencode_session_kind(
+                        session.parent_id.as_deref(),
+                        session.title.as_deref(),
+                    );
+                    for (kind, channel_text) in channels {
+                        let Some(found) = cache.lookup(&channel_text, terms) else {
+                            continue;
+                        };
+                        let text_bytes = projection.as_bytes();
+                        let text_range = TextRange::from_span(text_bytes, 0, text_bytes.len());
+                        let (display, truncated) = snippet(
+                            &channel_text,
+                            found.first_byte,
+                            found.first_term_len,
+                            snippet_bytes,
+                        );
+                        let hit = HitRef {
+                            source_id: source.source_id.clone(),
+                            source_kind: "opencode".to_string(),
+                            root_sha256: crate::recall::hash::root_sha256(&source.root),
+                            rel_path: part.rel_path.clone(),
+                            schema_gen: resolved.generation.to_string(),
+                            locator: part.locator.clone(),
+                            fingerprint: Fingerprint {
+                                range_sha256: sha256_hex(text_bytes),
+                                file_sha256: None,
+                                row_sha256: Some(part.row_sha256.clone()),
+                            },
+                            text_range,
+                        };
+                        hits.push(SourceHit {
+                            hit,
+                            title: session.display_title(),
+                            snippet: display,
+                            snippet_truncated: truncated,
+                            score: None,
+                            score_kind: crate::recall::contract::SCORE_KIND_NONE,
+                            rank_basis: crate::recall::contract::RANK_BASIS_LEXICAL_WINDOW,
+                            distinct_terms: found.distinct_terms,
+                            first_byte: found.first_byte,
+                            sort_time: if part.time_created != 0 {
+                                part.time_created
+                            } else {
+                                session.time_updated
+                            },
+                            sort_id: format!("{}:{}", session.session_id, part.sort_id),
+                            related: Vec::new(),
+                            exact: None,
+                            scan_meta: Some(ScanMeta {
+                                role: scan_role,
+                                kind,
+                                session_kind,
+                            }),
+                        });
+                    }
                 }
             }
         }

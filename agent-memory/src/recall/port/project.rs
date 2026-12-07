@@ -134,7 +134,7 @@ pub(crate) fn tool_part_name(block: &Value) -> Option<String> {
 /// Tool output of a tool part: V1 stores a string in `state.output`; V2 stores
 /// `state.content` as a string or an array of `{type:"text", text}` blocks.
 /// `Err` means a present but unprojectable value.
-pub(crate) fn tool_part_output(state: Option<&Value>) -> Result<String, &'static str> {
+pub fn tool_part_output(state: Option<&Value>) -> Result<String, &'static str> {
     match state.and_then(|state| state.get("output")) {
         Some(Value::String(output)) => return Ok(output.clone()),
         Some(_) => return Err("data_state_output_not_string"),
@@ -158,7 +158,7 @@ pub(crate) fn tool_part_output(state: Option<&Value>) -> Result<String, &'static
 /// The searchable input channel of a tool part: `name` + compact input JSON.
 /// The caller truncates it; the projector's whole-block projection stays the
 /// authority for readback.
-pub(crate) fn tool_input_projection(block: &Value) -> Option<String> {
+pub fn tool_input_projection(block: &Value) -> Option<String> {
     let name = tool_part_name(block)?;
     let input = block
         .get("state")

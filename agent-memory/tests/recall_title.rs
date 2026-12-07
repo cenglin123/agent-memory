@@ -1067,8 +1067,196 @@ fn relevance_keeps_title_only_sessions_behind_fifty_body_hits() {
 }
 
 // ---------------------------------------------------------------------------
-// Round 7: fallback filters keep compliant source records, reject violations
+// Round 8: scan metadata must match the source record and the index projector
 // ---------------------------------------------------------------------------
+
+fn v1_role_source(env: &support::TestEnv) -> PathBuf {
+    let root = env.root("oc-v1-role");
+    let db = root.join("opencode.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(support::V1_SCHEMA).unwrap();
+    conn.execute(
+        "INSERT INTO session(id, parent_id, title, time_created, time_updated) \
+         VALUES ('s-v1', NULL, '标题', 1000, 1000)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO message(id, session_id, time_created, time_updated, data) \
+         VALUES ('m-v1', 's-v1', 1000, 1000, ?1)",
+        rusqlite::params![json!({"role": "assistant"}).to_string()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO part(id, message_id, session_id, time_created, time_updated, data) \
+         VALUES ('p-v1', 'm-v1', 's-v1', 1000, 1000, ?1)",
+        rusqlite::params![json!({"type": "text", "text": "auditneedle v1 body"}).to_string()],
+    )
+    .unwrap();
+    drop(conn);
+    root
+}
+
+fn legacy_role_source(env: &support::TestEnv) -> PathBuf {
+    let root = env.root("oc-legacy-role");
+    env.write_json(
+        "oc-legacy-role/storage/session/project/s-legacy.json",
+        &json!({"id": "s-legacy", "title": "标题", "time": {"created": 1000, "updated": 1000}}),
+    );
+    env.write_json(
+        "oc-legacy-role/storage/message/s-legacy/m-legacy.json",
+        &json!({"id": "m-legacy", "sessionID": "s-legacy", "role": "assistant",
+                "time": {"created": 1000, "updated": 1000}}),
+    );
+    env.write_json(
+        "oc-legacy-role/storage/part/m-legacy/p-legacy.json",
+        &json!({"id": "p-legacy", "messageID": "m-legacy", "sessionID": "s-legacy",
+                "type": "text", "text": "auditneedle legacy body",
+                "time": {"created": 1000}}),
+    );
+    root
+}
+
+#[test]
+fn scan_metadata_reads_real_message_role() {
+    let env = support::TestEnv::new();
+    let v1 = v1_role_source(&env);
+    let legacy = legacy_role_source(&env);
+    for (label, root) in [("v1", v1), ("legacy", legacy)] {
+        let cache = env.root("cache");
+        let config = env.write_json(
+            &format!("{label}-role.json"),
+            &config_value(vec![source("oc", "opencode", &root)], vec!["oc"], &cache),
+        );
+        let parsed = load_config(&config).unwrap();
+        index_all(&parsed, None, false).unwrap();
+        let user_index = search(
+            &config,
+            json!({"query": "auditneedle", "mode": "exact", "sources": ["oc"],
+                   "roles": ["user"], "limit": 10}),
+        );
+        assert!(results(&user_index).is_empty(), "{label} index user: {user_index}");
+        let assistant_index = search(
+            &config,
+            json!({"query": "auditneedle", "mode": "exact", "sources": ["oc"],
+                   "roles": ["assistant"], "limit": 10}),
+        );
+        assert_eq!(results(&assistant_index).len(), 1, "{label} index assistant");
+
+        std::fs::remove_file(index_path(&cache, "oc")).unwrap();
+        let user = search(
+            &config,
+            json!({"query": "auditneedle", "mode": "exact", "sources": ["oc"],
+                   "roles": ["user"], "limit": 10}),
+        );
+        assert!(results(&user).is_empty(), "{label} fallback user: {user}");
+        let assistant = search(
+            &config,
+            json!({"query": "auditneedle", "mode": "exact", "sources": ["oc"],
+                   "roles": ["assistant"], "limit": 10}),
+        );
+        assert_eq!(
+            results(&assistant).len(),
+            1,
+            "{label} fallback assistant: {assistant}"
+        );
+    }
+}
+
+#[test]
+fn scan_metadata_marks_tool_channels_and_titleless_session_kind() {
+    let env = support::TestEnv::new();
+    let root = env.root("oc-v2-meta");
+    let db = root.join("opencode.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(support::V2_SCHEMA).unwrap();
+    conn.execute(
+        "INSERT INTO session_v2(id, title, directory, time_created, time_updated) \
+         VALUES ('s-tool', '工具', 'C:/work', 1000, 1000)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO session_message(id, session_id, seq, type, time_created, data) \
+         VALUES ('m-tool', 's-tool', 1, 'assistant', 1000, ?1)",
+        rusqlite::params![json!({"content": [{
+            "type": "tool", "tool": "bash",
+            "state": {"input": {"x": "plain input"}, "output": "auditneedle tool output"}
+        }]})
+        .to_string()],
+    )
+    .unwrap();
+    // Top-level session with title NULL: still interactive.
+    conn.execute(
+        "INSERT INTO session_v2(id, title, directory, time_created, time_updated) \
+         VALUES ('s-notitle', NULL, 'C:/work', 2000, 2000)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO session_message(id, session_id, seq, type, time_created, data) \
+         VALUES ('m-notitle', 's-notitle', 1, 'user', 2000, ?1)",
+        rusqlite::params![json!({"text": "auditneedle titleless body"}).to_string()],
+    )
+    .unwrap();
+    drop(conn);
+    let cache = env.root("cache");
+    let config = env.write_json(
+        "oc-v2-meta.json",
+        &config_value(vec![source("oc", "opencode", &root)], vec!["oc"], &cache),
+    );
+    let parsed = load_config(&config).unwrap();
+    index_all(&parsed, None, false).unwrap();
+
+    let check = |suffix: &str| {
+        let text = search(
+            &config,
+            json!({"query": "auditneedle", "mode": "exact", "sources": ["oc"],
+                   "kinds": ["text"], "limit": 10}),
+        );
+        assert_eq!(results(&text).len(), 1, "{suffix} text: {text}");
+        assert!(
+            hits_for(&text, "s-notitle").len() == 1,
+            "{suffix} titleless text: {text}"
+        );
+        let tool = search(
+            &config,
+            json!({"query": "auditneedle", "mode": "exact", "sources": ["oc"],
+                   "kinds": ["tool_output"], "limit": 10}),
+        );
+        assert_eq!(results(&tool).len(), 1, "{suffix} tool_output: {tool}");
+        assert!(
+            hits_for(&tool, "s-tool").len() == 1,
+            "{suffix} tool session: {tool}"
+        );
+        let input = search(
+            &config,
+            json!({"query": "plain", "mode": "exact", "sources": ["oc"],
+                   "kinds": ["tool_input"], "limit": 10}),
+        );
+        assert_eq!(results(&input).len(), 1, "{suffix} tool_input: {input}");
+        let interactive = search(
+            &config,
+            json!({"query": "auditneedle", "mode": "exact", "sources": ["oc"],
+                   "session_kinds": ["interactive"], "limit": 10}),
+        );
+        assert_eq!(
+            results(&interactive).len(),
+            2,
+            "{suffix} interactive: {interactive}"
+        );
+        let worker = search(
+            &config,
+            json!({"query": "auditneedle", "mode": "exact", "sources": ["oc"],
+                   "session_kinds": ["worker"], "limit": 10}),
+        );
+        assert!(results(&worker).is_empty(), "{suffix} worker: {worker}");
+    };
+    check("index");
+    std::fs::remove_file(index_path(&cache, "oc")).unwrap();
+    check("fallback");
+}
+
 
 fn fallback_filter_config(env: &support::TestEnv) -> (PathBuf, PathBuf) {
     let root = env.root("oc-fallback-verify");

@@ -96,10 +96,16 @@ impl LegacyReader {
                         continue;
                     }
                     health.record(bytes.len() as u64);
+                    let role = value
+                        .get("role")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
                     messages.push((
                         timestamp_of(&value, "time", "created"),
                         id.to_string(),
                         path,
+                        role,
                     ));
                 }
                 Err(_) => health.error(),
@@ -108,7 +114,7 @@ impl LegacyReader {
         messages.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
         let mut parts = Vec::new();
-        for (_, message_id, _) in messages {
+        for (_, message_id, _, role) in messages {
             let part_dir = self.storage.join("part").join(&message_id);
             let mut part_files = list_json_files(&part_dir)?;
             part_files.sort();
@@ -151,7 +157,7 @@ impl LegacyReader {
                             rel_path,
                             schema_gen: SCHEMA_JSON_LEGACY_V1,
                             data: PartData::Block(value.clone()),
-                            message_type: String::new(),
+                            message_type: role.clone(),
                             row_sha256: sha256_hex(&bytes),
                             time_created: timestamp_of(&value, "time", "created"),
                             sort_id: id.to_string(),
