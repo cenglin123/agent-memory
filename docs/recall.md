@@ -1059,7 +1059,9 @@ whole part projection (`/content/{i}`).
 限制（预期行为）：按密钥原文检索**搜不到**——索引里没有这些字符；相邻的正常词
 仍可检索。`memory_search` 返回的 `snippet`、`title`、`related.title` 在所有路径
 （索引、`scan_fallback`、`legacy`、归档与各 provider 直接扫描）都先经过同一个
-Redactor；`memory_read` 是显式 ref 读取，仍返回源原文。计数基于 unit：仅有标题、
+Redactor；片段窗口在完整文本上计算敏感区间后再校验：窗口若只覆盖私钥块正文而
+`BEGIN` 在窗口外，整段片段直接替换为 `private-key-****`，不保留部分字符。
+`memory_read` 是显式 ref 读取，仍返回源原文。计数基于 unit：仅有标题、
 没有可投影消息的会话，其标题虽被掩码，但不计入 `redacted_units` /
 `redacted_fields`。`index --json` 的每个 source 与顶层、
 以及 `index-health --json` 都报告 `redacted_units` / `redacted_fields`（被掩码的

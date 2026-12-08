@@ -109,6 +109,17 @@ fn build_fixture(env: &support::TestEnv) -> PathBuf {
     root
 }
 
+fn insert_text_message(root: &Path, id: &str, seq: i64, text: &str) {
+    let db = root.join("opencode.db");
+    let conn = Connection::open(db).unwrap();
+    conn.execute(
+        "INSERT INTO session_message(id, session_id, seq, type, time_created, time_updated, data) \
+         VALUES (?1, 's-cred', ?2, 'user', ?2, ?2, ?3)",
+        rusqlite::params![id, seq, serde_json::to_string(&json!({"text": text})).unwrap()],
+    )
+    .unwrap();
+}
+
 fn config_value(root: &Path, cache: &Path) -> Value {
     json!({
         "version": 2,
@@ -407,6 +418,53 @@ fn a_jsonl_session_title_with_a_secret_is_masked() {
         json!({"query": "needleclaude", "mode": "exact", "sources": ["cc"], "limit": 10}),
     );
     assert_eq!(response["results"].as_array().map(Vec::len), Some(1), "{response}");
+}
+
+#[test]
+fn legacy_snippet_windows_never_leak_an_unbounded_private_key_body() {
+    let env = support::TestEnv::new();
+    let root = build_fixture(&env);
+    let before = format!("beforeword{}", "x".repeat(200));
+    let key = format!(
+        "-----BEGIN RSA PRIVATE KEY-----\n{}midword{}\n-----END RSA PRIVATE KEY-----",
+        "A".repeat(100),
+        "B".repeat(100)
+    );
+    let after = format!("{}afterword", "y".repeat(200));
+    let text = format!("{before} {key}tailword{after}");
+    insert_text_message(&root, "m-key", 20, &text);
+    let cache = env.root("cache");
+    let config = write_config(&env, &root, &cache, json!({}));
+    index_all(&load_config(&config).unwrap(), None, false).unwrap();
+
+    for (query, visible) in [
+        ("beforeword", true),
+        ("midword", false),
+        ("afterword", true),
+        ("tailword", false),
+    ] {
+        let response = search(
+            &config,
+            json!({
+                "query": query, "mode": "legacy", "sources": ["oc"],
+                "limit": 10, "snippet_bytes": 80
+            }),
+        );
+        let results = response["results"].as_array().expect("results");
+        assert!(!results.is_empty(), "{query}: {response}");
+        let snippet = results[0]["snippet"].as_str().unwrap_or_default();
+        assert!(
+            !snippet.contains("BEGIN")
+                && !snippet.contains("END RSA")
+                && !snippet.contains("AAAA"),
+            "{query}: key body leaked: {snippet}"
+        );
+        if visible {
+            assert!(snippet.contains(query), "{query}: {snippet}");
+        } else {
+            assert_eq!(snippet, "private-key-****", "{query}: {snippet}");
+        }
+    }
 }
 
 #[test]

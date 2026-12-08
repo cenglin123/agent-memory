@@ -206,6 +206,22 @@ pub fn snippet(text: &str, first_byte: usize, hit_len: usize, limit: usize) -> (
     if text.is_empty() {
         return (String::new(), false);
     }
+    let (start, end) = snippet_bounds(text, first_byte, hit_len, limit);
+    let bytes = text.as_bytes();
+    let truncated = start > 0 || end < bytes.len();
+    // The window is chosen first. A credential whose BEGIN line is outside the
+    // window would be invisible to a regex over the window alone, so the
+    // decision uses spans computed over the *full* text: any overlap replaces
+    // the whole window with its mask.
+    let display = match crate::recall::fulltext::redact::mask_for_window(text, start, end) {
+        Some(mask) => mask.to_string(),
+        None => text[start..end].to_string(),
+    };
+    (display, truncated)
+}
+
+/// The byte window [`snippet`] will display.
+fn snippet_bounds(text: &str, first_byte: usize, hit_len: usize, limit: usize) -> (usize, usize) {
     let bytes = text.as_bytes();
     let limit = limit.max(1);
     let hit_start = first_byte.min(bytes.len());
@@ -238,16 +254,17 @@ pub fn snippet(text: &str, first_byte: usize, hit_len: usize, limit: usize) -> (
     // Prefer a line boundary for the window end when one exists inside the
     // window (long single lines keep the byte cut instead).
     if end < bytes.len() && end > hit_end {
-        if let Some(index) = bytes[hit_end..end].iter().rposition(|byte| *byte == b'\n') {
+        if let Some(index) = bytes[hit_end..end]
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+        {
             end = hit_end + index + 1;
         }
     }
     if end < start {
         end = start;
     }
-    let snippet = text[start..end].to_string();
-    let truncated = start > 0 || end < bytes.len();
-    (snippet, truncated)
+    (start, end)
 }
 
 /// Distinct, order-preserving set of the terms found in a text (diagnostics).
@@ -295,6 +312,96 @@ mod tests {
         assert_eq!(found.first_byte, 3);
         assert_eq!(found.first_term_len, 4);
         assert!(lexical_match(&fold_ascii("nothing here"), &terms).is_none());
+    }
+
+    #[test]
+    fn snippet_window_is_masked_when_it_only_sees_the_private_key_body() {
+        use crate::recall::fulltext::redact::{activate_redactor, Redactor};
+        let _guard = activate_redactor(Redactor::builtin());
+        let before = format!("beforeword{}", "x".repeat(200));
+        let key = format!(
+            "-----BEGIN RSA PRIVATE KEY-----\n{}midword{}\n-----END RSA PRIVATE KEY-----",
+            "A".repeat(100),
+            "B".repeat(100)
+        );
+        let after = format!("{}afterword", "y".repeat(200));
+        let text = format!("{before} {key} {after}");
+
+        let limit = 60;
+        let at = |needle: &str| text.find(needle).unwrap();
+        let cases = [
+            ("beforeword", at("beforeword"), true),
+            ("midword", at("midword"), false),
+            ("afterword", at("afterword"), true),
+            ("-----END RSA PRIVATE KEY-----", at("-----END RSA PRIVATE KEY-----"), false),
+        ];
+        for (needle, first_byte, visible) in cases {
+            let (display, _) = snippet(&text, first_byte, needle.len().min(limit), limit);
+            assert!(
+                !display.contains("BEGIN") && !display.contains("END RSA") && !display.contains("AAAA"),
+                "the key body must not survive the window: {display:?}"
+            );
+            if visible {
+                assert!(display.contains(needle), "{display:?}");
+            } else {
+                assert_eq!(display, "private-key-****", "{display:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn snippet_window_is_masked_for_token_credentials() {
+        use crate::recall::fulltext::redact::{activate_redactor, Redactor};
+        let _guard = activate_redactor(Redactor::builtin());
+        let secret = "sk-abcdefghijklmnopqrstuvwx";
+        let text = format!("{} {secret} {}", "x".repeat(200), "y".repeat(200));
+        let limit = 40;
+        // Hit inside the token: the window is replaced whole.
+        let (inside, _) = snippet(&text, text.find(secret).unwrap() + 5, 0, limit);
+        assert_eq!(inside, "sk-****");
+        // A word outside the token is still readable.
+        let marker = format!("markerword{}", "y".repeat(200));
+        let text2 = format!("{marker} {secret} {}", "z".repeat(200));
+        let (outside, _) = snippet(&text2, text2.find("markerword").unwrap(), 10, limit);
+        assert!(outside.contains("markerword"), "{outside:?}");
+        assert!(!outside.contains(secret), "{outside:?}");
+    }
+
+    #[test]
+    fn token_credentials_are_masked_at_every_window_position() {
+        use crate::recall::fulltext::redact::{activate_redactor, Redactor};
+        let _guard = activate_redactor(Redactor::builtin());
+        let secret_cases = [
+            ("sk-abcdefghijklmnopqrstuvwx", "sk-****"),
+            ("ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345", "ghp_****"),
+            (
+                "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+                "jwt-****",
+            ),
+        ];
+        let limit = 40;
+        for (secret, mask) in secret_cases {
+            let text = format!("beforeword{} {secret} {}afterword", "x".repeat(100), "y".repeat(100));
+            let start = text.find(secret).unwrap();
+            let end = start + secret.len();
+            // Window well before, well after, inside, and sitting on the tail.
+            let cases = [
+                (start - 60, false),
+                (end + 20, false),
+                (start + 5, true),
+                (end, true),
+            ];
+            for (first_byte, masked) in cases {
+                let (display, _) = snippet(&text, first_byte, 0, limit);
+                assert!(
+                    !display.contains(secret),
+                    "secret leaked at {first_byte}: {display:?}"
+                );
+                if masked {
+                    assert_eq!(display, mask, "first_byte {first_byte}");
+                }
+            }
+        }
     }
 
     #[test]

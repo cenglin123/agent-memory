@@ -32,6 +32,8 @@
 
 use regex::Regex;
 use std::borrow::Cow;
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 use crate::recall::contract::RecallError;
@@ -88,6 +90,79 @@ fn mask_for(captures: &regex::Captures<'_>) -> String {
     } else {
         "AKIA****".to_string()
     }
+}
+
+/// One credential span in the source text. `mask` is the fixed replacement the
+/// index uses; a truncated display window that intersects the span is replaced
+/// with it whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SensitiveSpan {
+    pub start: usize,
+    pub end: usize,
+    pub mask: &'static str,
+}
+
+/// Mask kind of a built-in match, without the boundary character consumed by
+/// the `sk-` alternative (a span starts at the `sk` token itself).
+fn span_mask(captures: &regex::Captures<'_>) -> &'static str {
+    if captures.name("private_key").is_some() || captures.name("private_orphan").is_some() {
+        "private-key-****"
+    } else if captures.name("jwt").is_some() {
+        "jwt-****"
+    } else if captures.name("sk").is_some() {
+        "sk-****"
+    } else if captures.name("ghp").is_some() {
+        "ghp_****"
+    } else if captures.name("github_pat").is_some() {
+        "github_pat-****"
+    } else {
+        "AKIA****"
+    }
+}
+
+thread_local! {
+    /// The redactor of the search currently running on this thread. Provider
+    /// scans call `text::snippet` deep inside their loops; carrying the
+    /// configuration explicitly through every signature would be noise, and a
+    /// per-search stack also nests correctly (pointer calls search).
+    static ACTIVE: RefCell<Vec<Rc<Redactor>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// RAII guard for [`activate_for_thread`].
+pub struct ActiveRedaction;
+
+/// Activate the configured redactor for the current thread until the guard is
+/// dropped. `run_source` installs one per source, including inside the search
+/// worker threads.
+pub fn activate_for_thread(config: &crate::recall::config::RecallConfig) -> ActiveRedaction {
+    activate_redactor(Redactor::from_config(config).unwrap_or_else(|_| Redactor::builtin()))
+}
+
+/// Activate an already-built redactor (tests and callers without a full
+/// configuration).
+pub fn activate_redactor(redactor: Redactor) -> ActiveRedaction {
+    ACTIVE.with(|stack| stack.borrow_mut().push(Rc::new(redactor)));
+    ActiveRedaction
+}
+
+impl Drop for ActiveRedaction {
+    fn drop(&mut self) {
+        ACTIVE.with(|stack| {
+            stack.borrow_mut().pop();
+        });
+    }
+}
+
+fn active_redactor() -> Option<Rc<Redactor>> {
+    ACTIVE.with(|stack| stack.borrow().last().cloned())
+}
+
+/// Mask for a display window `[start, end)` of `full`, or `None` when the window
+/// is safe. Used by `text::snippet` after it has chosen the window, so a
+/// credential whose anchor line is outside the window is still caught.
+pub fn mask_for_window(full: &str, start: usize, end: usize) -> Option<&'static str> {
+    let redactor = active_redactor()?;
+    redactor.window_mask(full, start, end)
 }
 
 /// Fingerprint of the configured pattern list plus the rule generation. It is
@@ -159,6 +234,57 @@ impl Redactor {
     /// compared on every build.
     pub fn patterns_sha256(&self) -> &str {
         &self.patterns_sha256
+    }
+
+    /// Credential spans in `text`, with the mask each one would be replaced by.
+    /// A caller that truncates `text` to a window uses this to decide whether
+    /// the window is safe to display: a window that only overlaps the *body* of
+    /// a private key (BEGIN outside the window) must still be hidden.
+    pub fn sensitive_spans(&self, text: &str) -> Vec<SensitiveSpan> {
+        if !self.enabled || text.is_empty() {
+            return Vec::new();
+        }
+        let mut spans = Vec::new();
+        let pattern = default_pattern();
+        for captures in pattern.captures_iter(text) {
+            let start = captures
+                .name("sk")
+                .map(|group| group.start())
+                .or_else(|| captures.get(0).map(|group| group.start()))
+                .unwrap_or(0);
+            let end = captures
+                .get(0)
+                .map(|group| group.end())
+                .unwrap_or(start);
+            spans.push(SensitiveSpan {
+                start,
+                end,
+                mask: span_mask(&captures),
+            });
+        }
+        for custom in &self.custom {
+            for found in custom.find_iter(text) {
+                spans.push(SensitiveSpan {
+                    start: found.start(),
+                    end: found.end(),
+                    mask: CUSTOM_MASK,
+                });
+            }
+        }
+        spans.sort_by_key(|span| span.start);
+        spans
+    }
+
+    /// The mask to show when `[start, end)` intersects any credential span.
+    /// The whole window is replaced; partial characters are never retained.
+    pub fn window_mask(&self, text: &str, start: usize, end: usize) -> Option<&'static str> {
+        if start >= end {
+            return None;
+        }
+        self.sensitive_spans(text)
+            .into_iter()
+            .find(|span| span.start < end && span.end > start)
+            .map(|span| span.mask)
     }
 
     /// Mask every credential in `text`, returning the rewritten string and the

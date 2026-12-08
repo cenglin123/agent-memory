@@ -1000,6 +1000,10 @@ fn run_source(
     semantic_query: &crate::recall::semantic::SemanticQuery,
     config_path: Option<&Path>,
 ) -> SourceOutcome {
+    // Search providers build display snippets from full source text; the
+    // active redactor lets `text::snippet` check the chosen window against the
+    // credential spans of that full text.
+    let _redaction = crate::recall::fulltext::redact::activate_for_thread(config);
     let mut outcome = run_source_inner(
         config,
         source,

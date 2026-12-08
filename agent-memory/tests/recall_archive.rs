@@ -1173,6 +1173,61 @@ fn archive_budget_truncation_is_explicit_and_not_an_error() {
     assert_eq!(response.exit_code, 10);
 }
 
+#[test]
+fn archive_scan_snippet_masks_a_private_key_window() {
+    let fixture = fixture();
+    let before = format!("beforeword{}", "x".repeat(200));
+    let key = format!(
+        "-----BEGIN RSA PRIVATE KEY-----\n{}midword{}\n-----END RSA PRIVATE KEY-----",
+        "A".repeat(100),
+        "B".repeat(100)
+    );
+    let after = format!("{}afterword", "y".repeat(200));
+    let text = format!("{before} {key}tailword{after}");
+    let path = write_jsonl(
+        &fixture,
+        "redaction.jsonl",
+        &[support::codex_meta("s-redact"), support::codex_user(&text)],
+    );
+    capture(&fixture, &path, "public");
+    let env = support::TestEnv::new();
+    let config = v2_config(
+        &env,
+        "archive-redaction.json",
+        vec![archive_source(&fixture)],
+        vec!["ar"],
+        "public",
+    );
+
+    for (query, visible) in [
+        ("beforeword", true),
+        ("midword", false),
+        ("afterword", true),
+        ("tailword", false),
+    ] {
+        let response = search(
+            &config,
+            json!({
+                "query": query, "mode": "legacy", "sources": ["ar"],
+                "limit": 10, "snippet_bytes": 80
+            }),
+        );
+        assert!(!response.results.is_empty(), "{query}: {response:?}");
+        let snippet = &response.results[0].snippet;
+        assert!(
+            !snippet.contains("BEGIN")
+                && !snippet.contains("END RSA")
+                && !snippet.contains("AAAA"),
+            "{query}: key body leaked: {snippet}"
+        );
+        if visible {
+            assert!(snippet.contains(query), "{query}: {snippet}");
+        } else {
+            assert_eq!(snippet, "private-key-****", "{query}: {snippet}");
+        }
+    }
+}
+
 fn source_status<'a>(
     response: &'a SearchResponse,
     source_id: &str,

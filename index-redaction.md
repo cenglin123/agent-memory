@@ -9,7 +9,7 @@
 5. `range_sha256` / `row_sha256` 保留按源文本计算的单向哈希，`memory_read` 因此仍返回原文。
 6. `index --json`（每源与顶层）和 `index-health --json` 输出 `redacted_units` / `redacted_fields`，不泄露命中内容。
 7. `INDEX_SCHEMA_VERSION` 升到 5，旧索引自动重建；脱敏身份进入索引 `meta`，修复 `redact:false→true` 复用旧明文的问题。
-8. 新增 9 个集成测试与 11 个单元测试；搜索结果（index / scan_fallback / legacy / provider 直扫）的 snippet/title/related.title 统一掩码；全量 `cargo test --offline --tests` 通过。
+8. 新增 11 个集成测试与 14 个单元测试；搜索结果（index / scan_fallback / legacy / provider 直扫）的 snippet/title/related.title 统一掩码，片段窗口按全文敏感区间校验；全量 `cargo test --offline --tests` 通过。
 
 ## 设计
 
@@ -120,7 +120,8 @@ user 正文、tool input、tool output、reasoning、私钥块）。
 | `memory_read` 返回原文 | 用命中 ref 回读，segment 文本含原始 `sk-` 串 |
 | 重复索引幂等 | 第二次 `index` 状态 `unchanged`，`source_digest` 前后相等 |
 | `redact:false` 对照 | 配置关闭后索引内能搜到原串，证明上述断言不是恒真 |
-| 搜索输出 0 明文 | `exact` / `auto` / `legacy` / 索引 stale 后的 `scan_fallback` 均断言返回 JSON 中 0 明文（snippet/title/related.title 统一经 Redactor） |
+| 搜索输出 0 明文 | `exact` / `auto` / `legacy` / 索引 stale 后的 `scan_fallback` 均断言返回 JSON 中 0 明文；`legacy` 与独立 `archive` 词法扫描各用「私钥块 + 前后 200 字符」的 fixture，窗口落在块前/块中/块尾/块后四种位置，片段均 0 明文 |
+| 窗口不泄漏私钥正文 | `text.rs` 单元测试覆盖 sk/ghp/JWT 的窗口前、中、尾、后四种位置；私钥块 `BEGIN` 在窗口外时整段片段替换为 `private-key-****` |
 | 开关回切触发重建 | `redact:false` 建索引 → 改 `true` 再 `index`：`rebuilt`、`reason=redaction_changed`、索引与检索结果不再含原串 |
 | 计数正确 | 构建报告与 `index-health --json` 的 `redacted_units/fields` 一致 |
 | 自定义模式与校验 | 合法模式被接受；坏正则/空串/空匹配被拒绝 |
