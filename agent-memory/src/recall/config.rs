@@ -127,6 +127,10 @@ pub struct SourceConfig {
     /// Hermes `diagnostics.carrier` switches. Default: carrier observation on,
     /// identity failures non-blocking, no whole-tree window.
     pub carrier: CarrierOptions,
+    /// Free-text note on why this entry is configured the way it is (for
+    /// example `credential-bearing` for `index:false`). It never changes
+    /// behavior; `index-health` and `source_status[].reason` surface it.
+    pub reason: Option<String>,
 }
 
 /// `sources[].diagnostics.carrier` (§3.6 / §7.1).
@@ -763,7 +767,7 @@ fn parse_source(value: &Value, index: usize, v2: bool) -> Result<SourceConfig, R
             "archive sources are only allowed in configuration version 2",
         ));
     }
-    let mut allowed = vec!["source_id", "kind", "root", "enabled", "index"];
+    let mut allowed = vec!["source_id", "kind", "root", "enabled", "index", "reason"];
     if matches!(kind, SourceKind::Opencode | SourceKind::Codex) {
         allowed.push("db");
         allowed.push("storage");
@@ -920,6 +924,7 @@ fn parse_source(value: &Value, index: usize, v2: bool) -> Result<SourceConfig, R
             .as_bool()
             .ok_or_else(|| invalid_type(&format!("{path}.index"), "boolean"))?,
     };
+    let reason = parse_source_reason(map, &path)?;
 
     let db = optional_path(map, "db", &path)?;
     let storage = optional_path(map, "storage", &path)?;
@@ -961,7 +966,37 @@ fn parse_source(value: &Value, index: usize, v2: bool) -> Result<SourceConfig, R
         key,
         extra_files,
         carrier,
+        reason,
     })
+}
+
+/// `sources[].reason`: optional free text explaining a deliberate
+/// configuration choice. Blank values are rejected (omit the key instead) and
+/// the limit is 200 characters.
+fn parse_source_reason(
+    map: &Map<String, Value>,
+    path: &str,
+) -> Result<Option<String>, RecallError> {
+    let Some(value) = map.get("reason") else {
+        return Ok(None);
+    };
+    let key = format!("{path}.reason");
+    let raw = value.as_str().ok_or_else(|| invalid_type(&key, "string"))?;
+    if raw.trim().is_empty() {
+        return Err(RecallError::invalid(
+            &key,
+            "empty_value",
+            "reason must not be blank; omit the key instead",
+        ));
+    }
+    if raw.chars().count() > 200 {
+        return Err(RecallError::invalid(
+            &key,
+            "too_long",
+            "reason must be at most 200 characters",
+        ));
+    }
+    Ok(Some(raw.to_string()))
 }
 
 /// `sources[].diagnostics.carrier`: two booleans, unknown keys rejected so a

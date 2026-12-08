@@ -627,6 +627,9 @@ pub fn health_report_with_path(
     let mut out = Map::new();
     out.insert("source_id".into(), json!(source.source_id));
     out.insert("source_kind".into(), json!(source.kind.as_str()));
+    if let Some(reason) = &source.reason {
+        out.insert("reason".into(), json!(reason));
+    }
     out.insert(
         "thresholds".into(),
         json!({

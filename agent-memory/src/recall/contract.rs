@@ -614,7 +614,9 @@ pub fn is_degraded(status: &str) -> bool {
     DEGRADED_STATUSES.contains(&status)
 }
 
-/// Source status element schema: exactly `{source_id, status, code?, detail?}`.
+/// Source status element schema: exactly `{source_id, status, code?, detail?,
+/// reason?}`. `reason` is the configured `sources[].reason` and is omitted
+/// unless the configuration sets it.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct SourceStatus {
     pub source_id: String,
@@ -623,6 +625,11 @@ pub struct SourceStatus {
     pub code: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<serde_json::Value>,
+    /// The configured `sources[].reason` for this source, when present. It is
+    /// configuration context, not a runtime failure reason (that stays in
+    /// `detail.reason`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 impl SourceStatus {
@@ -632,6 +639,7 @@ impl SourceStatus {
             status,
             code: None,
             detail: None,
+            reason: None,
         }
     }
 
@@ -642,6 +650,11 @@ impl SourceStatus {
 
     pub fn with_detail(mut self, detail: serde_json::Value) -> Self {
         self.detail = Some(detail);
+        self
+    }
+
+    pub fn with_reason(mut self, reason: impl Into<String>) -> Self {
+        self.reason = Some(reason.into());
         self
     }
 }

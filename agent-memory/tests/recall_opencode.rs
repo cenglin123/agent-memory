@@ -936,7 +936,7 @@ fn search_envelope_has_exactly_the_frozen_keys() {
     let status = &value["source_status"][0];
     for key in status.as_object().unwrap().keys() {
         assert!(
-            ["source_id", "status", "code", "detail"].contains(&key.as_str()),
+            ["source_id", "status", "code", "detail", "reason"].contains(&key.as_str()),
             "unexpected source_status key {key}"
         );
     }

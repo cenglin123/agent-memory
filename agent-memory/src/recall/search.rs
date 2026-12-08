@@ -904,12 +904,15 @@ pub fn memory_search_with_path_and_request(
         .iter()
         .map(|index| {
             let outcome = &outcomes[*index];
-            let mut entry = SourceStatus::new(outcome.source_id.clone(), outcome.exit_status());
-            if let Some(code) = outcome.effective_code() {
-                entry = entry.with_code(code);
-            }
-            if let Some(detail) = &outcome.detail {
-                entry = entry.with_detail(detail.clone());
+            let mut entry = outcome.source_status();
+            // Configuration context: why this source is (or is not) indexed.
+            // It is independent of the runtime status and stays out of
+            // `detail.reason`, which reports a transient failure.
+            if let Some(reason) = config
+                .source(&outcome.source_id)
+                .and_then(|source| source.reason.as_deref())
+            {
+                entry = entry.with_reason(reason);
             }
             entry
         })

@@ -235,7 +235,7 @@ def validate_config(obj, label='recall.json'):
             raise ValueError(where + '.kind must be one of ' + ', '.join(KINDS))
         if version == 1 and kind == 'archive':
             raise ValueError(where + '.kind archive is only allowed in configuration version 2')
-        unknown = set(source) - SOURCE_KEYS[kind] - {'index'}
+        unknown = set(source) - SOURCE_KEYS[kind] - {'index', 'reason'}
         if unknown:
             raise ValueError(where + ' has unknown keys for kind %s: %s' % (kind, ', '.join(sorted(unknown))))
         sid = source.get('source_id')
@@ -249,6 +249,14 @@ def validate_config(obj, label='recall.json'):
             raise ValueError(where + '.enabled must be a boolean')
         if 'index' in source and type(source['index']) is not bool:
             raise ValueError(where + '.index must be a boolean')
+        if 'reason' in source:
+            reason = source['reason']
+            if not isinstance(reason, str):
+                raise ValueError(where + '.reason must be a string')
+            if not reason.strip():
+                raise ValueError(where + '.reason must not be blank')
+            if len(reason) > 200:
+                raise ValueError(where + '.reason must be at most 200 characters')
         if source['enabled']:
             enabled.add(sid)
         if kind == 'docs':

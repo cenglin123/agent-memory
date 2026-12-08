@@ -1,5 +1,15 @@
 # 变更记录
 
+## 2026-12-08
+
+### 源级 reason 标注
+
+#### 变更内容
+- `sources[]` 新增可选 `reason`（1–200 字符，所有 `kind` 均接受；空白、非字符串、超长分别报 `empty_value` / `invalid_type` / `too_long`）；仅作文档说明，不改变索引与查询行为，未知键仍拒绝
+- `index-health --json` 顶层带出 `reason`；`memory_search` 的 `source_status[]` 增加可省略的 `reason`，与运行时 `detail.reason` 分开
+- 旧配置（无该字段）解析与输出不变；`CONTRACT_VERSION` 保持 4，因为未配置时新键不出现；文档见 `docs/recall.md`「agent-memory index」
+- 安装器 `assets/scripts/recall_onboarding.py` 的配置校验同步接受并校验 `reason`，重装不会拒绝或丢弃该字段
+
 ## 2026-12-07
 
 ### agent-memory 0.3.2

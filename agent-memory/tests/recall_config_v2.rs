@@ -454,6 +454,65 @@ fn onboarding_generates_v2_and_the_binary_loads_and_searches_it() {
 }
 
 #[test]
+fn onboarding_accepts_and_preserves_source_reason() {
+    let env = support::TestEnv::new();
+    let user_root = env.path().join("home-reason");
+    std::fs::create_dir_all(user_root.join(".agent-memory").join("bin")).unwrap();
+    std::fs::write(
+        user_root
+            .join(".agent-memory")
+            .join("bin")
+            .join("agent-memory.exe"),
+        b"stub",
+    )
+    .unwrap();
+    let vault = fixture_vault(&env, "reason", &user_root);
+    let config_path = user_root.join(".agent-memory").join("recall.json");
+
+    let output = run_onboarding(&user_root, &vault, false);
+    assert!(output.status.success(), "initial onboarding failed");
+
+    let mut raw: Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+    raw["sources"][0]["index"] = json!(false);
+    raw["sources"][0]["reason"] = json!("credential-bearing");
+    std::fs::write(&config_path, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+
+    // Re-running the installer must accept the key and keep it on rewrite.
+    let output = run_onboarding(&user_root, &vault, false);
+    assert!(
+        output.status.success(),
+        "onboarding rejected reason: {}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let raw: Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(raw["sources"][0]["reason"], json!("credential-bearing"));
+    assert_eq!(raw["sources"][0]["index"], json!(false));
+
+    // The Python validator mirrors the Rust parser on blank and length.
+    for (value, message) in [
+        (json!("   "), "reason must not be blank"),
+        (
+            json!("界".repeat(201)),
+            "reason must be at most 200 characters",
+        ),
+    ] {
+        let mut invalid: Value =
+            serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+        invalid["sources"][0]["reason"] = value;
+        std::fs::write(&config_path, serde_json::to_vec_pretty(&invalid).unwrap()).unwrap();
+        let output = run_onboarding(&user_root, &vault, false);
+        assert!(!output.status.success(), "invalid reason must be rejected");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains(message),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
 fn onboarding_preserves_v1_byte_for_byte_until_explicit_migration() {
     let env = support::TestEnv::new();
     let user_root = env.path().join("home-v1");

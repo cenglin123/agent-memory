@@ -869,6 +869,38 @@ An opted-out live source reports `skipped_index_opt_out` with zero rows and
 no writes; existing caches are left in place. A non-boolean value is
 `INVALID_REQUEST` (`invalid_type` at `sources[n].index`).
 
+Every `sources[]` entry, whatever its `kind`, may carry an optional `reason`
+string of 1–200 characters. It records why the entry is configured that way and
+never changes behavior: `credential-bearing`, `manual-opt-out`, `archived` and
+`read-only` are the recommended values, but any non-blank text is accepted; a
+blank value, a non-string or more than 200 characters is `INVALID_REQUEST`
+(`empty_value` / `invalid_type` / `too_long` at `sources[n].reason`). The
+annotation is visible where the decision matters:
+
+- `agent-memory index-health --json` returns it as a top-level `reason`.
+- `memory_search` returns it as `source_status[].reason` beside `source_id` and
+  `status`; the key is omitted when no `reason` is configured. This is
+  configuration context, not a runtime failure: a transient cause still appears
+  in `detail.reason`, which is a separate field.
+- An old configuration without the key parses and reports exactly as before,
+  and unknown sibling keys are still rejected.
+
+`agent-memory index`'s per-source report has its own `reason` field for the
+skip/build cause (`index_false`, `eval_in_progress`, …). That is not the
+configuration `sources[].reason` described above; join the two reports on
+`source_id` and keep the namespaces separate.
+
+```json
+{
+  "source_id": "codex",
+  "kind": "codex",
+  "root": "<user-home>/.codex",
+  "enabled": true,
+  "index": false,
+  "reason": "credential-bearing"
+}
+```
+
 Configure Hermes in the same `recall.json` as other sources and set
 `"index": false` to keep its live queries available through the default MCP
 without maintaining its cache. No separate MCP entry is required for one

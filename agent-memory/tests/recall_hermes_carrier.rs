@@ -1139,6 +1139,7 @@ fn a19_e1_diagnostic_does_not_leak_absolute_aux_rel() {
         key: None,
         extra_files: Vec::new(),
         carrier: CarrierOptions::default(),
+        reason: None,
     };
     let state = agent_memory::recall::carrier::diagnostic_path_state(&source);
     let aux = state["aux"][0]["rel"].as_str().unwrap();
