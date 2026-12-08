@@ -216,6 +216,13 @@ pub struct RecallConfig {
     /// Optional freshness thresholds; every field has a default, so a
     /// configuration without this object behaves exactly as before.
     pub freshness: FreshnessConfig,
+    /// Index-time credential masking (default `true`). When `false`, source text
+    /// is written to the full-text cache verbatim — a deliberate, documented
+    /// opt-out that exposes any pasted credential to every index reader.
+    pub redact: bool,
+    /// Extra regular expressions appended to the built-in credential patterns.
+    /// They add coverage; they can never remove a default pattern.
+    pub redact_patterns: Vec<String>,
 }
 
 /// `freshness` thresholds (plan §0.6.3 / §2.1). Durations are seconds.
@@ -385,7 +392,7 @@ impl RecallConfig {
         // by a newer installer). A spelling variant of a known key is still an
         // error, and v1 stays strict.
         const V1_TOP_KEYS: [&str; 4] = ["version", "sources", "source_order", "interpreter"];
-        const V2_TOP_KEYS: [&str; 8] = [
+        const V2_TOP_KEYS: [&str; 10] = [
             "version",
             "sources",
             "source_order",
@@ -394,6 +401,8 @@ impl RecallConfig {
             "telemetry",
             "cache_root",
             "freshness",
+            "redact",
+            "redact_patterns",
         ];
         let mut unsupported_keys: Vec<String> = Vec::new();
         if v2 {
@@ -597,6 +606,11 @@ impl RecallConfig {
         } else {
             FreshnessConfig::default()
         };
+        let (redact, redact_patterns) = if v2 {
+            parse_redaction(top)?
+        } else {
+            (true, Vec::new())
+        };
 
         Ok(RecallConfig {
             version,
@@ -609,8 +623,36 @@ impl RecallConfig {
             unsupported_sources,
             unsupported_keys,
             freshness,
+            redact,
+            redact_patterns,
         })
     }
+}
+
+/// `redact` (boolean, default `true`) and `redact_patterns` (array of regular
+/// expressions appended to the built-in credential masks).
+fn parse_redaction(top: &Map<String, Value>) -> Result<(bool, Vec<String>), RecallError> {
+    let redact = match top.get("redact") {
+        None => true,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(invalid_type("redact", "boolean")),
+    };
+    let redact_patterns = match top.get("redact_patterns") {
+        None => Vec::new(),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for (index, item) in items.iter().enumerate() {
+                let raw = item
+                    .as_str()
+                    .ok_or_else(|| invalid_type(&format!("redact_patterns[{index}]"), "string"))?;
+                crate::recall::fulltext::redact::compile_custom(raw, index)?;
+                out.push(raw.to_string());
+            }
+            out
+        }
+        Some(_) => return Err(invalid_type("redact_patterns", "array")),
+    };
+    Ok((redact, redact_patterns))
 }
 
 fn parse_freshness(value: Option<&Value>) -> Result<FreshnessConfig, RecallError> {

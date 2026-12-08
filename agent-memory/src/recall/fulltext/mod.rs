@@ -9,7 +9,7 @@
 //! key; `agent-memory index` refuses to run without it, and
 //! `memory_search`/`memory_read` only ever open an existing file read-only.
 //!
-//! Layout (`schema_version = 4`):
+//! Layout (`schema_version = 5`):
 //!
 //! ```text
 //! meta(key, value)                     schema/source identity + watermark
@@ -45,6 +45,7 @@ pub mod fallback;
 pub mod freshness;
 pub mod hybrid;
 pub mod query;
+pub mod redact;
 pub(crate) mod row;
 pub mod stamp;
 pub mod vectors;
@@ -68,8 +69,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// Version 4 indexes the session label: `session_titles` is a second FTS5
 /// table, one row per session, next to the `title UNINDEXED` display copy in
 /// `units`. FTS5 tables cannot gain a column in place, so an index built by
-/// version 3 is dropped and rebuilt like any other layout change.
-pub const INDEX_SCHEMA_VERSION: u32 = 4;
+/// version 3 is dropped and rebuilt like any other layout change. Version 5
+/// masks credentials at index time ([`redact`]); the layout is unchanged but
+/// every pre-5 index may hold plaintext copied from a source, so it is staged
+/// out and rebuilt rather than reused.
+pub const INDEX_SCHEMA_VERSION: u32 = 5;
 
 /// Version of the **archive fallback rules** that add evidence-backed units for
 /// sessions missing from the live source. A different value means archive rows
@@ -403,6 +407,12 @@ impl Unit {
     /// the watermark edge; an unchanged digest lets it skip the delete+insert,
     /// so a repeated build is genuinely a no-op.
     pub fn doc_digest(&self, source_id: &str) -> String {
+        self.doc_digest_with(source_id, &self.text, &self.title)
+    }
+
+    /// The digest over an explicit (already masked) body and label. The writer
+    /// uses this so masking never has to clone the whole unit.
+    pub fn doc_digest_with(&self, source_id: &str, text: &str, title: &str) -> String {
         let canonical = [
             source_id.to_string(),
             self.rel_path.clone(),
@@ -411,7 +421,7 @@ impl Unit {
             self.role.to_string(),
             self.timestamp_ms.to_string(),
             self.session_kind.to_string(),
-            self.title.clone(),
+            title.to_string(),
             self.range_len.to_string(),
             self.range_lines.to_string(),
             self.range_sha256.clone(),
@@ -421,7 +431,7 @@ impl Unit {
             } else {
                 "0".into()
             },
-            self.text.clone(),
+            text.to_string(),
         ]
         .join("\u{1f}");
         sha256_hex(canonical.as_bytes())
@@ -551,6 +561,14 @@ pub struct IndexMeta {
     /// the index (not only in the build report) so a query can disclose that the
     /// index is not a superset of the lexical scan.
     pub skipped_oversize: u64,
+    /// Units in the index with a masked credential field, and the number of
+    /// field values masked (summed from `doc_keys`). Never the matched text.
+    pub redacted_units: u64,
+    pub redacted_fields: u64,
+    /// Redaction identity the rows were written with. A change (toggle or
+    /// pattern set) makes the stored index reuse-unsafe: it may hold plaintext.
+    pub redaction_enabled: bool,
+    pub redaction_patterns_sha256: String,
     /// Source-specific cursor (`sqlite-v2`, `jsonl` or `files`).
     pub watermark: Value,
     /// Stage-2 S5: archive-fallback identity. `None` when the source was
@@ -566,7 +584,11 @@ pub struct IndexMeta {
 }
 
 impl IndexMeta {
-    pub fn new(source: &SourceConfig, watermark: Value) -> IndexMeta {
+    pub fn new(
+        source: &SourceConfig,
+        watermark: Value,
+        redactor: &redact::Redactor,
+    ) -> IndexMeta {
         IndexMeta {
             schema_version: INDEX_SCHEMA_VERSION,
             source_id: source.source_id.clone(),
@@ -578,6 +600,10 @@ impl IndexMeta {
             projector_version: projector_version(source.kind).to_string(),
             newest_unit_ts: 0,
             skipped_oversize: 0,
+            redacted_units: 0,
+            redacted_fields: 0,
+            redaction_enabled: redactor.enabled(),
+            redaction_patterns_sha256: redactor.patterns_sha256().to_string(),
             watermark,
             fallback: None,
             kind_stats: std::collections::BTreeMap::new(),
@@ -645,6 +671,14 @@ impl IndexMeta {
             skipped_oversize: get("skipped_oversize")
                 .and_then(|raw| raw.parse::<u64>().ok())
                 .unwrap_or(0),
+            redacted_units: get("redacted_units")
+                .and_then(|raw| raw.parse::<u64>().ok())
+                .unwrap_or(0),
+            redacted_fields: get("redacted_fields")
+                .and_then(|raw| raw.parse::<u64>().ok())
+                .unwrap_or(0),
+            redaction_enabled: get("redaction_enabled").as_deref() != Some("0"),
+            redaction_patterns_sha256: get("redaction_patterns_sha256").unwrap_or_default(),
             watermark,
             fallback: get("fallback").and_then(|raw| serde_json::from_str(&raw).ok()),
             kind_stats: get("kind_stats")
@@ -667,6 +701,16 @@ impl IndexMeta {
             ("projector_version", self.projector_version.clone()),
             ("newest_unit_ts", self.newest_unit_ts.to_string()),
             ("skipped_oversize", self.skipped_oversize.to_string()),
+            ("redacted_units", self.redacted_units.to_string()),
+            ("redacted_fields", self.redacted_fields.to_string()),
+            (
+                "redaction_enabled",
+                if self.redaction_enabled { "1" } else { "0" }.to_string(),
+            ),
+            (
+                "redaction_patterns_sha256",
+                self.redaction_patterns_sha256.clone(),
+            ),
             (
                 "watermark",
                 serde_json::to_string(&self.watermark).unwrap_or_else(|_| "null".into()),
@@ -723,6 +767,7 @@ CREATE TABLE IF NOT EXISTS doc_keys (
     tool_name TEXT NOT NULL DEFAULT '',
     call_id TEXT NOT NULL DEFAULT '',
     index_sha256 TEXT NOT NULL DEFAULT '',
+    redacted_fields INTEGER NOT NULL DEFAULT 0,
     truncated INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS doc_keys_message ON doc_keys(session_id, message_id);
@@ -813,7 +858,7 @@ pub const NARROW_FINGERPRINT_KEY: &str = "narrow_fingerprint";
 /// `agent`/`model`/`tool_name`/`call_id`/`index_sha256`). The version is
 /// written in the same transaction as the backfill, so a crash rolls both back
 /// and the next open migrates again instead of trusting half-filled columns.
-const NARROW_LAYOUT_VERSION: i64 = 3;
+const NARROW_LAYOUT_VERSION: i64 = 4;
 
 /// Widen the two **narrow** tables (`doc_keys`, `conversation_units`) with the
 /// columns a refresh needs without reading the FTS5 body, and backfill them once.
@@ -891,7 +936,7 @@ fn migrate_narrow_columns(conn: &Connection) -> rusqlite::Result<()> {
 
 /// The v2 narrow columns, in declaration order. `ts`/`title` are v1 and handled
 /// above; these are additive only.
-const PART_METADATA_COLUMNS: [&str; 11] = [
+const PART_METADATA_COLUMNS: [&str; 12] = [
     "kind TEXT NOT NULL DEFAULT ''",
     "message_type TEXT NOT NULL DEFAULT ''",
     "part_type TEXT NOT NULL DEFAULT ''",
@@ -902,6 +947,7 @@ const PART_METADATA_COLUMNS: [&str; 11] = [
     "tool_name TEXT NOT NULL DEFAULT ''",
     "call_id TEXT NOT NULL DEFAULT ''",
     "index_sha256 TEXT NOT NULL DEFAULT ''",
+    "redacted_fields INTEGER NOT NULL DEFAULT 0",
     "truncated INTEGER NOT NULL DEFAULT 0",
 ];
 
@@ -1545,6 +1591,11 @@ pub fn open_writable(path: &Path) -> rusqlite::Result<Connection> {
     }
     let conn = Connection::open(path)?;
     conn.busy_timeout(Duration::from_secs(10))?;
+    // A rebuild drops old tables that may hold pre-redaction plaintext. With
+    // `secure_delete` SQLite overwrites freed page content instead of leaving it
+    // in the file's freelist, so "the rebuild purged the plaintext" also holds
+    // at the storage layer.
+    conn.pragma_update(None, "secure_delete", true)?;
     migrate_layout(&conn)?;
     create_schema(&conn)?;
     Ok(conn)
@@ -1703,6 +1754,14 @@ pub fn open_for_query(
         // channels). Rebuild instead of answering from it. Checked last so an
         // identity mismatch keeps its more fundamental cause.
         return (conn, path, IndexState::Stale("projector_version_changed"));
+    }
+    // A redaction change (toggle or pattern set) means the stored rows may hold
+    // plaintext the current configuration forbids. Refuse to answer from them
+    // until `index` rebuilds, instead of serving the old bytes.
+    if meta.redaction_enabled != config.redact
+        || meta.redaction_patterns_sha256 != redact::patterns_sha256(&config.redact_patterns)
+    {
+        return (conn, path, IndexState::Stale("redaction_changed"));
     }
     if source.kind == SourceKind::Opencode {
         let state = index_state(&conn, projector_version(source.kind));

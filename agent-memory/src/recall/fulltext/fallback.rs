@@ -2299,7 +2299,8 @@ fn index_session_rows(
     } else {
         session.title.clone()
     };
-    remember_session_row(tx, session_id, &title, session_kind)?;
+    let (title, _) = writer.redactor().redact(&title);
+    remember_session_row(tx, session_id, title.as_ref(), session_kind)?;
     let rel_path = opencode_rel_path(source);
     let marker = archive_locator(session.deleted_at_ms);
     for row in &session.rows {
@@ -2366,7 +2367,8 @@ fn index_v1_session_rows(
     } else {
         info.title.clone()
     };
-    remember_session_row(tx, session_id, &title, session_kind)?;
+    let (title, _) = writer.redactor().redact(&title);
+    remember_session_row(tx, session_id, title.as_ref(), session_kind)?;
     let rel_path = opencode_rel_path(source);
     let marker = archive_locator(info.deleted_at_ms);
 

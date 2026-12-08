@@ -2509,8 +2509,11 @@ fn a_half_migrated_index_is_reported_and_recovers() {
         let conn = rusqlite::Connection::open(&path).unwrap();
         conn.execute("DELETE FROM meta", []).unwrap();
         conn.execute(
-            "INSERT INTO meta(key, value) VALUES \
-             ('schema_version', '4'), ('migration_state', 'half_migrated')",
+            &format!(
+                "INSERT INTO meta(key, value) VALUES \
+                 ('schema_version', '{}'), ('migration_state', 'half_migrated')",
+                agent_memory::recall::fulltext::INDEX_SCHEMA_VERSION
+            ),
             [],
         )
         .unwrap();

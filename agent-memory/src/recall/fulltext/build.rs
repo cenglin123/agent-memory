@@ -31,6 +31,7 @@
 //! from the narrow `doc_keys` table, never from the FTS5 body: see
 //! [`COUNT_UNITS_SQL`] and [`NEWEST_UNIT_TS_SQL`].
 
+use super::redact::Redactor;
 use super::watermark::{
     DshFile, DshWatermark, FileStamp, FilesWatermark, JsonlFile, JsonlWatermark, OversizeRow,
     SqliteStamp, SqliteWatermark,
@@ -93,6 +94,12 @@ pub struct BuildReport {
     pub added: u64,
     pub removed: u64,
     pub rebuilt: bool,
+    /// Units in the final index with at least one masked field, and the number
+    /// of field slots (body or title) masked. Index-wide, from `doc_keys`.
+    #[serde(default)]
+    pub redacted_units: u64,
+    #[serde(default)]
+    pub redacted_fields: u64,
     pub duration_ms: u64,
     pub index_bytes: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -116,6 +123,8 @@ impl BuildReport {
             added: 0,
             removed: 0,
             rebuilt: false,
+            redacted_units: 0,
+            redacted_fields: 0,
             duration_ms: 0,
             index_bytes: 0,
             reason: Some(reason.to_string()),
@@ -132,6 +141,9 @@ struct Stats {
     added: u64,
     removed: u64,
     rebuilt: bool,
+    /// Units in the final index with a masked field, and field slots masked.
+    redacted_units: u64,
+    redacted_fields: u64,
     /// Why a full rebuild happened, when it is worth naming (`index` reports it).
     reason: Option<&'static str>,
     detail: Option<Value>,
@@ -286,17 +298,29 @@ pub fn index_source(
             }
         }
     };
-    let result = match source.kind {
-        SourceKind::Opencode => build_opencode(config, source, &path, rebuild, fallback.as_ref()),
-        SourceKind::Codex | SourceKind::ClaudeCode | SourceKind::Workbuddy => {
-            build_jsonl(source, &path, rebuild, fallback.as_ref())
+    let redactor = match Redactor::from_config(config) {
+        Ok(redactor) => redactor,
+        Err(error) => {
+            return BuildReport::skipped(
+                source,
+                "failed",
+                &format!("invalid redaction configuration: {}", error.message),
+            )
         }
-        SourceKind::Dsh => build_dsh(source, &path, rebuild, fallback.as_ref()),
-        SourceKind::Hermes => build_hermes(source, &path, rebuild),
-        SourceKind::Device => build_files(source, &path, rebuild),
-        SourceKind::Docs => build_docs(source, &path, rebuild),
-        SourceKind::Memfiles => build_memfiles(source, &path, rebuild),
-        SourceKind::HostInstr => build_host_instr(source, &path, rebuild),
+    };
+    let result = match source.kind {
+        SourceKind::Opencode => {
+            build_opencode(config, source, &path, rebuild, fallback.as_ref(), &redactor)
+        }
+        SourceKind::Codex | SourceKind::ClaudeCode | SourceKind::Workbuddy => {
+            build_jsonl(source, &path, rebuild, fallback.as_ref(), &redactor)
+        }
+        SourceKind::Dsh => build_dsh(source, &path, rebuild, fallback.as_ref(), &redactor),
+        SourceKind::Hermes => build_hermes(source, &path, rebuild, &redactor),
+        SourceKind::Device => build_files(source, &path, rebuild, &redactor),
+        SourceKind::Docs => build_docs(source, &path, rebuild, &redactor),
+        SourceKind::Memfiles => build_memfiles(source, &path, rebuild, &redactor),
+        SourceKind::HostInstr => build_host_instr(source, &path, rebuild, &redactor),
         SourceKind::Kb | SourceKind::Archive => Err(BuildError::Unsupported(
             "source kind is not indexed".to_string(),
         )),
@@ -351,6 +375,8 @@ pub fn index_source(
                 added: stats.added,
                 removed: stats.removed,
                 rebuilt: stats.rebuilt,
+                redacted_units: stats.redacted_units,
+                redacted_fields: stats.redacted_fields,
                 duration_ms: started.elapsed().as_millis() as u64,
                 index_bytes,
                 reason: stats.reason.or(stale_layout.then_some("index_schema_changed")).map(str::to_string),
@@ -376,6 +402,8 @@ pub fn index_source(
             added: 0,
             removed: 0,
             rebuilt: false,
+            redacted_units: 0,
+            redacted_fields: 0,
             duration_ms: started.elapsed().as_millis() as u64,
             index_bytes,
             reason: None,
@@ -429,6 +457,7 @@ pub const UNRETRIEVABLE_EMPTY_CARRIER: &str = "empty_carrier";
 pub(crate) struct Writer<'a> {
     conn: &'a Connection,
     source_id: &'a str,
+    redactor: &'a Redactor,
     added: u64,
     removed: u64,
     rebuilt: bool,
@@ -439,15 +468,22 @@ pub(crate) struct Writer<'a> {
 }
 
 impl<'a> Writer<'a> {
-    pub(crate) fn new(conn: &'a Connection, source_id: &'a str) -> Self {
+    pub(crate) fn new(conn: &'a Connection, source_id: &'a str, redactor: &'a Redactor) -> Self {
         Writer {
             conn,
             source_id,
+            redactor,
             added: 0,
             removed: 0,
             rebuilt: false,
             titles: BTreeMap::new(),
         }
+    }
+
+    /// The redactor this build writes with (used by the archive fallback, which
+    /// writes `sessions` rows of its own).
+    pub(crate) fn redactor(&self) -> &Redactor {
+        self.redactor
     }
 
     fn remove_rows(&mut self, rows: Vec<(i64, String)>) -> rusqlite::Result<()> {
@@ -588,26 +624,31 @@ impl<'a> Writer<'a> {
     /// `MATCH`) and the build derives the `session_titles` FTS rows from it when
     /// a round changed the index (see [`rebuild_session_titles`]). A unit that
     /// carries no label (or only its session id as a fallback) never overwrites
-    /// a real one.
-    fn remember_session_label(&mut self, unit: &Unit) -> rusqlite::Result<()> {
-        let label = unit.title.trim();
-        if label.is_empty() || label == unit.session_id {
+    /// a real one. The label passed here is already redacted by [`Writer::insert`].
+    fn remember_session_label(
+        &mut self,
+        session_id: &str,
+        label: &str,
+        session_kind: &'static str,
+    ) -> rusqlite::Result<()> {
+        let label = label.trim();
+        if label.is_empty() || label == session_id {
             return Ok(());
         }
-        let current = match self.titles.get(&unit.session_id) {
+        let current = match self.titles.get(session_id) {
             Some(current) => current.clone(),
             None => {
                 let current: Option<String> = self
                     .conn
                     .query_row(
                         "SELECT title FROM sessions WHERE session_id = ?1",
-                        [&unit.session_id],
+                        [session_id],
                         |row| row.get::<_, Option<String>>(0),
                     )
                     .ok()
                     .flatten()
                     .filter(|title| !title.is_empty());
-                self.titles.insert(unit.session_id.clone(), current.clone());
+                self.titles.insert(session_id.to_string(), current.clone());
                 current
             }
         };
@@ -618,17 +659,22 @@ impl<'a> Writer<'a> {
             "INSERT INTO sessions(session_id, title, session_kind) VALUES (?1, ?2, ?3) \
              ON CONFLICT(session_id) DO UPDATE SET title = excluded.title, \
              session_kind = excluded.session_kind",
-            params![unit.session_id, label, unit.session_kind],
+            params![session_id, label, session_kind],
         )?;
         self.titles
-            .insert(unit.session_id.clone(), Some(label.to_string()));
+            .insert(session_id.to_string(), Some(label.to_string()));
         Ok(())
     }
 
     pub(crate) fn insert(&mut self, unit: &Unit) -> rusqlite::Result<()> {
-        self.remember_session_label(unit)?;
+        // Mask before anything is hashed or written: the digest, the two sha
+        // columns and every stored field must be computed from the masked text,
+        // so a repeated build is a no-op and no table ever sees the original.
+        let (title, title_hits) = self.redactor.redact(&unit.title);
+        let (text, text_hits) = self.redactor.redact(&unit.text);
+        self.remember_session_label(&unit.session_id, &title, unit.session_kind)?;
         let key = unit.doc_key(self.source_id);
-        let digest = unit.doc_digest(self.source_id);
+        let digest = unit.doc_digest_with(self.source_id, &text, &title);
         let stored: Option<String> = self
             .conn
             .query_row(
@@ -642,10 +688,11 @@ impl<'a> Writer<'a> {
         }
         self.remove_doc_key(&key)?;
         let (text, tool_input, tool_output) = match unit.kind {
-            UNIT_KIND_TOOL_INPUT => (String::new(), unit.text.clone(), String::new()),
-            UNIT_KIND_TOOL_OUTPUT => (String::new(), String::new(), unit.text.clone()),
-            _ => (unit.text.clone(), String::new(), String::new()),
+            UNIT_KIND_TOOL_INPUT => (String::new(), text.to_string(), String::new()),
+            UNIT_KIND_TOOL_OUTPUT => (String::new(), String::new(), text.to_string()),
+            _ => (text.to_string(), String::new(), String::new()),
         };
+        let field_hits = u64::from(text_hits > 0) + u64::from(title_hits > 0);
         self.conn.execute(
             "INSERT INTO units(text, tool_input, tool_output, session_id, message_id, \
              record_index, pointer, locator, rel_path, ts, role, kind, session_kind, title, range_len, \
@@ -665,7 +712,7 @@ impl<'a> Writer<'a> {
                 unit.role,
                 unit.kind,
                 unit.session_kind,
-                unit.title,
+                title.as_ref(),
                 unit.range_len as i64,
                 unit.range_lines as i64,
                 unit.range_sha256,
@@ -677,8 +724,8 @@ impl<'a> Writer<'a> {
         self.conn.execute(
             "INSERT INTO doc_keys(doc_key, rowid, session_id, message_id, rel_path, digest, origin, ts, \
              kind, message_type, part_type, part_ordinal, message_seq, agent, model, tool_name, call_id, \
-             index_sha256, truncated) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+             index_sha256, redacted_fields, truncated) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             params![
                 key,
                 rowid,
@@ -697,7 +744,8 @@ impl<'a> Writer<'a> {
                 unit.model.as_deref().unwrap_or(""),
                 unit.tool_name.as_deref().unwrap_or(""),
                 unit.call_id.as_deref().unwrap_or(""),
-                sha256_hex(unit.text.as_bytes()),
+                sha256_hex(text.as_bytes()),
+                field_hits as i64,
                 if unit.truncated { 1i64 } else { 0i64 },
             ],
         )?;
@@ -713,13 +761,13 @@ impl<'a> Writer<'a> {
                 params![
                     rowid,
                     key,
-                    sha256_hex(unit.text.as_bytes()),
+                    sha256_hex(text.as_bytes()),
                     unit.session_id,
                     unit.locator_message_id(),
                     unit.timestamp_ms,
                     unit.role,
                     unit.session_kind,
-                    unit.title,
+                    title.as_ref(),
                 ],
             )?;
         }
@@ -921,14 +969,20 @@ fn count_units(conn: &Connection) -> rusqlite::Result<u64> {
         .map(|value| value.max(0) as u64)
 }
 
-/// Close one build: the two values `meta` and `coverage` report, without reading
+/// Close one build: the values `meta` and `coverage` report, without reading
 /// a single FTS5 row.
 ///
-/// The values keep their meaning: the number of units in the index and the newest
-/// unit timestamp inside it (0 when no unit carries a time).
+/// The values keep their meaning: the number of units in the index, the newest
+/// unit timestamp inside it (0 when no unit carries a time), and the redaction
+/// bookkeeping summed from the same narrow table.
 struct FinalCounts {
     rows: u64,
     newest_unit_ts: i64,
+    /// Index-wide redaction bookkeeping, summed from the narrow `doc_keys`
+    /// table: units with at least one masked field, and the number of field
+    /// values masked. Removing a row removes its contribution.
+    redacted_units: u64,
+    redacted_fields: u64,
 }
 
 /// The newest-unit-time floor a build must not fall below.
@@ -943,6 +997,12 @@ fn finish_counts(conn: &Connection, floor: i64) -> rusqlite::Result<FinalCounts>
     // row, makes a rename a single pass, leaves a round that changed nothing free
     // of writes, and can never drift from the state a rebuild would produce.
     sync_session_titles(conn)?;
+    let (redacted_units, redacted_fields) = conn.query_row(
+        "SELECT COALESCE(SUM(CASE WHEN redacted_fields > 0 THEN 1 ELSE 0 END), 0), \
+                COALESCE(SUM(redacted_fields), 0) FROM doc_keys",
+        [],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+    )?;
     Ok(FinalCounts {
         rows: count_units(conn)?,
         // Monotonic guard: the reported newest time never goes backwards. A row
@@ -951,6 +1011,8 @@ fn finish_counts(conn: &Connection, floor: i64) -> rusqlite::Result<FinalCounts>
         // is accepted (README). It also means a narrow `ts` that a downgraded
         // writer left at 0 can never make the number regress.
         newest_unit_ts: newest_unit_ts(conn)?.max(floor),
+        redacted_units: redacted_units.max(0) as u64,
+        redacted_fields: redacted_fields.max(0) as u64,
     })
 }
 
@@ -1009,6 +1071,7 @@ fn rebuild_reason(
     previous: Option<&IndexMeta>,
     source: &SourceConfig,
     fallback: Option<&FallbackIdentity>,
+    redactor: &Redactor,
 ) -> Option<&'static str> {
     let meta = previous?;
     if meta.schema_version != INDEX_SCHEMA_VERSION
@@ -1018,6 +1081,13 @@ fn rebuild_reason(
         // before the rebuild that fills it: its version is current but it has no
         // source identity yet.
         return Some("index_schema_changed");
+    }
+    // Redaction is part of the content identity: rows written without it (or
+    // with another pattern set) may hold plaintext and cannot be reused.
+    if meta.redaction_enabled != redactor.enabled()
+        || meta.redaction_patterns_sha256 != redactor.patterns_sha256()
+    {
+        return Some("redaction_changed");
     }
     if meta.source_id != source.source_id
         || meta.source_kind != source.kind.as_str()
@@ -1394,6 +1464,7 @@ fn build_opencode(
     index_path: &Path,
     rebuild: bool,
     fallback: Option<&super::fallback::FallbackContext>,
+    redactor: &Redactor,
 ) -> Result<Stats, BuildError> {
     let live_scan = cost::phase("live_scan");
     let db_path = match source.db.as_deref() {
@@ -1463,9 +1534,9 @@ fn build_opencode(
     let previous_watermark = previous
         .as_ref()
         .and_then(|meta| serde_json::from_value::<SqliteWatermark>(meta.watermark.clone()).ok());
-    let mut writer = Writer::new(&tx, &source.source_id);
+    let mut writer = Writer::new(&tx, &source.source_id, redactor);
     let identity = fallback.as_ref().map(|context| context.identity());
-    let identity_reason = rebuild_reason(previous.as_ref(), source, identity.as_ref());
+    let identity_reason = rebuild_reason(previous.as_ref(), source, identity.as_ref(), redactor);
     // A `MAX(rowid)` below the recorded one means the rowid space was renumbered
     // (VACUUM on a table without an INTEGER PRIMARY KEY) or the database was
     // replaced: the tail pointer no longer names a position, so the round falls
@@ -1623,7 +1694,7 @@ fn build_opencode(
         // Session labels move independently of message rows. A title or parent
         // change is content for this index (the digest embeds both), so the
         // affected sessions are re-projected from their live rows.
-        let mut renamed = update_session_columns(&tx, &sessions, full)
+        let mut renamed = update_session_columns(&tx, &sessions, full, redactor)
             .map_err(|error| BuildError::Failed(format!("session refresh failed: {error}")))?;
         for session_id in &relabel {
             if !renamed.contains(session_id) {
@@ -1640,7 +1711,7 @@ fn build_opencode(
             index_session_ids(&tx)
                 .map_err(|error| BuildError::Failed(format!("session list unreadable: {error}")))?
         };
-        refresh_sessions(&tx, &sessions).map_err(|error| {
+        refresh_sessions(&tx, &sessions, redactor).map_err(|error| {
             BuildError::Failed(format!("session table refresh failed: {error}"))
         })?;
         let removed_sessions: Vec<String> = previous_sessions
@@ -2007,11 +2078,13 @@ fn build_opencode(
     let counts = finish_counts(&tx, newest_floor(previous.as_ref()))
         .map_err(|error| BuildError::Failed(format!("index finalize failed: {error}")))?;
     let rows = counts.rows;
-    let mut meta = IndexMeta::new(source, Value::Null);
+    let mut meta = IndexMeta::new(source, Value::Null, redactor);
     meta.rows = rows;
     meta.built_at_ms = super::now_ms();
     meta.newest_unit_ts = counts.newest_unit_ts;
     meta.skipped_oversize = skipped_oversize;
+    meta.redacted_units = counts.redacted_units;
+    meta.redacted_fields = counts.redacted_fields;
     // Freshness snapshot: index-side counts plus bounded source-side evidence.
     // A probe that exceeds its budget reports `unknown`, never a false stale.
     meta.kind_stats =
@@ -2072,6 +2145,8 @@ fn build_opencode(
     let added = writer.added;
     let removed = writer.removed;
     let rebuilt = writer.rebuilt;
+    let redacted_units = counts.redacted_units;
+    let redacted_fields = counts.redacted_fields;
     tx.commit()
         .map_err(|error| BuildError::Failed(format!("index commit failed: {error}")))?;
 
@@ -2120,6 +2195,8 @@ fn build_opencode(
         added,
         removed,
         rebuilt,
+        redacted_units,
+        redacted_fields,
         reason,
         detail: Some(detail),
     })
@@ -2542,13 +2619,15 @@ fn load_sessions(
 fn refresh_sessions(
     conn: &Connection,
     sessions: &BTreeMap<String, SessionRow>,
+    redactor: &Redactor,
 ) -> rusqlite::Result<()> {
     conn.execute("DELETE FROM sessions", [])?;
     let mut statement = conn.prepare(
         "INSERT OR REPLACE INTO sessions(session_id, title, session_kind) VALUES (?1, ?2, ?3)",
     )?;
     for (id, session) in sessions {
-        statement.execute(params![id, session.title, session.session_kind])?;
+        let (title, _) = redactor.redact(&session.title);
+        statement.execute(params![id, title.as_ref(), session.session_kind])?;
     }
     Ok(())
 }
@@ -2566,6 +2645,7 @@ fn update_session_columns(
     conn: &Connection,
     sessions: &BTreeMap<String, SessionRow>,
     full: bool,
+    redactor: &Redactor,
 ) -> rusqlite::Result<Vec<String>> {
     if full {
         return Ok(Vec::new());
@@ -2585,7 +2665,8 @@ fn update_session_columns(
             let Some(current) = sessions.get(&id) else {
                 continue;
             };
-            if title.as_deref() != Some(current.title.as_str())
+            let expected_title = redactor.redact(&current.title).0.into_owned();
+            if title.as_deref() != Some(expected_title.as_str())
                 || kind.as_deref() != Some(current.session_kind)
             {
                 changed.push(id);
@@ -3086,6 +3167,7 @@ fn build_dsh(
     index_path: &Path,
     rebuild: bool,
     fallback: Option<&super::fallback::FallbackContext>,
+    redactor: &Redactor,
 ) -> Result<Stats, BuildError> {
     let live_scan = cost::phase("live_scan");
     let inventory = dsh::inventory(Path::new(&source.root)).map_err(BuildError::Unavailable)?;
@@ -3097,7 +3179,7 @@ fn build_dsh(
     let previous = IndexMeta::load(&tx)
         .map_err(|error| BuildError::Failed(format!("index meta unreadable: {error}")))?;
     let identity = fallback.as_ref().map(|context| context.identity());
-    let identity_reason = rebuild_reason(previous.as_ref(), source, identity.as_ref());
+    let identity_reason = rebuild_reason(previous.as_ref(), source, identity.as_ref(), redactor);
     let identity_changed = previous.is_none() || identity_reason.is_some();
     let mut watermark = if rebuild || identity_changed {
         DshWatermark::new()
@@ -3107,7 +3189,7 @@ fn build_dsh(
             .and_then(|meta| serde_json::from_value::<DshWatermark>(meta.watermark.clone()).ok())
             .unwrap_or_else(DshWatermark::new)
     };
-    let mut writer = Writer::new(&tx, &source.source_id);
+    let mut writer = Writer::new(&tx, &source.source_id, redactor);
     if rebuild || identity_changed {
         writer
             .reset()
@@ -3223,7 +3305,7 @@ fn build_dsh(
         if let Some(meta) = &scanned_meta {
             if !must_rebuild
                 && start_line > 0
-                && dsh_title_changed(&tx, &session.rel_path, meta)
+                && dsh_title_changed(&tx, &session.rel_path, meta, redactor)
                     .map_err(|error| BuildError::Failed(error.to_string()))?
             {
                 note_rescan_reason("dsh_title_changed");
@@ -3322,10 +3404,12 @@ fn build_dsh(
     let counts = finish_counts(&tx, newest_floor(previous.as_ref()))
         .map_err(|error| BuildError::Failed(format!("index finalize failed: {error}")))?;
     let rows = counts.rows;
-    let mut meta = IndexMeta::new(source, Value::Null);
+    let mut meta = IndexMeta::new(source, Value::Null, redactor);
     meta.rows = rows;
     meta.built_at_ms = super::now_ms();
     meta.newest_unit_ts = counts.newest_unit_ts;
+    meta.redacted_units = counts.redacted_units;
+    meta.redacted_fields = counts.redacted_fields;
     meta.watermark = serde_json::to_value(&watermark).unwrap_or(Value::Null);
     if let Some(context) = fallback {
         if context.available() {
@@ -3343,6 +3427,8 @@ fn build_dsh(
     let added = writer.added;
     let removed = writer.removed;
     let rebuilt = writer.rebuilt;
+    let redacted_units = counts.redacted_units;
+    let redacted_fields = counts.redacted_fields;
     tx.commit()
         .map_err(|error| BuildError::Failed(format!("index commit failed: {error}")))?;
 
@@ -3364,6 +3450,8 @@ fn build_dsh(
         added,
         removed,
         rebuilt: rebuilt || generation_rebuilt,
+        redacted_units,
+        redacted_fields,
         reason: if rebuild { None } else { identity_reason },
         detail: Some(detail),
     })
@@ -3630,6 +3718,7 @@ fn dsh_title_changed(
     conn: &Connection,
     rel_path: &str,
     meta: &dsh::DshSessionMeta,
+    redactor: &Redactor,
 ) -> rusqlite::Result<bool> {
     use rusqlite::OptionalExtension;
     let stored: Option<String> = conn
@@ -3649,7 +3738,8 @@ fn dsh_title_changed(
     } else {
         meta.title.clone()
     };
-    Ok(stored != expected)
+    let (expected, _) = redactor.redact(&expected);
+    Ok(stored != expected.as_ref())
 }
 
 fn note_rescan_reason(reason: &'static str) {
@@ -3686,10 +3776,12 @@ fn load_session_titles(conn: &Connection) -> rusqlite::Result<BTreeMap<String, S
 fn refresh_session_labels(
     conn: &Connection,
     titles: &BTreeMap<String, String>,
+    redactor: &Redactor,
 ) -> rusqlite::Result<u64> {
     let existing = load_session_titles(conn)?;
     let mut changed = 0u64;
     for (session_id, title) in titles {
+        let (title, _) = redactor.redact(title);
         let title = title.trim();
         if title.is_empty() || title == session_id {
             continue;
@@ -3713,6 +3805,7 @@ fn build_jsonl(
     index_path: &Path,
     rebuild: bool,
     fallback: Option<&super::fallback::FallbackContext>,
+    redactor: &Redactor,
 ) -> Result<Stats, BuildError> {
     let live_scan = cost::phase("live_scan");
     let files = match source.kind {
@@ -3732,7 +3825,7 @@ fn build_jsonl(
     let previous = IndexMeta::load(&tx)
         .map_err(|error| BuildError::Failed(format!("index meta unreadable: {error}")))?;
     let identity = fallback.as_ref().map(|context| context.identity());
-    let identity_reason = rebuild_reason(previous.as_ref(), source, identity.as_ref());
+    let identity_reason = rebuild_reason(previous.as_ref(), source, identity.as_ref(), redactor);
     let identity_changed = previous.is_none() || identity_reason.is_some();
     let mut watermark = if rebuild || identity_changed {
         JsonlWatermark::new()
@@ -3742,7 +3835,7 @@ fn build_jsonl(
             .and_then(|meta| serde_json::from_value::<JsonlWatermark>(meta.watermark.clone()).ok())
             .unwrap_or_else(JsonlWatermark::new)
     };
-    let mut writer = Writer::new(&tx, &source.source_id);
+    let mut writer = Writer::new(&tx, &source.source_id, redactor);
     if rebuild || identity_changed {
         writer
             .reset()
@@ -3934,18 +4027,20 @@ fn build_jsonl(
     }
     // Persist labels seen this round even when the carrier produced no unit
     // (a title-only append, or a Codex thread title in the external index).
-    let labels_changed = refresh_session_labels(&tx, &titles)
+    let labels_changed = refresh_session_labels(&tx, &titles, redactor)
         .map_err(|error| BuildError::Failed(format!("session labels refresh failed: {error}")))?;
 
     let finalize = cost::phase("finalize");
     let counts = finish_counts(&tx, newest_floor(previous.as_ref()))
         .map_err(|error| BuildError::Failed(format!("index finalize failed: {error}")))?;
     let rows = counts.rows;
-    let mut meta = IndexMeta::new(source, Value::Null);
+    let mut meta = IndexMeta::new(source, Value::Null, redactor);
     meta.rows = rows;
     meta.built_at_ms = super::now_ms();
     meta.newest_unit_ts = counts.newest_unit_ts;
     meta.skipped_oversize = skipped_oversize;
+    meta.redacted_units = counts.redacted_units;
+    meta.redacted_fields = counts.redacted_fields;
     meta.watermark = serde_json::to_value(&watermark).unwrap_or(Value::Null);
     if let Some(context) = fallback {
         if context.available() {
@@ -3963,6 +4058,8 @@ fn build_jsonl(
     let added = writer.added;
     let removed = writer.removed;
     let rebuilt = writer.rebuilt;
+    let redacted_units = counts.redacted_units;
+    let redacted_fields = counts.redacted_fields;
     tx.commit()
         .map_err(|error| BuildError::Failed(format!("index commit failed: {error}")))?;
 
@@ -3990,6 +4087,8 @@ fn build_jsonl(
         added,
         removed,
         rebuilt,
+        redacted_units,
+        redacted_fields,
         reason: if rebuild { None } else { identity_reason },
         detail: Some(detail),
     })
@@ -4422,16 +4521,20 @@ fn build_docs(
     source: &SourceConfig,
     index_path: &Path,
     rebuild: bool,
+    redactor: &Redactor,
 ) -> Result<Stats, BuildError> {
     let files = crate::recall::docs::files(source)
         .map_err(|error| BuildError::Unavailable(error.to_string()))?;
-    build_file_set(source, index_path, rebuild, files, None, None, true)
+    build_file_set(
+        source, index_path, rebuild, files, None, None, true, redactor,
+    )
 }
 
 fn build_memfiles(
     source: &SourceConfig,
     index_path: &Path,
     rebuild: bool,
+    redactor: &Redactor,
 ) -> Result<Stats, BuildError> {
     let set = crate::recall::memfiles::expand(source)
         .map_err(|error| BuildError::Unavailable(error.to_string()))?;
@@ -4448,6 +4551,7 @@ fn build_memfiles(
         Some(crate::recall::memfiles::MAX_FILE_BYTES),
         Some(expansion),
         prune_stale,
+        redactor,
     )
 }
 
@@ -4455,6 +4559,7 @@ fn build_host_instr(
     source: &SourceConfig,
     index_path: &Path,
     rebuild: bool,
+    redactor: &Redactor,
 ) -> Result<Stats, BuildError> {
     let resolution = crate::recall::host_instr::resolve(source)
         .map_err(|error| BuildError::Unavailable(format!("{}: {}", error.code, error.message)))?;
@@ -4470,9 +4575,11 @@ fn build_host_instr(
         Some(crate::recall::memfiles::MAX_FILE_BYTES),
         Some(expansion),
         !resolution.walk_truncated,
+        redactor,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_file_set(
     source: &SourceConfig,
     index_path: &Path,
@@ -4481,6 +4588,7 @@ fn build_file_set(
     max_file_bytes: Option<usize>,
     expansion: Option<Value>,
     prune_stale: bool,
+    redactor: &Redactor,
 ) -> Result<Stats, BuildError> {
     let mut conn = open_writable(index_path)
         .map_err(|error| BuildError::Failed(format!("index cannot be opened: {error}")))?;
@@ -4489,7 +4597,7 @@ fn build_file_set(
         .map_err(|error| BuildError::Failed(format!("index transaction failed: {error}")))?;
     let previous = IndexMeta::load(&tx)
         .map_err(|error| BuildError::Failed(format!("index meta unreadable: {error}")))?;
-    let identity_reason = rebuild_reason(previous.as_ref(), source, None);
+    let identity_reason = rebuild_reason(previous.as_ref(), source, None, redactor);
     let identity_changed = previous.is_none() || identity_reason.is_some();
     let mut watermark = if rebuild || identity_changed {
         FilesWatermark::new()
@@ -4499,7 +4607,7 @@ fn build_file_set(
             .and_then(|meta| serde_json::from_value::<FilesWatermark>(meta.watermark.clone()).ok())
             .unwrap_or_else(FilesWatermark::new)
     };
-    let mut writer = Writer::new(&tx, &source.source_id);
+    let mut writer = Writer::new(&tx, &source.source_id, redactor);
     if rebuild || identity_changed {
         writer
             .reset()
@@ -4623,11 +4731,13 @@ fn build_file_set(
     let counts = finish_counts(&tx, newest_floor(previous.as_ref()))
         .map_err(|error| BuildError::Failed(format!("index finalize failed: {error}")))?;
     let rows = counts.rows;
-    let mut meta = IndexMeta::new(source, Value::Null);
+    let mut meta = IndexMeta::new(source, Value::Null, redactor);
     meta.rows = rows;
     meta.built_at_ms = super::now_ms();
     meta.watermark = serde_json::to_value(&watermark)
         .map_err(|error| BuildError::Failed(format!("watermark serialize failed: {error}")))?;
+    meta.redacted_units = counts.redacted_units;
+    meta.redacted_fields = counts.redacted_fields;
     meta.store(&tx)
         .map_err(|error| BuildError::Failed(format!("index meta write failed: {error}")))?;
     super::record_narrow_fingerprint(&tx)
@@ -4636,6 +4746,8 @@ fn build_file_set(
     let added = writer.added;
     let removed = writer.removed;
     let rebuilt = writer.rebuilt;
+    let redacted_units = counts.redacted_units;
+    let redacted_fields = counts.redacted_fields;
     tx.commit()
         .map_err(|error| BuildError::Failed(format!("index commit failed: {error}")))?;
 
@@ -4661,6 +4773,8 @@ fn build_file_set(
         added,
         removed,
         rebuilt,
+        redacted_units,
+        redacted_fields,
         reason: if rebuild { None } else { identity_reason },
         detail: Some(detail),
     })
@@ -4902,6 +5016,7 @@ fn build_files(
     source: &SourceConfig,
     index_path: &Path,
     rebuild: bool,
+    redactor: &Redactor,
 ) -> Result<Stats, BuildError> {
     let root = Path::new(&source.root);
     let entries = std::fs::read_dir(root)
@@ -4913,7 +5028,7 @@ fn build_files(
         .map_err(|error| BuildError::Failed(format!("index transaction failed: {error}")))?;
     let previous = IndexMeta::load(&tx)
         .map_err(|error| BuildError::Failed(format!("index meta unreadable: {error}")))?;
-    let identity_reason = rebuild_reason(previous.as_ref(), source, None);
+    let identity_reason = rebuild_reason(previous.as_ref(), source, None, redactor);
     let identity_changed = previous.is_none() || identity_reason.is_some();
     let mut watermark = if rebuild || identity_changed {
         FilesWatermark::new()
@@ -4923,7 +5038,7 @@ fn build_files(
             .and_then(|meta| serde_json::from_value::<FilesWatermark>(meta.watermark.clone()).ok())
             .unwrap_or_else(FilesWatermark::new)
     };
-    let mut writer = Writer::new(&tx, &source.source_id);
+    let mut writer = Writer::new(&tx, &source.source_id, redactor);
     if rebuild || identity_changed {
         writer
             .reset()
@@ -5027,10 +5142,12 @@ fn build_files(
     let counts = finish_counts(&tx, newest_floor(previous.as_ref()))
         .map_err(|error| BuildError::Failed(format!("index finalize failed: {error}")))?;
     let rows = counts.rows;
-    let mut meta = IndexMeta::new(source, Value::Null);
+    let mut meta = IndexMeta::new(source, Value::Null, redactor);
     meta.rows = rows;
     meta.built_at_ms = super::now_ms();
     meta.newest_unit_ts = counts.newest_unit_ts;
+    meta.redacted_units = counts.redacted_units;
+    meta.redacted_fields = counts.redacted_fields;
     meta.watermark = serde_json::to_value(&watermark).unwrap_or(Value::Null);
     meta.store(&tx)
         .map_err(|error| BuildError::Failed(format!("index meta write failed: {error}")))?;
@@ -5043,6 +5160,8 @@ fn build_files(
     let added = writer.added;
     let removed = writer.removed;
     let rebuilt = writer.rebuilt;
+    let redacted_units = counts.redacted_units;
+    let redacted_fields = counts.redacted_fields;
     tx.commit()
         .map_err(|error| BuildError::Failed(format!("index commit failed: {error}")))?;
 
@@ -5051,6 +5170,8 @@ fn build_files(
         added,
         removed,
         rebuilt,
+        redacted_units,
+        redacted_fields,
         reason: if rebuild { None } else { identity_reason },
         detail: Some(json!({ "files": watermark.files.len() })),
     })
@@ -5072,6 +5193,7 @@ fn build_hermes(
     source: &SourceConfig,
     index_path: &Path,
     rebuild: bool,
+    redactor: &Redactor,
 ) -> Result<Stats, BuildError> {
     let db_path = source.db.clone().unwrap_or_default();
     if db_path.is_empty() {
@@ -5095,7 +5217,7 @@ fn build_hermes(
         .map_err(|error| BuildError::Failed(format!("index transaction failed: {error}")))?;
     let previous = IndexMeta::load(&tx)
         .map_err(|error| BuildError::Failed(format!("index meta unreadable: {error}")))?;
-    let identity_reason = rebuild_reason(previous.as_ref(), source, None).or_else(|| {
+    let identity_reason = rebuild_reason(previous.as_ref(), source, None, redactor).or_else(|| {
         previous
             .as_ref()
             .filter(|meta| !super::hermes_index_matches_db(&tx, source, meta))
@@ -5119,11 +5241,13 @@ fn build_hermes(
             added: 0,
             removed: 0,
             rebuilt: false,
+            redacted_units: 0,
+            redacted_fields: 0,
             reason: None,
             detail: Some(json!({ "unchanged": true, "db": db_path })),
         });
     }
-    let mut writer = Writer::new(&tx, &source.source_id);
+    let mut writer = Writer::new(&tx, &source.source_id, redactor);
     writer
         .reset()
         .map_err(|error| BuildError::Failed(format!("index clear failed: {error}")))?;
@@ -5180,10 +5304,12 @@ fn build_hermes(
     let counts = finish_counts(&tx, newest_floor(previous.as_ref()))
         .map_err(|error| BuildError::Failed(format!("index finalize failed: {error}")))?;
     let rows = counts.rows;
-    let mut meta = IndexMeta::new(source, Value::Null);
+    let mut meta = IndexMeta::new(source, Value::Null, redactor);
     meta.rows = rows;
     meta.built_at_ms = super::now_ms();
     meta.newest_unit_ts = counts.newest_unit_ts;
+    meta.redacted_units = counts.redacted_units;
+    meta.redacted_fields = counts.redacted_fields;
     meta.watermark = serde_json::to_value(SqliteWatermark {
         kind: "hermes".to_string(),
         ts_column: "last_activity_at".to_string(),
@@ -5214,6 +5340,8 @@ fn build_hermes(
     drop(finalize);
     let removed = writer.removed;
     let rebuilt = writer.rebuilt;
+    let redacted_units = counts.redacted_units;
+    let redacted_fields = counts.redacted_fields;
     tx.commit()
         .map_err(|error| BuildError::Failed(format!("index commit failed: {error}")))?;
     Ok(Stats {
@@ -5221,6 +5349,8 @@ fn build_hermes(
         added,
         removed,
         rebuilt,
+        redacted_units,
+        redacted_fields,
         reason: if rebuild { None } else { identity_reason },
         detail: Some(json!({
             "db": db_path,

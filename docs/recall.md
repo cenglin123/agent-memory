@@ -1010,6 +1010,65 @@ would produce, so `memory_read` verifies it the same way. OpenCode tool units
 index the input/output channels separately while their ref still points at the
 whole part projection (`/content/{i}`).
 
+### 索引期脱敏（index-time redaction）
+
+会话内容里可能粘贴过真实密钥。索引是源数据的**第二份副本**，又对任何能读到
+缓存的人可检索，因此凭据在写入索引前就被掩码：`units` 的 `text` /
+`tool_input` / `tool_output`、`sessions.title`、`session_titles.title_text` 与
+`title`、`conversation_units.title` 都只保存掩码后的字符串。原始字符不进入任何
+**正文/标题通道**，也不进入派生摘要（`doc_digest`、`index_sha256`、
+`text_sha256` 均按掩码文本计算）。`doc_keys` 的 `agent` / `model` / `tool_name` /
+`call_id` / `rel_path` 与 `locator` 是定位元数据，不是正文通道，不经过掩码。
+
+默认模式（`redact` 缺省为 `true`）：
+
+| 模式 | 掩码 |
+|---|---|
+| `-----BEGIN … PRIVATE KEY …-----` … `-----END … PRIVATE KEY …-----`（含 PGP `BLOCK` 与未闭合块） | `private-key-****` |
+| `eyJ…`.`…`.`…`（JWT） | `jwt-****` |
+| `sk-[A-Za-z0-9_-]{16,}` | `sk-****` |
+| `ghp_[A-Za-z0-9]{20,}` | `ghp_****` |
+| `github_pat_[A-Za-z0-9_]{20,}` | `github_pat-****` |
+| `AKIA[0-9A-Z]{16}` | `AKIA****` |
+
+配置：
+
+```json
+{
+  "redact": true,
+  "redact_patterns": ["INTERNAL-[0-9]{4}"]
+}
+```
+
+`redact_patterns` 是追加的正则数组（掩码 `redacted-****`），只能增加覆盖，**不能
+关闭**默认集合；空串、无效正则或能匹配空串的模式会被拒绝。`"redact": false` 是
+显式关闭，会让源里的明文原样进入索引——只在对照/诊断时使用，风险自负。
+`sk-` 必须作为独立 token 起点，`disk-image-with-a-long-name` 这类正文不会被误伤；
+私钥块同时覆盖 PGP `… PRIVATE KEY BLOCK-----` 与未闭合的 `BEGIN`（后者掩到正文
+末尾），避免截断私钥漏进索引。
+
+配置身份：`redact` 开关与 `redact_patterns` 的指纹写入索引 `meta`，并与 schema、
+源身份、projector 一起参与重建判定。把 `redact:false` 改回 `true`、或修改
+`redact_patterns`，`index` 会报告 `reason: "redaction_changed"` 并整源重建，而不是
+返回 `unchanged`；这是清除此前明文所必需的。
+
+一致性：掩码是定长字符串，同一会话重复索引得到相同摘要，增量构建不会因掩码
+反复重写。`range_sha256` / `row_sha256` 仍按**源文本**计算：它们是单向哈希（不含
+明文），`memory_read` 用它们校验回读，所以源原文（包括密钥）照常可读。
+
+限制（预期行为）：按密钥原文检索**搜不到**——索引里没有这些字符；相邻的正常词
+仍可检索。计数基于 unit：仅有标题、没有可投影消息的会话，其标题虽被掩码，但不
+计入 `redacted_units` / `redacted_fields`。`index --json` 的每个 source 与顶层、
+以及 `index-health --json` 都报告 `redacted_units` / `redacted_fields`（被掩码的
+unit 数与字段槽位数：同一会话标题在每个 unit 的 `title` 列各计一次，从不打印命中
+内容）。升级到本布局后（`INDEX_SCHEMA_VERSION = 5`）旧索引会自动重建，以清掉
+此前可能写入的明文；`redact` 开关或 patterns 变化同样触发 `redaction_changed`
+重建，且在重建前读侧直接拒绝旧索引。重建使用 `secure_delete`，释放页会被覆盖；
+这保证重建后的索引新页不含明文，但不承诺对历史 freelist 或回滚日志做取证级擦除。
+
+`session export` 从索引导出，因此导出的正文与会话标题是**掩码值**；需要原文时
+走 `memory_read`（回到源文件）。这是有意的隐私行为，不是数据丢失。
+
 ### Session labels are searchable (`session_titles`)
 
 A query answered by the index reaches a session through its **label** as well as

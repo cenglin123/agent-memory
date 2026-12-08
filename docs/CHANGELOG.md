@@ -2,6 +2,15 @@
 
 ## 2026-12-08
 
+### 索引期凭据脱敏
+
+#### 变更内容
+- 索引写入前掩码凭据：`units` 三通道、`sessions` 全部标题写入路径（含 `refresh_sessions` / `refresh_session_labels` / 归档回退）、`session_titles`、`conversation_units.title` 只保存定长掩码；默认覆盖 `sk-`、`ghp_`、`github_pat_`、`AKIA`、JWT 与 PEM/PGP 私钥块，`redact_patterns` 只可追加
+- `recall.json` 新增 `redact`（默认 `true`）与 `redact_patterns`；`redact:false` 为显式风险开关；开关或 patterns 变化写入索引身份，触发 `reason=redaction_changed` 的整源重建
+- `doc_digest` / `index_sha256` / `text_sha256` 按掩码文本计算，重复索引幂等；`range_sha256` / `row_sha256` 仍按源文本计算以支持 `memory_read` 回读原文
+- `index --json`（每个 source 与顶层）与 `index-health --json` 输出 `redacted_units` / `redacted_fields`，不打印命中内容
+- `INDEX_SCHEMA_VERSION` 升到 5：旧索引自动重建，清掉此前可能写入的明文；文档见 `docs/recall.md`「索引期脱敏」
+
 ### 源级 reason 标注
 
 #### 变更内容

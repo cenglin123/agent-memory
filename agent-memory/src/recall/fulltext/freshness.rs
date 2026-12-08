@@ -707,6 +707,20 @@ pub fn health_report_with_path(
         );
         return ("schema_half_migrated".into(), 8, Value::Object(out));
     }
+    if meta.redaction_enabled != config.redact
+        || meta.redaction_patterns_sha256
+            != super::redact::patterns_sha256(&config.redact_patterns)
+    {
+        out.insert("status".into(), json!("redaction_changed"));
+        insert_index_repair(
+            &mut out,
+            config_path,
+            &source.source_id,
+            true,
+            Some("redaction configuration changed"),
+        );
+        return ("redaction_changed".into(), 8, Value::Object(out));
+    }
     out.insert(
         "projector".into(),
         json!({"expected": expected, "stored": meta.projector_version, "matches": meta.projector_version == expected}),
@@ -774,6 +788,8 @@ pub fn health_report_with_path(
     out.insert("stale_kinds".into(), json!(stale));
     out.insert("indexed_at".into(), json!(rfc3339(meta.built_at_ms)));
     out.insert("rows".into(), json!(meta.rows));
+    out.insert("redacted_units".into(), json!(meta.redacted_units));
+    out.insert("redacted_fields".into(), json!(meta.redacted_fields));
     if !stale.is_empty() {
         out.insert("status".into(), json!("stale"));
         return ("stale".into(), 8, Value::Object(out));

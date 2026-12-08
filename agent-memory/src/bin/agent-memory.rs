@@ -2183,6 +2183,10 @@ fn run(args: &[String]) -> CliResult<u8> {
                         warnings.push("index_kind_stale");
                     }
                     let total_rows: u64 = reports.iter().map(|report| report.rows).sum();
+                    let redacted_units: u64 =
+                        reports.iter().map(|report| report.redacted_units).sum();
+                    let redacted_fields: u64 =
+                        reports.iter().map(|report| report.redacted_fields).sum();
                     let ok = reports.iter().all(|report| {
                         matches!(
                             report.status.as_str(),
@@ -2200,6 +2204,8 @@ fn run(args: &[String]) -> CliResult<u8> {
                         "cache_root": config.cache_root,
                         "sources": reports,
                         "total_rows": total_rows,
+                        "redacted_units": redacted_units,
+                        "redacted_fields": redacted_fields,
                         "duration_ms": started.elapsed().as_millis() as u64,
                         "cost": Cost::sample(
                             started.elapsed().as_millis() as u64,
