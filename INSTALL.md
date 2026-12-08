@@ -11,8 +11,8 @@
   （.gitignore 排除），fresh clone 只有 build-manifest.json、LICENSE、NOTICE。
   获取方式二选一：
   1. 从 [GitHub Release v0.3.3](https://github.com/cenglin123/agent-memory/releases/tag/v0.3.3)
-     下载 `agent-memory.exe`，SHA-256 以 Release 资产与
-     `build-manifest.json` 为准（本版本构建后填入）；
+     下载 `agent-memory.exe`，SHA-256 必须为
+     `fad671747e1772474e9bfd4911255157e5bd4849e81cfc619e49afd7ef36d561`（17,835,008 字节）；
   2. 从完整套件 `assets/dist/agent-memory/` 复制（哈希须与 build-manifest.json 一致）。
 
 ## 升级与回滚注意（0.3.3 / 0.3.2 / 0.3.1 / 0.3.0 / 0.2.6）
