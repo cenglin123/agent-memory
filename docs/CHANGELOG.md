@@ -9,6 +9,8 @@
 - `recall.json` 新增 `redact`（默认 `true`）与 `redact_patterns`；`redact:false` 为显式风险开关；开关或 patterns 变化写入索引身份，触发 `reason=redaction_changed` 的整源重建
 - `doc_digest` / `index_sha256` / `text_sha256` 按掩码文本计算，重复索引幂等；`range_sha256` / `row_sha256` 仍按源文本计算以支持 `memory_read` 回读原文
 - `index --json`（每个 source 与顶层）与 `index-health --json` 输出 `redacted_units` / `redacted_fields`，不打印命中内容
+- `memory_search` 的所有结果路径（索引、`scan_fallback`、`legacy`、归档与各 provider 直接扫描）在返回 `snippet` / `title` / `related.title` 前统一掩码；`memory_read` 仍按 ref 返回源原文
+- `AKIA` 规则放宽为 `[0-9A-Z]{12,20}`，短样本（12/14 位）也掩码，单独 `AKIA` 不误伤
 - `INDEX_SCHEMA_VERSION` 升到 5：旧索引自动重建，清掉此前可能写入的明文；文档见 `docs/recall.md`「索引期脱敏」
 
 ### 源级 reason 标注

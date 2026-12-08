@@ -1029,7 +1029,7 @@ whole part projection (`/content/{i}`).
 | `sk-[A-Za-z0-9_-]{16,}` | `sk-****` |
 | `ghp_[A-Za-z0-9]{20,}` | `ghp_****` |
 | `github_pat_[A-Za-z0-9_]{20,}` | `github_pat-****` |
-| `AKIA[0-9A-Z]{16}` | `AKIA****` |
+| `AKIA[0-9A-Z]{12,20}` | `AKIA****` |
 
 配置：
 
@@ -1057,8 +1057,11 @@ whole part projection (`/content/{i}`).
 明文），`memory_read` 用它们校验回读，所以源原文（包括密钥）照常可读。
 
 限制（预期行为）：按密钥原文检索**搜不到**——索引里没有这些字符；相邻的正常词
-仍可检索。计数基于 unit：仅有标题、没有可投影消息的会话，其标题虽被掩码，但不
-计入 `redacted_units` / `redacted_fields`。`index --json` 的每个 source 与顶层、
+仍可检索。`memory_search` 返回的 `snippet`、`title`、`related.title` 在所有路径
+（索引、`scan_fallback`、`legacy`、归档与各 provider 直接扫描）都先经过同一个
+Redactor；`memory_read` 是显式 ref 读取，仍返回源原文。计数基于 unit：仅有标题、
+没有可投影消息的会话，其标题虽被掩码，但不计入 `redacted_units` /
+`redacted_fields`。`index --json` 的每个 source 与顶层、
 以及 `index-health --json` 都报告 `redacted_units` / `redacted_fields`（被掩码的
 unit 数与字段槽位数：同一会话标题在每个 unit 的 `title` 列各计一次，从不打印命中
 内容）。升级到本布局后（`INDEX_SCHEMA_VERSION = 5`）旧索引会自动重建，以清掉

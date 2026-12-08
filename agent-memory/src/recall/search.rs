@@ -882,10 +882,15 @@ pub fn memory_search_with_path_and_request(
         .copied()
         .collect();
 
-    let results: Vec<SearchResult> = page
-        .iter()
-        .map(|(index, rank)| build_result(&outcomes[*index], *rank))
-        .collect();
+    let results: Vec<SearchResult> = {
+        // A snippet, title or related label is shown to the caller; mask every
+        // one of them, for the index path and every scan/fallback path alike.
+        let redactor = crate::recall::fulltext::redact::Redactor::from_config(config)
+            .unwrap_or_else(|_| crate::recall::fulltext::redact::Redactor::builtin());
+        page.iter()
+            .map(|(index, rank)| build_result(&outcomes[*index], *rank, &redactor))
+            .collect()
+    };
 
     // Source status array: status priority, then source_order, then request
     // order for ids that are not in `source_order`.
@@ -2435,8 +2440,23 @@ fn host_instr_unavailable(
     }
 }
 
-fn build_result(outcome: &SourceOutcome, rank: usize) -> SearchResult {
+fn build_result(
+    outcome: &SourceOutcome,
+    rank: usize,
+    redactor: &crate::recall::fulltext::redact::Redactor,
+) -> SearchResult {
     let hit: &SourceHit = &outcome.hits[rank];
+    let (title, _) = redactor.redact(&hit.title);
+    let (snippet, _) = redactor.redact(&hit.snippet);
+    let related: Vec<crate::recall::graph::RelatedItem> = hit
+        .related
+        .iter()
+        .map(|item| {
+            let mut item = item.clone();
+            item.title = redactor.redact(&item.title).0.into_owned();
+            item
+        })
+        .collect();
     let (timestamp, role, kind, session_kind, session_hits, channels, origin) = match &hit.exact {
         Some(exact) => (
             timestamp_label(exact.timestamp_ms),
@@ -2463,15 +2483,15 @@ fn build_result(outcome: &SourceOutcome, rank: usize) -> SearchResult {
         hit_id: hit_id(&hit.hit),
         source_id: hit.hit.source_id.clone(),
         source_kind: hit.hit.source_kind.clone(),
-        title: hit.title.clone(),
-        snippet: hit.snippet.clone(),
+        title: title.into_owned(),
+        snippet: snippet.into_owned(),
         snippet_truncated: hit.snippet_truncated,
         score: hit.score,
         score_kind: hit.score_kind,
         rank_basis: hit.rank_basis,
         source_rank: rank + 1,
         reference: hit.hit.clone(),
-        related: hit.related.clone(),
+        related,
         timestamp,
         role,
         kind,

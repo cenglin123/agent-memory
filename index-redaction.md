@@ -9,7 +9,7 @@
 5. `range_sha256` / `row_sha256` 保留按源文本计算的单向哈希，`memory_read` 因此仍返回原文。
 6. `index --json`（每源与顶层）和 `index-health --json` 输出 `redacted_units` / `redacted_fields`，不泄露命中内容。
 7. `INDEX_SCHEMA_VERSION` 升到 5，旧索引自动重建；脱敏身份进入索引 `meta`，修复 `redact:false→true` 复用旧明文的问题。
-8. 新增 7 个集成测试与 10 个单元测试；全量 `cargo test --offline --tests` 通过。
+8. 新增 9 个集成测试与 11 个单元测试；搜索结果（index / scan_fallback / legacy / provider 直扫）的 snippet/title/related.title 统一掩码；全量 `cargo test --offline --tests` 通过。
 
 ## 设计
 
@@ -61,7 +61,7 @@ host_instr）共享该 Writer，归档回退 `fallback.rs` 也走同一入口。
 | `sk-[A-Za-z0-9_-]{16,}`（须为 token 起点） | `sk-****` |
 | `ghp_[A-Za-z0-9]{20,}` | `ghp_****` |
 | `github_pat_[A-Za-z0-9_]{20,}` | `github_pat-****` |
-| `AKIA[0-9A-Z]{16}` | `AKIA****` |
+| `AKIA[0-9A-Z]{12,20}` | `AKIA****` |
 | `redact_patterns[]`（调用方正则） | `redacted-****` |
 
 掩码是定长常量，保证同一输入重复构建产生相同字节与摘要。JWT 与私钥块先于
@@ -120,13 +120,12 @@ user 正文、tool input、tool output、reasoning、私钥块）。
 | `memory_read` 返回原文 | 用命中 ref 回读，segment 文本含原始 `sk-` 串 |
 | 重复索引幂等 | 第二次 `index` 状态 `unchanged`，`source_digest` 前后相等 |
 | `redact:false` 对照 | 配置关闭后索引内能搜到原串，证明上述断言不是恒真 |
+| 搜索输出 0 明文 | `exact` / `auto` / `legacy` / 索引 stale 后的 `scan_fallback` 均断言返回 JSON 中 0 明文（snippet/title/related.title 统一经 Redactor） |
 | 开关回切触发重建 | `redact:false` 建索引 → 改 `true` 再 `index`：`rebuilt`、`reason=redaction_changed`、索引与检索结果不再含原串 |
 | 计数正确 | 构建报告与 `index-health --json` 的 `redacted_units/fields` 一致 |
 | 自定义模式与校验 | 合法模式被接受；坏正则/空串/空匹配被拒绝 |
 
-另有 `redact.rs` 单元测试：6 类默认模式逐一掩码、相邻词保留、无命中借用原文、
-多命中计数、关闭态、短前缀不误伤、`disk-…` 不被误伤、PGP 与未闭合私钥块、
-自定义模式不重新引入默认密钥、空匹配模式拒绝。
+另有 `redact.rs` 单元测试：6 类默认模式逐一掩码、AKIA 12/14/16/20 四种长度与单独前缀不误伤、相邻词保留、无命中借用原文、多命中计数、关闭态、短前缀不误伤、`disk-…` 不被误伤、PGP 与未闭合私钥块、自定义模式不重新引入默认密钥、空匹配模式拒绝。
 
 ## 性能影响
 

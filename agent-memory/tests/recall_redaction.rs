@@ -40,14 +40,16 @@ const GHP: &str = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345";
 const JWT: &str =
     "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 const AKIA: &str = "AKIAIOSFODNN7EXAMPLE";
+/// The audit's short sample: 14 characters after the prefix.
+const AKIA_SHORT: &str = "AKIAABCDEFGHIJKLMN";
 const PRIVATE_KEY: &str =
     "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----";
 /// A credential that appears only in a session title with no messages: the
 /// title path writes `sessions` without going through a unit.
 const TITLE_ONLY: &str = "sk-titleonlysecretvalue1234";
 
-fn secrets() -> [&'static str; 6] {
-    [SK, GHP, JWT, AKIA, PRIVATE_KEY, TITLE_ONLY]
+fn secrets() -> [&'static str; 7] {
+    [SK, GHP, JWT, AKIA, AKIA_SHORT, PRIVATE_KEY, TITLE_ONLY]
 }
 
 fn build_fixture(env: &support::TestEnv) -> PathBuf {
@@ -92,7 +94,7 @@ fn build_fixture(env: &support::TestEnv) -> PathBuf {
             "m3",
             3i64,
             "user",
-            json!({"text": format!("{PRIVATE_KEY}\nneedlekey")}),
+            json!({"text": format!("{PRIVATE_KEY}\n{AKIA_SHORT} needlekey")}),
         ),
     ];
     for (id, seq, kind, data) in messages {
@@ -405,6 +407,92 @@ fn a_jsonl_session_title_with_a_secret_is_masked() {
         json!({"query": "needleclaude", "mode": "exact", "sources": ["cc"], "limit": 10}),
     );
     assert_eq!(response["results"].as_array().map(Vec::len), Some(1), "{response}");
+}
+
+#[test]
+fn every_search_path_masks_the_returned_snippet_and_title() {
+    let env = support::TestEnv::new();
+    let root = build_fixture(&env);
+    let cache = env.root("cache");
+    let config = write_config(&env, &root, &cache, json!({}));
+    let loaded = load_config(&config).unwrap();
+    index_all(&loaded, None, false).unwrap();
+
+    let contains = |response: &Value, needle: &str| {
+        serde_json::to_string(response)
+            .unwrap()
+            .contains(needle)
+    };
+    // Index path.
+    for mode in ["exact", "auto"] {
+        let response = search(
+            &config,
+            json!({"query": "needlealpha", "mode": mode, "sources": ["oc"], "limit": 10}),
+        );
+        assert!(
+            response["results"].as_array().is_some_and(|r| !r.is_empty()),
+            "mode {mode} must find the body: {response}"
+        );
+        for secret in [SK, TITLE_ONLY] {
+            assert!(!contains(&response, secret), "mode {mode}: {response}");
+        }
+    }
+    // Source scan (`legacy`) reads the file verbatim; the snippet must still be
+    // masked before it leaves the process.
+    let legacy = search(
+        &config,
+        json!({"query": "needlealpha", "mode": "legacy", "sources": ["oc"], "limit": 10}),
+    );
+    assert!(
+        legacy["results"].as_array().is_some_and(|r| !r.is_empty()),
+        "{legacy}"
+    );
+    assert!(!contains(&legacy, SK), "{legacy}");
+
+    // A redaction identity change makes the index stale; the exact path then
+    // reports it and falls back to the source scan. That path must mask too.
+    let stale_config = write_config(
+        &env,
+        &root,
+        &cache,
+        json!({"redact_patterns": ["INTERNAL-[0-9]{4}"]}),
+    );
+    let fallback = search(
+        &stale_config,
+        json!({"query": "needlealpha", "mode": "exact", "sources": ["oc"], "limit": 10}),
+    );
+    assert!(
+        fallback["results"]
+            .as_array()
+            .is_some_and(|results| !results.is_empty()),
+        "the stale index must fall back to the source scan: {fallback}"
+    );
+    assert!(!contains(&fallback, SK), "{fallback}");
+    assert!(!contains(&fallback, AKIA_SHORT), "{fallback}");
+    assert!(!contains(&fallback, TITLE_ONLY), "{fallback}");
+
+    // The raw read is an explicit ref access, not a search surface.
+    let typed = memory_search(
+        &load_config(&config).unwrap(),
+        &SearchRequest::parse(&json!({
+            "query": "needlealpha", "mode": "exact", "sources": ["oc"], "limit": 1
+        }))
+        .unwrap(),
+    );
+    let reference = serde_json::to_value(&typed.results[0].reference).unwrap();
+    let read = memory_read(
+        &loaded,
+        &ReadRequest::parse(&json!({
+            "ref": reference, "context_before": 0, "context_after": 0, "max_bytes": 8192
+        }))
+        .unwrap(),
+    );
+    let text = read
+        .segments
+        .iter()
+        .map(|segment| segment.text.as_str())
+        .collect::<String>();
+    assert!(text.contains(SK), "memory_read keeps the source text: {text}");
 }
 
 #[test]
