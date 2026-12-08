@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.3.3 — 2026-12-08
+
+Credential redaction at index time and on every search-result path, an index
+identity for the redaction rule, and per-source operator reasons.
+`CONTRACT_VERSION` remains `4`; `INDEX_SCHEMA_VERSION` moves to `5`, so the
+first `index` after upgrading rebuilds the affected sources
+(`index_schema_changed` / `redaction_changed`) and an old plaintext index is not
+queryable.
+
+- **Index-time redaction.** Before any body or title channel is written, the
+  index masks `sk-`, `ghp_`, `github_pat_`, `AKIA[0-9A-Z]{12,20}`, JWTs and
+  PEM/PGP private-key blocks in `text` / `tool_input` / `tool_output`,
+  `sessions.title`, `session_titles.title_text` / `title` and
+  `conversation_units.title`. `redact` defaults to `true`; `redact_patterns`
+  appends regexes (mask `redacted-****`) and cannot disable the defaults.
+  `"redact": false` is an explicit risk switch for diagnostics only.
+- **Output redaction.** Every search-result path (index, `scan_fallback`,
+  `legacy`, independent archive scan, and WorkBuddy/Hermes/DSH direct scans)
+  masks `snippet` and `title` before returning, using sensitive spans computed
+  over the whole text; a snippet window intersecting a private-key block is
+  replaced entirely with the fixed mask. `memory_read` still returns the
+  source text for an explicit ref.
+- **Index identity.** `INDEX_SCHEMA_VERSION=5` and the `redact-2` rule
+  fingerprint join the index identity. Changing `redact` or
+  `redact_patterns` reports `redaction_changed` and rebuilds the whole source;
+  an index written with the old plaintext layout is refused by the read path.
+- **Per-source reason.** `recall.json` accepts an optional `reason` (≤200
+  characters, recommended enum) on every source; `index-health` exposes it at
+  the top level and `memory_search` returns it as `source_status[].reason`.
+  Unknown keys are still rejected.
+- **Redaction stats.** `index --json` (per source and top level) and
+  `index-health --json` report `redacted_units` / `redacted_fields`; matched
+  content is never printed.
+- **Known limitations.** `memory_read` returns source text (an explicit read);
+  searching for the original credential string returns nothing because the
+  index holds only the mask; adjacent normal terms remain searchable.
+
 ## 0.3.2 — 2026-12-07
 
 Session-title retrieval, a self-describing call surface, fallback/pagination

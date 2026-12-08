@@ -2,6 +2,17 @@
 
 ## 2026-12-08
 
+### agent-memory 0.3.3
+
+#### 主要内容
+- **索引期脱敏**：写入 `text` / `tool_input` / `tool_output` / `session_titles.title_text` 等正文与标题通道前，掩码 `sk-`、`ghp_`、`github_pat_`、`AKIA[0-9A-Z]{12,20}`、JWT、PEM/PGP 私钥块；`redact` 默认 `true`，`redact_patterns` 可追加正则。
+- **输出脱敏**：索引、`scan_fallback`、`legacy`、独立 archive 扫描与 workbuddy/hermes/dsh 直接扫描的所有 `snippet`/`title` 在返回前按全文敏感区间掩码；窗口与私钥块相交即整段替换；`memory_read` 仍返回源原文。
+- **索引身份**：`INDEX_SCHEMA_VERSION=5`，`redact-2` 规则指纹参与索引身份；`redact`/`redact_patterns` 变化触发 `redaction_changed` 整源重建，旧明文索引不可查询。
+- **源级 `reason`**：`recall.json` 接受可选 `reason`（≤200，推荐枚举），`index-health` 与 `source_status[]` 带出；未知键仍拒绝。
+- **统计**：`index --json` 与 `index-health --json` 输出 `redacted_units` / `redacted_fields`，不打印命中内容。
+- **已知限制**：`memory_read` 返回源原文（显式读取）；按密钥原文检索不到（预期）；掩码后相邻普通词仍可检索。
+- 详见 `docs/releases/0.3.3.md` 与 `am-release-0.3.3.md`。
+
 ### 索引期凭据脱敏
 
 #### 变更内容

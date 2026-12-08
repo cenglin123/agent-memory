@@ -2,7 +2,7 @@
 
 本目录是 **agent-memory** 的 Rust 实现：本机会话证据归档、统一回忆与检索（`memory_search` / `memory_read` / `memory_recent`），通过 MCP 暴露给 Claude Code、OpenCode、Codex、DSH、Hermes 等宿主。安装与项目级说明见仓库根 [README](../README.md)；专题文档在 [../docs/](../docs/)。
 
-当前版本 **0.3.2**（会话标题检索 + 调用面自解释 + 回退/分页/截断/archive 收尾）。完整发布说明在 [docs/releases/0.3.2.md](../docs/releases/0.3.2.md)。
+当前版本 **0.3.3**（索引期/输出脱敏 + 索引身份 + 源级 reason）。完整发布说明在 [docs/releases/0.3.3.md](../docs/releases/0.3.3.md)。
 
 ## 隔离边界
 

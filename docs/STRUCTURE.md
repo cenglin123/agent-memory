@@ -22,6 +22,7 @@
 | 审计清单 | [audit-checklist.md](audit-checklist.md) |
 | README 迁移映射 | [migration-map.md](migration-map.md) |
 | 文档迁移报告 | [migration.md](migration.md) |
+| 发布 0.3.3 | [releases/0.3.3.md](releases/0.3.3.md) |
 | 发布 0.3.2 | [releases/0.3.2.md](releases/0.3.2.md) |
 | 发布 0.3.1 | [releases/0.3.1.md](releases/0.3.1.md) |
 | 发布 0.3.0 | [releases/0.3.0.md](releases/0.3.0.md) |

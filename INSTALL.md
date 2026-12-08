@@ -10,12 +10,19 @@
 - `assets/dist/agent-memory/agent-memory.exe` 必须本地就位。**exe 不入 Git**
   （.gitignore 排除），fresh clone 只有 build-manifest.json、LICENSE、NOTICE。
   获取方式二选一：
-  1. 从 [GitHub Release v0.3.2](https://github.com/cenglin123/agent-memory/releases/tag/v0.3.2)
-     下载 `agent-memory.exe`，SHA-256 必须为
-     `7695dd9cd65123d56c7e95d63837cf8a3aea2e6e59133bf63934d444b49d8a67`（17,727,488 字节）；
+  1. 从 [GitHub Release v0.3.3](https://github.com/cenglin123/agent-memory/releases/tag/v0.3.3)
+     下载 `agent-memory.exe`，SHA-256 以 Release 资产与
+     `build-manifest.json` 为准（本版本构建后填入）；
   2. 从完整套件 `assets/dist/agent-memory/` 复制（哈希须与 build-manifest.json 一致）。
 
-## 升级与回滚注意（0.3.2 / 0.3.1 / 0.3.0 / 0.2.6）
+## 升级与回滚注意（0.3.3 / 0.3.2 / 0.3.1 / 0.3.0 / 0.2.6）
+
+- **从 0.3.2 升级至 0.3.3**：`INDEX_SCHEMA_VERSION` 升至 5，并加入 `redact-2`
+  脱敏身份；首次普通 `index` 会整源重建（`index_schema_changed` /
+  `redaction_changed`），清除旧索引中可能存在的明文，重建完成前需要索引的
+  检索报 `INDEX_REQUIRED` / `INDEX_STALE` 并回落扫描。`contract_version = 4`、
+  `learning.db` 与源文件格式不变，无需数据迁移；修改 `redact` /
+  `redact_patterns` 同样触发整源重建。
 
 - **从 0.3.1 升级至 0.3.2**：`INDEX_SCHEMA_VERSION` 升至 4（新增
   `session_titles` 标题索引）；首次普通 `index` 会按既有机制整源重建
