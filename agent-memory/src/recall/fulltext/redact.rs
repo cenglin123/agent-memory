@@ -22,7 +22,7 @@
 //! | `sk-[A-Za-z0-9_-]{16,}` | `sk-****` |
 //! | `ghp_[A-Za-z0-9]{20,}` | `ghp_****` |
 //! | `github_pat_[A-Za-z0-9_]{20,}` | `github_pat-****` |
-//! | `AKIA[0-9A-Z]{16}` | `AKIA****` |
+//! | `AKIA[0-9A-Z]{12,20}` | `AKIA****` |
 //!
 //! The masks are fixed strings, so two builds of the same source write the same
 //! bytes and the change-detection digest stays stable. `redact_patterns` appends
@@ -38,7 +38,7 @@ use crate::recall::contract::RecallError;
 
 /// Rule generation of the pattern set. Bumping it makes every index rebuild, so
 /// a change of masks or of the matcher never leaves older plaintext in place.
-pub const REDACTION_RULE_VERSION: &str = "redact-1";
+pub const REDACTION_RULE_VERSION: &str = "redact-2";
 
 /// Fixed replacement for a caller-supplied pattern.
 pub const CUSTOM_MASK: &str = "redacted-****";
@@ -63,7 +63,7 @@ fn default_pattern() -> &'static Regex {
             "|(?P<lead_sk>^|[^A-Za-z0-9_-])(?P<sk>sk-[A-Za-z0-9_-]{16,})",
             "|(?P<ghp>ghp_[A-Za-z0-9]{20,})",
             "|(?P<github_pat>github_pat_[A-Za-z0-9_]{20,})",
-            "|(?P<aws_akia>AKIA[0-9A-Z]{16})",
+            "|(?P<aws_akia>AKIA[0-9A-Z]{12,20})",
         ))
         .expect("the built-in redaction pattern compiles")
     })
@@ -303,6 +303,23 @@ mod tests {
     fn sk_prefixed_prose_is_not_masked() {
         let (out, hits) = redacted("disk-image-with-a-long-name and risk-averse-changes");
         assert_eq!(out, "disk-image-with-a-long-name and risk-averse-changes");
+        assert_eq!(hits, 0);
+    }
+
+    #[test]
+    fn every_audited_akia_length_is_masked_and_the_bare_prefix_is_not() {
+        for token in [
+            "AKIAABCDEFGHIJKL",       // 12 after the prefix
+            "AKIAABCDEFGHIJKLMN",     // 14 (audit sample)
+            "AKIAIOSFODNN7EXAMPLE",   // 16 (canonical AWS length)
+            "AKIAABCDEFGHIJKLMNOPQRST", // 20 after the prefix
+        ] {
+            let (out, hits) = redacted(token);
+            assert_eq!(out, "AKIA****", "token: {token}");
+            assert_eq!(hits, 1, "token: {token}");
+        }
+        let (out, hits) = redacted("AKIA alone is just a word");
+        assert_eq!(out, "AKIA alone is just a word");
         assert_eq!(hits, 0);
     }
 
