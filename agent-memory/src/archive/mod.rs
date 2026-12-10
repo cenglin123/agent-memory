@@ -1075,6 +1075,14 @@ fn decide_unit(
 // Archive
 // ---------------------------------------------------------------------------
 
+/// Decode ceiling for whole-object reads outside the bounded search path:
+/// readback (`memory_read` context assembly), `ReadHandle::read_object`, and
+/// `read_record`'s zstd batch payloads all share this limit (`MEDIUM 7`,
+/// full-system blind audit — read/decode budgets must not be unbounded on any
+/// layer). Search-side decoding uses the same value through
+/// `providers/archive.rs`.
+pub const MAX_OBJECT_DECODE_BYTES: u64 = 64 * 1024 * 1024;
+
 pub struct Archive {
     root: PathBuf,
     /// Committed-manifest snapshot (parsed at most once per change) plus the
@@ -3923,9 +3931,15 @@ impl<'a> ReadHandle<'a> {
     }
 
     /// Read a whole object by sha256 with access check + hash verification.
+    ///
+    /// Decoding is bounded by [`MAX_OBJECT_DECODE_BYTES`]: `memory_read`
+    /// context assembly calls this per object, so an oversized payload must
+    /// fail with a clear integrity error instead of materialising unbounded
+    /// memory (`MEDIUM 7` blind audit).
     pub fn read_object(&self, sha256: &str) -> Result<Vec<u8>, ArchiveError> {
         self.archive.object_accessible(sha256, &self.domain)?;
-        self.archive.read_object_bytes(sha256)
+        self.archive
+            .read_object_bytes_bounded(sha256, Some(MAX_OBJECT_DECODE_BYTES))
     }
 
     /// Read one captured source record (raw source bytes) by record sha256.
@@ -3943,12 +3957,24 @@ impl<'a> ReadHandle<'a> {
         let batch_compressed = self
             .archive
             .record_accessible(record_sha, &rec, &self.domain)?;
-        let object = self.archive.read_object_bytes(&rec.object)?;
+        // The batch payload decode is bounded (`MEDIUM 7` blind audit): a
+        // SQLite delta batch can decompress to far more than its stored size,
+        // so the zstd stage fails mid-stream instead of materialising
+        // unbounded memory. The per-record slice that follows is still
+        // hash-verified byte-for-byte.
+        let object = self
+            .archive
+            .read_object_bytes_bounded(&rec.object, Some(MAX_OBJECT_DECODE_BYTES))?;
         let payload = if batch_compressed {
-            zstd_pool::decompress_all(object.as_slice()).map_err(|e| {
+            zstd_pool::decompress_all_bounded(
+                object.as_slice(),
+                MAX_OBJECT_DECODE_BYTES as usize,
+            )
+            .map_err(|e| {
                 ArchiveError::Integrity(format!(
-                    "record {record_sha} batch object {} is not valid zstd: {e}",
-                    rec.object
+                    "record {record_sha} batch object {} is not valid zstd or exceeds the                      {}-byte decode limit: {e}",
+                    rec.object,
+                    MAX_OBJECT_DECODE_BYTES
                 ))
             })?
         } else {

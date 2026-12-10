@@ -3989,6 +3989,13 @@ fn assemble_turn(
     })
 }
 
+/// Per-request total budget for the decoded-object cache used by archive
+/// readback context assembly (`MEDIUM 7` blind audit): every entry is already
+/// bounded by [`crate::archive::MAX_OBJECT_DECODE_BYTES`], so the cache
+/// ceiling is what keeps a wide context window from accumulating unbounded
+/// decoded memory.
+const READBACK_OBJECT_CACHE_BUDGET: usize = 128 * 1024 * 1024;
+
 fn load_object<'a>(
     archive: &crate::archive::Archive,
     domain: &str,
@@ -3996,6 +4003,15 @@ fn load_object<'a>(
     cache: &'a mut BTreeMap<String, Vec<u8>>,
 ) -> Result<&'a [u8], RecallError> {
     if !cache.contains_key(sha256) {
+        let cached_bytes: usize = cache.values().map(|bytes| bytes.len()).sum();
+        if cached_bytes.saturating_add(crate::archive::MAX_OBJECT_DECODE_BYTES as usize)
+            > READBACK_OBJECT_CACHE_BUDGET
+        {
+            return Err(RecallError::new(
+                codes::REF_READ_FAILED,
+                "archive object cache budget exceeded while assembling context",
+            ));
+        }
         let bytes =
             archive_provider::read_object(archive, domain, sha256).map_err(map_archive_error)?;
         cache.insert(sha256.to_string(), bytes);

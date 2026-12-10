@@ -1202,7 +1202,9 @@ pub fn search(request: &ArchiveRequest<'_>) -> SourceOutcome {
             // Hard independent decode ceiling per archive object (`W1-F15`): large
             // enough for legitimate multi-record rollouts while preventing a zstd
             // bomb from exhausting memory before budget enforcement.
-            const MAX_ARCHIVE_OBJECT_DECODE_BYTES: u64 = 64 * 1024 * 1024;
+            // The shared decode ceiling (`MEDIUM 7`): search-side decoding
+            // uses the same bound as readback and `read_record`.
+            const MAX_ARCHIVE_OBJECT_DECODE_BYTES: u64 = crate::archive::MAX_OBJECT_DECODE_BYTES;
             let mut transient_load: Option<ObjectLoad> = None;
             if objects.get(&unit.record.object).is_none() {
                 // Test seam: deterministic burn of the remaining budget inside

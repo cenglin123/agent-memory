@@ -541,7 +541,10 @@ pub(crate) fn capture_jsonl_file(
     }
 
     // ---- (1) capture object: complete-record bytes only --------------------
-    let committed_bytes = chunk[..scan.consumed as usize].to_vec();
+    // Borrowed from `chunk` (never copied): the committed span already lives
+    // inside the chunk buffer, so an extra `to_vec` would double the peak
+    // memory of a large first capture (`MEDIUM 7` blind audit).
+    let committed_bytes = &chunk[..scan.consumed as usize];
     // A run may legitimately commit zero bytes (a source whose first line is
     // still incomplete): no object is written, but the watermark is still
     // committed so the file is tracked.
