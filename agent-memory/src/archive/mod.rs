@@ -4054,10 +4054,14 @@ impl<'a> ReadHandle<'a> {
                         }
                         filled += read;
                     }
-                    if span.len() < len {
+                    // The filled COUNTER is the truncation check: the buffer is
+                    // pre-filled with zeros, so a short read whose zero tail
+                    // coincides with the original bytes would pass the hash
+                    // comparison and must be rejected here instead.
+                    if filled < len {
                         return Err(ArchiveError::Corrupt(format!(
-                            "record {record_sha} span exceeds object {}",
-                            rec.object
+                            "record {record_sha} span exceeds object {} (read {} of {len})",
+                            rec.object, filled
                         )));
                     }
                     span

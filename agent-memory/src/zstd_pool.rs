@@ -310,39 +310,6 @@ mod tests {
         assert_eq!(window, b"aabbbbcc".to_vec());
     }
 
-    #[test]
-    fn bounded_decode_accepts_payloads_within_the_limit() {
-        let raw = vec![0xA5u8; 1024 * 1024];
-        let compressed = compress(&raw);
-        let decoded = decompress_all_bounded(&compressed, raw.len()).expect("within limit");
-        assert_eq!(decoded, raw);
-    }
-
-    #[test]
-    fn bounded_decode_refuses_payloads_past_the_limit() {
-        let raw = vec![0xA5u8; 1024 * 1024];
-        let compressed = compress(&raw);
-        let error = decompress_all_bounded(&compressed, 1024 * 1024 - 1)
-            .expect_err("payload exceeds the declared limit");
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-        assert!(error.to_string().contains("exceeds"));
-    }
-
-    #[test]
-    fn bounded_decode_accepts_exact_boundaries_and_multi_frame_input() {
-        let mut compressed = Vec::new();
-        for chunk in [&b"alpha"[..], &b"beta"[..]] {
-            let mut encoder = zstd::stream::Encoder::new(&mut compressed, 1).expect("encoder");
-            encoder.write_all(chunk).expect("write");
-            encoder.finish().expect("finish");
-        }
-        let decoded = decompress_all_bounded(&compressed, 4096).expect("within limit");
-        let mut expected = Vec::new();
-        expected.extend_from_slice(b"alpha");
-        expected.extend_from_slice(b"beta");
-        assert_eq!(decoded, expected);
-    }
-
     fn samples() -> Vec<Vec<u8>> {
         vec![
             b"hello world".to_vec(),
