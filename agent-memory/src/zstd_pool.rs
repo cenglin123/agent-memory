@@ -247,6 +247,20 @@ pub(crate) fn decompress_into<W: Write>(data: &[u8], writer: &mut W) -> io::Resu
 /// and dropped, so callers that size the window from a record span get
 /// exactly that span back.
 pub(crate) fn decompress_skip_take(data: &[u8], skip: usize, take: usize) -> io::Result<Vec<u8>> {
+    decompress_skip_take_from(io::Cursor::new(data), skip, take)
+}
+
+/// [`decompress_skip_take`] over a streaming reader: memory stays O(`take`)
+/// even when the compressed carrier is read directly from disk, so callers
+/// never need an outer whole-carrier limit (`MEDIUM 7` blind audit, round 3).
+pub(crate) fn decompress_skip_take_from<R>(
+    reader: R,
+    skip: usize,
+    take: usize,
+) -> io::Result<Vec<u8>>
+where
+    R: std::io::BufRead,
+{
     let mut out = Vec::with_capacity(take.min(64 * 1024));
     let mut skipped = 0usize;
     let mut taken = 0usize;
@@ -257,9 +271,10 @@ pub(crate) fn decompress_skip_take(data: &[u8], skip: usize, take: usize) -> io:
         skip,
         take,
     };
-    {
-        decompress_into(data, &mut window)?;
-    }
+    with_decoder(
+        std::io::BufReader::with_capacity(64 * 1024, reader),
+        |decoder| std::io::copy(decoder, &mut window).map(|_| ()),
+    )?;
     Ok(out)
 }
 

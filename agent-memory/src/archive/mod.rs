@@ -4007,27 +4007,29 @@ impl<'a> ReadHandle<'a> {
             .map_err(|_| ArchiveError::Corrupt("record offset overflows".into()))?;
         let len = usize::try_from(rec.len)
             .map_err(|_| ArchiveError::Corrupt("record len overflows".into()))?;
+        // Both carrier encodings stream: the decode runs over a
+        // skip-then-take window straight from the object file, so memory is
+        // O(`rec.len`) regardless of the carrier size — there is no outer
+        // whole-carrier read and no decode-ceiling rejection for large
+        // captures (`MEDIUM 7` blind audit, rounds 2 and 3). The access
+        // decision above precedes any read, and the extracted span is
+        // hash-verified byte-for-byte below (fail-closed).
         let payload = if batch_compressed {
-            // The batch payload is zstd whose decoded bytes carry the record
-            // at `[offset, offset+len)`: stream the decode through a skip-
-            // then-take window so memory stays proportional to the record,
-            // never to the whole decoded batch (`MEDIUM 7` blind audit,
-            // round 2).
-            let object = self
+            // The SQLite delta batch payload is app-level zstd whose decoded
+            // bytes carry the record at `[offset, offset+len)`.
+            let path = self
                 .archive
-                .read_object_bytes_bounded(&rec.object, Some(MAX_OBJECT_DECODE_BYTES))?;
-            zstd_pool::decompress_skip_take(object.as_slice(), start, len).map_err(|e| {
+                .object_path_for(&rec.object, ObjectEncoding::Zstd);
+            let file =
+                std::fs::File::open(&path).map_err(|e| ArchiveError::Io(AppError::io(&path, e)))?;
+            let reader = std::io::BufReader::with_capacity(64 * 1024, file);
+            zstd_pool::decompress_skip_take_from(reader, start, len).map_err(|e| {
                 ArchiveError::Integrity(format!(
                     "record {record_sha} batch object {} is not valid zstd: {e}",
                     rec.object
                 ))
             })?
         } else {
-            // Non-batch carriers are stored under either encoding: read the
-            // record span without loading the whole carrier (`MEDIUM 7`
-            // blind audit, round 2 — plain files are seeked directly, zstd
-            // files stream through a skip-then-take window over the decoded
-            // bytes). Memory is O(`rec.len`) for both.
             let encoding = self
                 .archive
                 .object_encoding(&rec.object)
@@ -4035,14 +4037,33 @@ impl<'a> ReadHandle<'a> {
             match encoding {
                 ObjectEncoding::Plain => {
                     let path = self.archive.object_path_for(&rec.object, encoding);
-                    read_span_from_file(&path, start, len)
-                        .map_err(|e| ArchiveError::Io(AppError::io(&path.clone(), e)))?
+                    let file = std::fs::File::open(&path)
+                        .map_err(|e| ArchiveError::Io(AppError::io(&path, e)))?;
+                    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+                    use std::io::Seek as _;
+                    reader
+                        .seek(std::io::SeekFrom::Start(start as u64))
+                        .map_err(|e| ArchiveError::Io(AppError::io(&path, e)))?;
+                    let mut span = vec![0u8; len];
+                    let mut filled = 0usize;
+                    while filled < span.len() {
+                        let read = reader
+                            .read(&mut span[filled..])
+                            .map_err(|e| ArchiveError::Io(AppError::io(&path, e)))?;
+                        if read == 0 {
+                            break;
+                        }
+                        filled += read;
+                    }
+                    span.truncate(filled);
+                    span
                 }
                 ObjectEncoding::Zstd => {
                     let path = self.archive.object_path_for(&rec.object, encoding);
-                    let compressed = std::fs::read(&path)
-                        .map_err(|e| ArchiveError::Io(AppError::io(&path.clone(), e)))?;
-                    zstd_pool::decompress_skip_take(&compressed, start, len).map_err(|e| {
+                    let file = std::fs::File::open(&path)
+                        .map_err(|e| ArchiveError::Io(AppError::io(&path, e)))?;
+                    let reader = std::io::BufReader::with_capacity(64 * 1024, file);
+                    zstd_pool::decompress_skip_take_from(reader, start, len).map_err(|e| {
                         ArchiveError::Integrity(format!(
                             "record {record_sha} carrier object {} is not valid zstd: {e}",
                             rec.object
