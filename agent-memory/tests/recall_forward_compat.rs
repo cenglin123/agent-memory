@@ -6,12 +6,18 @@
 mod support;
 
 use agent_memory::recall::config::load_config;
-use agent_memory::recall::contract::{codes, WARN_CONFIG_KEY_UNSUPPORTED, WARN_SOURCE_KIND_UNSUPPORTED};
+use agent_memory::recall::contract::{
+    codes, WARN_CONFIG_KEY_UNSUPPORTED, WARN_SOURCE_KIND_UNSUPPORTED,
+};
 use agent_memory::recall::recent::{memory_recent, RecentRequest};
 use agent_memory::recall::search::{memory_search, SearchRequest};
 use serde_json::json;
 
-fn write_config(env: &support::TestEnv, name: &str, order: serde_json::Value) -> std::path::PathBuf {
+fn write_config(
+    env: &support::TestEnv,
+    name: &str,
+    order: serde_json::Value,
+) -> std::path::PathBuf {
     let cc = env.path().join("cc");
     std::fs::create_dir_all(cc.join("proj")).unwrap();
     std::fs::write(
@@ -52,13 +58,17 @@ fn an_unknown_source_kind_is_skipped_and_disclosed() {
         assert_eq!(config.unsupported_sources[0].source_id, "future");
         assert_eq!(config.unsupported_sources[0].kind, "future_kind");
 
-        let recent = memory_recent(&config, &RecentRequest::parse(&json!({"tail_turns": 1})).unwrap());
+        let recent = memory_recent(
+            &config,
+            &RecentRequest::parse(&json!({"tail_turns": 1})).unwrap(),
+        );
         assert!(recent.errors.is_empty(), "{name}: {:?}", recent.errors);
         assert_eq!(recent.sessions.len(), 1);
         assert!(recent
             .warnings
             .iter()
-            .any(|w| w.code == WARN_SOURCE_KIND_UNSUPPORTED && w.source_id.as_deref() == Some("future")));
+            .any(|w| w.code == WARN_SOURCE_KIND_UNSUPPORTED
+                && w.source_id.as_deref() == Some("future")));
 
         let search = memory_search(
             &config,
@@ -66,7 +76,10 @@ fn an_unknown_source_kind_is_skipped_and_disclosed() {
         );
         assert!(search.errors.is_empty(), "{name}: {:?}", search.errors);
         assert!(!search.results.is_empty());
-        assert!(search.warnings.iter().any(|w| w.code == WARN_SOURCE_KIND_UNSUPPORTED));
+        assert!(search
+            .warnings
+            .iter()
+            .any(|w| w.code == WARN_SOURCE_KIND_UNSUPPORTED));
     }
 }
 
@@ -74,8 +87,14 @@ fn an_unknown_source_kind_is_skipped_and_disclosed() {
 fn malformed_entries_keep_their_existing_errors() {
     let env = support::TestEnv::new();
     for (name, source) in [
-        ("kind-not-string.json", json!({"source_id": "x", "kind": 7, "root": "C:/r", "enabled": true})),
-        ("no-source-id.json", json!({"kind": "future_kind", "root": "C:/r", "enabled": true})),
+        (
+            "kind-not-string.json",
+            json!({"source_id": "x", "kind": 7, "root": "C:/r", "enabled": true}),
+        ),
+        (
+            "no-source-id.json",
+            json!({"kind": "future_kind", "root": "C:/r", "enabled": true}),
+        ),
     ] {
         let path = env.write_json(
             name,
@@ -102,7 +121,10 @@ fn malformed_entries_keep_their_existing_errors() {
             "domain": "default"
         }),
     );
-    assert_eq!(load_config(&path).expect_err("all unknown").code, codes::INVALID_REQUEST);
+    assert_eq!(
+        load_config(&path).expect_err("all unknown").code,
+        codes::INVALID_REQUEST
+    );
 }
 
 #[test]
@@ -136,7 +158,10 @@ fn spelling_variants_of_known_kinds_still_fail_and_disabled_unknowns_are_silent(
     let recent = memory_recent(&config, &RecentRequest::parse(&json!({})).unwrap());
     assert!(recent.errors.is_empty());
     assert!(
-        !recent.warnings.iter().any(|w| w.code == WARN_SOURCE_KIND_UNSUPPORTED),
+        !recent
+            .warnings
+            .iter()
+            .any(|w| w.code == WARN_SOURCE_KIND_UNSUPPORTED),
         "a disabled unknown source is skipped silently"
     );
 }
@@ -227,7 +252,10 @@ fn an_unknown_top_level_key_is_ignored_and_disclosed() {
         json!(["future_retrieval"])
     );
 
-    let recent = memory_recent(&config, &RecentRequest::parse(&json!({"tail_turns": 1})).unwrap());
+    let recent = memory_recent(
+        &config,
+        &RecentRequest::parse(&json!({"tail_turns": 1})).unwrap(),
+    );
     assert!(recent.errors.is_empty(), "{:?}", recent.errors);
     assert_eq!(recent.sessions.len(), 1);
     assert!(recent

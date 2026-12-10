@@ -71,6 +71,23 @@ fn default_pattern() -> &'static Regex {
     })
 }
 
+/// Pure-literal prefilter for the default credential patterns.
+///
+/// Every match of [`default_pattern`] contains one of these six exact ASCII
+/// substrings, so a body that none of them matches cannot hold a credential and
+/// the full scan is skipped. `regex` compiles a pure alternation of literals
+/// into a SIMD Aho-Corasick (Teddy) prefilter, which runs at a small multiple of
+/// `memchr` speed — orders of magnitude faster than the backtracking-prone
+/// default pattern on clean text. The gate is a pure optimization: hit or miss,
+/// the redaction result is the same.
+fn literal_prefilter() -> &'static Regex {
+    static PREFILTER: OnceLock<Regex> = OnceLock::new();
+    PREFILTER.get_or_init(|| {
+        Regex::new(r"-----BEGIN |eyJ|sk-|ghp_|github_pat_|AKIA")
+            .expect("the literal prefilter compiles")
+    })
+}
+
 fn mask_for(captures: &regex::Captures<'_>) -> String {
     if captures.name("private_key").is_some() || captures.name("private_orphan").is_some() {
         "private-key-****".to_string()
@@ -245,22 +262,21 @@ impl Redactor {
             return Vec::new();
         }
         let mut spans = Vec::new();
-        let pattern = default_pattern();
-        for captures in pattern.captures_iter(text) {
-            let start = captures
-                .name("sk")
-                .map(|group| group.start())
-                .or_else(|| captures.get(0).map(|group| group.start()))
-                .unwrap_or(0);
-            let end = captures
-                .get(0)
-                .map(|group| group.end())
-                .unwrap_or(start);
-            spans.push(SensitiveSpan {
-                start,
-                end,
-                mask: span_mask(&captures),
-            });
+        if literal_prefilter().is_match(text) {
+            let pattern = default_pattern();
+            for captures in pattern.captures_iter(text) {
+                let start = captures
+                    .name("sk")
+                    .map(|group| group.start())
+                    .or_else(|| captures.get(0).map(|group| group.start()))
+                    .unwrap_or(0);
+                let end = captures.get(0).map(|group| group.end()).unwrap_or(start);
+                spans.push(SensitiveSpan {
+                    start,
+                    end,
+                    mask: span_mask(&captures),
+                });
+            }
         }
         for custom in &self.custom {
             for found in custom.find_iter(text) {
@@ -277,14 +293,53 @@ impl Redactor {
 
     /// The mask to show when `[start, end)` intersects any credential span.
     /// The whole window is replaced; partial characters are never retained.
+    ///
+    /// Streamed instead of collected: the overlapping span with the smallest
+    /// start wins (exactly the first overlap of the sorted [`Self::sensitive_spans`]
+    /// list, so the reported mask is unchanged) and no `Vec` is built. The scan
+    /// itself still runs to the end of the matches: a custom pattern can start
+    /// before the built-in one, so "first match seen" is not "first overlap"
+    /// until every source of spans has been consulted. The built-in scan is
+    /// gated by the literal prefilter.
     pub fn window_mask(&self, text: &str, start: usize, end: usize) -> Option<&'static str> {
         if start >= end {
             return None;
         }
-        self.sensitive_spans(text)
-            .into_iter()
-            .find(|span| span.start < end && span.end > start)
-            .map(|span| span.mask)
+        let mut best: Option<(usize, &'static str)> = None;
+        if self.enabled && !text.is_empty() {
+            if literal_prefilter().is_match(text) {
+                for captures in default_pattern().captures_iter(text) {
+                    let span_start = captures
+                        .name("sk")
+                        .map(|group| group.start())
+                        .or_else(|| captures.get(0).map(|group| group.start()))
+                        .unwrap_or(0);
+                    let span_end = captures
+                        .get(0)
+                        .map(|group| group.end())
+                        .unwrap_or(span_start);
+                    if span_start < end
+                        && span_end > start
+                        && best.as_ref().map_or(true, |(seen, _)| span_start < *seen)
+                    {
+                        best = Some((span_start, span_mask(&captures)));
+                    }
+                }
+            }
+            for custom in &self.custom {
+                for found in custom.find_iter(text) {
+                    if found.start() < end
+                        && found.end() > start
+                        && best
+                            .as_ref()
+                            .map_or(true, |(seen, _)| found.start() < *seen)
+                    {
+                        best = Some((found.start(), CUSTOM_MASK));
+                    }
+                }
+            }
+        }
+        best.map(|(_, mask)| mask)
     }
 
     /// Mask every credential in `text`, returning the rewritten string and the
@@ -298,8 +353,10 @@ impl Redactor {
         let mut total = 0u64;
         // Built-ins run first: an overlapping caller pattern can then never
         // erase a prefix the default set would have masked whole.
-        let pattern = default_pattern();
-        {
+        // The literal prefilter skips the full scan for bodies none of the six
+        // credential literals can occur in; a hit runs the same scan as before.
+        if literal_prefilter().is_match(&current) {
+            let pattern = default_pattern();
             let mut hits = 0u64;
             let replaced = pattern.replace_all(&current, |captures: &regex::Captures<'_>| {
                 hits = hits.saturating_add(1);
@@ -435,9 +492,9 @@ mod tests {
     #[test]
     fn every_audited_akia_length_is_masked_and_the_bare_prefix_is_not() {
         for token in [
-            "AKIAABCDEFGHIJKL",       // 12 after the prefix
-            "AKIAABCDEFGHIJKLMN",     // 14 (audit sample)
-            "AKIAIOSFODNN7EXAMPLE",   // 16 (canonical AWS length)
+            "AKIAABCDEFGHIJKL",         // 12 after the prefix
+            "AKIAABCDEFGHIJKLMN",       // 14 (audit sample)
+            "AKIAIOSFODNN7EXAMPLE",     // 16 (canonical AWS length)
             "AKIAABCDEFGHIJKLMNOPQRST", // 20 after the prefix
         ] {
             let (out, hits) = redacted(token);
@@ -480,6 +537,40 @@ mod tests {
         assert_eq!(
             error.detail.as_ref().unwrap()["reason"],
             serde_json::json!("empty_match_pattern")
+        );
+    }
+
+    #[test]
+    fn prefilter_and_window_mask_match_all_default_custom_and_overlap_cases() {
+        let redactor = Redactor::new(true, &["CUSTOM_SECRET_[0-9]{4}".to_string()]).unwrap();
+        // Clean text skips default regex cleanly and stays borrowed.
+        let (clean, hits) = redactor.redact("ordinary prose with no secrets at all");
+        assert!(matches!(clean, Cow::Borrowed(_)));
+        assert_eq!(hits, 0);
+
+        // Every built-in family + custom pattern must trigger.
+        let cases = [
+            "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQ\n-----END PRIVATE KEY-----",
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+            "sk-1234567890abcdefghijklmnop",
+            "ghp_1234567890abcdefghijklmnop1234567890",
+            "github_pat_1234567890abcdefghijklmnop1234567890",
+            "AKIAIOSFODNN7EXAMPLE",
+            "prefix CUSTOM_SECRET_9876 suffix",
+        ];
+        for sample in cases {
+            let (masked, count) = redactor.redact(sample);
+            assert!(count >= 1, "expected redaction for: {sample}");
+            assert_ne!(masked.as_ref(), sample, "secret survived: {sample}");
+        }
+
+        // Out-of-window private-key body overlap (INV-C7): BEGIN anchor is outside [start, end).
+        let pem = "header -----BEGIN RSA PRIVATE KEY-----\nBODYLINE1\nBODYLINE2\n-----END RSA PRIVATE KEY----- trailer";
+        let body_start = pem.find("BODYLINE1").unwrap();
+        let body_end = body_start + "BODYLINE1".len();
+        assert_eq!(
+            redactor.window_mask(pem, body_start, body_end),
+            Some("private-key-****")
         );
     }
 }

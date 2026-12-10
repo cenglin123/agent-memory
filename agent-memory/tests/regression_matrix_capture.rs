@@ -66,12 +66,20 @@ impl Capture {
     fn new(env: &support::TestEnv, name: &str) -> Capture {
         let root = env.root(&format!("{name}-archive"));
         let archive = Archive::init(&root).expect("init archive");
-        let path = env.root(&format!("{name}-source")).join("proj").join("a.jsonl");
+        let path = env
+            .root(&format!("{name}-source"))
+            .join("proj")
+            .join("a.jsonl");
         write_lines(
             &path,
             &[
                 claude_line("u1", "2026-10-25T13:25:00Z", "user", "capture needle one"),
-                claude_line("a1", "2026-10-25T13:26:00Z", "assistant", "capture needle answer"),
+                claude_line(
+                    "a1",
+                    "2026-10-25T13:26:00Z",
+                    "assistant",
+                    "capture needle answer",
+                ),
             ],
         );
         Capture {
@@ -125,14 +133,21 @@ fn jsonl_capture_change_classes_and_ledger() {
     let at = m::mtime(&fixture.path);
     m::set_mtime(&fixture.path, at + std::time::Duration::from_secs(10));
     let untouched = fixture.run();
-    assert_eq!(untouched["change"], json!("skipped_unchanged"), "{untouched}");
+    assert_eq!(
+        untouched["change"],
+        json!("skipped_unchanged"),
+        "{untouched}"
+    );
 
     // Same length rewrite.
     let text = std::fs::read_to_string(&fixture.path).expect("read");
     let replaced = text.replace("capture needle answer", "capture needle ANSWER");
     assert_eq!(replaced.len(), text.len());
     std::fs::write(&fixture.path, replaced.as_bytes()).expect("rewrite");
-    m::set_mtime(&fixture.path, m::mtime(&fixture.path) + std::time::Duration::from_secs(11));
+    m::set_mtime(
+        &fixture.path,
+        m::mtime(&fixture.path) + std::time::Duration::from_secs(11),
+    );
     let rewrite = fixture.run();
     assert_eq!(rewrite["change"], json!("forced_recapture"), "{rewrite}");
     assert_eq!(
@@ -154,10 +169,17 @@ fn jsonl_capture_change_classes_and_ledger() {
     ));
     grown.push('\n');
     std::fs::write(&fixture.path, grown.as_bytes()).expect("rewrite + grow");
-    m::set_mtime(&fixture.path, m::mtime(&fixture.path) + std::time::Duration::from_secs(12));
+    m::set_mtime(
+        &fixture.path,
+        m::mtime(&fixture.path) + std::time::Duration::from_secs(12),
+    );
     let prefix = fixture.run();
     assert_eq!(prefix["change"], json!("forced_recapture"), "{prefix}");
-    assert_eq!(prefix["changeReason"], json!("prefix_rewritten"), "{prefix}");
+    assert_eq!(
+        prefix["changeReason"],
+        json!("prefix_rewritten"),
+        "{prefix}"
+    );
 
     // Truncation.
     write_lines(
@@ -170,7 +192,11 @@ fn jsonl_capture_change_classes_and_ledger() {
         )],
     );
     let truncated = fixture.run();
-    assert_eq!(truncated["change"], json!("forced_recapture"), "{truncated}");
+    assert_eq!(
+        truncated["change"],
+        json!("forced_recapture"),
+        "{truncated}"
+    );
     assert_eq!(
         truncated["changeReason"],
         json!("length_regression"),
@@ -397,7 +423,11 @@ fn capture_verified(archive: &Archive, root: &Path, db: &Path) -> Value {
         )
         .expect("settling capture");
         assert!(
-            settle.sqlite.as_ref().map(|sqlite| sqlite.verify_mismatches) == Some(0),
+            settle
+                .sqlite
+                .as_ref()
+                .map(|sqlite| sqlite.verify_mismatches)
+                == Some(0),
             "the correction converges: {settle:?}"
         );
         m::assert_ledger_matches_manifests(root, "opencode capture (settled)");
@@ -418,8 +448,9 @@ fn opencode_capture_scenarios_verify_and_ledger() {
         conn.execute(
             "INSERT INTO session_message (id, session_id, seq, type, time_created, data) \
              VALUES ('sm-4', 's-1', 4, 'assistant', 2000, ?1)",
-            rusqlite::params![json!({"content": [{"type": "text", "text": "opencode capture four"}]})
-                .to_string()],
+            rusqlite::params![
+                json!({"content": [{"type": "text", "text": "opencode capture four"}]}).to_string()
+            ],
         )
         .expect("new row");
     }
@@ -432,8 +463,10 @@ fn opencode_capture_scenarios_verify_and_ledger() {
         let conn = rusqlite::Connection::open(&db).expect("db");
         conn.execute(
             "UPDATE session_message SET data = ?1, time_created = 3000 WHERE id = 'sm-2'",
-            rusqlite::params![json!({"content": [{"type": "text", "text": "opencode capture EDITED"}]})
-                .to_string()],
+            rusqlite::params![
+                json!({"content": [{"type": "text", "text": "opencode capture EDITED"}]})
+                    .to_string()
+            ],
         )
         .expect("edit");
     }
@@ -473,8 +506,10 @@ fn opencode_capture_scenarios_verify_and_ledger() {
         conn.execute(
             "INSERT INTO session_message (rowid, id, session_id, seq, type, time_created, data) \
              VALUES (4, 'sm-5', 's-1', 5, 'user', 4000, ?1)",
-            rusqlite::params![json!({"content": [{"type": "text", "text": "opencode capture reused"}]})
-                .to_string()],
+            rusqlite::params![
+                json!({"content": [{"type": "text", "text": "opencode capture reused"}]})
+                    .to_string()
+            ],
         )
         .expect("reuse rowid");
     }
@@ -514,7 +549,10 @@ fn opencode_capture_scenarios_verify_and_ledger() {
     let corrected = capture_verified(&archive, &root, &db);
     assert_eq!(corrected["change"], json!("delta"), "{corrected}");
     assert!(
-        corrected["sqlite"]["verifyMismatches"].as_u64().unwrap_or(0) >= 1,
+        corrected["sqlite"]["verifyMismatches"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
         "the verification pass names the content-only change: {corrected}"
     );
 
@@ -547,12 +585,8 @@ fn opencode_capture_scenarios_verify_and_ledger() {
         )
         .expect("baselines");
         let baseline = baselines.last().expect("a committed baseline");
-        let rows = agent_memory::capture_sqlite::read_baseline_rows(
-            &archive,
-            baseline,
-            "default",
-        )
-        .expect("baseline rows");
+        let rows = agent_memory::capture_sqlite::read_baseline_rows(&archive, baseline, "default")
+            .expect("baseline rows");
         assert!(
             !rows
                 .get("session_v2")
@@ -585,7 +619,11 @@ fn capture_cli_runs_verify_and_reports_the_ledger_oracle() {
     // The first capture is the baseline unit: the verification pass belongs to
     // incremental units. The option reached the engine either way, and the
     // report says which unit ran it.
-    assert!(run.report["sqlite"]["verify"].is_boolean(), "{}", run.stdout);
+    assert!(
+        run.report["sqlite"]["verify"].is_boolean(),
+        "{}",
+        run.stdout
+    );
     assert_eq!(run.report["sqlite"]["verifyMismatches"], json!(0));
     // A second capture with `--verify` runs the delta path and the verification.
     let second = m::run(&[

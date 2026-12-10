@@ -38,7 +38,7 @@ use serde_json::Value;
 
 use crate::archive::hex_sha256;
 
-use super::model::{DedupState, TASK_TARGET_KIND};
+use super::model::{CandidateRecord, DedupState, TASK_TARGET_KIND};
 use super::store::{self, LearningStore};
 use super::task::not_routeable;
 use super::{LearningError, LearningErrorKind};
@@ -144,16 +144,23 @@ impl LearningStore {
     /// refused with [`super::task::TASK_NOT_ROUTEABLE`] before the write
     /// transaction opens, so a task candidate is never mutated here.
     pub fn record_dedup(&mut self, request: &DedupRequest) -> Result<DedupOutcome, LearningError> {
-        if let Some((record, _)) = store::load_current(self.connection(), &request.candidate_id)? {
-            if record.target_kind == TASK_TARGET_KIND {
-                return Err(not_routeable(&record.candidate_id, "learning dedup"));
+        // One read resolves both the task refusal (before any write lock is
+        // taken) and the record the write transaction needs; the transaction
+        // reuses it instead of loading the same candidate a second time.
+        let preloaded = match store::load_current(self.connection(), &request.candidate_id)? {
+            Some((record, _)) => {
+                if record.target_kind == TASK_TARGET_KIND {
+                    return Err(not_routeable(&record.candidate_id, "learning dedup"));
+                }
+                Some(record)
             }
-        }
+            None => None,
+        };
         let tx = self
             .connection_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(store::db_error)?;
-        let outcome = record_in_transaction(&tx, request)?;
+        let outcome = record_in_transaction(&tx, request, preloaded)?;
         tx.commit().map_err(store::db_error)?;
         Ok(outcome)
     }
@@ -162,12 +169,19 @@ impl LearningStore {
 fn record_in_transaction(
     tx: &Transaction<'_>,
     request: &DedupRequest,
+    preloaded: Option<CandidateRecord>,
 ) -> Result<DedupOutcome, LearningError> {
-    let Some((mut record, _)) = store::load_current(tx, &request.candidate_id)? else {
-        return Err(LearningError::not_found(format!(
-            "no candidate {} in this learning root",
-            request.candidate_id
-        )));
+    let mut record = match preloaded {
+        Some(record) if record.candidate_id == request.candidate_id => record,
+        _ => {
+            let Some((record, _)) = store::load_current(tx, &request.candidate_id)? else {
+                return Err(LearningError::not_found(format!(
+                    "no candidate {} in this learning root",
+                    request.candidate_id
+                )));
+            };
+            record
+        }
     };
 
     let checked_at = store::storage_now();

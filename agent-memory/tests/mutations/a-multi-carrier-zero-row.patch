@@ -1,6 +1,6 @@
 --- a/agent-memory/src/recall/fulltext/fallback.rs
 +++ b/agent-memory/src/recall/fulltext/fallback.rs
-@@ -1094,20 +1094,10 @@
+@@ -1554,35 +1554,10 @@ pub(super) fn apply_jsonl(
          report.removed += 1;
      }
  
@@ -21,10 +21,25 @@
 -            &mut skipped,
 -        )?);
 -    }
-     report.skipped_registered_empty += skipped.len() as u64;
+-    report.skipped_registered_empty += skipped.len() as u64;
+-
+-    // Clear previously projected archive rows for sessions whose evidence or
+-    // access fingerprint changed so stale rows from superseded manifests never
+-    // survive beside the refreshed projection (`W1-F3`).
+-    let mut cleared_pending: BTreeSet<String> = BTreeSet::new();
+-    for pending in &pending_by_carrier {
+-        for session in pending {
+-            if cleared_pending.insert(session.clone()) {
+-                writer
+-                    .remove_archive_session(session)
+-                    .map_err(|error| error.to_string())?;
+-            }
+-        }
+-    }
  
      // Rebuild carriers that still have wanted sessions without rows. A
-@@ -1117,7 +1107,8 @@
+     // wanted session's evidence is frozen, so known-present rows are reused
+@@ -1591,10 +1566,19 @@ pub(super) fn apply_jsonl(
      // shared by all of them (one manifest parse, not one per carrier).
      let mut batch: Option<EvidenceBatch<'_>> = None;
      let mut projected: BTreeSet<String> = BTreeSet::new();
@@ -34,20 +49,48 @@
          if pending.is_empty() {
              continue;
          }
-@@ -1153,6 +1144,16 @@
-                 Some(&whitelist),
++        // Clear previously projected archive rows for sessions whose evidence or
++        // access fingerprint changed so stale rows from superseded manifests never
++        // survive beside the refreshed projection (`W1-F3`).
++        for session in &pending {
++            writer
++                .remove_archive_session(session)
++                .map_err(|error| error.to_string())?;
++        }
+         projected.extend(pending.iter().cloned());
+         if batch.is_none() {
+             batch = Some(context.batch()?);
+@@ -1629,20 +1613,20 @@ pub(super) fn apply_jsonl(
              )
              .map_err(|error| error.message())?;
-+        }
+         }
++        // Immediate registration is the defect: a later carrier for the same
++        // session sees the just-written zero-unit registration and skips it.
 +        for session in &pending {
 +            let units = writer
 +                .archive_unit_count(session)
 +                .map_err(|error| error.to_string())?;
 +            let fingerprint = carrier_fingerprint_for(&fingerprints, session);
 +            writer
-+                .remember_archive_session(session, units, &fingerprint)
++                .remember_archive_session(session, units, &fingerprint, empty_carrier_reason(units))
 +                .map_err(|error| error.to_string())?;
 +            report.added += 1;
-         }
++        }
      }
+-
+-    // Register each session once, with the units all of its carriers produced
+-    // (`added` counts sessions, not carriers).
+-    for session in &projected {
+-        let units = writer
+-            .archive_unit_count(session)
+-            .map_err(|error| error.to_string())?;
+-        let fingerprint = carrier_fingerprint_for(&fingerprints, session);
+-        writer
+-            .remember_archive_session(session, units, &fingerprint, empty_carrier_reason(units))
+-            .map_err(|error| error.to_string())?;
+-        report.added += 1;
+-    }
++    report.skipped_registered_empty += skipped.len() as u64;
  
+     finish_report(writer, &mut report, &live_sessions, &registered)?;
+     report.archive_only_sessions = writer

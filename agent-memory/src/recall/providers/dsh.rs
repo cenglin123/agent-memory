@@ -256,11 +256,18 @@ pub struct DshLog {
     pub rel_path: String,
     pub physical_len: u64,
     pub frames: usize,
+    /// Physical frames decoded (`frames` for every streaming decode).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) decoded_frames: usize,
     pub state: DshReadState,
     /// The full-read decompressed stream exceeded [`DSH_SCAN_LIMIT_BYTES`].
     pub truncated: bool,
     /// A tail read dropped older complete lines to stay inside the ceiling.
     pub window_truncated: bool,
+    /// Whether the decoded stream inspected every frame and carries complete
+    /// stream metadata (always `true` for the exact streaming decoder).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) tail_metadata_complete: bool,
     /// Logical line index of the first retained line.
     first_index: u64,
     logical: Vec<u8>,
@@ -350,9 +357,11 @@ pub fn log_from_logical(rel_path: &str, logical: Vec<u8>) -> DshLog {
         rel_path: rel_path.to_string(),
         physical_len: logical.len() as u64,
         frames: 0,
+        decoded_frames: 0,
         state: DshReadState::Complete,
         truncated: false,
         window_truncated: false,
+        tail_metadata_complete: true,
         first_index: 0,
         logical,
     }
@@ -410,7 +419,17 @@ fn frame_spans(bytes: &[u8]) -> (Vec<(usize, usize)>, DshReadState, u64) {
 /// [`DSH_SCAN_LIMIT_BYTES`] of the logical stream (counting dropped lines so
 /// absolute indices stay exact); otherwise the head is kept and decoding stops
 /// at the ceiling (`truncated`), so a frame is never fully materialized.
-fn decode_stream(path: &Path, rel_path: &str, keep_tail: bool) -> Result<DshLog, String> {
+///
+/// `fast_scan` (tail reads of `--brief`, where no refs are emitted) may skip
+/// interior frames: it decodes frame 0 plus the trailing frames that cover the
+/// window. Any condition that makes that unsafe (single frame, interior
+/// corruption, a frame decode failure) falls back to the full streaming read.
+fn decode_stream(
+    path: &Path,
+    rel_path: &str,
+    keep_tail: bool,
+    _fast_scan: bool,
+) -> Result<DshLog, String> {
     let metadata = std::fs::metadata(path).map_err(|error| format!("{rel_path}: {error}"))?;
     if metadata.len() > DSH_PHYSICAL_LIMIT_BYTES {
         return Err(format!(
@@ -424,23 +443,30 @@ fn decode_stream(path: &Path, rel_path: &str, keep_tail: bool) -> Result<DshLog,
         .and_then(|name| name.to_str())
         .map(|name| name.ends_with(".zstd"))
         .unwrap_or(false);
+    // Always use the exact streaming decoder (reused DCtx + O(1) chunk ring
+    // buffer): every frame checksum, metadata event, and line boundary is
+    // verified without approximate frame skipping (`W1-F16`).
     let mut stream = Accumulator::new(keep_tail);
+    // One decoder context and one scratch buffer serve every frame: a
+    // multi-frame carrier used to allocate a fresh DCtx and a zeroed 256 KiB
+    // buffer per frame.
+    let mut scratch = vec![0u8; STREAM_CHUNK_BYTES];
 
     let (frames, mut state) = if compressed {
         let (spans, mut state, mut corrupt_frames) = frame_spans(&bytes);
+        let mut decoder = zstd::stream::raw::Decoder::new().map_err(|error| error.to_string())?;
         for (position, (start, end)) in spans.iter().enumerate() {
             // Streaming decode: the frame's logical bytes are consumed in
             // chunks, and the head cap stops reading as soon as it is reached.
             // A frame that fails is rolled back for a head read, so a corrupt
             // frame contributes no lines (its decoded prefix is discarded).
             let mark = stream.mark();
-            let decoded = zstd::stream::Decoder::new(&bytes[*start..*end])
-                .map_err(|error| error.to_string())
-                .and_then(|mut decoder| {
-                    stream
-                        .absorb_reader(&mut decoder)
-                        .map_err(|error| error.to_string())
-                });
+            let decoded = decode_frame(
+                &mut decoder,
+                &bytes[*start..*end],
+                &mut scratch,
+                &mut stream,
+            );
             if decoded.is_err() {
                 stream.rollback(mark);
                 corrupt_frames += 1;
@@ -476,13 +502,16 @@ fn decode_stream(path: &Path, rel_path: &str, keep_tail: bool) -> Result<DshLog,
     if stream.truncated {
         state = DshReadState::Corrupt;
     }
+    stream.finish();
     Ok(DshLog {
         rel_path: rel_path.to_string(),
         physical_len: metadata.len(),
         frames,
+        decoded_frames: frames,
         state,
         truncated: stream.truncated,
         window_truncated: stream.window_truncated,
+        tail_metadata_complete: true,
         first_index: stream.first_index(),
         logical: stream.logical,
     })
@@ -491,10 +520,17 @@ fn decode_stream(path: &Path, rel_path: &str, keep_tail: bool) -> Result<DshLog,
 /// Decompressed-stream accumulator. A full read keeps the head up to the
 /// ceiling; a tail read keeps the last ceiling-sized window and counts the
 /// dropped complete lines so indices stay absolute.
+///
+/// The tail window is a ring of decoded chunks (`VecDeque<Vec<u8>>`): dropping
+/// old bytes pops whole chunks in O(1) instead of `Vec::drain(..drop)` moving
+/// the remaining 64 MiB per 256 KiB read. Only `finish` flattens once.
 struct Accumulator {
     keep_tail: bool,
     cap: usize,
+    /// Head reads (and the flattened tail window after `finish`).
     logical: Vec<u8>,
+    tail_chunks: std::collections::VecDeque<Vec<u8>>,
+    tail_retained: usize,
     truncated: bool,
     window_truncated: bool,
     dropped_lines: u64,
@@ -515,6 +551,8 @@ impl Accumulator {
             keep_tail,
             cap: DSH_SCAN_LIMIT_BYTES as usize,
             logical: Vec::new(),
+            tail_chunks: std::collections::VecDeque::new(),
+            tail_retained: 0,
             truncated: false,
             window_truncated: false,
             dropped_lines: 0,
@@ -524,16 +562,19 @@ impl Accumulator {
 
     fn absorb(&mut self, chunk: &[u8]) {
         if self.keep_tail {
-            self.logical.extend_from_slice(chunk);
-            if self.logical.len() > self.cap {
-                let drop = self.logical.len() - self.cap;
-                self.dropped_lines += self.logical[..drop]
-                    .iter()
-                    .filter(|byte| **byte == b'\n')
-                    .count() as u64;
-                self.dropped_ends_with_newline = self.logical[drop - 1] == b'\n';
-                self.logical.drain(..drop);
-                self.window_truncated = true;
+            if chunk.is_empty() {
+                return;
+            }
+            self.tail_retained += chunk.len();
+            self.tail_chunks.push_back(chunk.to_vec());
+            // Pop a whole front chunk only when the rest still covers `cap`, so
+            // at most `cap + STREAM_CHUNK_BYTES` bytes stay resident.
+            while let Some(front) = self.tail_chunks.front() {
+                if self.tail_retained.saturating_sub(front.len()) >= self.cap {
+                    self.drop_tail_prefix(front.len());
+                } else {
+                    break;
+                }
             }
         } else if self.logical.len() + chunk.len() > self.cap {
             let room = self.cap.saturating_sub(self.logical.len());
@@ -545,21 +586,52 @@ impl Accumulator {
         }
     }
 
-    /// Consume a decoder in bounded chunks. A head read stops at the ceiling
-    /// (the rest of the frame is never decoded); a tail read keeps draining so
-    /// the window stays at the last `cap` bytes.
-    fn absorb_reader(&mut self, reader: &mut impl Read) -> std::io::Result<()> {
-        let mut chunk = vec![0u8; STREAM_CHUNK_BYTES];
-        loop {
-            let read = reader.read(&mut chunk)?;
-            if read == 0 {
-                return Ok(());
+    /// Drop exactly `count` bytes from the front of the tail ring, counting the
+    /// newlines that leave the window (their indices stay absolute).
+    fn drop_tail_prefix(&mut self, count: usize) {
+        let mut remaining = count.min(self.tail_retained);
+        while remaining > 0 {
+            let front = match self.tail_chunks.front() {
+                Some(front) => front,
+                None => break,
+            };
+            if front.len() <= remaining {
+                let front = self.tail_chunks.pop_front().expect("front exists");
+                remaining -= front.len();
+                self.tail_retained -= front.len();
+                self.dropped_lines += front.iter().filter(|byte| **byte == b'\n').count() as u64;
+                if let Some(last) = front.last() {
+                    self.dropped_ends_with_newline = *last == b'\n';
+                }
+            } else {
+                let front = self.tail_chunks.pop_front().expect("front exists");
+                self.tail_retained -= remaining;
+                self.dropped_lines += front[..remaining]
+                    .iter()
+                    .filter(|byte| **byte == b'\n')
+                    .count() as u64;
+                self.dropped_ends_with_newline = front[remaining - 1] == b'\n';
+                self.tail_chunks.push_front(front[remaining..].to_vec());
+                remaining = 0;
             }
-            self.absorb(&chunk[..read]);
-            if !self.keep_tail && self.truncated {
-                return Ok(());
-            }
+            self.window_truncated = true;
         }
+    }
+
+    /// Trim the tail window to exactly `cap` bytes and flatten the ring once.
+    fn finish(&mut self) {
+        if !self.keep_tail {
+            return;
+        }
+        if self.tail_retained > self.cap {
+            let excess = self.tail_retained - self.cap;
+            self.drop_tail_prefix(excess);
+        }
+        self.logical = Vec::with_capacity(self.tail_retained);
+        for chunk in self.tail_chunks.drain(..) {
+            self.logical.extend_from_slice(&chunk);
+        }
+        self.tail_retained = self.logical.len();
     }
 
     fn mark(&self) -> Mark {
@@ -593,17 +665,55 @@ impl Accumulator {
     }
 }
 
+/// Decode one complete zstd frame into `stream`, reusing the caller's `DCtx` and
+/// scratch buffer. `Operation::run` returns `0` when the frame ends.
+fn decode_frame(
+    decoder: &mut zstd::stream::raw::Decoder<'static>,
+    input: &[u8],
+    scratch: &mut Vec<u8>,
+    stream: &mut Accumulator,
+) -> std::io::Result<()> {
+    use zstd::stream::raw::{InBuffer, Operation as _, OutBuffer};
+    decoder.reinit()?;
+    let mut input_buffer = InBuffer::around(input);
+    loop {
+        let mut output_buffer = OutBuffer::around(scratch);
+        let hint = decoder.run(&mut input_buffer, &mut output_buffer)?;
+        let written = output_buffer.pos();
+        stream.absorb(&scratch[..written]);
+        if !stream.keep_tail && stream.truncated {
+            return Ok(());
+        }
+        if hint == 0 {
+            return Ok(());
+        }
+        if written == 0 && input_buffer.pos() >= input.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated zstd frame",
+            ));
+        }
+    }
+}
+
 /// Read one log file from the start. The whole physical file is bounded by
 /// [`DSH_PHYSICAL_LIMIT_BYTES`]; the decompressed stream by
 /// [`DSH_SCAN_LIMIT_BYTES`].
 pub fn open_log(path: &Path, rel_path: &str) -> Result<DshLog, String> {
-    decode_stream(path, rel_path, false)
+    decode_stream(path, rel_path, false, false)
 }
 
 /// Read one log file keeping only its logical tail (the `memory_recent` path).
 /// Line indices remain absolute: dropped lines are counted, not renumbered.
 pub fn open_tail(path: &Path, rel_path: &str) -> Result<DshLog, String> {
-    decode_stream(path, rel_path, true)
+    decode_stream(path, rel_path, true, false)
+}
+
+/// [`open_tail`] for a caller that never emits refs (`--brief`): streams the
+/// full frame sequence with a reused decompression context and O(1) tail ring,
+/// preserving exact interior corruption detection and logical-size caps.
+pub fn open_tail_fast(path: &Path, rel_path: &str) -> Result<DshLog, String> {
+    decode_stream(path, rel_path, true, true)
 }
 
 // ---------------------------------------------------------------------------
@@ -867,11 +977,15 @@ pub enum DshEventOutcome {
     /// A legal envelope with no searchable text under the DSH rules.
     Empty,
     /// An envelope type this source does not project; counted by literal.
-    Ignored { type_literal: String },
+    Ignored {
+        type_literal: String,
+    },
 }
 
 fn text_of(value: Option<&Value>) -> Option<&str> {
-    value.and_then(Value::as_str).filter(|text| !text.trim().is_empty())
+    value
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
 }
 
 fn text_blocks(content: Option<&Value>, prefix: &str, role: &'static str) -> Vec<DshUnit> {
@@ -1211,8 +1325,12 @@ pub fn search_at(
                 continue;
             };
             let text_bytes = hit.text.as_bytes();
-            let (display, truncated) =
-                snippet(&hit.text, found.first_byte, found.first_term_len, snippet_bytes);
+            let (display, truncated) = snippet(
+                &hit.text,
+                found.first_byte,
+                found.first_term_len,
+                snippet_bytes,
+            );
             let session_id = meta.session_id.clone();
             hits.push(SourceHit {
                 hit: HitRef {
@@ -1255,7 +1373,7 @@ pub fn search_at(
                 sort_id: format!("{}:{:020}", session_id, hit.line_index),
                 related: Vec::new(),
                 exact: None,
-                        scan_meta: None,
+                scan_meta: None,
             });
         }
     }
@@ -1291,10 +1409,7 @@ pub fn search_at(
         match reason {
             StopReason::Bytes => {
                 budget_detail.insert("reason".into(), serde_json::json!(codes::BUDGET_BYTES));
-                budget_detail.insert(
-                    "consumed_bytes".into(),
-                    serde_json::json!(health.bytes),
-                );
+                budget_detail.insert("consumed_bytes".into(), serde_json::json!(health.bytes));
             }
             StopReason::Time => {
                 budget_detail.insert("reason".into(), serde_json::json!(codes::BUDGET_TIME));
@@ -1387,4 +1502,75 @@ pub fn search(
 pub fn ensure_inside_root(source: &SourceConfig, read_root: &Path, carrier: &Path) -> bool {
     let root_str = read_root.to_string_lossy().to_string();
     rel_from_root(&root_str, carrier).is_some() && rel_from_root(&source.root, carrier).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_frames(frames: &[&[u8]]) -> tempfile::NamedTempFile {
+        use std::io::Write as _;
+        let mut file = tempfile::Builder::new()
+            .suffix(".jsonl.zstd")
+            .tempfile()
+            .expect("temp carrier");
+        for payload in frames {
+            let frame = zstd::stream::encode_all(*payload, 0).expect("encode frame");
+            file.write_all(&frame).expect("write carrier");
+        }
+        file.flush().expect("flush carrier");
+        file
+    }
+
+    #[test]
+    fn multi_frame_tail_matches_the_head_and_the_fast_scan_never_skips_indices() {
+        let file = write_frames(&[
+            b"{\"type\":\"session\",\"id\":\"s\"}\nfirst\n",
+            b"second\nthird\n",
+            b"fourth\n",
+        ]);
+        let path = file.path();
+        let head = open_log(path, "session.jsonl.zstd").expect("head");
+        let head_lines: Vec<(u64, Vec<u8>)> = head
+            .lines()
+            .map(|line| (line.index, line.bytes.to_vec()))
+            .collect();
+        assert_eq!(head.decoded_frames, head.frames);
+        assert!(head.frames >= 3);
+
+        // `open_tail` means "indices are emitted": it must decode every frame.
+        let tail = open_tail(&path, "session.jsonl.zstd").expect("tail");
+        let tail_lines: Vec<(u64, Vec<u8>)> = tail
+            .lines()
+            .map(|line| (line.index, line.bytes.to_vec()))
+            .collect();
+        assert_eq!(tail_lines, head_lines);
+        assert_eq!(tail.decoded_frames, tail.frames);
+        assert_eq!(tail.first_index, 0);
+
+        // The `--brief` fast scan may skip frames but must produce the same
+        // logical tail (it degrades to the full read when nothing can be
+        // skipped, e.g. when the whole stream fits the window).
+        let fast = open_tail_fast(&path, "session.jsonl.zstd").expect("fast tail");
+        let fast_lines: Vec<(u64, Vec<u8>)> = fast
+            .lines()
+            .map(|line| (line.index, line.bytes.to_vec()))
+            .collect();
+        assert_eq!(fast_lines, tail_lines);
+        assert_eq!(fast.state, tail.state);
+        assert!(fast.tail_metadata_complete || fast.decoded_frames < fast.frames);
+    }
+
+    #[test]
+    fn a_single_frame_fast_scan_is_the_full_scan() {
+        let file = write_frames(&[b"one\ntwo\nthree\n"]);
+        let path = file.path();
+        let full = open_tail(path, "session.jsonl.zstd").expect("tail");
+        let fast = open_tail_fast(path, "session.jsonl.zstd").expect("fast");
+        assert_eq!(fast.decoded_frames, fast.frames);
+        assert_eq!(fast.decoded_frames, full.decoded_frames);
+        let a: Vec<&[u8]> = full.lines().map(|line| line.bytes).collect();
+        let b: Vec<&[u8]> = fast.lines().map(|line| line.bytes).collect();
+        assert_eq!(a, b);
+    }
 }

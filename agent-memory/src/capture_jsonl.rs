@@ -145,7 +145,8 @@ fn read_from(path: &Path, offset: u64) -> Result<Vec<u8>, ArchiveError> {
     file.seek(SeekFrom::Start(offset))
         .map_err(|e| AppError::io(path, e))?;
     let mut out = Vec::new();
-    file.read_to_end(&mut out).map_err(|e| AppError::io(path, e))?;
+    file.read_to_end(&mut out)
+        .map_err(|e| AppError::io(path, e))?;
     Ok(out)
 }
 
@@ -194,10 +195,7 @@ fn scan_chunk(
     let mut lines = 0u64;
     let measuring = cost::is_recording();
     let mut hash_nanos = 0u64;
-    while let Some(line) = spans
-        .next_line()
-        .map_err(|e| AppError::io(source, e))?
-    {
+    while let Some(line) = spans.next_line().map_err(|e| AppError::io(source, e))? {
         let start = line.span.offset;
         let raw_len = line.span.len as u64;
         let end = start.saturating_add(raw_len);
@@ -228,7 +226,11 @@ fn scan_chunk(
             content_len: bytes.len() as u64,
             sha256,
             line_no: first_line_no.saturating_add(lines - 1),
-            malformed: serde_json::from_slice::<serde_json::Value>(bytes).is_err(),
+            // Strict RFC 8259 validity check without building a `Value` DOM:
+            // visits every string via `deserialize_any` (forcing full UTF-8 and
+            // surrogate-pair validation identical to `serde_json::Value`,
+            // unlike `IgnoredAny` which skips string validation; `W1-F9`).
+            malformed: !is_valid_json_strict(bytes),
         });
     }
     Ok(Scan {
@@ -238,6 +240,81 @@ fn scan_chunk(
         incomplete: (chunk.len() as u64).saturating_sub(consumed),
         hash_nanos,
     })
+}
+
+/// Zero-DOM-allocation JSON validator whose acceptance matches
+/// `serde_json::from_slice::<serde_json::Value>(bytes).is_ok()` including
+/// strict UTF-8 and surrogate-pair checks inside strings (`W1-F9`).
+pub(crate) fn is_valid_json_strict(bytes: &[u8]) -> bool {
+    struct ValidJson;
+    struct ValidVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for ValidVisitor {
+        type Value = ValidJson;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("any valid JSON value")
+        }
+
+        fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
+            Ok(ValidJson)
+        }
+
+        fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E> {
+            Ok(ValidJson)
+        }
+
+        fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E> {
+            Ok(ValidJson)
+        }
+
+        fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E> {
+            Ok(ValidJson)
+        }
+
+        fn visit_str<E>(self, _v: &str) -> Result<Self::Value, E> {
+            Ok(ValidJson)
+        }
+
+        fn visit_string<E>(self, _v: String) -> Result<Self::Value, E> {
+            Ok(ValidJson)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(ValidJson)
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(ValidJson)
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            while seq.next_element::<ValidJson>()?.is_some() {}
+            Ok(ValidJson)
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            while map.next_entry::<ValidJson, ValidJson>()?.is_some() {}
+            Ok(ValidJson)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ValidJson {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_any(ValidVisitor)
+        }
+    }
+
+    serde_json::from_slice::<ValidJson>(bytes).is_ok()
 }
 
 fn decide_plan(source: &Path, wm: &Watermark, len_now: u64) -> Result<Plan, ArchiveError> {
@@ -358,10 +435,7 @@ pub(crate) fn capture_jsonl_file(
             .map(|wm| wm.generation.max(1) + 1)
             .unwrap_or(1)
     } else {
-        prev_wm
-            .as_ref()
-            .map(|wm| wm.generation.max(1))
-            .unwrap_or(1)
+        prev_wm.as_ref().map(|wm| wm.generation.max(1)).unwrap_or(1)
     };
     let range_start = match (&plan, &prev_wm) {
         (Plan::Append, Some(wm)) => wm.offset,
@@ -525,13 +599,17 @@ pub(crate) fn capture_jsonl_file(
         _ => 0,
     };
     let mut anomalies: Vec<String> = Vec::new();
-    for rec in &scan.records {
+    // One ledger lock for the whole unit (CAP-03): the ledger cannot change
+    // between this unit's records, so the batched answers are the ones the
+    // per-record lookups returned.
+    let shas: Vec<String> = scan.records.iter().map(|rec| rec.sha256.clone()).collect();
+    let committed = archive.records_contains_batch(&shas)?;
+    for (rec, known_in_ledger) in scan.records.iter().zip(committed) {
         if rec.malformed {
             malformed += 1;
             anomalies.push(format!("malformed_json:line={}", rec.line_no));
         }
-        let known = archive.records_contains(&rec.sha256)?
-            || !seen_in_run.insert(rec.sha256.clone());
+        let known = known_in_ledger || !seen_in_run.insert(rec.sha256.clone());
         if known {
             dup_in_chunk += 1;
         } else {
@@ -635,17 +713,21 @@ pub(crate) fn capture_jsonl_file(
     }
 
     // ---- (3) record index + watermark (only after the commit point) --------
-    for rec in &records {
-        archive.stage_record_ref(
-            &rec.sha256,
-            RecordRef {
-                object: rec.object.clone(),
-                offset: rec.offset,
-                len: rec.len,
-                capture_id: manifest.capture_id.clone(),
-            },
-        )?;
-    }
+    let staged_refs: Vec<(String, RecordRef)> = records
+        .iter()
+        .map(|rec| {
+            (
+                rec.sha256.clone(),
+                RecordRef {
+                    object: rec.object.clone(),
+                    offset: rec.offset,
+                    len: rec.len,
+                    capture_id: manifest.capture_id.clone(),
+                },
+            )
+        })
+        .collect();
+    archive.stage_record_refs_batch(&staged_refs)?;
     archive.flush_records()?;
 
     // Probes describe the bytes we actually committed, not whatever the live
@@ -730,4 +812,29 @@ pub(crate) fn capture_jsonl_file(
         report.orphan_objects = reconcile.orphan_objects;
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod strict_json_tests {
+    use super::is_valid_json_strict;
+
+    #[test]
+    fn strict_json_validator_rejects_invalid_utf8_and_unpaired_surrogates() {
+        assert!(is_valid_json_strict(
+            br#"{"k":"hello","arr":[1,true,null]}"#
+        ));
+        assert!(is_valid_json_strict(br#"{"emoji":"\uD83D\uDE00"}"#));
+        assert!(
+            !is_valid_json_strict(b"{\"k\":\"bad\xffbyte\"}"),
+            "invalid UTF-8 inside a JSON string must fail strict validation"
+        );
+        assert!(
+            !is_valid_json_strict(br#"{"k":"\uD800"}"#),
+            "unpaired high surrogate must fail strict validation"
+        );
+        assert!(
+            !is_valid_json_strict(br#"{"k":1} trailing"#),
+            "trailing garbage must fail strict validation"
+        );
+    }
 }

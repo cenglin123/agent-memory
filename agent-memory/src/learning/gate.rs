@@ -57,12 +57,14 @@
 //! reads, so they are **not** atomic: the gate proves the archive state as of
 //! its own read, not as of the commit.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
 use serde::Serialize;
 
-use crate::archive::{hex_sha256, Archive, ArchiveError, ManifestSnapshot, RecordsFile};
+use crate::archive::{Archive, ArchiveError, ManifestSnapshot};
 
 use super::model::{CandidateRecord, EvidenceItem};
 use super::provenance::{self, RecordFacts};
@@ -148,13 +150,17 @@ struct CommittedRef {
     generation: u64,
 }
 
-/// Read-only evaluation context: the record index, the committed manifests and
-/// one domain-bound read handle.
+/// Read-only evaluation context: one domain-bound read handle, the committed
+/// manifests and a per-evaluation record-byte cache.
 struct GateContext<'a> {
     archive: &'a Archive,
     domain: &'a str,
-    records: RecordsFile,
-    manifests: Arc<ManifestSnapshot>,
+    /// Record sha → decoded bytes. A candidate that declares the same archive
+    /// record twice (common across `evidence` and `contradicting_evidence`)
+    /// Memoized decoded bytes keyed on `(record_sha, object_sha, offset, len)`:
+    /// reused ONLY after a fresh per-item manifest authorization succeeds
+    /// against the current committed manifests (`W1-F27`).
+    record_bytes: RefCell<HashMap<(String, String, u64, u64), Arc<Vec<u8>>>>,
 }
 
 impl<'a> GateContext<'a> {
@@ -162,28 +168,38 @@ impl<'a> GateContext<'a> {
         self.archive.reader(self.domain)
     }
 
-    /// Find the committed proof of one record: the oldest manifest that lists
-    /// the record sha, holds the record's object and references it.
-    fn committed(&self, sha: &str, object: &str) -> Option<CommittedRef> {
-        for manifest in self.manifests.iter() {
-            let holds_record = manifest
-                .records
-                .iter()
-                .any(|record| record.sha256 == sha && record.object == object);
-            if !holds_record {
-                continue;
-            }
-            if let Some(holding) = manifest.objects.iter().find(|entry| entry.sha256 == object) {
-                return Some(CommittedRef {
-                    provider: manifest.provider.clone(),
-                    generation: holding.generation,
-                });
-            }
+    /// Authorize `(sha, record_ref)` against the current committed manifests
+    /// on EVERY item, then reuse decoded bytes for that verified mapping.
+    fn authorized_record_bytes(
+        &self,
+        sha: &str,
+        record_ref: &crate::archive::RecordRef,
+    ) -> Result<Arc<Vec<u8>>, ArchiveError> {
+        let handle = self.handle();
+        handle.authorize_record(sha, record_ref)?;
+        let key = (
+            sha.to_string(),
+            record_ref.object.clone(),
+            record_ref.offset,
+            record_ref.len,
+        );
+        if let Some(bytes) = self.record_bytes.borrow().get(&key) {
+            return Ok(Arc::clone(bytes));
         }
-        None
+        let bytes = Arc::new(handle.read_record(sha)?);
+        self.record_bytes
+            .borrow_mut()
+            .insert(key, Arc::clone(&bytes));
+        Ok(bytes)
     }
 
-    fn evaluate_item(&self, list: &'static str, index: usize, item: &EvidenceItem) -> GateItem {
+    fn evaluate_item(
+        &self,
+        list: &'static str,
+        index: usize,
+        item: &EvidenceItem,
+        committed: Option<&CommittedRef>,
+    ) -> Result<GateItem, LearningError> {
         let fail = |error_code: &'static str, facts: RecordFacts| GateItem {
             list,
             index,
@@ -203,48 +219,104 @@ impl<'a> GateContext<'a> {
 
         // 1. Reference shape.
         let Some(sha) = parse_reference(&item.reference) else {
-            return fail(E_REF_FORMAT, RecordFacts::unknown());
+            return Ok(fail(E_REF_FORMAT, RecordFacts::unknown()));
         };
 
         // 2. Readback through the existing fail-closed read path. A forged
         //    reference, an uncommitted live tail and a denied access mapping are
-        //    all "this item cannot be resolved".
-        let Some(record_ref) = self.records.records.get(&sha) else {
-            return fail(E_REF_UNRESOLVED, RecordFacts::unknown());
+        //    all "this item cannot be resolved"; a ledger that cannot be read at
+        //    all stays a state error (`GATE_ARCHIVE_UNREADABLE`).
+        let record_ref = match self.archive.record_ref(&sha) {
+            Ok(record_ref) => record_ref,
+            Err(ArchiveError::NotFound(_)) => {
+                return Ok(fail(E_REF_UNRESOLVED, RecordFacts::unknown()))
+            }
+            Err(error) => return Err(archive_unreadable(error)),
         };
-        let bytes = match self.handle().read_record(&sha) {
+        let bytes = match self.authorized_record_bytes(&sha, &record_ref) {
             Ok(bytes) => bytes,
-            Err(_) => return fail(E_REF_UNRESOLVED, RecordFacts::unknown()),
+            Err(_) => return Ok(fail(E_REF_UNRESOLVED, RecordFacts::unknown())),
         };
 
-        // 3. Committed proof (manifest records + holding object).
-        let Some(committed) = self.committed(&sha, &record_ref.object) else {
-            return fail(E_REF_UNRESOLVED, RecordFacts::unknown());
+        // 3. Committed proof (manifest records + holding object), resolved in
+        //    one manifest pass before any item is evaluated.
+        let Some(committed) = committed else {
+            return Ok(fail(E_REF_UNRESOLVED, RecordFacts::unknown()));
         };
         let facts = provenance::facts_for(&committed.provider, &bytes);
 
-        // 4. Span.
-        if item.span_sha256 != hex_sha256(&bytes) {
-            return fail(E_SPAN_MISMATCH, facts);
+        // 4. Span. `read_record` already proved the decoded bytes hash to `sha`,
+        //    so comparing the declaration to `sha` is the same check without a
+        //    second SHA-256 pass.
+        if item.span_sha256 != sha {
+            return Ok(fail(E_SPAN_MISMATCH, facts));
         }
 
         // 5. Committed generation of the holding object.
         if item.archive_generation != committed.generation.to_string() {
-            return fail(E_GENERATION_MISMATCH, facts);
+            return Ok(fail(E_GENERATION_MISMATCH, facts));
         }
 
         // 6. Structured provenance declaration.
         if provenance::adjudicate(&facts, item).is_err() {
-            return fail(E_PROVENANCE_MISMATCH, facts);
+            return Ok(fail(E_PROVENANCE_MISMATCH, facts));
         }
 
         // 7. Recall-taint policy.
         if taint_violation(item) {
-            return fail(E_TAINT_POLICY, facts);
+            return Ok(fail(E_TAINT_POLICY, facts));
         }
 
-        pass(facts)
+        Ok(pass(facts))
     }
+}
+
+/// Resolve every `(sha, object)` pair a gate run needs in one pass over the
+/// manifests, oldest first, stopping as soon as every pair is settled.
+///
+/// The authority for the provider and the generation is the oldest manifest
+/// that lists the record sha, holds the record's object and references that
+/// object — exactly what the per-item scan used to probe.
+fn resolve_committed(
+    manifests: &ManifestSnapshot,
+    pairs: &[(String, String)],
+) -> HashMap<String, CommittedRef> {
+    let mut resolved: HashMap<String, CommittedRef> = HashMap::new();
+    if pairs.is_empty() {
+        return resolved;
+    }
+    let wanted: std::collections::HashSet<(&str, &str)> = pairs
+        .iter()
+        .map(|(sha, object)| (sha.as_str(), object.as_str()))
+        .collect();
+    for manifest in manifests.iter() {
+        if resolved.len() >= wanted.len() {
+            break;
+        }
+        let objects: HashMap<&str, u64> = manifest
+            .objects
+            .iter()
+            .map(|entry| (entry.sha256.as_str(), entry.generation))
+            .collect();
+        for record in &manifest.records {
+            if resolved.contains_key(&record.sha256) {
+                continue;
+            }
+            if !wanted.contains(&(record.sha256.as_str(), record.object.as_str())) {
+                continue;
+            }
+            if let Some(generation) = objects.get(record.object.as_str()) {
+                resolved.insert(
+                    record.sha256.clone(),
+                    CommittedRef {
+                        provider: manifest.provider.clone(),
+                        generation: *generation,
+                    },
+                );
+            }
+        }
+    }
+    resolved
 }
 
 /// `archive-record:<64 lowercase hex>` and nothing else. Shared with the
@@ -306,18 +378,40 @@ pub fn evaluate(
     archive: &Archive,
     domain: &str,
 ) -> Result<GateReport, LearningError> {
+    let manifests = archive.manifests().map_err(archive_unreadable)?;
+
+    // Resolve the committed proof of every well-formed reference first: one
+    // manifest pass, no per-item manifest scan and no whole-ledger clone.
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for item in record
+        .evidence
+        .iter()
+        .chain(record.contradicting_evidence.iter())
+    {
+        let Some(sha) = parse_reference(&item.reference) else {
+            continue;
+        };
+        match archive.record_ref(&sha) {
+            Ok(reference) => pairs.push((sha, reference.object)),
+            Err(ArchiveError::NotFound(_)) => {}
+            Err(error) => return Err(archive_unreadable(error)),
+        }
+    }
+    let resolved = resolve_committed(&manifests, &pairs);
+
     let context = GateContext {
         archive,
         domain,
-        records: archive.load_records().map_err(archive_unreadable)?,
-        manifests: archive.manifests().map_err(archive_unreadable)?,
+        record_bytes: RefCell::new(HashMap::new()),
     };
 
     let mut items = Vec::with_capacity(record.evidence.len() + record.contradicting_evidence.len());
     let mut passed = 0usize;
     let mut owner_backed = false;
     for (index, item) in record.evidence.iter().enumerate() {
-        let evaluated = context.evaluate_item(LIST_EVIDENCE, index, item);
+        let committed =
+            parse_reference(&item.reference).and_then(|sha| resolved.get(&sha).cloned());
+        let evaluated = context.evaluate_item(LIST_EVIDENCE, index, item, committed.as_ref())?;
         if evaluated.passed() {
             passed += 1;
         }
@@ -325,7 +419,10 @@ pub fn evaluate(
         items.push(evaluated);
     }
     for (index, item) in record.contradicting_evidence.iter().enumerate() {
-        let evaluated = context.evaluate_item(LIST_CONTRADICTING, index, item);
+        let committed =
+            parse_reference(&item.reference).and_then(|sha| resolved.get(&sha).cloned());
+        let evaluated =
+            context.evaluate_item(LIST_CONTRADICTING, index, item, committed.as_ref())?;
         if evaluated.passed() {
             passed += 1;
         }

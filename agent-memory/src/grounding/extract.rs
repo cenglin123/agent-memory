@@ -29,13 +29,14 @@
 //! and no approximate matching in this decision; approximate string similarity
 //! is used only by the read-only correction report.
 
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use regex::Regex;
 use serde::Serialize;
 use unicode_normalization::UnicodeNormalization;
 
-use crate::learning::qualify::{jaccard_similarity, normalize_for_rejection};
+use crate::learning::qualify::{gram_jaccard, normalize_for_rejection, trigram_arrays};
 
 pub const KIND_DATE: &str = "date";
 pub const KIND_VERSION: &str = "version";
@@ -127,8 +128,34 @@ pub fn extract_items(text: &str) -> Vec<KeyItem> {
     let folded = NfkcText::new(text);
     let lines = LineIndex::new(text);
     let normalized = folded.text.as_str();
-    let mut candidates: Vec<Candidate> = Vec::new();
+    let selected = select_candidates(collect_candidates(normalized));
 
+    selected
+        .into_iter()
+        .map(|candidate| {
+            let text = normalized[candidate.start..candidate.end].to_string();
+            let offset = folded.original_offset(candidate.start);
+            let (kind, core_form, magnitude_form) = if candidate.kind == KIND_NUMBER {
+                classify_number(&text)
+            } else {
+                (candidate.kind, None, None)
+            };
+            KeyItem {
+                kind,
+                text: text.clone(),
+                offset,
+                line: lines.line_of(offset),
+                forms: equivalence_forms(kind, &text),
+                core_form,
+                magnitude_form,
+            }
+        })
+        .collect()
+}
+
+/// Every candidate span of the normalized text, before overlap resolution.
+fn collect_candidates(normalized: &str) -> Vec<Candidate> {
+    let mut candidates: Vec<Candidate> = Vec::new();
     for regex in date_regexes() {
         for captures in regex.captures_iter(normalized) {
             let Some(whole) = captures.get(0) else {
@@ -136,7 +163,7 @@ pub fn extract_items(text: &str) -> Vec<KeyItem> {
             };
             // An impossible month/day is not this item's date: let the number
             // candidate handle the digits instead of asserting a false class.
-            if date_forms_from(&captures).is_none() {
+            if date_parts(&captures).is_none() {
                 continue;
             }
             candidates.push(Candidate {
@@ -151,7 +178,7 @@ pub fn extract_items(text: &str) -> Vec<KeyItem> {
         let Some(whole) = captures.get(0) else {
             continue;
         };
-        if month_day_forms_from(&captures).is_none() {
+        if month_day_parts(&captures).is_none() {
             continue;
         }
         candidates.push(Candidate {
@@ -202,52 +229,46 @@ pub fn extract_items(text: &str) -> Vec<KeyItem> {
         });
     }
 
+    candidates
+}
+
+/// Greedy interval selection over candidates sorted by (start, priority).
+///
+/// Accepted spans are disjoint and sorted by start, so the last accepted end is
+/// the only boundary a later candidate can overlap: O(K) instead of an O(K²)
+/// rescan of every accepted span.
+fn select_candidates(mut candidates: Vec<Candidate>) -> Vec<Candidate> {
     candidates.sort_by_key(|candidate| (candidate.start, candidate.priority));
     let mut selected: Vec<Candidate> = Vec::new();
-    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut cursor_end = 0usize;
     for candidate in candidates {
-        if spans
-            .iter()
-            .any(|(start, end)| candidate.start < *end && *start < candidate.end)
-        {
+        if candidate.start < cursor_end {
             continue;
         }
-        spans.push((candidate.start, candidate.end));
+        cursor_end = candidate.end;
         selected.push(candidate);
     }
-
     selected
-        .into_iter()
-        .map(|candidate| {
-            let text = normalized[candidate.start..candidate.end].to_string();
-            let offset = folded.original_offset(candidate.start);
-            let (kind, core_form, magnitude_form) = if candidate.kind == KIND_NUMBER {
-                classify_number(&text)
-            } else {
-                (candidate.kind, None, None)
-            };
-            KeyItem {
-                kind,
-                text: text.clone(),
-                offset,
-                line: lines.line_of(offset),
-                forms: equivalence_forms(kind, &text),
-                core_form,
-                magnitude_form,
-            }
-        })
-        .collect()
 }
 
 /// An NFKC projection plus a normalized-byte -> original-byte offset map.
 struct NfkcText {
     text: String,
-    /// `(normalized byte start, original byte start)`, ascending.
-    map: Vec<(usize, usize)>,
+    /// `(normalized byte start, original byte start)`, ascending. `None` means
+    /// the input was pure ASCII, so the projection is the identity.
+    map: Option<Vec<(usize, usize)>>,
 }
 
 impl NfkcText {
     fn new(original: &str) -> Self {
+        // ASCII text is already NFKC and maps 1:1: skip both the character
+        // walk and the offset table entirely.
+        if original.is_ascii() {
+            return Self {
+                text: original.to_string(),
+                map: None,
+            };
+        }
         let mut text = String::with_capacity(original.len());
         let mut map = Vec::new();
         for (original_byte, ch) in original.char_indices() {
@@ -256,14 +277,19 @@ impl NfkcText {
                 text.push(folded);
             }
         }
-        Self { text, map }
+        Self {
+            text,
+            map: Some(map),
+        }
     }
 
     fn original_offset(&self, normalized_byte: usize) -> usize {
-        let index = self
-            .map
-            .partition_point(|(start, _)| *start < normalized_byte);
-        match index.checked_sub(1).and_then(|index| self.map.get(index)) {
+        let Some(map) = self.map.as_deref() else {
+            // Identity projection: the normalized byte *is* the original byte.
+            return normalized_byte.min(self.text.len());
+        };
+        let index = map.partition_point(|(start, _)| *start < normalized_byte);
+        match index.checked_sub(1).and_then(|index| map.get(index)) {
             Some((_, original)) => *original,
             None => 0,
         }
@@ -359,7 +385,10 @@ fn has_magnitude_unit(text: &str) -> bool {
 }
 
 fn is_small_integer(core: &str) -> bool {
-    let digits: String = core.chars().filter(|ch| !matches!(ch, ',' | '，')).collect();
+    let digits: String = core
+        .chars()
+        .filter(|ch| !matches!(ch, ',' | '，'))
+        .collect();
     if digits.is_empty() || !digits.chars().all(|ch| ch.is_ascii_digit()) {
         return false;
     }
@@ -370,7 +399,10 @@ fn is_small_integer(core: &str) -> bool {
 }
 
 fn is_four_digit_year(core: &str) -> bool {
-    let digits: String = core.chars().filter(|ch| !matches!(ch, ',' | '，')).collect();
+    let digits: String = core
+        .chars()
+        .filter(|ch| !matches!(ch, ',' | '，'))
+        .collect();
     digits.len() == 4 && digits.chars().all(|ch| ch.is_ascii_digit())
 }
 
@@ -400,39 +432,117 @@ pub fn corrections(
     source_items: &[KeyItem],
     limit: usize,
 ) -> Vec<CorrectionCandidate> {
+    let index = SourceCorrectionIndex::new(source_items);
+    corrections_indexed(item, &index, limit)
+}
+
+/// One source item prepared for similarity scoring: its normalized text and
+/// trigrams are computed once, not once per ungrounded item.
+struct IndexedCorrection {
+    kind: &'static str,
+    text: String,
+    offset: usize,
+    line: usize,
+    grams: Vec<[char; 3]>,
+}
+
+/// A per-source inverted index from character 3-gram to source-item slots.
+///
+/// `corrections` is only ever interested in candidates with a positive
+/// similarity, which is exactly the set that shares at least one trigram with
+/// the needle. Building the postings once turns an O(U) scan per ungrounded
+/// item into a union over the needle's own grams.
+pub struct SourceCorrectionIndex {
+    items: Vec<IndexedCorrection>,
+    postings: HashMap<[char; 3], Vec<usize>>,
+}
+
+impl SourceCorrectionIndex {
+    pub fn new(source_items: &[KeyItem]) -> Self {
+        let mut items: Vec<IndexedCorrection> = Vec::with_capacity(source_items.len());
+        let mut postings: HashMap<[char; 3], Vec<usize>> = HashMap::new();
+        for item in source_items {
+            let normalized = normalize(&item.text);
+            if normalized.is_empty() {
+                continue;
+            }
+            let grams = trigram_arrays(&normalized);
+            let slot = items.len();
+            for gram in &grams {
+                postings.entry(*gram).or_default().push(slot);
+            }
+            items.push(IndexedCorrection {
+                kind: item.kind,
+                text: item.text.clone(),
+                offset: item.offset,
+                line: item.line,
+                grams,
+            });
+        }
+        Self { items, postings }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+}
+
+/// [`corrections`] against a prebuilt [`SourceCorrectionIndex`], with the exact
+/// top-`limit` ordering (similarity descending, then source offset ascending).
+pub fn corrections_indexed(
+    item: &KeyItem,
+    index: &SourceCorrectionIndex,
+    limit: usize,
+) -> Vec<CorrectionCandidate> {
     let needle = normalize(&item.text);
     if needle.is_empty() {
         return Vec::new();
     }
-    let mut scored: Vec<CorrectionCandidate> = source_items
-        .iter()
-        .filter_map(|candidate| {
-            let haystack = normalize(&candidate.text);
-            if haystack.is_empty() {
-                return None;
+    let needle_grams = trigram_arrays(&needle);
+    // Candidate slots sharing at least one gram: a superset of the positive
+    // similarities, so the result is identical to scoring every item.
+    let mut seen = vec![false; index.items.len()];
+    let mut slots: Vec<usize> = Vec::new();
+    for gram in &needle_grams {
+        if let Some(list) = index.postings.get(gram) {
+            for &slot in list {
+                if !seen[slot] {
+                    seen[slot] = true;
+                    slots.push(slot);
+                }
             }
-            let similarity = jaccard_similarity(&needle, &haystack);
+        }
+    }
+    let mut scored: Vec<(usize, CorrectionCandidate)> = slots
+        .into_iter()
+        .filter_map(|slot| {
+            let candidate = &index.items[slot];
+            let similarity = gram_jaccard(&needle_grams, &candidate.grams);
             if similarity <= 0.0 {
                 return None;
             }
-            Some(CorrectionCandidate {
-                kind: candidate.kind,
-                text: candidate.text.clone(),
-                offset: candidate.offset,
-                line: candidate.line,
-                similarity,
-            })
+            Some((
+                slot,
+                CorrectionCandidate {
+                    kind: candidate.kind,
+                    text: candidate.text.clone(),
+                    offset: candidate.offset,
+                    line: candidate.line,
+                    similarity,
+                },
+            ))
         })
         .collect();
-    scored.sort_by(|left, right| {
+    scored.sort_by(|(left_slot, left), (right_slot, right)| {
         right
             .similarity
             .partial_cmp(&left.similarity)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| left.offset.cmp(&right.offset))
+            .then_with(|| left_slot.cmp(right_slot))
     });
     scored.truncate(limit);
-    scored
+    scored.into_iter().map(|(_, candidate)| candidate).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -475,9 +585,7 @@ fn date_regexes() -> &'static [Regex; 2] {
 
 fn month_day_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
-    REGEX.get_or_init(|| {
-        Regex::new(r"(\d{1,2})\s*月\s*(\d{1,2})\s*日").expect("month-day regex")
-    })
+    REGEX.get_or_init(|| Regex::new(r"(\d{1,2})\s*月\s*(\d{1,2})\s*日").expect("month-day regex"))
 }
 
 fn version_regex() -> &'static Regex {
@@ -487,16 +595,12 @@ fn version_regex() -> &'static Regex {
 
 fn identifier_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
-    REGEX.get_or_init(|| {
-        Regex::new(r"[A-Za-z0-9][A-Za-z0-9_.\-]*").expect("identifier regex")
-    })
+    REGEX.get_or_init(|| Regex::new(r"[A-Za-z0-9][A-Za-z0-9_.\-]*").expect("identifier regex"))
 }
 
 fn number_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
-    REGEX.get_or_init(|| {
-        Regex::new(r"\d+(?:[,，]\d{3})*(?:\.\d+)?[%‰]?").expect("number regex")
-    })
+    REGEX.get_or_init(|| Regex::new(r"\d+(?:[,，]\d{3})*(?:\.\d+)?[%‰]?").expect("number regex"))
 }
 
 fn is_identifier(value: &str) -> bool {
@@ -510,21 +614,34 @@ fn is_identifier(value: &str) -> bool {
     let special = chars
         .iter()
         .any(|ch| ch.is_ascii_digit() || matches!(ch, '_' | '-' | '.'));
-    let internal_capital = chars
-        .iter()
-        .skip(1)
-        .any(|ch| ch.is_ascii_uppercase());
+    let internal_capital = chars.iter().skip(1).any(|ch| ch.is_ascii_uppercase());
     special || internal_capital
 }
 
-fn date_forms_from(captures: &regex::Captures<'_>) -> Option<Vec<String>> {
+fn date_parts<'a>(captures: &'a regex::Captures<'a>) -> Option<(&'a str, u32, u32)> {
     let year = captures.get(1)?.as_str();
     let month: u32 = captures.get(2)?.as_str().parse().ok()?;
     let day: u32 = captures.get(3)?.as_str().parse().ok()?;
+    // Two integer checks instead of building (and discarding) the ~20
+    // equivalence spellings just to test validity.
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
+    Some((year, month, day))
+}
+
+fn date_forms_from(captures: &regex::Captures<'_>) -> Option<Vec<String>> {
+    let (year, month, day) = date_parts(captures)?;
     Some(date_forms(year, month, day))
+}
+
+fn month_day_parts(captures: &regex::Captures<'_>) -> Option<(u32, u32)> {
+    let month: u32 = captures.get(1)?.as_str().parse().ok()?;
+    let day: u32 = captures.get(2)?.as_str().parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    Some((month, day))
 }
 
 fn date_forms_from_text(text: &str) -> Option<Vec<String>> {
@@ -537,11 +654,7 @@ fn date_forms_from_text(text: &str) -> Option<Vec<String>> {
 }
 
 fn month_day_forms_from(captures: &regex::Captures<'_>) -> Option<Vec<String>> {
-    let month: u32 = captures.get(1)?.as_str().parse().ok()?;
-    let day: u32 = captures.get(2)?.as_str().parse().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
+    let (month, day) = month_day_parts(captures)?;
     Some(month_day_forms(month, day))
 }
 
@@ -567,10 +680,7 @@ fn month_day_forms(month: u32, day: u32) -> Vec<String> {
             forms.push(format!("{month}{separator}{day}"));
         }
     }
-    for (month, day) in [
-        (&month_plain, &day_plain),
-        (&month_padded, &day_padded),
-    ] {
+    for (month, day) in [(&month_plain, &day_plain), (&month_padded, &day_padded)] {
         forms.push(format!("{month}月{day}日"));
     }
     forms.push(format!("{month_padded}{day_padded}"));
@@ -585,8 +695,18 @@ fn month_day_forms(month: u32, day: u32) -> Vec<String> {
 /// Lowercase English month names (full, three-letter and `sept`) for `month`.
 fn english_month_names(month: u32) -> Vec<&'static str> {
     const FULL: [&str; 12] = [
-        "january", "february", "march", "april", "may", "june", "july", "august",
-        "september", "october", "november", "december",
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
     ];
     const SHORT: [&str; 12] = [
         "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
@@ -649,22 +769,24 @@ fn unit_end(text: &str, number_end: usize) -> Option<usize> {
         Some(stripped) => (1usize, stripped),
         None => (0usize, rest),
     };
-    let token_len = token
-        .chars()
-        .take_while(|ch| ch.is_ascii_alphabetic())
-        .count();
+    let token_len = token.bytes().take_while(u8::is_ascii_alphabetic).count();
     if token_len == 0 {
         return None;
     }
-    let word: String = token.chars().take(token_len).collect();
-    if !ASCII_UNITS.contains(&word.to_ascii_lowercase().as_str()) {
+    // Zero-allocation unit match: the leading run is pure ASCII, so its byte
+    // slice is the word itself.
+    let word = &token[..token_len];
+    if !ASCII_UNITS
+        .iter()
+        .any(|unit| unit.eq_ignore_ascii_case(word))
+    {
         return None;
     }
     // An adjacent unit of a single letter is too ambiguous (`3s`, `2m`).
     if space == 0 && token_len < 2 {
         return None;
     }
-    Some(number_end + space + word.len())
+    Some(number_end + space + token_len)
 }
 
 #[cfg(test)]
@@ -680,7 +802,8 @@ mod tests {
 
     #[test]
     fn extracts_dates_versions_numbers_and_identifiers() {
-        let items = kinds("自 2026-11-07 起用 v0.3，占 16 MiB，约 3.5 倍；键 memory_recent、GLM-5.3。");
+        let items =
+            kinds("自 2026-11-07 起用 v0.3，占 16 MiB，约 3.5 倍；键 memory_recent、GLM-5.3。");
         assert!(items.contains(&(KIND_DATE, "2026-11-07".to_string())));
         assert!(items.contains(&(KIND_VERSION, "v0.3".to_string())));
         assert!(items.contains(&(KIND_NUMBER, "16 MiB".to_string())));
@@ -703,7 +826,13 @@ mod tests {
     #[test]
     fn equivalence_forms_cover_dates_thousands_and_case() {
         let forms = equivalence_forms(KIND_DATE, "2026年11月7日");
-        for spelling in ["2026-11-07", "2026-11-7", "2026/11/07", "2026年11月7日", "20261107"] {
+        for spelling in [
+            "2026-11-07",
+            "2026-11-7",
+            "2026/11/07",
+            "2026年11月7日",
+            "20261107",
+        ] {
             assert!(
                 forms.contains(&normalize(spelling)),
                 "missing equivalence form {spelling}: {forms:?}"
@@ -868,9 +997,174 @@ mod english_month_tests {
     fn english_month_names_ground_chinese_month_day() {
         let source = normalize("Please ship before September 22, 2025.");
         let items = extract_items("需在9月22日前发货");
-        let month_day = items.iter().find(|item| item.text.contains("9月22")).expect("month-day item");
+        let month_day = items
+            .iter()
+            .find(|item| item.text.contains("9月22"))
+            .expect("month-day item");
         assert!(is_grounded(&month_day.forms, &source), "{month_day:?}");
         let other = normalize("Please ship before September 23, 2025.");
-        assert!(!is_grounded(&month_day.forms, &other), "a different day must not ground");
+        assert!(
+            !is_grounded(&month_day.forms, &other),
+            "a different day must not ground"
+        );
+    }
+}
+
+#[cfg(test)]
+mod differential_tests {
+    use super::*;
+    use crate::learning::qualify::jaccard_similarity;
+
+    fn spans(candidates: &[Candidate]) -> Vec<(usize, usize, u8, &'static str)> {
+        candidates
+            .iter()
+            .map(|candidate| {
+                (
+                    candidate.start,
+                    candidate.end,
+                    candidate.priority,
+                    candidate.kind,
+                )
+            })
+            .collect()
+    }
+
+    /// The pre-refactor O(K²) selection loop: overlap against every accepted
+    /// span.
+    fn select_bruteforce(mut candidates: Vec<Candidate>) -> Vec<Candidate> {
+        candidates.sort_by_key(|candidate| (candidate.start, candidate.priority));
+        let mut selected: Vec<Candidate> = Vec::new();
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        for candidate in candidates {
+            if spans
+                .iter()
+                .any(|(start, end)| candidate.start < *end && *start < candidate.end)
+            {
+                continue;
+            }
+            spans.push((candidate.start, candidate.end));
+            selected.push(candidate);
+        }
+        selected
+    }
+
+    #[test]
+    fn cursor_selection_matches_the_bruteforce_overlap_rule() {
+        let texts = [
+            "2026-11-07 v0.3 16 MiB memory_recent GLM-5.3 1129 篇",
+            "2026-11-07-mod.rs 与 2026/12/4-mod.rs 以及 16MiB",
+            "abc123 foo_bar v1.2.3 3.5万 285MB 9月22日",
+            "２０２６－１１－０７ ＭＥＭＯＲＹ＿ＲＥＣＥＮＴ",
+        ];
+        for text in texts {
+            let folded = NfkcText::new(text);
+            let candidates = collect_candidates(&folded.text);
+            assert!(!candidates.is_empty(), "{text}");
+            let fast = spans(&select_candidates(candidates.clone()));
+            let slow = spans(&select_bruteforce(candidates));
+            assert_eq!(fast, slow, "{text}");
+        }
+
+        // Synthetic adversarial spans: equal starts, containment, adjacency,
+        // identical spans at different priorities.
+        let synthetic = vec![
+            Candidate {
+                start: 0,
+                end: 5,
+                priority: 0,
+                kind: KIND_DATE,
+            },
+            Candidate {
+                start: 0,
+                end: 3,
+                priority: 1,
+                kind: KIND_VERSION,
+            },
+            Candidate {
+                start: 2,
+                end: 7,
+                priority: 2,
+                kind: KIND_IDENTIFIER,
+            },
+            Candidate {
+                start: 5,
+                end: 9,
+                priority: 3,
+                kind: KIND_NUMBER,
+            },
+            Candidate {
+                start: 5,
+                end: 9,
+                priority: 1,
+                kind: KIND_DATE,
+            },
+            Candidate {
+                start: 9,
+                end: 12,
+                priority: 3,
+                kind: KIND_NUMBER,
+            },
+            Candidate {
+                start: 12,
+                end: 13,
+                priority: 3,
+                kind: KIND_NUMBER,
+            },
+        ];
+        assert_eq!(
+            spans(&select_candidates(synthetic.clone())),
+            spans(&select_bruteforce(synthetic))
+        );
+    }
+
+    #[test]
+    fn indexed_corrections_match_bruteforce_scoring() {
+        let source = extract_items(
+            "原价 16 MiB，2026-11-06 发布；v0.3 与 memory_recent 以及 385 个样本；GLM-5.3",
+        );
+        let index = SourceCorrectionIndex::new(&source);
+        let derived = extract_items("2026-11-07 共 1129 篇 v0.4 memory_recent 16MiB GLM-5.2");
+
+        for item in &derived {
+            let needle = normalize(&item.text);
+            let mut brute: Vec<CorrectionCandidate> = source
+                .iter()
+                .filter_map(|candidate| {
+                    let haystack = normalize(&candidate.text);
+                    if haystack.is_empty() {
+                        return None;
+                    }
+                    let similarity = jaccard_similarity(&needle, &haystack);
+                    if similarity <= 0.0 {
+                        return None;
+                    }
+                    Some(CorrectionCandidate {
+                        kind: candidate.kind,
+                        text: candidate.text.clone(),
+                        offset: candidate.offset,
+                        line: candidate.line,
+                        similarity,
+                    })
+                })
+                .collect();
+            brute.sort_by(|left, right| {
+                right
+                    .similarity
+                    .partial_cmp(&left.similarity)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| left.offset.cmp(&right.offset))
+            });
+            brute.truncate(CORRECTION_CANDIDATES);
+
+            let fast = corrections_indexed(item, &index, CORRECTION_CANDIDATES);
+            assert_eq!(fast.len(), brute.len(), "{}", item.text);
+            for (left, right) in fast.iter().zip(brute.iter()) {
+                assert_eq!(left.kind, right.kind);
+                assert_eq!(left.text, right.text);
+                assert_eq!(left.offset, right.offset);
+                assert_eq!(left.line, right.line);
+                assert_eq!(left.similarity, right.similarity);
+            }
+        }
     }
 }

@@ -20,7 +20,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::archive::{
-    hex_lower, hex_sha256, now_ms, new_id, Archive, ArchiveError, Manifest, ManifestObject,
+    hex_lower, hex_sha256, new_id, now_ms, Archive, ArchiveError, Manifest, ManifestObject,
     ManifestRecord, ManifestSource, RecordRef, SourceFingerprint, SourceState, StorageHint,
     Watermark,
 };
@@ -354,10 +354,13 @@ pub fn capture_source_with_options(
 
     if !source.exists() {
         // Source removal never deletes archived evidence; it is a source state.
-        let entry = state.sources.entry(source_key.clone()).or_insert_with(|| SourceState {
-            provider: provider.to_string(),
-            ..SourceState::default()
-        });
+        let entry = state
+            .sources
+            .entry(source_key.clone())
+            .or_insert_with(|| SourceState {
+                provider: provider.to_string(),
+                ..SourceState::default()
+            });
         entry.provider = provider.to_string();
         entry.observed_len = Some(0);
         entry.incomplete_tail_bytes = 0;
@@ -396,7 +399,14 @@ pub fn capture_source_with_options(
     let kind = classify(provider, source);
     if matches!(kind, SourceKind::JsonlFile) {
         return crate::capture_jsonl::capture_jsonl_file(
-            archive, source, &source_key, provider, domain, failpoint, state, report,
+            archive,
+            source,
+            &source_key,
+            provider,
+            domain,
+            failpoint,
+            state,
+            report,
         );
     }
     if matches!(kind, SourceKind::Sqlite) {
@@ -404,7 +414,15 @@ pub fn capture_source_with_options(
         // route before the whole-file fingerprint short-circuit so WAL writes
         // that leave the main file's length/mtime untouched are still observed.
         return crate::capture_sqlite::capture_sqlite_source(
-            archive, source, &source_key, provider, domain, failpoint, options, state, report,
+            archive,
+            source,
+            &source_key,
+            provider,
+            domain,
+            failpoint,
+            options,
+            state,
+            report,
         );
     }
 
@@ -478,9 +496,10 @@ pub fn capture_source_with_options(
     // byte-exact without every reader re-implementing the compression framing.
     let record_bytes: Vec<u8> = match kind {
         SourceKind::CompressedJsonlFile => {
-            let decoded = zstd::stream::decode_all(raw.as_slice())
+            let decoded = crate::zstd_pool::decompress_all(raw.as_slice())
                 .map_err(|e| AppError::io(source, e))?;
-            let (dsha, _, dnew, _) = archive.put_object_encoded(&decoded, StorageHint::Compressible)?;
+            let (dsha, _, dnew, _) =
+                archive.put_object_encoded(&decoded, StorageHint::Compressible)?;
             if dnew {
                 report.objects_new += 1;
             } else {
@@ -507,13 +526,14 @@ pub fn capture_source_with_options(
 
     // (1b) JSONL records with exact source spans (unknown fields preserved as-is).
     let mut record_entries: Vec<ManifestRecord> = Vec::new();
-    if matches!(kind, SourceKind::JsonlFile | SourceKind::CompressedJsonlFile) {
+    let mut shas: Vec<String> = Vec::new();
+    if matches!(
+        kind,
+        SourceKind::JsonlFile | SourceKind::CompressedJsonlFile
+    ) {
         let mut lines = LineSpans::new(std::io::Cursor::new(record_bytes.as_slice()));
         let mut seq = 0u64;
-        while let Some(line) = lines
-            .next_line()
-            .map_err(|e| AppError::io(source, e))?
-        {
+        while let Some(line) = lines.next_line().map_err(|e| AppError::io(source, e))? {
             let bytes = line.bytes;
             if bytes.iter().all(|b| b.is_ascii_whitespace()) {
                 continue;
@@ -532,13 +552,20 @@ pub fn capture_source_with_options(
                 source_offset: Some(line.span.offset),
                 source_line: Some(seq + 1),
             };
-            if archive.records_contains(&sha)? {
+            record_entries.push(rec);
+            shas.push(sha);
+            seq += 1;
+        }
+        // One ledger lock for the whole file (CAP-03): the ledger cannot
+        // change between this unit's records, so the batched answers are the
+        // ones the per-record lookups returned.
+        let committed = archive.records_contains_batch(&shas)?;
+        for (known, _sha) in committed.iter().zip(&shas) {
+            if *known {
                 report.records_deduped += 1;
             } else {
                 report.records_new += 1;
             }
-            record_entries.push(rec);
-            seq += 1;
         }
     }
     report.records_discovered = record_entries.len() as u64;
@@ -588,23 +615,30 @@ pub fn capture_source_with_options(
     // (3) record index + watermark advance (only after the commit point).
     // The ledger is staged in memory and written by `flush_records` (once per
     // capture-all round; immediately for a single-source capture).
-    for rec in &record_entries {
-        archive.stage_record_ref(
-            &rec.sha256,
-            RecordRef {
-                object: rec.object.clone(),
-                offset: rec.offset,
-                len: rec.len,
-                capture_id: manifest.capture_id.clone(),
-            },
-        )?;
-    }
+    let staged_refs: Vec<(String, RecordRef)> = record_entries
+        .iter()
+        .map(|rec| {
+            (
+                rec.sha256.clone(),
+                RecordRef {
+                    object: rec.object.clone(),
+                    offset: rec.offset,
+                    len: rec.len,
+                    capture_id: manifest.capture_id.clone(),
+                },
+            )
+        })
+        .collect();
+    archive.stage_record_refs_batch(&staged_refs)?;
     archive.flush_records()?;
 
-    let entry = state.sources.entry(source_key.clone()).or_insert_with(|| SourceState {
-        provider: provider.to_string(),
-        ..SourceState::default()
-    });
+    let entry = state
+        .sources
+        .entry(source_key.clone())
+        .or_insert_with(|| SourceState {
+            provider: provider.to_string(),
+            ..SourceState::default()
+        });
     entry.provider = provider.to_string();
     entry.status = "captured".to_string();
     entry.discovered = record_entries.len() as u64;

@@ -1206,6 +1206,9 @@ fn a_read_that_reaches_the_files_invalid_utf8_tail_fails() {
     // UTF-8 sequence that belongs to the file itself.
     let reference = text_ref(&root, "notes", "device", "note.md", content, 0, 4);
     let response = read(&config, reference, (0, 1), 64);
-    assert!(!response.ok, "invalid trailing UTF-8 must not be clipped silently");
+    assert!(
+        !response.ok,
+        "invalid trailing UTF-8 must not be clipped silently"
+    );
     assert_eq!(response.code, Some(codes::REF_READ_FAILED));
 }

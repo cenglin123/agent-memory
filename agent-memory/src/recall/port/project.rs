@@ -81,45 +81,49 @@ pub fn classify_part(data: &PartData) -> PartOutcome {
                 },
             }
         }
-        PartData::Block(block) => {
-            if is_injected(block) {
-                return PartOutcome::Injected;
-            }
-            match block_type(block) {
-                Some("text") => match block.get("text") {
-                    Some(Value::String(text)) => PartOutcome::Text {
-                        projection: text.clone(),
-                        is_tool: false,
-                    },
-                    _ => PartOutcome::Unresolved {
-                        reason: "data_text_not_string",
-                    },
-                },
-                Some("reasoning") => match block.get("text") {
-                    Some(Value::String(text)) => PartOutcome::Thinking {
-                        projection: text.clone(),
-                    },
-                    None | Some(Value::Null) => PartOutcome::Thinking {
-                        projection: String::new(),
-                    },
-                    _ => PartOutcome::Unresolved {
-                        reason: "data_reasoning_not_string",
-                    },
-                },
-                Some("tool") => project_tool(block),
-                None => match block.get("type").and_then(Value::as_str) {
-                    Some(literal) => PartOutcome::Ignored {
-                        type_literal: literal.to_string(),
-                    },
-                    // No type literal at all: still not a text unit, but there
-                    // is no literal to count it under.
-                    None => PartOutcome::Ignored {
-                        type_literal: String::new(),
-                    },
-                },
-                Some(_) => unreachable!(),
-            }
-        }
+        PartData::Block(block) => classify_block(block),
+    }
+}
+
+/// [`classify_part`] for an already-extracted part block, borrowed: callers that
+/// hold a `&Value` (the freshness probes) classify without cloning the block.
+pub fn classify_block(block: &Value) -> PartOutcome {
+    if is_injected(block) {
+        return PartOutcome::Injected;
+    }
+    match block_type(block) {
+        Some("text") => match block.get("text") {
+            Some(Value::String(text)) => PartOutcome::Text {
+                projection: text.clone(),
+                is_tool: false,
+            },
+            _ => PartOutcome::Unresolved {
+                reason: "data_text_not_string",
+            },
+        },
+        Some("reasoning") => match block.get("text") {
+            Some(Value::String(text)) => PartOutcome::Thinking {
+                projection: text.clone(),
+            },
+            None | Some(Value::Null) => PartOutcome::Thinking {
+                projection: String::new(),
+            },
+            _ => PartOutcome::Unresolved {
+                reason: "data_reasoning_not_string",
+            },
+        },
+        Some("tool") => project_tool(block),
+        None => match block.get("type").and_then(Value::as_str) {
+            Some(literal) => PartOutcome::Ignored {
+                type_literal: literal.to_string(),
+            },
+            // No type literal at all: still not a text unit, but there
+            // is no literal to count it under.
+            None => PartOutcome::Ignored {
+                type_literal: String::new(),
+            },
+        },
+        Some(_) => unreachable!(),
     }
 }
 
@@ -160,12 +164,15 @@ pub fn tool_part_output(state: Option<&Value>) -> Result<String, &'static str> {
 /// authority for readback.
 pub fn tool_input_projection(block: &Value) -> Option<String> {
     let name = tool_part_name(block)?;
+    // Borrowed: the input object is serialized in place instead of being cloned
+    // out of the block first. A missing input renders as an empty object, the
+    // same value the cloned default produced.
+    let empty_input = Value::Object(serde_json::Map::new());
     let input = block
         .get("state")
         .and_then(|state| state.get("input"))
-        .cloned()
-        .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
-    Some(format!("{name}\n{}", compact_json(&input)))
+        .unwrap_or(&empty_input);
+    Some(format!("{name}\n{}", compact_json(input)))
 }
 
 fn project_tool(block: &Value) -> PartOutcome {
@@ -196,12 +203,23 @@ pub fn compact_json(value: &Value) -> String {
 }
 
 fn write_compact(value: &Value, out: &mut String) {
+    // Strings (leaf and key) go through `serde_json::to_writer` into the one
+    // reusable output buffer: per-call `to_string` allocations on every key and
+    // leaf of large tool inputs dominated the projection cost. Escaping is the
+    // same serde serializer, so the bytes are identical.
+    let mut scratch = Vec::with_capacity(64);
+    let mut write_json_string = |value: &str, out: &mut String| {
+        scratch.clear();
+        // `serde_json::to_writer` never fails on a `io::Write` to a `Vec`.
+        let _ = serde_json::to_writer(&mut scratch, value);
+        out.push_str(std::str::from_utf8(&scratch).expect("serde_json emits valid UTF-8"));
+    };
     match value {
         Value::Null => out.push_str("null"),
         Value::Bool(true) => out.push_str("true"),
         Value::Bool(false) => out.push_str("false"),
         Value::Number(number) => out.push_str(&number.to_string()),
-        Value::String(text) => out.push_str(&serde_json::to_string(text).expect("string")),
+        Value::String(text) => write_json_string(text, out),
         Value::Array(items) => {
             out.push('[');
             for (index, item) in items.iter().enumerate() {
@@ -220,7 +238,7 @@ fn write_compact(value: &Value, out: &mut String) {
                 if index > 0 {
                     out.push(',');
                 }
-                out.push_str(&serde_json::to_string(key).expect("key"));
+                write_json_string(key, out);
                 out.push(':');
                 write_compact(&map[*key], out);
             }

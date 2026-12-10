@@ -1,5 +1,30 @@
 # 变更记录
 
+## 2026-12-10
+
+### 审计清单 ①–⑨ 整改（codex `gpt-6.2-sol` 一轮审计后的阻断与要求，含二/三/四轮复审修正）
+
+#### 变更内容
+- FIN-F06：`index_v1_session_rows` 改为一次 `open_readonly` 连接 + 一个 `BEGIN DEFERRED` 读事务，session info、message roles、part rows 走同一快照；受控替换测试证明投影钉在起始代际（红→绿）。二轮复审 CLOSED。
+- 水印形状（冻结契约）：`IndexMeta::store` 对 `schema_version < 6` 的写入**按 watermark variant 在字段实际位置**剥离 v2 键——`files` 剥 `file_identity`+`change_time_ns`，`jsonl`/`dsh` 剥 `change_time_ns`+`full_sha256`，`sqlite-v2` 在**根级**剥 `db_header`+`shm_header`、stamps 内剥 `change_time_ns`（根级 header 位置由四轮复审纠正）；剥离不递归删 map key（路径键碰撞条目存活）；测试用 typed 结构构造 production-shaped 水印并做精确 JSON 等同断言，含四个 variant 与 schema 6 完整往返。
+- KB 驱逐：deadline 检查移到驱逐调用之前；冷成功分支注释改为真实 lifecycle。二轮复审 CLOSED。
+- 归档扫描预算语义：授权后的 chunk 完整产出（对象读取与词法比较不因过期中断）；预算检查在 phase 3 循环顶部与 chunk 尾各记一次；向量评分前最后一次时钟检查；确定性时间注入测试五个（收拢中段过期 / 授权期间过期 / decode 失败 corrupt-only（`DB_CORRUPT` fail-loud）/ **decode 失败发生在最后一个 unit**（混合结果：A 的 hit 产出 + `corrupt_objects` 计数断言 + `BUDGET_TIME`；对象选择用 captured identity 集合差）——红验证：移除 chunk-tail 记账、或 corrupt 误分类为 missing，都会失败）。
+- AVX2 门等同测试：位等同断言（无排除带）、参考 norms 独立重算、**`DOT_BACKEND_SELECTED` 由生产 dispatch 分支写入并由 `dot_dispatch_backend()` 读取**（AVX2 机器断言 `"avx2"`，强制 scalar dispatch 即失败——红验证）、每阈值二分近界候选（int4 量化步长内）、one-to-two support 过渡钉扎。四轮复审 CLOSED。
+- `W1-F24`：切点判定 `token_may_continue` 四条 grammar 规则（identifier run、digit-comma、digit-空格-unit、digit-切点-comma）；`next_pos` 的零重叠前进仅在 token 不可跨时发生，回撤以 overlap 为界（stride floor 移除）；**分隔符精确放在 lookback 首字节的 fixture**（comma case 的 `码` 后缀替换使 rounded raw_end 移到 16_382、首 lookback 字节移到 15_870，生产取整 helper 的几何断言即失败——红验证）覆盖 snap+stride 组合的 complete token 丢失回归。stride-floor mutation 的观察：**index consumer 的 complete-token 断言直接失败**（fixture 内第一个断言）；fallback consumer 共用同一 splitter，其失败是该共享 advance 逻辑的必然后果（fallback 断言在 index 断言之后，mutation 下未单独执行，不声称单独观察）；八个字节位置 × 完整 token/fragment 双侧。
+- `call_surface` 诊断：`LockFailure` 区分争用与 OS 错误；Unix `EWOULDBLOCK` 按平台常量（Linux 11 / BSD 35，硬编码 Linux 值会把 macOS 争用误报为环境故障）+ 常量钉扎测试；`run_json` 失败保留 args/config/cache_root。三轮复审 CLOSED（macOS lock contention）。
+- hybrid 性能门禁：`ORDER BY score` 别名消除 `bm25` 双算（EXPLAIN 断言求值一次）；2000 命中 × 8 KiB 载荷实测窗口延迟 40.9 ms，通过线 500 ms——达标发布。二轮复审 CLOSED。
+
+---
+
+## 2026-12-09
+
+### Tier-2 AVX2 向量打分与文档同步
+
+#### 变更内容
+- 语义打分运行时分发 AVX2（v6 评分精度升级）：int8 点积每项 f32 舍入、8 路 f64 定序归并（无 FMA），范数 f64 平方；可移植参考与 AVX2 路径在所有有限输入位等同，排序等价由对照旧版串行 f32 基准的测试验证，生产验收门（`relevance.rs` 各阈值与 support-unit 聚合）的判定等同由 `production_acceptance_gates_classify_identically_under_both_scoring_paths` 测试覆盖。docs/CURRENT、recall、storage 同步活索引 schema 6、暖 MCP 运行时、多核确定性管线与发布构建形态。
+
+---
+
 ## 2026-12-08
 
 ### agent-memory 0.3.3

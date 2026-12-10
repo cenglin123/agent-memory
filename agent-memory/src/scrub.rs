@@ -195,6 +195,13 @@ pub fn read_ledger(archive: &Archive) -> Result<Option<ScrubLedger>, ArchiveErro
 /// Object sha -> (capture ids, source paths) over every committed manifest.
 type ObjectReferences = BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)>;
 
+/// One object's verification outcome, merged in sorted sha256 order.
+enum Check {
+    Missing,
+    Verified(u64),
+    Corrupt(String),
+}
+
 fn references(archive: &Archive) -> Result<ObjectReferences, ArchiveError> {
     let mut out: ObjectReferences = BTreeMap::new();
     for manifest in archive.manifests()?.iter() {
@@ -227,7 +234,8 @@ fn list_staging(archive: &Archive) -> Result<Vec<String>, ArchiveError> {
         Err(error) => return Err(ArchiveError::Io(crate::error::AppError::io(&dir, error))),
     };
     for entry in entries {
-        let entry = entry.map_err(|error| ArchiveError::Io(crate::error::AppError::io(&dir, error)))?;
+        let entry =
+            entry.map_err(|error| ArchiveError::Io(crate::error::AppError::io(&dir, error)))?;
         out.push(entry.file_name().to_string_lossy().to_string());
     }
     out.sort();
@@ -265,33 +273,45 @@ pub fn scrub(archive: &Archive, skip_if_locked: bool) -> Result<ScrubReport, Arc
     let _lock = archive.acquire_lock()?;
 
     let refs = references(archive)?;
+    // Deterministic object order: the BTreeMap iteration order (sorted sha256).
+    let ordered: Vec<(&String, &(BTreeSet<String>, BTreeSet<String>))> = refs.iter().collect();
+    // Read + decode + sha256 verification fans out over at most
+    // `min(cores, 8)` workers (thread-local reusable `DCtx` each). Findings are
+    // merged back in the sorted sha256 order, so the report is byte-identical
+    // to a serial scan.
+    let checks = crate::parallel::map_ordered(&ordered, 8, |_, (sha, _)| {
+        if !archive.has_object(sha) {
+            return Check::Missing;
+        }
+        match archive.verify_object_stream(sha) {
+            Ok(bytes) => Check::Verified(bytes),
+            Err(error) => Check::Corrupt(error.to_string()),
+        }
+    });
     let mut corrupted: Vec<ScrubCorruption> = Vec::new();
     let mut objects_checked = 0u64;
     let mut bytes_checked = 0u64;
-    for (sha, (capture_ids, sources)) in &refs {
-        if !archive.has_object(sha) {
-            corrupted.push(ScrubCorruption {
-                sha256: sha.clone(),
+    for ((sha, (capture_ids, sources)), check) in ordered.iter().zip(checks) {
+        match check {
+            Check::Missing => corrupted.push(ScrubCorruption {
+                sha256: (*sha).clone(),
                 status: "missing".to_string(),
                 references: capture_ids.iter().cloned().collect(),
                 sources: sources.iter().cloned().collect(),
                 error: "no object at its content address".to_string(),
                 first_detected_at_ms: 0,
                 last_detected_at_ms: 0,
-            });
-            continue;
-        }
-        match archive.verify_object_stream(sha) {
-            Ok(bytes) => {
+            }),
+            Check::Verified(bytes) => {
                 objects_checked = objects_checked.saturating_add(1);
                 bytes_checked = bytes_checked.saturating_add(bytes);
             }
-            Err(error) => corrupted.push(ScrubCorruption {
-                sha256: sha.clone(),
+            Check::Corrupt(error) => corrupted.push(ScrubCorruption {
+                sha256: (*sha).clone(),
                 status: "corrupted".to_string(),
                 references: capture_ids.iter().cloned().collect(),
                 sources: sources.iter().cloned().collect(),
-                error: error.to_string(),
+                error,
                 first_detected_at_ms: 0,
                 last_detected_at_ms: 0,
             }),
@@ -310,7 +330,10 @@ pub fn scrub(archive: &Archive, skip_if_locked: bool) -> Result<ScrubReport, Arc
         }
     }
     for entry in &mut corrupted {
-        entry.first_detected_at_ms = first_seen.get(&entry.sha256).copied().unwrap_or(started_at_ms);
+        entry.first_detected_at_ms = first_seen
+            .get(&entry.sha256)
+            .copied()
+            .unwrap_or(started_at_ms);
         entry.last_detected_at_ms = now_ms();
     }
 
@@ -371,4 +394,121 @@ pub fn scrub(archive: &Archive, skip_if_locked: bool) -> Result<ScrubReport, Arc
         ledger_path: path.to_string_lossy().to_string(),
         anomalies,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::archive::{ObjectEncoding, StorageHint};
+
+    fn commit_manifest(archive: &Archive, capture_id: &str, objects: &[(String, u64)]) {
+        let objects_json: Vec<serde_json::Value> = objects
+            .iter()
+            .map(|(sha, bytes)| {
+                serde_json::json!({
+                    "sha256": sha,
+                    "bytes": bytes,
+                    "role": "record",
+                    "access": [],
+                })
+            })
+            .collect();
+        let manifest: crate::archive::Manifest = serde_json::from_value(serde_json::json!({
+            "schema": crate::archive::MANIFEST_SCHEMA,
+            "capture_id": capture_id,
+            "captured_at_ms": 1,
+            "device_id": "device-test",
+            "provider": "codex",
+            "source": {
+                "kind": "jsonl_file",
+                "path": format!("C:/synthetic/{capture_id}.jsonl"),
+                "fingerprint": {
+                    "mtime_ms": 1,
+                    "len": 1,
+                    "head_sha256": crate::archive::hex_sha256(b""),
+                    "tail_sha256": crate::archive::hex_sha256(b""),
+                },
+                "source_state_at_capture": "captured",
+                "capture_reason": "initial",
+                "generation": 1,
+            },
+            "objects": objects_json,
+            "records": [],
+        }))
+        .unwrap();
+        archive.commit_manifest(&manifest).unwrap();
+    }
+
+    #[test]
+    fn parallel_scrub_matches_the_serial_sorted_reference() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive = Archive::init(temp.path()).unwrap();
+        let mut objects: Vec<(String, u64)> = Vec::new();
+        let mut expected_checked = 0u64;
+        let mut expected_bytes = 0u64;
+        let mut corrupt_shas: Vec<String> = Vec::new();
+        for index in 0..10u64 {
+            let payload =
+                format!("object {index} {}\n", "x".repeat(1000 + index as usize)).into_bytes();
+            let hint = if index % 2 == 0 {
+                StorageHint::Raw
+            } else {
+                StorageHint::Compressible
+            };
+            let (sha, bytes, _, encoding) = archive.put_object_encoded(&payload, hint).unwrap();
+            if index == 3 || index == 7 {
+                // Corrupt the stored frame (length change guarantees a decode
+                // or hash failure for both plain and zstd encodings).
+                let path = archive.object_path_for(&sha, encoding);
+                std::fs::write(&path, b"corrupted payload").unwrap();
+                corrupt_shas.push(sha.clone());
+            } else {
+                expected_checked += 1;
+                expected_bytes += bytes;
+            }
+            objects.push((sha, bytes));
+        }
+        // A referenced object that is not on disk at all.
+        let missing = "d".repeat(64);
+        objects.push((missing.clone(), 7));
+
+        commit_manifest(&archive, "cap-1", &objects);
+        let report = scrub(&archive, false).unwrap();
+
+        assert_eq!(report.objects_checked, expected_checked);
+        assert_eq!(report.bytes_checked, expected_bytes);
+
+        let shas: Vec<String> = report
+            .corrupted
+            .iter()
+            .map(|entry| entry.sha256.clone())
+            .collect();
+        let mut sorted = shas.clone();
+        sorted.sort();
+        assert_eq!(shas, sorted, "findings must merge in sorted sha256 order");
+        assert_eq!(shas.len(), 3, "{shas:?}");
+        assert!(report
+            .corrupted
+            .iter()
+            .any(|entry| entry.sha256 == missing && entry.status == "missing"));
+        for sha in &corrupt_shas {
+            let entry = report
+                .corrupted
+                .iter()
+                .find(|entry| &entry.sha256 == sha)
+                .unwrap_or_else(|| panic!("missing finding for {sha}"));
+            assert_eq!(entry.status, "corrupted");
+        }
+        // The ledger persists the same ordered findings.
+        let ledger = read_ledger(&archive).unwrap().unwrap();
+        assert_eq!(
+            ledger
+                .corruption
+                .iter()
+                .map(|entry| entry.sha256.clone())
+                .collect::<Vec<_>>(),
+            shas
+        );
+        let _ = ObjectEncoding::Zstd;
+    }
 }

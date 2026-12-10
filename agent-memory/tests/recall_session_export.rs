@@ -14,6 +14,7 @@ use agent_memory::session_export::{
 };
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
+use std::fs;
 use std::path::{Path, PathBuf};
 use support::TestEnv;
 
@@ -292,6 +293,269 @@ fn restore_to_a_copy_is_byte_exact_and_refuses_the_live_source() {
     };
     let error = restore_session(&config, source, &blocked).unwrap_err();
     assert_eq!(error.code, "TARGET_IS_CONFIGURED_SOURCE", "{error}");
+}
+
+/// F1 end to end: a restore whose target is spelled through a junction opens
+/// SQLite on the junction's resolved PHYSICAL file — the approved spelling,
+/// never the caller's raw one — and the restored session is readable at the
+/// physical location afterwards.
+#[test]
+fn restore_through_a_junction_spelling_writes_the_physical_target() {
+    let env = TestEnv::new();
+    let fixture = Fixture::new(&env, true);
+    let config = load_config(&fixture.config).unwrap();
+    let source = resolve_source(&config, Some("oc")).unwrap();
+    let out = env.root("out-junction").join("session.json");
+    export_session(&config, source, "ses_x", &options(&out, true)).unwrap();
+
+    let real = env.root("junction-real");
+    let alias = env.root("junction-alias");
+    let link = alias.join("link");
+    #[cfg(windows)]
+    let created = std::process::Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            &link.to_string_lossy(),
+            &real.to_string_lossy(),
+        ])
+        .status()
+        .expect("mklink /J")
+        .success();
+    #[cfg(unix)]
+    let created = std::os::unix::fs::symlink(&real, &link).is_ok();
+    if !created {
+        // The platform refused the link; the invariant is untestable here.
+        return;
+    }
+    // The restore target is spelled THROUGH the junction.
+    let target = link.join("copy.db");
+    std::fs::copy(&fixture.db, &target).unwrap();
+    let restore = RestoreOptions {
+        from: out.clone(),
+        target: target.clone(),
+        session_id: Some("ses_x".into()),
+        project_id: None,
+        replace: true,
+        allow_live: false,
+        understand_live: false,
+        verify: true,
+        repair_parts: false,
+    };
+    let report = restore_session(&config, source, &restore).unwrap();
+    assert!(report.byte_exact, "{report:?}");
+    assert_eq!(report.parts, 3);
+
+    // The rows live at the junction's physical target.
+    let physical = real.join("copy.db");
+    assert!(
+        physical.is_file(),
+        "the target resolves to the real directory"
+    );
+    let conn = Connection::open(&physical).unwrap();
+    let parts: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM session_part WHERE message_id='sm-a' AND session_id='ses_x'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(parts, 3);
+}
+
+/// F1 end to end: a restore target spelled `junction\..\copy.db`, where the
+/// lexical `..` fold points at a DIFFERENT directory than the filesystem's
+/// own resolution, is probed (existence, link count, sidecars, pre-open
+/// identity) and written at the PHYSICAL copy. The lexically-folded spelling
+/// never receives bytes; a hardlinked physical copy and a physical copy
+/// inside a configured source root are refused through the same spelling.
+#[test]
+fn restore_through_a_junction_parent_hop_probes_the_physical_copy() {
+    let env = TestEnv::new();
+    let fixture = Fixture::new(&env, true);
+    let config = load_config(&fixture.config).unwrap();
+    let source = resolve_source(&config, Some("oc")).unwrap();
+    let out = env.root("out-hop").join("session.json");
+    export_session(&config, source, "ses_x", &options(&out, true)).unwrap();
+
+    let real = env.root("junction-real");
+    let alias = env.root("junction-alias");
+    let link = alias.join("link");
+    #[cfg(windows)]
+    let created = std::process::Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            &link.to_string_lossy(),
+            &real.to_string_lossy(),
+        ])
+        .status()
+        .expect("mklink /J")
+        .success();
+    #[cfg(unix)]
+    let created = std::os::unix::fs::symlink(&real, &link).is_ok();
+    if !created {
+        return;
+    }
+
+    // The filesystem resolves `link/..` to the junction TARGET's parent
+    // (the env base), so the PHYSICAL copy exists there; the lexically-folded
+    // spelling (junction-alias\copy.db) never does.
+    let physical_dir = real
+        .parent()
+        .expect("the junction target has a parent")
+        .to_path_buf();
+    let target = link.join("..").join("copy.db");
+    std::fs::copy(&fixture.db, physical_dir.join("copy.db")).unwrap();
+    assert!(
+        !alias.join("copy.db").exists(),
+        "the fold spelling is empty"
+    );
+    let restore = RestoreOptions {
+        from: out.clone(),
+        target: target.clone(),
+        session_id: Some("ses_x".into()),
+        project_id: None,
+        replace: true,
+        allow_live: false,
+        understand_live: false,
+        verify: true,
+        repair_parts: false,
+    };
+    let report = restore_session(&config, source, &restore).unwrap();
+    assert!(report.byte_exact, "{report:?}");
+    // The rows live at the PHYSICAL copy, and the folded spelling still has
+    // no file at all.
+    let conn = Connection::open(physical_dir.join("copy.db")).unwrap();
+    let parts: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM session_part WHERE message_id='sm-a' AND session_id='ses_x'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(parts, 3);
+    assert!(
+        !alias.join("copy.db").exists(),
+        "the lexically-folded spelling must never receive the restore"
+    );
+
+    // A hardlinked physical copy is refused through the very same spelling:
+    // the link-count probe runs on the resolved physical file.
+    let hard = physical_dir.join("hard.db");
+    std::fs::copy(&fixture.db, &hard).unwrap();
+    match std::fs::hard_link(&hard, physical_dir.join("hard-second.db")) {
+        Ok(()) => {
+            let hard_restore = RestoreOptions {
+                target: link.join("..").join("hard.db"),
+                ..restore.clone()
+            };
+            let error = restore_session(&config, source, &hard_restore).unwrap_err();
+            assert_eq!(error.code, "TARGET_HARDLINKED", "{error}");
+            let _ = fs::remove_file(physical_dir.join("hard-second.db"));
+        }
+        Err(_) => {}
+    }
+
+    // A physical copy INSIDE the configured source root is refused: the
+    // guard judges the junction's resolved physical location.
+    let into_source = alias.join("into-source");
+    #[cfg(windows)]
+    let made = std::process::Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            &into_source.to_string_lossy(),
+            &fixture.db.parent().unwrap().to_string_lossy(),
+        ])
+        .status()
+        .expect("mklink /J")
+        .success();
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(fixture.db.parent().unwrap(), &into_source).is_ok();
+    if made {
+        let source_copy = into_source.join("alias-copy.db");
+        std::fs::copy(&fixture.db, source_copy).unwrap();
+        let source_restore = RestoreOptions {
+            target: into_source.join("alias-copy.db"),
+            ..restore.clone()
+        };
+        let error = restore_session(&config, source, &source_restore).unwrap_err();
+        assert_eq!(error.code, "TARGET_IS_CONFIGURED_SOURCE", "{error}");
+    }
+}
+
+#[test]
+fn restore_refuses_a_target_with_a_live_sidecar_including_a_journal() {
+    let env = TestEnv::new();
+    let fixture = Fixture::new(&env, true);
+    let config = load_config(&fixture.config).unwrap();
+    let source = resolve_source(&config, Some("oc")).unwrap();
+    let out = env.root("out-sidecar").join("session.json");
+    export_session(&config, source, "ses_x", &options(&out, true)).unwrap();
+
+    // `-journal` is part of the same refusal set as WAL/SHM: a hot rollback
+    // journal means the target has an unfinished transaction or an attached
+    // writer, and restoring over it would discard the journal's frames.
+    let mut restore = RestoreOptions {
+        from: out.clone(),
+        target: env.root("restore-journal").join("copy.db"),
+        session_id: Some("ses_x".into()),
+        project_id: None,
+        replace: true,
+        allow_live: false,
+        understand_live: false,
+        verify: true,
+        repair_parts: false,
+    };
+    std::fs::copy(&fixture.db, &restore.target).unwrap();
+    std::fs::write(
+        env.root("restore-journal").join("copy.db-journal"),
+        b"hot journal bytes",
+    )
+    .unwrap();
+    let error = restore_session(&config, source, &restore).unwrap_err();
+    assert_eq!(error.code, "TARGET_BUSY", "{error}");
+    assert!(
+        restore.target.is_file(),
+        "a refused restore never deletes the target"
+    );
+
+    // Any `-shm` means another connection is attached, even when the WAL is
+    // empty.
+    restore.target = env.root("restore-shm").join("copy.db");
+    std::fs::copy(&fixture.db, &restore.target).unwrap();
+    std::fs::write(env.root("restore-shm").join("copy.db-shm"), b"shm").unwrap();
+    let error = restore_session(&config, source, &restore).unwrap_err();
+    assert_eq!(error.code, "TARGET_BUSY", "{error}");
+
+    // A non-empty WAL refuses even under --allow-live: the flag accepts
+    // live-write semantics, not an attached writer.
+    restore.target = env.root("restore-wal-live").join("copy.db");
+    std::fs::copy(&fixture.db, &restore.target).unwrap();
+    std::fs::write(
+        env.root("restore-wal-live").join("copy.db-wal"),
+        b"wal frames",
+    )
+    .unwrap();
+    let live = RestoreOptions {
+        allow_live: true,
+        understand_live: true,
+        ..restore.clone()
+    };
+    let error = restore_session(&config, source, &live).unwrap_err();
+    assert_eq!(error.code, "TARGET_BUSY", "{error}");
+
+    // A cleanly closed database (no sidecars, or an empty WAL only) still
+    // restores — the refusal is about live state, not about residue bytes.
+    restore.target = env.root("restore-clean-wal").join("copy.db");
+    std::fs::copy(&fixture.db, &restore.target).unwrap();
+    std::fs::write(env.root("restore-clean-wal").join("copy.db-wal"), b"").unwrap();
+    let report = restore_session(&config, source, &restore).unwrap();
+    assert!(report.ok, "{report:?}");
 }
 
 #[test]

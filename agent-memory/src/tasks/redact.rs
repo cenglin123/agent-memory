@@ -36,7 +36,9 @@ pub fn strip_control(text: &str) -> String {
 
 /// Mask absolute-path-looking substrings (`C:\Users\…`, `/home/…`, `/Users/…`).
 pub fn redact_path_string(text: &str) -> String {
-    private_path().replace_all(text, "<redacted:path>").into_owned()
+    private_path()
+        .replace_all(text, "<redacted:path>")
+        .into_owned()
 }
 
 /// Recursively drop body-like keys and mask path strings inside values.

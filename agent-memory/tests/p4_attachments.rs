@@ -60,13 +60,21 @@ fn jsonl_records(dir: &Path, name: &str, values: &[Value]) -> (PathBuf, Vec<(u64
     (path, spans)
 }
 
-fn request(content_ref: ContentRef, source: &Path, roots: &[&Path], target: &str) -> AttachmentRequest {
+fn request(
+    content_ref: ContentRef,
+    source: &Path,
+    roots: &[&Path],
+    target: &str,
+) -> AttachmentRequest {
     AttachmentRequest {
         provider: "claude".to_string(),
         source: source.to_string_lossy().to_string(),
         content_ref,
         target: target.to_string(),
-        roots: roots.iter().map(|root| root.to_string_lossy().to_string()).collect(),
+        roots: roots
+            .iter()
+            .map(|root| root.to_string_lossy().to_string())
+            .collect(),
         access: vec![DOMAIN.to_string()],
         max_bytes: None,
         record_sha256: None,
@@ -75,8 +83,7 @@ fn request(content_ref: ContentRef, source: &Path, roots: &[&Path], target: &str
 }
 
 fn base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in bytes.chunks(3) {
         let first = chunk[0];
@@ -188,7 +195,10 @@ fn local_image_is_archived_and_reads_back_byte_exact() {
     assert_eq!(manifests.len(), 1);
     assert_eq!(manifests[0].attachments.len(), 1);
     assert_eq!(manifests[0].attachments[0].content_ref, req.content_ref);
-    assert_eq!(manifests[0].attachments[0].status, ATTACHMENT_STATUS_ARCHIVED);
+    assert_eq!(
+        manifests[0].attachments[0].status,
+        ATTACHMENT_STATUS_ARCHIVED
+    );
     assert_eq!(
         manifests[0].attachments[0].object_sha256.as_deref(),
         Some(hex_sha256(&image).as_str())
@@ -268,7 +278,11 @@ fn over_long_tool_output_content_ref_is_archived_byte_exact() {
     assert!(again.ok);
     assert!(again.deduplicated);
     assert_eq!(again.sha256, report.sha256);
-    assert_eq!(archive.manifests().unwrap().len(), 3, "capture + 2 attachment manifests");
+    assert_eq!(
+        archive.manifests().unwrap().len(),
+        3,
+        "capture + 2 attachment manifests"
+    );
     assert_eq!(
         archive.reconcile(&[]).unwrap().objects_on_disk,
         2,
@@ -428,7 +442,10 @@ fn missing_attachment_is_explicit_and_does_not_affect_other_evidence() {
     // other evidence with it.
     let record = read_line(&session, 0);
     assert_eq!(
-        archive.reader(DOMAIN).read_record(&hex_sha256(&record)).unwrap(),
+        archive
+            .reader(DOMAIN)
+            .read_record(&hex_sha256(&record))
+            .unwrap(),
         record
     );
 
@@ -473,7 +490,10 @@ fn relative_path_traversal_is_rejected() {
             ),
         )
         .unwrap();
-        assert_eq!(report.status, ATTACHMENT_STATUS_PATH_TRAVERSAL, "{rel_path}");
+        assert_eq!(
+            report.status, ATTACHMENT_STATUS_PATH_TRAVERSAL,
+            "{rel_path}"
+        );
         assert!(!report.ok);
         assert!(report.sha256.is_none());
     }
@@ -604,7 +624,10 @@ fn access_mapping_is_required_and_fail_closed() {
     let archived = capture_attachment(&archive, &req).unwrap();
     assert!(archived.ok);
     let capture_id = archived.capture_id.clone().unwrap();
-    assert!(archive.reader(DOMAIN).read_attachment(&capture_id, 0).is_ok());
+    assert!(archive
+        .reader(DOMAIN)
+        .read_attachment(&capture_id, 0)
+        .is_ok());
 
     let manifest_path = {
         let dir = archive.root().join("archive").join("manifests");
@@ -615,11 +638,14 @@ fn access_mapping_is_required_and_fail_closed() {
         names.sort();
         names.last().unwrap().clone()
     };
-    let mut manifest: Value =
-        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
     manifest["attachments"][0]["access"] = json!([]);
     manifest["objects"][0]["access"] = json!([]);
-    fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
 
     assert!(matches!(
         archive.reader(DOMAIN).read_attachment(&capture_id, 0),
@@ -857,11 +883,15 @@ fn cross_domain_dedupe_does_not_share_readback() {
 
     // Strictest intersection: the shared object is visible to neither domain.
     assert!(matches!(
-        archive.reader("a").read_attachment(&a.capture_id.clone().unwrap(), 0),
+        archive
+            .reader("a")
+            .read_attachment(&a.capture_id.clone().unwrap(), 0),
         Err(ArchiveError::AccessDenied(_))
     ));
     assert!(matches!(
-        archive.reader("b").read_attachment(&b.capture_id.clone().unwrap(), 0),
+        archive
+            .reader("b")
+            .read_attachment(&b.capture_id.clone().unwrap(), 0),
         Err(ArchiveError::AccessDenied(_))
     ));
 
@@ -881,7 +911,9 @@ fn cross_domain_dedupe_does_not_share_readback() {
         .read_attachment(&only_a.capture_id.clone().unwrap(), 0)
         .is_ok());
     assert!(matches!(
-        archive.reader("b").read_attachment(&only_a.capture_id.clone().unwrap(), 0),
+        archive
+            .reader("b")
+            .read_attachment(&only_a.capture_id.clone().unwrap(), 0),
         Err(ArchiveError::AccessDenied(_))
     ));
 }
@@ -901,7 +933,10 @@ fn external_url_is_never_fetched() {
     let authorized = dir.join("authorized");
     fs::create_dir_all(&authorized).unwrap();
 
-    for (pointer, target) in [("/payload/output", "local_file"), ("/payload/image", "content")] {
+    for (pointer, target) in [
+        ("/payload/output", "local_file"),
+        ("/payload/image", "content"),
+    ] {
         let report = capture_attachment(
             &archive,
             &request(
@@ -916,7 +951,10 @@ fn external_url_is_never_fetched() {
             ),
         )
         .unwrap();
-        assert_eq!(report.status, ATTACHMENT_STATUS_EXTERNAL_REFERENCE, "{pointer}");
+        assert_eq!(
+            report.status, ATTACHMENT_STATUS_EXTERNAL_REFERENCE,
+            "{pointer}"
+        );
         assert!(report.sha256.is_none());
         assert!(report.error.as_deref().unwrap().contains("never fetched"));
     }
@@ -937,7 +975,9 @@ fn inline_data_uri_image_is_decoded() {
     let (session, spans) = jsonl_records(
         dir,
         "claude-inline.jsonl",
-        &[json!({"message": {"content": [{"type": "image", "source": {"type": "base64", "data": data_uri}}]}})],
+        &[
+            json!({"message": {"content": [{"type": "image", "source": {"type": "base64", "data": data_uri}}]}}),
+        ],
     );
 
     let report = capture_attachment(
@@ -1055,7 +1095,10 @@ fn large_attachment_is_streamed_and_verified() {
     .unwrap();
     assert!(report.ok, "report: {report:?}");
     assert_eq!(report.bytes, payload.len() as u64);
-    assert_eq!(report.sha256.as_deref(), Some(hex_sha256(&payload).as_str()));
+    assert_eq!(
+        report.sha256.as_deref(),
+        Some(hex_sha256(&payload).as_str())
+    );
     assert_eq!(
         archive
             .reader(DOMAIN)
@@ -1209,11 +1252,19 @@ fn in_source_reference_with_missing_source_is_explicit() {
         b"still here"
     );
     assert_eq!(
-        archive.reader(DOMAIN).read_record(&hex_sha256(&record)).unwrap(),
+        archive
+            .reader(DOMAIN)
+            .read_record(&hex_sha256(&record))
+            .unwrap(),
         record
     );
     assert_eq!(
-        archive.coverage().unwrap().totals.attachments.source_missing,
+        archive
+            .coverage()
+            .unwrap()
+            .totals
+            .attachments
+            .source_missing,
         1
     );
 }
@@ -1429,9 +1480,11 @@ fn unsupported_references_are_explicit() {
     }
     assert_eq!(archive.reconcile(&[]).unwrap().objects_on_disk, 0);
     // The source database is untouched by the rejected reads.
-    assert!(fs::read_dir(dir)
+    assert!(fs::read_dir(dir).unwrap().all(|entry| !entry
         .unwrap()
-        .all(|entry| !entry.unwrap().file_name().to_string_lossy().contains("-wal")));
+        .file_name()
+        .to_string_lossy()
+        .contains("-wal")));
 }
 
 // ---------------------------------------------------------------------------
@@ -1716,4 +1769,136 @@ fn lost_collector_state_keeps_mappings_visible_and_reports_unknown_health() {
             .unwrap(),
         payload
     );
+}
+
+// ---------------------------------------------------------------------------
+// ATT-01/02 regressions: allocation ceilings and boundary-exact limits.
+// ---------------------------------------------------------------------------
+
+/// `parse_data_uri` must judge the EXACT decoded length: a 1-byte payload
+/// with `==` padding decodes to 1 byte but was once judged as 3 and rejected
+/// at a 1-byte limit (every short tail — `==` or `=` — was over-counted by
+/// the `len/4*3` floor).
+#[test]
+fn a_short_padded_payload_is_judged_exactly() {
+    let (temp, archive) = make_root();
+    let payload = [0x41u8];
+    let uri = format!("data:application/octet-stream;base64,{}", base64(&payload));
+    assert!(uri.ends_with("QQ=="), "{uri}");
+    let record = format!(r#"{{"uri":"{uri}"}}"#);
+    let source = write_bytes(temp.path(), "padded.jsonl", record.as_bytes());
+    let mut ask = request(
+        ContentRef::Jsonl {
+            offset: 0,
+            len: record.len() as u32,
+            pointer: "/uri".to_string(),
+        },
+        &source,
+        &[temp.path()],
+        "content",
+    );
+    ask.max_bytes = Some(1);
+    let report = capture_attachment(&archive, &ask).unwrap();
+    assert!(
+        report.ok,
+        "an exact-1-byte payload must archive: {report:?}"
+    );
+    assert_eq!(report.bytes, 1);
+    assert_eq!(report.observed_bytes, 1);
+}
+
+/// A payload of exactly the 32 MiB limit decodes to exactly the limit and must
+/// be archived: the old `len/4*3` floor counted its single padding byte and
+/// rejected it as one byte over.
+#[test]
+fn an_exact_limit_base64_payload_is_not_rejected_by_padding_arithmetic() {
+    let (temp, archive) = make_root();
+    let limit = agent_memory::attachment::DEFAULT_MAX_ATTACHMENT_BYTES;
+    let pattern = b"\x89PNG\r\n\x1a\n";
+    let mut payload = Vec::with_capacity(limit as usize);
+    for index in 0..limit as usize {
+        payload.push(pattern[index % pattern.len()]);
+    }
+    // Make the payload length ≡ 2 (mod 3) so the base64 carries exactly ONE
+    // padding character — the shape the old floor misjudged as one byte too
+    // many.
+    while payload.len() % 3 != 2 {
+        payload.pop();
+    }
+    assert_eq!(payload.len() as u64, limit, "fixture must hit the limit");
+    let uri = format!("data:application/octet-stream;base64,{}", base64(&payload));
+    let record = format!(r#"{{"uri":"{uri}"}}"#);
+    let source = write_bytes(temp.path(), "exact-limit.jsonl", record.as_bytes());
+    let mut ask = request(
+        ContentRef::Jsonl {
+            offset: 0,
+            len: record.len() as u32,
+            pointer: "/uri".to_string(),
+        },
+        &source,
+        &[temp.path()],
+        "content",
+    );
+    ask.max_bytes = Some(limit);
+    let report = capture_attachment(&archive, &ask).unwrap();
+    assert!(report.ok, "an exact-limit payload must archive: {report:?}");
+    assert_eq!(report.bytes, limit);
+}
+
+/// A non-empty JSONL pointer bounds its container read: a forged record
+/// length above the container ceiling is rejected before any allocation. The
+/// verdict is `over_limit` with the forged length as the observed size — the
+/// old code had no ceiling here and went straight to the range error, which
+/// only fired when the file was genuinely large (after the allocation).
+#[test]
+fn a_forged_container_length_over_the_ceiling_is_rejected_before_reading() {
+    let (temp, archive) = make_root();
+    let source = write_bytes(temp.path(), "tiny.jsonl", br#"{"text":"needle"}"#);
+    let mut ask = request(
+        ContentRef::Jsonl {
+            offset: 0,
+            // Far past the 256 MiB container ceiling and far past the file.
+            len: 512 * 1024 * 1024,
+            pointer: "/text".to_string(),
+        },
+        &source,
+        &[temp.path()],
+        "content",
+    );
+    ask.max_bytes = Some(agent_memory::attachment::DEFAULT_MAX_ATTACHMENT_BYTES);
+    let report = capture_attachment(&archive, &ask).unwrap();
+    assert_eq!(report.status, ATTACHMENT_STATUS_OVER_LIMIT, "{report:?}");
+    assert_eq!(report.observed_bytes, 512 * 1024 * 1024);
+}
+
+/// A container within the ceiling with a pointer still resolves to a small
+/// field: the container bound must not reintroduce the "large container
+/// rejects a small extracted field" failure the SQLite probe had.
+#[test]
+fn a_pointer_extraction_inside_the_container_ceiling_resolves_small_fields() {
+    let (temp, archive) = make_root();
+    // A moderately large container (well over any per-request `limit`), with a
+    // small string field the pointer extracts.
+    let mut big = String::from(r#"{"pad":""#);
+    big.push_str(&"x".repeat(4096));
+    big.push_str(r#"","text":"needlepayload"}"#);
+    let source = write_bytes(temp.path(), "container.jsonl", big.as_bytes());
+    let offset = 0u64;
+    let len = big.len() as u32;
+    let mut ask = request(
+        ContentRef::Jsonl {
+            offset,
+            len,
+            pointer: "/text".to_string(),
+        },
+        &source,
+        &[temp.path()],
+        "content",
+    );
+    // A tight value limit far below the container: only the extracted field's
+    // own bytes are judged.
+    ask.max_bytes = Some(1024);
+    let report = capture_attachment(&archive, &ask).unwrap();
+    assert!(report.ok, "{report:?}");
+    assert_eq!(report.observed_bytes, "needlepayload".len() as u64);
 }

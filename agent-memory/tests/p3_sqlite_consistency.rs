@@ -276,11 +276,7 @@ fn root_contains(root: &Path, needle: &[u8]) -> bool {
                     return true;
                 }
             } else if fs::read(&path)
-                .map(|bytes| {
-                    bytes
-                        .windows(needle.len())
-                        .any(|window| window == needle)
-                })
+                .map(|bytes| bytes.windows(needle.len()).any(|window| window == needle))
                 .unwrap_or(false)
             {
                 return true;
@@ -394,7 +390,9 @@ fn repeated_capture_and_repeated_baseline_are_deduped() {
         "report.ok and coverage.ok must agree"
     );
     assert_eq!(
-        sqlite_baselines(&archive, &source_key(&archive)).unwrap().len(),
+        sqlite_baselines(&archive, &source_key(&archive))
+            .unwrap()
+            .len(),
         1
     );
     assert_eq!(archive.reconcile(&[]).unwrap().objects_on_disk, 4);
@@ -480,7 +478,11 @@ fn watermark_deltas_replay_to_each_observation_point() {
     );
 
     let at4 = replay_sqlite(&archive, &key, Some(4), DOMAIN).unwrap();
-    assert!(!at4.tables.get("part").unwrap().contains_key("pk:[\"prt_25\"]"));
+    assert!(!at4
+        .tables
+        .get("part")
+        .unwrap()
+        .contains_key("pk:[\"prt_25\"]"));
 
     // Raw delta lines carry only observable facts (format @2 keeps the field
     // set; the version tag lives in the manifest's deltaSchema).
@@ -605,10 +607,18 @@ fn unknown_columns_are_verbatim_and_unknown_tables_are_never_read() {
 
     // Non-whitelisted tables appear only as {table, row_count} facts.
     let excluded = &info.excluded_tables;
-    assert!(excluded.iter().any(|fact| fact.table == "credential" && fact.row_count == 2));
-    assert!(excluded.iter().any(|fact| fact.table == "account" && fact.row_count == 1));
-    assert!(excluded.iter().any(|fact| fact.table == "kv" && fact.row_count == 1));
-    assert!(excluded.iter().any(|fact| fact.table == "event" && fact.row_count == 1));
+    assert!(excluded
+        .iter()
+        .any(|fact| fact.table == "credential" && fact.row_count == 2));
+    assert!(excluded
+        .iter()
+        .any(|fact| fact.table == "account" && fact.row_count == 1));
+    assert!(excluded
+        .iter()
+        .any(|fact| fact.table == "kv" && fact.row_count == 1));
+    assert!(excluded
+        .iter()
+        .any(|fact| fact.table == "event" && fact.row_count == 1));
 
     // Unknown columns on whitelisted tables are stored verbatim.
     let replay = replay_sqlite(&archive, &key, None, DOMAIN).unwrap();
@@ -619,12 +629,21 @@ fn unknown_columns_are_verbatim_and_unknown_tables_are_never_read() {
 
     // A change in a non-whitelisted table produces no delta: its rows are
     // never read, only counted.
-    exec(&db, "INSERT INTO credential VALUES ('cred_3', 'x', 'SENTINEL-SECRET-more');");
+    exec(
+        &db,
+        "INSERT INTO credential VALUES ('cred_3', 'x', 'SENTINEL-SECRET-more');",
+    );
     let after = capture(&archive, &db);
     assert_eq!(after.change, "skipped_unchanged");
     assert_eq!(
-        after.sqlite.as_ref().unwrap().excluded_tables.iter()
-            .find(|fact| fact.table == "credential").unwrap()
+        after
+            .sqlite
+            .as_ref()
+            .unwrap()
+            .excluded_tables
+            .iter()
+            .find(|fact| fact.table == "credential")
+            .unwrap()
             .row_count,
         3,
         "the row-count fact moved"
@@ -699,10 +718,10 @@ fn schema_change_triggers_a_new_baseline() {
         .as_object()
         .unwrap()
         .contains_key("extra"));
-    assert!(replay_sqlite(&archive, &key, None, DOMAIN)
-        .unwrap()
-        .columns["part"]
-        .contains(&"extra".to_string()));
+    assert!(
+        replay_sqlite(&archive, &key, None, DOMAIN).unwrap().columns["part"]
+            .contains(&"extra".to_string())
+    );
 
     exec(&db, "ALTER TABLE part DROP COLUMN extra;");
     let dropped = capture(&archive, &db);
@@ -717,8 +736,12 @@ fn schema_change_triggers_a_new_baseline() {
         "each schema generation is a baseline, and old chunks stay readable"
     );
     // Old generations are still readable evidence.
-    let old = read_baseline_rows(&archive, &sqlite_baselines(&archive, &key).unwrap()[0], DOMAIN)
-        .unwrap();
+    let old = read_baseline_rows(
+        &archive,
+        &sqlite_baselines(&archive, &key).unwrap()[0],
+        DOMAIN,
+    )
+    .unwrap();
     assert_eq!(old.values().map(|t| t.len()).sum::<usize>(), 27);
 }
 
@@ -733,9 +756,12 @@ fn wal_active_writes_are_observed_without_extra_baselines() {
     {
         let writer = Connection::open(&db).unwrap();
         writer.pragma_update(None, "journal_mode", "WAL").unwrap();
-        writer.execute_batch("PRAGMA wal_autocheckpoint = 0;").unwrap();
-        writer.execute_batch(
-            r#"
+        writer
+            .execute_batch("PRAGMA wal_autocheckpoint = 0;")
+            .unwrap();
+        writer
+            .execute_batch(
+                r#"
             CREATE TABLE session (
                 id TEXT PRIMARY KEY, title TEXT, parent_id TEXT,
                 time_created INTEGER, time_updated INTEGER
@@ -760,8 +786,8 @@ fn wal_active_writes_are_observed_without_extra_baselines() {
             INSERT INTO message VALUES ('msg_1', 'ses_1', 10, 10, '{"role":"user"}');
             INSERT INTO part VALUES ('prt_1', 'msg_1', 'ses_1', 11, 11, '{"text":"a"}');
             "#,
-        )
-        .unwrap();
+            )
+            .unwrap();
         for index in 2..=24 {
             writer
                 .execute(
@@ -966,7 +992,12 @@ fn lock_timeout_is_an_explicit_health_error() {
     assert_eq!(recovered.change, "initial");
     let coverage = archive.coverage().unwrap();
     assert!(coverage.ok);
-    assert!(coverage.sources[0].sqlite.as_ref().unwrap().last_unavailable.is_none());
+    assert!(coverage.sources[0]
+        .sqlite
+        .as_ref()
+        .unwrap()
+        .last_unavailable
+        .is_none());
 }
 
 // ---------------------------------------------------------------------------
@@ -1021,10 +1052,7 @@ fn chain_bytes_over_half_the_baseline_trigger_a_baseline() {
             ),
         );
         let report = capture(&archive, &db);
-        assert!(
-            report.ok,
-            "run {i}: {report:?}"
-        );
+        assert!(report.ok, "run {i}: {report:?}");
         assert!(
             report.change == "delta" || report.change == "baseline",
             "run {i}: unexpected change {}",
@@ -1075,7 +1103,10 @@ fn source_deletion_keeps_the_archived_evidence_readable() {
 
     fs::remove_file(&db).unwrap();
     let report = capture(&archive, &db);
-    assert!(report.ok, "source removal is a source state, not a capture failure");
+    assert!(
+        report.ok,
+        "source removal is a source state, not a capture failure"
+    );
     assert_eq!(report.status, "source_missing");
     assert_eq!(report.change, "source_missing");
 
@@ -1143,7 +1174,9 @@ fn crash_before_manifest_commit_leaves_no_watermark() {
     assert_eq!(report.objects_new, 0);
     assert_eq!(archive.reconcile(&[]).unwrap().objects_on_disk, 4);
     assert_eq!(
-        sqlite_baselines(&archive, &source_key(&archive)).unwrap().len(),
+        sqlite_baselines(&archive, &source_key(&archive))
+            .unwrap()
+            .len(),
         1
     );
 }
@@ -1227,10 +1260,7 @@ fn legacy_json_storage_is_archived_and_deduped_by_content() {
     assert_eq!(archive.load_sources().unwrap().sources.len(), 2);
     // Readback through the access-tagged handle returns the exact bytes.
     let sources = archive.load_sources().unwrap();
-    let state = sources
-        .sources
-        .get(&source_key_of(&archive, &one))
-        .unwrap();
+    let state = sources.sources.get(&source_key_of(&archive, &one)).unwrap();
     let sha = state.watermark.as_ref().unwrap().sha256.clone();
     let bytes = archive.reader(DOMAIN).read_object(&sha).unwrap();
     assert_eq!(bytes, body.as_bytes());
@@ -1271,7 +1301,10 @@ fn v2_only_database_is_captured_and_replays() {
     assert_eq!(second.sqlite.as_ref().unwrap().rows_inserted, 2);
     let batches = sqlite_deltas(&archive, &source_key(&archive), DOMAIN).unwrap();
     let lines = &batches[0].lines;
-    assert_eq!(lines[0].table, "session_message", "child line precedes parent");
+    assert_eq!(
+        lines[0].table, "session_message",
+        "child line precedes parent"
+    );
     assert_eq!(lines[1].table, "session_v2");
     assert_eq!(
         replay_sqlite(&archive, &source_key(&archive), None, DOMAIN)
@@ -1409,7 +1442,18 @@ fn health_flag_is_cleared_by_a_successful_unchanged_observation() {
     let writer = Connection::open(&db).unwrap();
     writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
     set_lock_timeout_for_tests(Some(50));
-    let failed = capture(&archive, &db);
+    // SQL-01: an idle round whose stamp did not move skips the database
+    // entirely, so a bare lock cannot be observed anymore. The lock-failure
+    // contract applies to a round that must actually read: `--verify` bypasses
+    // the idle fast path and opens the database.
+    let failed = capture_opts(
+        &archive,
+        &db,
+        CaptureOptions {
+            verify: true,
+            ..CaptureOptions::default()
+        },
+    );
     set_lock_timeout_for_tests(None);
     assert!(!failed.ok);
     assert!(!archive.coverage().unwrap().ok);
@@ -1560,7 +1604,9 @@ fn corrupted_observation_state_is_reported_and_healed() {
         "snapshot_deduplicated:observation_state_missing"
     );
     assert_eq!(
-        sqlite_baselines(&archive, &source_key(&archive)).unwrap().len(),
+        sqlite_baselines(&archive, &source_key(&archive))
+            .unwrap()
+            .len(),
         1
     );
     let coverage = archive.coverage().unwrap();
@@ -1645,7 +1691,11 @@ fn lost_baseline_object_is_rebuilt_and_reported() {
     let coverage = archive.coverage().unwrap();
     assert!(!coverage.ok);
     assert_eq!(
-        coverage.sources[0].sqlite.as_ref().unwrap().baseline_generation,
+        coverage.sources[0]
+            .sqlite
+            .as_ref()
+            .unwrap()
+            .baseline_generation,
         2
     );
     // The new baseline is readable and replay works.
@@ -1712,12 +1762,10 @@ fn observation_state_with_a_foreign_capture_seq_is_rejected() {
     );
     assert!(!report.ok);
     assert_eq!(report.status, "degraded");
-    assert!(
-        report
-            .anomalies
-            .iter()
-            .any(|anomaly| anomaly == "sqlite_snapshot:observation_state_missing")
-    );
+    assert!(report
+        .anomalies
+        .iter()
+        .any(|anomaly| anomaly == "sqlite_snapshot:observation_state_missing"));
     let coverage = archive.coverage().unwrap();
     assert!(!coverage.ok);
     assert_eq!(report.ok, coverage.ok, "report.ok must equal coverage.ok");
@@ -1794,7 +1842,9 @@ fn deduplicated_threshold_baseline_resets_the_delta_chain() {
     assert_eq!(state.delta_chain_length, 0);
     assert_eq!(state.delta_chain_bytes, 0);
     assert_eq!(
-        sqlite_baselines(&archive, &source_key(&archive)).unwrap().len(),
+        sqlite_baselines(&archive, &source_key(&archive))
+            .unwrap()
+            .len(),
         1,
         "no second baseline for identical content"
     );
@@ -2157,7 +2207,9 @@ fn explicit_rebaseline_commits_a_new_generation() {
         "an explicit rebaseline is a designed policy, not ill health"
     );
     assert_eq!(
-        sqlite_baselines(&archive, &source_key(&archive)).unwrap().len(),
+        sqlite_baselines(&archive, &source_key(&archive))
+            .unwrap()
+            .len(),
         2
     );
     assert!(archive.coverage().unwrap().ok);
@@ -2200,7 +2252,14 @@ fn session_since_filter_scopes_children_and_project_stays_full() {
     // The filter is recorded in state and coverage.
     assert_eq!(sqlite_state(&archive).session_since_ms, Some(4_000));
     let coverage = archive.coverage().unwrap();
-    assert_eq!(coverage.sources[0].sqlite.as_ref().unwrap().session_since_ms, Some(4_000));
+    assert_eq!(
+        coverage.sources[0]
+            .sqlite
+            .as_ref()
+            .unwrap()
+            .session_since_ms,
+        Some(4_000)
+    );
 
     // A write inside an out-of-scope session is not tracked.
     exec(
@@ -2242,14 +2301,14 @@ fn filter_change_rebaselines() {
     assert_eq!(info.snapshot_trigger, "filter_changed");
     assert_eq!(info.baseline_generation, 2);
     assert!(tightened.ok);
-    assert_eq!(info.rows_discovered, 4, "1 session + 1 message + 1 part + project");
+    assert_eq!(
+        info.rows_discovered, 4,
+        "1 session + 1 message + 1 part + project"
+    );
     let replay = replay_sqlite(&archive, &key, None, DOMAIN).unwrap();
     assert_eq!(replay.tables["session"].len(), 1);
     assert!(replay.tables["session"].contains_key("pk:[\"ses_new\"]"));
-    assert_eq!(
-        sqlite_state(&archive).session_since_ms,
-        Some(5_500)
-    );
+    assert_eq!(sqlite_state(&archive).session_since_ms, Some(5_500));
 
     // Dropping the filter goes back to full scope (another baseline).
     let unfiltered = capture(&archive, &db);
@@ -2260,10 +2319,7 @@ fn filter_change_rebaselines() {
     );
     assert_eq!(unfiltered.sqlite.as_ref().unwrap().baseline_generation, 3);
     assert_eq!(
-        replay_sqlite(&archive, &key, None, DOMAIN)
-            .unwrap()
-            .tables["session"]
-            .len(),
+        replay_sqlite(&archive, &key, None, DOMAIN).unwrap().tables["session"].len(),
         3
     );
 }
@@ -2388,8 +2444,8 @@ fn v1_observation_state_is_rejected_and_rebaselined() {
         "row_digest": "legacy",
         "tables": {}
     });
-    let compressed = zstd::stream::encode_all(serde_json::to_vec(&v1_state).unwrap().as_slice(), 3)
-        .unwrap();
+    let compressed =
+        zstd::stream::encode_all(serde_json::to_vec(&v1_state).unwrap().as_slice(), 3).unwrap();
     let mut file = fs::File::create(&path).unwrap();
     file.write_all(&compressed).unwrap();
     file.sync_all().unwrap();
@@ -2428,12 +2484,18 @@ fn tables_without_a_watermark_column_use_row_hashes() {
 
     // `project` has no timestamp columns: every observation reads it in full
     // and compares row hashes. Inserts/updates/deletes are found that way.
-    exec(&db, "INSERT INTO project VALUES ('proj_2', 'C:/synthetic/other');");
+    exec(
+        &db,
+        "INSERT INTO project VALUES ('proj_2', 'C:/synthetic/other');",
+    );
     let insert = capture(&archive, &db);
     assert_eq!(insert.change, "delta");
     assert_eq!(insert.sqlite.as_ref().unwrap().rows_inserted, 1);
 
-    exec(&db, "UPDATE project SET directory = 'C:/moved' WHERE id = 'proj_1';");
+    exec(
+        &db,
+        "UPDATE project SET directory = 'C:/moved' WHERE id = 'proj_1';",
+    );
     let update = capture(&archive, &db);
     assert_eq!(update.change, "delta");
     assert_eq!(update.sqlite.as_ref().unwrap().rows_updated, 1);
@@ -2451,7 +2513,6 @@ fn tables_without_a_watermark_column_use_row_hashes() {
     let unchanged = capture(&archive, &db);
     assert_eq!(unchanged.change, "skipped_unchanged");
 }
-
 
 // ---------------------------------------------------------------------------
 // 41. N1: same-watermark-value inserts with smaller keys are new rows
@@ -2493,9 +2554,7 @@ fn same_watermark_value_smaller_keys_are_captured() {
         &db,
         &(0..100)
             .map(|index| {
-                format!(
-                    "INSERT INTO part VALUES ('p{index:03}', 'm1', 'ses_1', 1000, 1000, 'x');"
-                )
+                format!("INSERT INTO part VALUES ('p{index:03}', 'm1', 'ses_1', 1000, 1000, 'x');")
             })
             .collect::<Vec<_>>()
             .join("\n"),
@@ -2504,7 +2563,10 @@ fn same_watermark_value_smaller_keys_are_captured() {
     let report = capture(&archive, &db);
     let info = report.sqlite.as_ref().unwrap();
     assert_eq!(report.change, "delta", "{report:?}");
-    assert_eq!(info.rows_inserted, 100, "unseen same-value keys are inserts");
+    assert_eq!(
+        info.rows_inserted, 100,
+        "unseen same-value keys are inserts"
+    );
     assert_eq!(info.rows_updated, 0);
     let replay = replay_sqlite(&archive, &key, None, DOMAIN).unwrap();
     assert_eq!(replay.tables["part"].len(), 124);
@@ -2523,7 +2585,10 @@ fn session_reentering_scope_backfills_child_rows() {
     let key = source_key(&archive);
 
     // The old session (t=100) becomes active again and re-enters the scope.
-    exec(&db, "UPDATE session SET time_updated = 7000 WHERE id = 'ses_old';");
+    exec(
+        &db,
+        "UPDATE session SET time_updated = 7000 WHERE id = 'ses_old';",
+    );
     let report = capture_opts(&archive, &db, options_session_since(4_000));
     let info = report.sqlite.as_ref().unwrap();
     assert_eq!(report.change, "delta", "{report:?}");
@@ -2590,7 +2655,11 @@ fn child_table_without_session_id_is_captured_in_full_and_reported() {
     // Coverage reports the same fact.
     let coverage = archive.coverage().unwrap();
     assert_eq!(
-        coverage.sources[0].sqlite.as_ref().unwrap().unfiltered_tables,
+        coverage.sources[0]
+            .sqlite
+            .as_ref()
+            .unwrap()
+            .unfiltered_tables,
         vec!["todo".to_string()]
     );
 
@@ -2675,13 +2744,19 @@ fn verify_honors_session_since_filter() {
         verified.sqlite.as_ref().map(|i| i.snapshot_trigger.clone())
     );
     assert_eq!(info.verify_mismatches, 0, "no out-of-scope hallucination");
-    assert_eq!(info.mode, "unchanged", "no correction unit for scope change");
+    assert_eq!(
+        info.mode, "unchanged",
+        "no correction unit for scope change"
+    );
     assert_eq!(scope_counts(&archive), (1, 1, 1), "old rows stay out");
     assert!(sqlite_deltas(&archive, &key, DOMAIN).unwrap().is_empty());
 
     // A blind (watermark-invisible) content edit inside the scope is found by
     // verification and recorded as a correction delta.
-    exec(&db, "UPDATE message SET data = 'n1-edited' WHERE id = 'msg_n1';");
+    exec(
+        &db,
+        "UPDATE message SET data = 'n1-edited' WHERE id = 'msg_n1';",
+    );
     let blind = capture_opts(&archive, &db, options_session_since(4_000));
     assert_eq!(blind.change, "skipped_unchanged");
     let corrected = capture_opts(
@@ -2753,7 +2828,6 @@ fn verify_honors_session_since_filter() {
     }
 }
 
-
 // ---------------------------------------------------------------------------
 // 46. R1: backfill never duplicates rows the regular read already collected
 // ---------------------------------------------------------------------------
@@ -2788,13 +2862,25 @@ fn r1_fixture(path: &Path, cur_children: usize) {
         .unwrap();
         conn.execute(
             "INSERT INTO part VALUES (?1, ?2, 'ses_cur', ?3, ?3, 'c')",
-            rusqlite::params![format!("p_cur_{index:03}"), format!("m_cur_{index:03}"), 5000 + index as i64],
+            rusqlite::params![
+                format!("p_cur_{index:03}"),
+                format!("m_cur_{index:03}"),
+                5000 + index as i64
+            ],
         )
         .unwrap();
     }
     // Two out-of-scope children of the old session (below the watermark).
-    conn.execute("INSERT INTO message VALUES ('m_old_1', 'ses_old', 1000, 1000, 'o1')", []).unwrap();
-    conn.execute("INSERT INTO part VALUES ('p_old_1', 'm_old_1', 'ses_old', 1000, 1000, 'o1')", []).unwrap();
+    conn.execute(
+        "INSERT INTO message VALUES ('m_old_1', 'ses_old', 1000, 1000, 'o1')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO part VALUES ('p_old_1', 'm_old_1', 'ses_old', 1000, 1000, 'o1')",
+        [],
+    )
+    .unwrap();
 }
 
 fn assert_no_phantom_keys(archive: &Archive, key: &str) {
@@ -2921,7 +3007,10 @@ fn backfill_recreated_same_id_session_has_no_phantoms() {
         info.rows_inserted, 2,
         "both new messages (one above the watermark, one via backfill)"
     );
-    assert_eq!(info.rows_updated, 1, "the recreated session row is an update");
+    assert_eq!(
+        info.rows_updated, 1,
+        "the recreated session row is an update"
+    );
 
     let replay = replay_sqlite(&archive, &key, None, DOMAIN).unwrap();
     let live = rows_by_table(&db);
@@ -3022,7 +3111,7 @@ fn assert_single_blind_insert_is_one_correction(verify_options: CaptureOptions) 
     assert_eq!(
         replay_sqlite(&archive, &source_key(&archive), None, DOMAIN)
             .unwrap()
-        .tables["message"]
+            .tables["message"]
             .len(),
         30
     );
@@ -3072,7 +3161,10 @@ fn verify_merge_matches_sqlite_order_for_composite_keys() {
     }
     drop(conn);
     capture(&archive, &db);
-    exec(&db, "INSERT INTO todo VALUES ('ses_1', 9, 50, 'late-nine');");
+    exec(
+        &db,
+        "INSERT INTO todo VALUES ('ses_1', 9, 50, 'late-nine');",
+    );
     let blind = capture(&archive, &db);
     assert_eq!(blind.change, "skipped_unchanged");
     let verified = capture_opts(
@@ -3091,7 +3183,7 @@ fn verify_merge_matches_sqlite_order_for_composite_keys() {
     assert_eq!(
         replay_sqlite(&archive, &source_key(&archive), None, DOMAIN)
             .unwrap()
-        .tables["todo"]
+            .tables["todo"]
             .len(),
         25
     );
@@ -3130,7 +3222,10 @@ fn verify_merge_matches_sqlite_order_for_rowid_tables() {
     }
     drop(conn);
     capture(&archive, &db);
-    exec(&db, "INSERT INTO message VALUES (9, 'ses_1', 50, 50, 'late-nine');");
+    exec(
+        &db,
+        "INSERT INTO message VALUES (9, 'ses_1', 50, 50, 'late-nine');",
+    );
     let blind = capture(&archive, &db);
     assert_eq!(blind.change, "skipped_unchanged");
     let verified = capture_opts(
@@ -3148,7 +3243,7 @@ fn verify_merge_matches_sqlite_order_for_rowid_tables() {
     assert_eq!(
         replay_sqlite(&archive, &source_key(&archive), None, DOMAIN)
             .unwrap()
-        .tables["message"]
+            .tables["message"]
             .len(),
         25
     );
@@ -3183,7 +3278,10 @@ fn verify_merge_matches_sqlite_order_for_non_ascii_text_keys() {
     }
     drop(conn);
     capture(&archive, &db);
-    exec(&db, "INSERT INTO part VALUES ('élate', 'm1', 'ses_1', 50, 50, 'late');");
+    exec(
+        &db,
+        "INSERT INTO part VALUES ('élate', 'm1', 'ses_1', 50, 50, 'late');",
+    );
     let blind = capture(&archive, &db);
     assert_eq!(blind.change, "skipped_unchanged");
     let verified = capture_opts(
@@ -3259,7 +3357,7 @@ fn verify_merge_matches_sqlite_order_for_mixed_type_keys() {
     assert_eq!(
         replay_sqlite(&archive, &source_key(&archive), None, DOMAIN)
             .unwrap()
-        .tables["todo"]
+            .tables["todo"]
             .len(),
         26
     );
@@ -3313,7 +3411,7 @@ fn verify_blind_update_is_one_mismatch_for_integer_keys() {
     assert_eq!(
         replay_sqlite(&archive, &source_key(&archive), None, DOMAIN)
             .unwrap()
-        .tables["message"][&"pk:[10]".to_string()]["data"],
+            .tables["message"][&"pk:[10]".to_string()]["data"],
         json!("blind-edit")
     );
 }
@@ -3348,7 +3446,10 @@ fn verify_non_binary_collation_table_takes_bounded_path() {
     }
     drop(conn);
     capture(&archive, &db);
-    exec(&db, "INSERT INTO message VALUES ('late', 'ses_1', 50, 50, 'late');");
+    exec(
+        &db,
+        "INSERT INTO message VALUES ('late', 'ses_1', 50, 50, 'late');",
+    );
     let blind = capture(&archive, &db);
     assert_eq!(blind.change, "skipped_unchanged");
     let verified = capture_opts(
@@ -3371,7 +3472,7 @@ fn verify_non_binary_collation_table_takes_bounded_path() {
     assert_eq!(
         replay_sqlite(&archive, &source_key(&archive), None, DOMAIN)
             .unwrap()
-        .tables["message"]
+            .tables["message"]
             .len(),
         4
     );
@@ -3419,7 +3520,10 @@ fn adopt_window_deletes_and_low_key_inserts_are_verified() {
          INSERT INTO part VALUES ('prt_000','msg_1','ses_1',100,100,'{\"text\":\"early\"}');",
     );
     let incr = capture(&archive, &db);
-    assert_eq!(incr.change, "delta", "the verification runs automatically: {incr:?}");
+    assert_eq!(
+        incr.change, "delta",
+        "the verification runs automatically: {incr:?}"
+    );
     let info = incr.sqlite.as_ref().unwrap();
     assert!(info.verify, "N-R4: the post-adopt capture verifies itself");
     assert_eq!(info.verify_mismatches, 3, "{incr:?}");
@@ -3479,7 +3583,10 @@ fn legacy_delta_batches_without_ranges_still_provide_before_images() {
         }
     }
 
-    assert!(cleared > 0, "the test must really clear at least one manifest's delta ranges");
+    assert!(
+        cleared > 0,
+        "the test must really clear at least one manifest's delta ranges"
+    );
 
     // gen3: second update of the same row. Its `before` must come from the
     // range-less gen2 batch (v1 value), not from the baseline (v0 value).
@@ -3542,7 +3649,10 @@ fn verify_merge_is_idempotent_for_integer_keys() {
     }
     drop(conn);
     capture(&archive, &db);
-    exec(&db, "INSERT INTO message VALUES (9, 'ses_1', 100, 100, 'late-nine');");
+    exec(
+        &db,
+        "INSERT INTO message VALUES (9, 'ses_1', 100, 100, 'late-nine');",
+    );
     capture(&archive, &db);
     for _ in 0..2 {
         let verified = capture_opts(
@@ -3560,7 +3670,7 @@ fn verify_merge_is_idempotent_for_integer_keys() {
     assert_eq!(
         replay_sqlite(&archive, &source_key(&archive), None, DOMAIN)
             .unwrap()
-        .tables["message"]
+            .tables["message"]
             .len(),
         30
     );
@@ -3577,7 +3687,17 @@ fn sqlite_locked_pends_watermark_and_evidence_unchanged() {
     let writer = Connection::open(&db).unwrap();
     writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
     set_lock_timeout_for_tests(Some(50));
-    let failed = capture(&archive, &db);
+    // SQL-01: an idle round whose stamp did not move skips the database
+    // entirely (see `health_flag_is_cleared_by_a_successful_unchanged_observation`);
+    // `--verify` forces a round that must read, where the lock still surfaces.
+    let failed = capture_opts(
+        &archive,
+        &db,
+        CaptureOptions {
+            verify: true,
+            ..CaptureOptions::default()
+        },
+    );
     set_lock_timeout_for_tests(None);
     writer.execute_batch("ROLLBACK").unwrap();
     drop(writer);
@@ -3605,4 +3725,183 @@ fn source_key_of(archive: &Archive, path: &Path) -> String {
                 sources.sources.keys().collect::<Vec<_>>()
             )
         })
+}
+
+// ---------------------------------------------------------------------------
+// SQL-01: the idle fast path (byte-level commit stamp)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn idle_fast_path_hits_on_unchanged_source_and_bypasses_on_change() {
+    let (temp, archive) = make_root();
+    let db = temp.path().join("opencode.db");
+    v1_fixture(&db);
+    assert!(capture(&archive, &db).ok, "baseline");
+    let state_before = sqlite_state(&archive);
+    let obs_path = archive.root().join(&state_before.observation_file);
+    let obs_meta_before = fs::metadata(&obs_path).unwrap();
+
+    // Unchanged source hits the SQL-01 idle fast path without decompressing or
+    // rewriting `obs.zst` (verified via cost counter + untouched mtime).
+    let measure_capture = || {
+        agent_memory::cost::begin_recording();
+        let rep = capture(&archive, &db);
+        let cost = agent_memory::cost::finish_recording().expect("cost");
+        (rep, cost)
+    };
+    let (second, cost) = measure_capture();
+    assert!(second.ok, "report: {second:?}");
+    assert_eq!(
+        second.sqlite.as_ref().map(|info| info.mode.as_str()),
+        Some("unchanged")
+    );
+    assert_eq!(
+        cost.counters.get("sqlite_capture.idle_fast_path").copied(),
+        Some(1),
+        "idle fast path must fire on unchanged DB: {cost:?}"
+    );
+    assert_eq!(
+        fs::metadata(&obs_path).unwrap().modified().unwrap(),
+        obs_meta_before.modified().unwrap(),
+        "idle fast path must not rewrite obs.zst"
+    );
+    let state = sqlite_state(&archive);
+    assert!(
+        state.commit_stamp.is_some(),
+        "the fast path re-records the stamp"
+    );
+
+    // V-11 guard: in WAL mode, changing `-shm` header bytes 0..48 (e.g.
+    // pre-allocated WAL reuse after PASSIVE/RESTART checkpoint) must bypass
+    // the idle fast path.
+    {
+        let writer = Connection::open(&db).unwrap();
+        writer.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+        writer
+            .execute(
+                "INSERT INTO part VALUES ('prt_wal_1', 'msg_1', 'ses_1', 150, 250, '{\"type\":\"text\"}')",
+                [],
+            )
+            .unwrap();
+        let wal_cap = capture(&archive, &db);
+        assert!(wal_cap.ok);
+        assert_eq!(
+            wal_cap.sqlite.as_ref().map(|info| info.mode.as_str()),
+            Some("delta")
+        );
+        // Idle WAL round hits fast path while writer keeps `-shm` alive.
+        let (wal_idle, wal_idle_cost) = measure_capture();
+        assert!(wal_idle.ok);
+        assert_eq!(
+            wal_idle_cost
+                .counters
+                .get("sqlite_capture.idle_fast_path")
+                .copied(),
+            Some(1),
+            "idle WAL DB with readable -shm must hit fast path: {wal_idle_cost:?}"
+        );
+        // Flipping a byte in stored `shm.header_32` simulates `-shm` header
+        // bytes 0..48 moving (mxFrame/aSalt/nBackfill) while main DB + WAL
+        // stamps stay identical: must bypass idle fast path.
+        let key = source_key(&archive);
+        let state_path = archive.root().join("state").join("sources.json");
+        let mut sources: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+        if let Some(arr) = sources["sources"][key.as_str()]["sqlite"]["commit_stamp"]["shm"]
+            ["header_32"]
+            .as_array_mut()
+        {
+            arr[0] = json!((arr[0].as_u64().unwrap() ^ 0xff) as u8);
+        }
+        fs::write(&state_path, serde_json::to_string_pretty(&sources).unwrap()).unwrap();
+        let (wal_bypass, wal_bypass_cost) = measure_capture();
+        assert!(wal_bypass.ok);
+        assert_eq!(
+            wal_bypass_cost
+                .counters
+                .get("sqlite_capture.idle_fast_path")
+                .copied(),
+            None,
+            "mutated -shm header 0..48 must bypass idle fast path: {wal_bypass_cost:?}"
+        );
+        drop(writer);
+    }
+
+    // A committed write moves the stamp: the next run observes a delta.
+    let writer = Connection::open(&db).unwrap();
+    writer
+        .execute(
+            "INSERT INTO part VALUES ('prt_new', 'msg_1', 'ses_1', 200, 300, '{\"type\":\"text\"}')",
+            [],
+        )
+        .unwrap();
+    drop(writer);
+    let fourth = capture(&archive, &db);
+    assert_eq!(
+        fourth.sqlite.as_ref().map(|info| info.mode.as_str()),
+        Some("delta")
+    );
+    assert_eq!(
+        fourth.sqlite.as_ref().map(|info| info.rows_inserted),
+        Some(1)
+    );
+    assert!(sqlite_state(&archive).commit_stamp.is_some());
+}
+
+#[test]
+fn idle_fast_path_bypasses_on_session_filter_change() {
+    let (temp, archive) = make_root();
+    let db = temp.path().join("opencode.db");
+    session_spread_fixture(&db);
+    assert!(capture(&archive, &db).ok, "baseline without a filter");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    // A `--session-since` change re-baselines — never an idle claim.
+    let filtered = capture_opts(&archive, &db, options_session_since(1_000));
+    assert_eq!(
+        filtered.sqlite.as_ref().map(|info| info.mode.as_str()),
+        Some("baseline")
+    );
+    assert_eq!(
+        filtered
+            .sqlite
+            .as_ref()
+            .map(|info| info.snapshot_trigger.as_str()),
+        Some("filter_changed")
+    );
+}
+
+#[test]
+fn idle_fast_path_bypasses_when_verification_is_due() {
+    let (temp, archive) = make_root();
+    let db = temp.path().join("opencode.db");
+    v1_fixture(&db);
+    assert!(capture(&archive, &db).ok, "baseline");
+    // Force the verify cycle: wipe the stamp bookkeeping back to "never
+    // verified" (a crash-adopted baseline starts here too) and make the
+    // state's stamp deliberately stale by touching the collector state only.
+    let key = source_key(&archive);
+    let state_path = archive.root().join("state").join("sources.json");
+    let mut sources: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    let sqlite = &mut sources["sources"][key.as_str()]["sqlite"];
+    // `SqliteState` serializes its fields snake_case (no rename_all).
+    sqlite["last_verify_at_ms"] = json!(0);
+    sqlite["commit_stamp"] = json!(null);
+    fs::write(&state_path, serde_json::to_string_pretty(&sources).unwrap()).unwrap();
+
+    let rerun = capture(&archive, &db);
+    assert_eq!(
+        rerun.sqlite.as_ref().map(|info| info.mode.as_str()),
+        Some("unchanged"),
+        "no source change: still an unchanged round"
+    );
+    assert_eq!(
+        rerun.sqlite.as_ref().map(|info| info.verify),
+        Some(true),
+        "without a vouched stamp the run observed normally and ran the due verification"
+    );
+    assert!(
+        sqlite_state(&archive).commit_stamp.is_some(),
+        "the observed round re-recorded the stamp"
+    );
 }

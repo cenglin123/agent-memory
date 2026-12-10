@@ -85,7 +85,11 @@ fn v1_is_normalized_in_memory_and_never_rewritten() {
     assert!(config.telemetry.is_none());
     assert!(config.interpreter.embedding.is_none());
     assert!(!config.telemetry_enabled());
-    assert_eq!(std::fs::read(&path).unwrap(), before, "v1 file is not rewritten");
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "v1 file is not rewritten"
+    );
 
     // v1 rejects every v2-only concept, including Archive.
     type Mutate = fn(&mut Value);
@@ -219,8 +223,7 @@ fn domain_precedence_is_request_then_configuration_then_default() {
     assert_eq!(request.effective_domain(&config), "work");
     assert!(request.domain_is_explicit(&config));
 
-    let request =
-        SearchRequest::parse(&json!({"query": "needle", "domain": "private"})).unwrap();
+    let request = SearchRequest::parse(&json!({"query": "needle", "domain": "private"})).unwrap();
     assert_eq!(request.effective_domain(&config), "private");
 
     let v1 = RecallConfig::from_value(&v1_config(&root)).unwrap();
@@ -263,9 +266,8 @@ fn domain_precedence_is_request_then_configuration_then_default() {
 
 #[test]
 fn archive_access_predicate_is_fail_closed() {
-    let labels = |values: &[&str]| -> Vec<String> {
-        values.iter().map(|value| value.to_string()).collect()
-    };
+    let labels =
+        |values: &[&str]| -> Vec<String> { values.iter().map(|value| value.to_string()).collect() };
 
     assert_eq!(
         classify_access(&[], "default", false),
@@ -427,12 +429,24 @@ fn onboarding_generates_v2_and_the_binary_loads_and_searches_it() {
     assert_eq!(raw["domain"], json!("default"));
     assert_eq!(raw["telemetry"]["enabled"], json!(false));
     assert_eq!(
-        raw.as_object().unwrap().keys().cloned().collect::<std::collections::BTreeSet<_>>(),
+        raw.as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>(),
         // Full-text L2 adds the explicit `cache_root` for the live index cache.
-        ["cache_root", "domain", "interpreter", "source_order", "sources", "telemetry", "version"]
-            .iter()
-            .map(|key| key.to_string())
-            .collect::<std::collections::BTreeSet<_>>()
+        [
+            "cache_root",
+            "domain",
+            "interpreter",
+            "source_order",
+            "sources",
+            "telemetry",
+            "version"
+        ]
+        .iter()
+        .map(|key| key.to_string())
+        .collect::<std::collections::BTreeSet<_>>()
     );
     assert_eq!(
         raw["cache_root"],

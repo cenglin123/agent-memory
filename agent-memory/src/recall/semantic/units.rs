@@ -82,9 +82,9 @@ pub fn is_user_turn_record(provider: &str, record: &str) -> bool {
             let message = value.get("message").unwrap_or(&Value::Null);
             match message.get("content") {
                 Some(Value::String(text)) => !text.trim().is_empty(),
-                Some(Value::Array(blocks)) => blocks.iter().any(|block| {
-                    block.get("type").and_then(Value::as_str) != Some("tool_result")
-                }),
+                Some(Value::Array(blocks)) => blocks
+                    .iter()
+                    .any(|block| block.get("type").and_then(Value::as_str) != Some("tool_result")),
                 Some(_) => true,
                 None => false,
             }
@@ -103,7 +103,8 @@ pub fn normalize_unit_text(text: &str) -> String {
 }
 
 pub fn unit_sha256(normalized: &str, unit_type: &str) -> String {
-    let mut canonical = Vec::with_capacity(normalized.len() + unit_type.len() + UNIT_PARSER.len() + 2);
+    let mut canonical =
+        Vec::with_capacity(normalized.len() + unit_type.len() + UNIT_PARSER.len() + 2);
     canonical.extend_from_slice(normalized.as_bytes());
     canonical.push(0);
     canonical.extend_from_slice(unit_type.as_bytes());
@@ -143,7 +144,11 @@ fn split_long(unit_type: &str, text: &str) -> Vec<UnitPiece> {
             let mut rest = line;
             while rest.len() > UNIT_MAX_BYTES {
                 let cut = crate::recall::text::utf8_floor(rest, UNIT_MAX_BYTES);
-                let cut = if cut == 0 { UNIT_MAX_BYTES.min(rest.len()) } else { cut };
+                let cut = if cut == 0 {
+                    UNIT_MAX_BYTES.min(rest.len())
+                } else {
+                    cut
+                };
                 out.push(UnitPiece {
                     unit_type: unit_type.to_string(),
                     text: rest[..cut].trim_end_matches(['\r', '\n']).to_string(),
@@ -182,12 +187,18 @@ fn codex_pieces(value: &Value) -> Option<Vec<UnitPiece>> {
             let item_type = payload.get("type").and_then(Value::as_str).unwrap_or("");
             match item_type {
                 "message" => {
-                    let role = payload.get("role").and_then(Value::as_str).unwrap_or("unknown");
+                    let role = payload
+                        .get("role")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown");
                     let text = content_text(payload.get("content"));
                     one(format!("message:{role}"), text)
                 }
                 "function_call" | "custom_tool_call" => {
-                    let name = payload.get("name").and_then(Value::as_str).unwrap_or("tool");
+                    let name = payload
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool");
                     let input = payload
                         .get("arguments")
                         .or_else(|| payload.get("input"))
@@ -222,17 +233,11 @@ fn codex_pieces(value: &Value) -> Option<Vec<UnitPiece>> {
             match event_type {
                 "agent_message" => one(
                     "message:assistant".to_string(),
-                    payload
-                        .get("message")
-                        .map(render)
-                        .unwrap_or_default(),
+                    payload.get("message").map(render).unwrap_or_default(),
                 ),
                 "user_message" => one(
                     "message:user".to_string(),
-                    payload
-                        .get("message")
-                        .map(render)
-                        .unwrap_or_default(),
+                    payload.get("message").map(render).unwrap_or_default(),
                 ),
                 "item_completed" => {
                     let item = payload.get("item").unwrap_or(&Value::Null);
@@ -306,10 +311,7 @@ fn claude_pieces(value: &Value) -> Option<Vec<UnitPiece>> {
                             });
                         }
                         "tool_result" => {
-                            let content = block
-                                .get("content")
-                                .map(render)
-                                .unwrap_or_default();
+                            let content = block.get("content").map(render).unwrap_or_default();
                             out.push(UnitPiece {
                                 unit_type: "tool_result".to_string(),
                                 text: content,
@@ -350,12 +352,21 @@ fn generic_pieces(value: &Value) -> Option<Vec<UnitPiece>> {
     let role = value
         .get("role")
         .and_then(Value::as_str)
-        .or_else(|| value.get("message").and_then(|message| message.get("role")).and_then(Value::as_str))
+        .or_else(|| {
+            value
+                .get("message")
+                .and_then(|message| message.get("role"))
+                .and_then(Value::as_str)
+        })
         .unwrap_or("unknown");
     let text = value
         .get("content")
         .or_else(|| value.get("text"))
-        .or_else(|| value.get("message").and_then(|message| message.get("content")))
+        .or_else(|| {
+            value
+                .get("message")
+                .and_then(|message| message.get("content"))
+        })
         .map(|content| content_text(Some(content)))
         .unwrap_or_default();
     Some(one(format!("message:{role}"), text))
@@ -460,7 +471,10 @@ mod tests {
         })
         .to_string();
         let pieces = extract("claude", &record);
-        let types: Vec<&str> = pieces.iter().map(|piece| piece.unit_type.as_str()).collect();
+        let types: Vec<&str> = pieces
+            .iter()
+            .map(|piece| piece.unit_type.as_str())
+            .collect();
         assert_eq!(types, vec!["message:assistant", "tool_call", "tool_result"]);
         assert!(!pieces[0].text.contains("0000"));
     }
@@ -471,7 +485,9 @@ mod tests {
         let body = format!("{line}\n\n{line}\n\n{line}\n\n{line}");
         let pieces = split_long("tool_result", &body);
         assert!(pieces.len() >= 2);
-        assert!(pieces.iter().all(|piece| piece.text.len() <= UNIT_MAX_BYTES));
+        assert!(pieces
+            .iter()
+            .all(|piece| piece.text.len() <= UNIT_MAX_BYTES));
         // Reassembly keeps every structural character.
         let joined: usize = pieces.iter().map(|piece| piece.text.len()).sum();
         assert!(joined + pieces.len() * 2 >= body.len());
@@ -482,12 +498,14 @@ mod tests {
         assert!(is_user_turn_record(
             "codex",
             &json!({"type": "response_item", "payload": {
-                "type": "message", "role": "user", "content": "q"}}).to_string()
+                "type": "message", "role": "user", "content": "q"}})
+            .to_string()
         ));
         assert!(!is_user_turn_record(
             "codex",
             &json!({"type": "response_item", "payload": {
-                "type": "function_call_output", "output": "q"}}).to_string()
+                "type": "function_call_output", "output": "q"}})
+            .to_string()
         ));
         assert!(!is_user_turn_record(
             "codex",
@@ -500,13 +518,14 @@ mod tests {
         assert!(!is_user_turn_record(
             "claude",
             &json!({"type": "user", "message": {"role": "user", "content": [
-                {"type": "tool_result", "content": "ok"}]}}).to_string()
+                {"type": "tool_result", "content": "ok"}]}})
+            .to_string()
         ));
         assert!(is_user_turn_record(
             "claude",
             &json!({"type": "user", "message": {"role": "user", "content": [
                 {"type": "tool_result", "content": "ok"}, {"type": "text", "text": "q"}]}})
-                .to_string()
+            .to_string()
         ));
     }
 

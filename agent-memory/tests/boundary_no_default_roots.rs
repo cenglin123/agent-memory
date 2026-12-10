@@ -125,8 +125,11 @@ fn seed_codex_decoy(synthetic_home: &Path) -> (PathBuf, PathBuf) {
         "{\"id\":\"decoy-id\",\"thread_name\":\"PROBE-DECOY-INDEX-TITLE\"}\n",
     )
     .expect("write decoy session index");
-    std::fs::write(config_dir.join("config.toml"), "sqlite_home = '~/.codex-alt'\n")
-        .expect("write synthetic config.toml");
+    std::fs::write(
+        config_dir.join("config.toml"),
+        "sqlite_home = '~/.codex-alt'\n",
+    )
+    .expect("write synthetic config.toml");
     let alt_dir = synthetic_home.join(".codex-alt");
     std::fs::create_dir_all(&alt_dir).expect("create alt state dir");
     let alt_db = alt_dir.join("state_5.sqlite");
@@ -210,7 +213,8 @@ fn decoy_home_titles_are_read_only_through_explicit_injection() {
         titles.get("decoy-id").map(String::as_str),
         Some("PROBE-DECOY-DB-TITLE")
     );
-    let sessions = scan_sessions_in_roots_with_titles(std::slice::from_ref(&sessions_root), &titles);
+    let sessions =
+        scan_sessions_in_roots_with_titles(std::slice::from_ref(&sessions_root), &titles);
     assert_eq!(
         sessions[0].title.as_deref(),
         Some("PROBE-DECOY-DB-TITLE"),
@@ -280,13 +284,14 @@ fn opencode_decoy_storage_is_read_only_through_explicit_injection() {
         r#"{"id":"msg_decoy_1","role":"user","time":{"created":1771061953033}}"#,
     )
     .expect("write decoy message");
-    std::fs::write(part_dir.join("prt_1.json"), r#"{"id":"prt_1","type":"text","text":"Decoy"}"#)
-        .expect("write decoy part");
+    std::fs::write(
+        part_dir.join("prt_1.json"),
+        r#"{"id":"prt_1","type":"text","text":"Decoy"}"#,
+    )
+    .expect("write decoy part");
 
     // Decoy SQLite db beside it (explicit path in the scan call below).
-    let db_path = synthetic
-        .path()
-        .join(".local/share/opencode/opencode.db");
+    let db_path = synthetic.path().join(".local/share/opencode/opencode.db");
     {
         let conn = rusqlite::Connection::open(&db_path).expect("open decoy db");
         conn.execute_batch(
@@ -406,7 +411,11 @@ fn codex_decoy_sessions_are_not_discovered_by_default() {
     let synthetic = tempfile::tempdir().expect("tempdir");
     let synthetic_home = synthetic.path();
     let decoy_home = synthetic_home.join(".codex");
-    let decoy_dir = decoy_home.join("sessions").join("2026").join("03").join("06");
+    let decoy_dir = decoy_home
+        .join("sessions")
+        .join("2026")
+        .join("03")
+        .join("06");
     std::fs::create_dir_all(&decoy_dir).expect("decoy dir");
     std::fs::write(
         decoy_dir.join("rollout-2026-03-06T21-50-12-99999999-9999-4999-8999-999999999999.jsonl"),
@@ -442,7 +451,10 @@ fn codex_decoy_sessions_are_not_discovered_by_default() {
     let config = load_config(&config_path).expect("explicit config");
     let request = SearchRequest::parse(&json!({"query": "needlealpha"})).expect("request");
     let response = memory_search(&config, &request);
-    assert!(response.results.is_empty(), "decoy sessions must not be read");
+    assert!(
+        response.results.is_empty(),
+        "decoy sessions must not be read"
+    );
     assert_eq!(response.source_status.len(), 1);
     assert_eq!(response.source_status[0].status, "empty");
     assert_eq!(response.exit_code, 0);

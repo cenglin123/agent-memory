@@ -115,7 +115,10 @@ fn build_world(name: &str) -> World {
             "live claude session 只在活源 needleclaudelive",
         )],
     );
-    write_lines(&claude_b, &[claude_line("cla-ses-b", "u-b1", CLAUDE_TEXT_B)]);
+    write_lines(
+        &claude_b,
+        &[claude_line("cla-ses-b", "u-b1", CLAUDE_TEXT_B)],
+    );
 
     // Codex: one plain rollout, one compressed-only rollout.
     let codex_root = env.root("codex-home");
@@ -197,10 +200,7 @@ fn build_world(name: &str) -> World {
             (
                 "INSERT INTO message (id, session_id, time_created, time_updated, data) \
                  VALUES (?1, 'v1-solo', 30, 40, ?2)",
-                rusqlite::params![
-                    "vm-1",
-                    json!({"role": "user", "id": "vm-1"}).to_string()
-                ],
+                rusqlite::params!["vm-1", json!({"role": "user", "id": "vm-1"}).to_string()],
             ),
             (
                 "INSERT INTO part (id, message_id, session_id, time_created, time_updated, data) \
@@ -217,7 +217,8 @@ fn build_world(name: &str) -> World {
                     "vp-2",
                     json!({"type": "tool", "tool": "bash",
                            "state": {"input": {"cmd": "ls"},
-                                     "output": "v1 tool 输出 needleopencodevtwo"}}).to_string()
+                                     "output": "v1 tool 输出 needleopencodevtwo"}})
+                    .to_string()
                 ],
             ),
             (
@@ -256,7 +257,12 @@ fn build_world(name: &str) -> World {
 }
 
 impl World {
-    fn config_value(&self, archive_enabled: bool, with_archive: bool, embedding: Option<Value>) -> Value {
+    fn config_value(
+        &self,
+        archive_enabled: bool,
+        with_archive: bool,
+        embedding: Option<Value>,
+    ) -> Value {
         let mut sources = vec![
             json!({"source_id": "claude_code", "kind": "claude_code", "root": self.claude_root.to_string_lossy(), "enabled": true}),
             json!({"source_id": "codex", "kind": "codex", "root": self.codex_root.to_string_lossy(), "enabled": true}),
@@ -312,7 +318,8 @@ impl World {
         let (report, code) =
             agent_memory::capture_all::capture_all(&parsed, &options).expect("capture-all runs");
         assert_eq!(
-            code, 0,
+            code,
+            0,
             "capture-all failed: {}",
             serde_json::to_string(&report).unwrap()
         );
@@ -338,8 +345,8 @@ impl World {
 
     fn read(&self, config: &Path, reference: &Value) -> Value {
         let parsed = load_config(config).expect("config loads");
-        let request =
-            ReadRequest::parse(&json!({"ref": reference, "max_bytes": 65536})).expect("read parses");
+        let request = ReadRequest::parse(&json!({"ref": reference, "max_bytes": 65536}))
+            .expect("read parses");
         let response = memory_read(&parsed, &request);
         assert_eq!(response.exit_code, 0, "read failed");
         serde_json::to_value(&response).expect("response json")
@@ -348,7 +355,13 @@ impl World {
     /// Same, with a context window — the archive-fallback readback must place
     /// the hit inside its session's part list exactly like a live ref (the
     /// coordinate comparison ignores the `archive_fallback` marker).
-    fn read_with_context(&self, config: &Path, reference: &Value, before: i64, after: i64) -> Value {
+    fn read_with_context(
+        &self,
+        config: &Path,
+        reference: &Value,
+        before: i64,
+        after: i64,
+    ) -> Value {
         let parsed = load_config(config).expect("config loads");
         let request = ReadRequest::parse(&json!({
             "ref": reference,
@@ -410,7 +423,11 @@ fn hits_of(response: &Value) -> Vec<&Value> {
 fn hit_by_needle<'a>(response: &'a Value, needle: &str) -> &'a Value {
     hits_of(response)
         .into_iter()
-        .find(|hit| hit["snippet"].as_str().is_some_and(|text| text.contains(needle)))
+        .find(|hit| {
+            hit["snippet"]
+                .as_str()
+                .is_some_and(|text| text.contains(needle))
+        })
         .unwrap_or_else(|| panic!("no hit mentions {needle}: {response}"))
 }
 
@@ -474,7 +491,10 @@ fn claude_deleted_session_is_indexed_from_archive_and_reads_back() {
     // range fingerprint check passes (memory_read verifies it fail-closed).
     let read = world.read(&config, first_ref(hit));
     assert_eq!(read["text"], json!(CLAUDE_TEXT_B));
-    assert_eq!(read["range_sha256"], hit["ref"]["fingerprint"]["range_sha256"]);
+    assert_eq!(
+        read["range_sha256"],
+        hit["ref"]["fingerprint"]["range_sha256"]
+    );
 
     // Context window across the splice boundary works for an archive ref
     // (rework 3: the position check ignores the archive_fallback marker).
@@ -530,7 +550,10 @@ fn codex_deleted_session_comes_from_archive_and_compressed_stays_live() {
     assert_eq!(deleted_hit["origin"], "archive");
     let read = world.read(&config, first_ref(deleted_hit));
     let text = read["text"].as_str().expect("readback text");
-    assert!(text.contains("needlecodexarchive"), "readback must contain the needle: {text}");
+    assert!(
+        text.contains("needlecodexarchive"),
+        "readback must contain the needle: {text}"
+    );
 
     // The compressed session is answered by the live source, not the archive.
     let compressed = world.search(
@@ -541,7 +564,10 @@ fn codex_deleted_session_comes_from_archive_and_compressed_stays_live() {
     assert_eq!(compressed_hit["origin"], "live");
     let read = world.read(&config, first_ref(compressed_hit));
     let text = read["text"].as_str().expect("readback text");
-    assert!(text.contains("needlecodexzst"), "readback must contain the needle: {text}");
+    assert!(
+        text.contains("needlecodexzst"),
+        "readback must contain the needle: {text}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -576,8 +602,11 @@ fn opencode_deleted_session_and_sqlite_record_read() {
     // pre-deletion state and the session stays recoverable.
     {
         let conn = rusqlite::Connection::open(&world.opencode_db).expect("reopen db");
-        conn.execute("DELETE FROM session_message WHERE session_id = 'oc-ses-b'", [])
-            .expect("delete messages");
+        conn.execute(
+            "DELETE FROM session_message WHERE session_id = 'oc-ses-b'",
+            [],
+        )
+        .expect("delete messages");
         conn.execute("DELETE FROM session_v2 WHERE id = 'oc-ses-b'", [])
             .expect("delete session");
     }
@@ -655,7 +684,10 @@ fn opencode_deleted_session_and_sqlite_record_read() {
     let hits = hits_of(&response);
     assert_eq!(hits.len(), 1, "one session, one hit after recreation");
     assert_eq!(hits[0]["origin"], "live");
-    assert!(hits[0].get("deleted_at").is_none(), "live hit has no deleted_at");
+    assert!(
+        hits[0].get("deleted_at").is_none(),
+        "live hit has no deleted_at"
+    );
 
     // The live session is untouched.
     let response = world.search(
@@ -840,14 +872,20 @@ fn opencode_incremental_session_deletion_with_growth() {
         &config,
         json!({"query": "needleopencodearchive", "mode": "exact", "sources": ["opencode"], "limit": 10}),
     );
-    assert_eq!(hit_by_needle(&response, "needleopencodearchive")["origin"], "live");
+    assert_eq!(
+        hit_by_needle(&response, "needleopencodearchive")["origin"],
+        "live"
+    );
 
     // Delete oc-ses-b while oc-ses-a grows: the total row count rises, so the
     // old full-rebuild trigger never fires.
     {
         let conn = rusqlite::Connection::open(&world.opencode_db).expect("reopen db");
-        conn.execute("DELETE FROM session_message WHERE session_id = 'oc-ses-b'", [])
-            .expect("delete messages");
+        conn.execute(
+            "DELETE FROM session_message WHERE session_id = 'oc-ses-b'",
+            [],
+        )
+        .expect("delete messages");
         conn.execute("DELETE FROM session_v2 WHERE id = 'oc-ses-b'", [])
             .expect("delete session");
         for (id, seq) in [("sm-a2", 2), ("sm-a3", 3)] {
@@ -930,8 +968,13 @@ fn opencode_incremental_child_row_deletion() {
     // Coverage counts the live sessions only (N4, strict pin: the archive
     // session is reported separately, so 3 live ≠ 4 archived − live union).
     let detail = &response["source_status"][0]["detail"];
-    let sessions = detail["coverage"]["sessions"].as_u64().expect("sessions count");
-    assert_eq!(sessions, 3, "live sessions counted, archive excluded: {detail}");
+    let sessions = detail["coverage"]["sessions"]
+        .as_u64()
+        .expect("sessions count");
+    assert_eq!(
+        sessions, 3,
+        "live sessions counted, archive excluded: {detail}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -949,8 +992,11 @@ fn opencode_return_to_live_with_old_timestamps() {
     // Delete + capture + index: the session goes archive-only.
     {
         let conn = rusqlite::Connection::open(&world.opencode_db).expect("reopen db");
-        conn.execute("DELETE FROM session_message WHERE session_id = 'oc-ses-b'", [])
-            .expect("delete messages");
+        conn.execute(
+            "DELETE FROM session_message WHERE session_id = 'oc-ses-b'",
+            [],
+        )
+        .expect("delete messages");
         conn.execute("DELETE FROM session_v2 WHERE id = 'oc-ses-b'", [])
             .expect("delete session");
     }
@@ -960,7 +1006,10 @@ fn opencode_return_to_live_with_old_timestamps() {
         &config,
         json!({"query": "needleopencodearchive", "mode": "exact", "sources": ["opencode"], "limit": 10}),
     );
-    assert_eq!(hit_by_needle(&response, "needleopencodearchive")["origin"], "archive");
+    assert_eq!(
+        hit_by_needle(&response, "needleopencodearchive")["origin"],
+        "archive"
+    );
 
     // Restore the original rows (time_created = 3, at/below the watermark).
     {
@@ -986,7 +1035,11 @@ fn opencode_return_to_live_with_old_timestamps() {
         json!({"query": "needleopencodearchive", "mode": "exact", "sources": ["opencode"], "limit": 20}),
     );
     let hits = hits_of(&response);
-    assert_eq!(hits.len(), 1, "exactly one hit after the return: {response}");
+    assert_eq!(
+        hits.len(),
+        1,
+        "exactly one hit after the return: {response}"
+    );
     assert_eq!(hits[0]["origin"], "live");
     assert!(hits[0].get("deleted_at").is_none());
 }
@@ -1010,7 +1063,11 @@ fn multi_session_carrier_only_missing_session_archived() {
     );
     write_lines(
         &project.join("solo.jsonl"),
-        &[claude_line("sha-ses-a", "u-solo1", "solo a needle multi-solo-a")],
+        &[claude_line(
+            "sha-ses-a",
+            "u-solo1",
+            "solo a needle multi-solo-a",
+        )],
     );
     world.capture_all(&config);
     world.index(&config);
@@ -1047,7 +1104,11 @@ fn multi_session_carrier_only_missing_session_archived() {
 
     // Direct index check: sha-ses-a must have no archive rows.
     let conn = rusqlite::Connection::open(
-        world.cache_root.join("live").join("claude_code").join("fts.sqlite"),
+        world
+            .cache_root
+            .join("live")
+            .join("claude_code")
+            .join("fts.sqlite"),
     )
     .expect("open index");
     let mixed: i64 = conn
@@ -1094,7 +1155,8 @@ fn opencode_row_mirror_scale_is_seconds() {
                         format!("sm-{session_index:02}-{row_index:04}"),
                         session,
                         row_index,
-                        json!({"text": format!("scale row {session_index} {row_index}")}).to_string()
+                        json!({"text": format!("scale row {session_index} {row_index}")})
+                            .to_string()
                     ],
                 )
                 .expect("insert message");
@@ -1133,8 +1195,11 @@ fn opencode_row_mirror_scale_is_seconds() {
     // delete delta; the other sessions keep the row count up.
     {
         let conn = rusqlite::Connection::open(&opencode_db).expect("reopen db");
-        conn.execute("DELETE FROM session_message WHERE session_id = 'ses-scale-00'", [])
-            .expect("delete messages");
+        conn.execute(
+            "DELETE FROM session_message WHERE session_id = 'ses-scale-00'",
+            [],
+        )
+        .expect("delete messages");
         conn.execute("DELETE FROM session_v2 WHERE id = 'ses-scale-00'", [])
             .expect("delete session");
     }
@@ -1170,8 +1235,7 @@ fn opencode_row_mirror_scale_is_seconds() {
 
     // Mirror-missing readback: materializes the delete-keeping state into a
     // temporary database.
-    fs::remove_dir_all(cache_root.join("archive-inventory").join("rows"))
-        .expect("remove mirror");
+    fs::remove_dir_all(cache_root.join("archive-inventory").join("rows")).expect("remove mirror");
     let read_started = std::time::Instant::now();
     let request =
         ReadRequest::parse(&json!({"ref": reference, "max_bytes": 65536})).expect("read parses");
@@ -1182,7 +1246,10 @@ fn opencode_row_mirror_scale_is_seconds() {
 
     // Seconds, not minutes (verifier measured 363 s / 41.7 s before).
     assert!(index_ms < 60_000, "first index took {index_ms} ms");
-    assert!(read_ms < 60_000, "mirror-missing readback took {read_ms} ms");
+    assert!(
+        read_ms < 60_000,
+        "mirror-missing readback took {read_ms} ms"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1208,7 +1275,10 @@ fn session_on_both_sides_appears_once_and_replacement_replaces() {
     assert_eq!(hits[0]["origin"], "archive");
 
     // The session returns to the live source (same content).
-    write_lines(&world.claude_b, &[claude_line("cla-ses-b", "u-b1", CLAUDE_TEXT_B)]);
+    write_lines(
+        &world.claude_b,
+        &[claude_line("cla-ses-b", "u-b1", CLAUDE_TEXT_B)],
+    );
     world.index(&config);
     let response = world.search(
         &config,
@@ -1239,7 +1309,11 @@ fn appended_session_reads_back_across_the_append_boundary() {
         .join("cccccccc-3333-4333-8333-333333333333.jsonl");
     write_lines(
         &claude_c,
-        &[claude_line("cla-ses-c", "u-c1", "first part needleappendone")],
+        &[claude_line(
+            "cla-ses-c",
+            "u-c1",
+            "first part needleappendone",
+        )],
     );
     world.capture_all(&config);
     // The session grows; the second capture archives an append_range.
@@ -1340,20 +1414,19 @@ fn archive_source_enabled_flag_does_not_change_fallback() {
     world.capture_all(&config_disabled);
     fs::remove_file(&world.claude_b).expect("delete live transcript");
     let reports = world.index(&config_disabled);
-    let disabled = world
-        .index_report(&reports, "claude_code")["detail"]["archive"]
-        .clone();
+    let disabled = world.index_report(&reports, "claude_code")["detail"]["archive"].clone();
     assert_eq!(disabled["status"], "ok");
     assert_eq!(disabled["archive_only_sessions"], 1);
 
     let config_enabled = world.write_config(&world.config_value(true, true, None));
     let reports = world.index(&config_enabled);
-    let enabled = world
-        .index_report(&reports, "claude_code")["detail"]["archive"]
-        .clone();
+    let enabled = world.index_report(&reports, "claude_code")["detail"]["archive"].clone();
     assert_eq!(enabled["status"], "ok");
     assert_eq!(enabled["archive_only_sessions"], 1);
-    assert_eq!(disabled["archive_only_sessions"], enabled["archive_only_sessions"]);
+    assert_eq!(
+        disabled["archive_only_sessions"],
+        enabled["archive_only_sessions"]
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1408,8 +1481,15 @@ fn new_capture_changes_the_inventory_fingerprint() {
 
     // A brand-new capture (a new file) commits new manifests.
     write_lines(
-        &world.claude_root.join("proj").join("dddddddd-4444-4444-8444-444444444444.jsonl"),
-        &[claude_line("cla-ses-d", "u-d1", "another session needlenewcapture")],
+        &world
+            .claude_root
+            .join("proj")
+            .join("dddddddd-4444-4444-8444-444444444444.jsonl"),
+        &[claude_line(
+            "cla-ses-d",
+            "u-d1",
+            "another session needlenewcapture",
+        )],
     );
     world.capture_all(&config);
     let reports = world.index(&config);

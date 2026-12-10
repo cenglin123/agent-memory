@@ -19,9 +19,7 @@ pub mod model;
 pub mod redact;
 pub mod sources;
 
-pub use model::{
-    RunView, SourceStatus, TaskStore, TaskView, TasksView, UnboundActivity,
-};
+pub use model::{RunView, SourceStatus, TaskStore, TaskView, TasksView, UnboundActivity};
 pub use redact::redact_json;
 
 use std::collections::BTreeMap;
@@ -89,7 +87,10 @@ pub struct TasksError {
 
 impl From<String> for TasksError {
     fn from(message: String) -> Self {
-        Self { code: TASKS_ERROR_INVALID_PARAM, message }
+        Self {
+            code: TASKS_ERROR_INVALID_PARAM,
+            message,
+        }
     }
 }
 
@@ -116,7 +117,13 @@ pub struct TasksRequest {
 pub fn run_tasks_request(request: &TasksRequest) -> Result<TasksDocument, TasksError> {
     let mut collected: Vec<sources::Collected> = Vec::new();
     if let Some(root) = &request.am_learning_root {
-        collected.push(sources::am_workspace_from_root(root)?);
+        // A learning store that cannot be opened or projected (missing,
+        // locked or damaged `learning.db`) degrades this one source to
+        // `source-unavailable`; it never aborts the whole view.
+        collected.push(match sources::am_workspace_from_root(root) {
+            Ok(collected) => collected,
+            Err(error) => sources::am_workspace_unavailable(root, &error),
+        });
     }
     if let Some(db) = &request.kanban_db {
         collected.push(sources::hermes_kanban(db));
@@ -128,7 +135,10 @@ pub fn run_tasks_request(request: &TasksRequest) -> Result<TasksDocument, TasksE
         ));
     }
     if let Some(payload) = &request.opencode_active_json {
-        collected.push(sources::opencode_direct(payload, &request.opencode_bindings));
+        collected.push(sources::opencode_direct(
+            payload,
+            &request.opencode_bindings,
+        ));
     }
     if collected.is_empty() {
         return Err(TasksError {
@@ -136,7 +146,9 @@ pub fn run_tasks_request(request: &TasksRequest) -> Result<TasksDocument, TasksE
             message: "tasks: at least one source is required".to_string(),
         });
     }
-    let now = request.now.unwrap_or_else(|| chrono::Utc::now().timestamp());
+    let now = request
+        .now
+        .unwrap_or_else(|| chrono::Utc::now().timestamp());
     let window = request
         .heartbeat_window_seconds
         .unwrap_or(model::DEFAULT_HEARTBEAT_WINDOW_SECONDS);

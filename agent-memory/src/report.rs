@@ -111,8 +111,8 @@ impl ReportConfig {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(format!("{}: {error}", path.display())),
         };
-        let config: Self = serde_json::from_slice(&raw)
-            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let config: Self =
+            serde_json::from_slice(&raw).map_err(|error| format!("{}: {error}", path.display()))?;
         if config.version != 1 {
             return Err(format!(
                 "{}: unsupported config version {}",
@@ -249,7 +249,21 @@ pub struct ObservationWindow {
 // ---------------------------------------------------------------------------
 
 fn normalized(path: &Path) -> String {
-    let raw = path.to_string_lossy().replace('\\', "/");
+    // Windows extended-length paths (`\\?\C:\...`, `\\?\UNC\server\share\...`)
+    // refer to the same file as their ordinary spellings; translate extended
+    // UNC before stripping `\\?\` so both spellings normalize identically.
+    let lossy = path.to_string_lossy();
+    let stripped = if let Some(rest) = lossy
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| lossy.strip_prefix(r"\\?\unc\"))
+    {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = lossy.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        lossy.into_owned()
+    };
+    let raw = stripped.replace('\\', "/");
     let raw = raw.trim_end_matches('/');
     let raw = if raw.is_empty() { "/" } else { raw };
     #[cfg(windows)]
@@ -320,26 +334,36 @@ fn glob_match(pattern: &str, name: &str) -> bool {
     pi == p.len()
 }
 
-fn collect_files(root: &Path, recursive: bool, pattern: Option<&str>, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(root) else {
-        return;
-    };
-    for entry in entries.flatten() {
+/// Enumerate candidate baseline files. Read errors propagate: an
+/// unreadable directory used to look like an empty baseline and could report
+/// a clean (or fully "missing") comparison over a directory the process could
+/// not see; the caller reports the error as `unavailable` instead.
+fn collect_files(
+    root: &Path,
+    recursive: bool,
+    pattern: Option<&str>,
+    out: &mut Vec<PathBuf>,
+) -> std::io::Result<()> {
+    let entries = fs::read_dir(root)?;
+    for entry in entries {
+        let entry = entry?;
         let path = entry.path();
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
+        let file_type = entry.file_type()?;
         if file_type.is_dir() {
             if recursive {
-                collect_files(&path, recursive, pattern, out);
+                collect_files(&path, recursive, pattern, out)?;
             }
             continue;
         }
         let name = file_name(&path.to_string_lossy());
-        if pattern.map(|pattern| glob_match(pattern, &name)).unwrap_or(true) {
+        if pattern
+            .map(|pattern| glob_match(pattern, &name))
+            .unwrap_or(true)
+        {
             out.push(path);
         }
     }
+    Ok(())
 }
 
 fn inferred_session_id(path: &str) -> Option<String> {
@@ -441,11 +465,14 @@ fn evaluate_directory_baseline(
         );
     }
     let mut files = Vec::new();
-    collect_files(root, spec.recursive, spec.pattern.as_deref(), &mut files);
-    let baseline: BTreeSet<String> = files
-        .iter()
-        .map(|file| normalized(file))
-        .collect();
+    if let Err(error) = collect_files(root, spec.recursive, spec.pattern.as_deref(), &mut files) {
+        return baseline_unavailable(
+            declared,
+            spec,
+            format!("baseline directory {path} cannot be enumerated: {error}"),
+        );
+    }
+    let baseline: BTreeSet<String> = files.iter().map(|file| normalized(file)).collect();
     let archive: BTreeSet<String> = source_rows_for(report, declared)
         .into_iter()
         .filter(|row| evidence_row(row))
@@ -574,10 +601,7 @@ fn evaluate_opencode_table_baseline(
             ))
         }
     }
-    let conn = match rusqlite::Connection::open_with_flags(
-        path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) {
+    let conn = match crate::grounding::tcf::open_host_sqlite_readonly(Path::new(path)) {
         Ok(conn) => conn,
         Err(error) => {
             return Ok(baseline_unavailable(
@@ -609,13 +633,14 @@ fn evaluate_opencode_table_baseline(
                 ))
             }
         };
-        let ids: Result<Vec<String>, rusqlite::Error> = {
-            let rows = statement.query_map([], |row| row.get::<_, String>(0));
-            match rows {
-                Ok(rows) => rows.flatten().map(Ok).collect(),
+        // Row errors propagate (they used to be dropped by `flatten`, which
+        // silently undercounted the live baseline and could report a clean
+        // match over an unreadable table).
+        let ids: Result<Vec<String>, rusqlite::Error> =
+            match statement.query_map([], |row| row.get::<_, String>(0)) {
+                Ok(rows) => rows.collect(),
                 Err(error) => Err(error),
-            }
-        };
+            };
         match ids {
             Ok(ids) => {
                 for id in ids {
@@ -645,15 +670,24 @@ fn evaluate_opencode_table_baseline(
     let mut archive_ids = BTreeSet::new();
     let mut anomalies = Vec::new();
     let mut replay_failed = false;
+    // Table-filtered replay (RPT-01): only the session tables decompress —
+    // the part/message tables of a large baseline are never read.
+    const SESSION_TABLES: &[&str] = &["session_v2", "session"];
     for row in source_rows_for(report, declared) {
         if !evidence_row(row) {
             continue;
         }
-        match crate::capture_sqlite::replay_sqlite(archive, &row.source, None, &domain) {
+        match crate::capture_sqlite::replay_sqlite_tables(
+            archive,
+            &row.source,
+            SESSION_TABLES,
+            None,
+            &domain,
+        ) {
             Ok(replay) => {
                 let mut found_table = false;
-                for table in ["session_v2", "session"] {
-                    if let Some(rows) = replay.tables.get(table) {
+                for table in SESSION_TABLES {
+                    if let Some(rows) = replay.tables.get(*table) {
                         found_table = true;
                         for value in rows.values() {
                             if let Some(id) = value.get("id").and_then(Value::as_str) {
@@ -773,11 +807,7 @@ fn add_category(row: &mut SourceCoverage, category: &str) {
     }
 }
 
-fn synthetic_row(
-    declared: &DeclaredSource,
-    status: &str,
-    category: &str,
-) -> SourceCoverage {
+fn synthetic_row(declared: &DeclaredSource, status: &str, category: &str) -> SourceCoverage {
     let mut row = SourceCoverage::default();
     row.source = declared
         .root
@@ -819,12 +849,14 @@ pub fn evaluate(
             };
             let mut row = synthetic_row(declared, status, category);
             if let Err(note) = supported {
-                row.categories.push(CATEGORY_UNSUPPORTED.to_string());
+                // `add_category` dedupes: when the row's primary category is
+                // already `unsupported` (the `matches.is_empty()` branch above
+                // picked it), the old `push` listed it twice.
+                add_category(&mut row, CATEGORY_UNSUPPORTED);
                 row.category = CATEGORY_UNSUPPORTED.to_string();
-                report.anomalies.push(format!(
-                    "declared source {}: {note}",
-                    declared.id
-                ));
+                report
+                    .anomalies
+                    .push(format!("declared source {}: {note}", declared.id));
             }
             report.sources.push(row);
             continue;
@@ -841,10 +873,7 @@ pub fn evaluate(
             if let Err(note) = format_generation_supported(declared) {
                 add_category(row, CATEGORY_UNSUPPORTED);
                 row.category = CATEGORY_UNSUPPORTED.to_string();
-                report.anomalies.push(format!(
-                    "{}: {note}",
-                    row.source
-                ));
+                report.anomalies.push(format!("{}: {note}", row.source));
             }
         }
     }
@@ -858,9 +887,8 @@ pub fn evaluate(
         Ok(snapshot) => snapshot,
         Err(error) => {
             report.ok = false;
-            derived_state_anomalies.push(format!(
-                "derived checkpoint index is unreadable: {error}"
-            ));
+            derived_state_anomalies
+                .push(format!("derived checkpoint index is unreadable: {error}"));
             crate::replay::CheckpointSnapshot {
                 generation: None,
                 status: "corrupt".to_string(),
@@ -973,7 +1001,8 @@ pub fn evaluate(
         Ok(None) => {}
         Err(error) => {
             report.ok = false;
-            report.anomalies
+            report
+                .anomalies
                 .push(format!("scrub ledger is unreadable: {error}"));
             report.scrub = Some(crate::scrub::ScrubCoverage {
                 status: "ledger_corrupt".to_string(),
@@ -1201,4 +1230,3 @@ fn format_generation_supported(declared: &DeclaredSource) -> Result<(), String> 
         )),
     }
 }
-

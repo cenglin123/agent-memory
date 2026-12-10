@@ -22,7 +22,7 @@ use crate::recall::contract::{
     status_for_code, WarningEntry, KB_CONTRACT_VERSION, WARN_GRAPH_FALLBACK, WARN_RERANK_TIMEOUT,
     WARN_RERANK_UNAVAILABLE,
 };
-use crate::recall::hash::{file_sha256_streaming, sha256_hex, root_sha256, TextRange};
+use crate::recall::hash::{root_sha256, sha256_hex, TextRange};
 use crate::recall::providers::{SourceHit, SourceOutcome};
 use crate::recall::refs::{Fingerprint, HitRef, Locator};
 use crate::recall::snapshot::Window;
@@ -31,11 +31,328 @@ use serde_json::{Map, Value};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Per-file ceiling for the chunk-match readback (bounded, never a full dump).
 const MAX_KB_NOTE_BYTES: u64 = 64 * 1024 * 1024;
 const POLL_INTERVAL_MS: u64 = 10;
+
+/// Kill-on-close job (Windows) or process group (Unix) for the interpreter's
+/// whole process tree.
+///
+/// Grandchildren inherit the child's stdout/stderr pipes; after a hard timeout
+/// kills only the direct child, any surviving grandchild keeps the pipes open
+/// and the reader threads below block in `join()` forever. On Windows, binding
+/// the suspended child to a job object whose only handle carries
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` before resuming turns handle close into
+/// an unconditional tree kill (strictly `kernel32.dll`, zero GUI/ntdll DLLs —
+/// INV-B3). On Unix, placing the child in its own process group (`process_group(0)`)
+/// and sending `SIGKILL` to `-pgid` kills the entire tree.
+pub(crate) struct ProcessTreeJob {
+    #[cfg(windows)]
+    handle: usize,
+    #[cfg(unix)]
+    pgid: u32,
+    #[cfg(not(any(windows, unix)))]
+    _unused: (),
+}
+
+#[cfg(windows)]
+mod win32_job {
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Child, Command};
+
+    type Handle = isize;
+
+    const CREATE_SUSPENDED: u32 = 0x0000_0004;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
+    const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
+    const THREAD_SUSPEND_RESUME: u32 = 0x0002;
+    const INVALID_HANDLE_VALUE: Handle = -1;
+
+    #[repr(C)]
+    struct BasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct IoCounters {
+        read_transfer: u64,
+        write_transfer: u64,
+        other_transfer: u64,
+        read_operation: u64,
+        write_operation: u64,
+        other_operation: u64,
+    }
+
+    #[repr(C)]
+    struct ExtendedLimitInformation {
+        basic: BasicLimitInformation,
+        io: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ThreadEntry32 {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_thread_id: u32,
+        th32_owner_process_id: u32,
+        tp_base_pri: i32,
+        tp_delta_pri: i32,
+        dw_flags: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attributes: *mut std::ffi::c_void, name: *const u16) -> Handle;
+        fn SetInformationJobObject(
+            job: Handle,
+            class: i32,
+            information: *mut ExtendedLimitInformation,
+            size: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+        fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> Handle;
+        fn Thread32First(snapshot: Handle, entry: *mut ThreadEntry32) -> i32;
+        fn Thread32Next(snapshot: Handle, entry: *mut ThreadEntry32) -> i32;
+        fn OpenThread(desired_access: u32, inherit_handle: i32, thread_id: u32) -> Handle;
+        fn ResumeThread(thread: Handle) -> u32;
+        fn CloseHandle(handle: Handle) -> i32;
+    }
+
+    fn bind_raw_process(process: Handle) -> usize {
+        let job = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+        if job == 0 || job == INVALID_HANDLE_VALUE {
+            return 0;
+        }
+        let mut limits = ExtendedLimitInformation {
+            basic: BasicLimitInformation {
+                per_process_user_time_limit: 0,
+                per_job_user_time_limit: 0,
+                limit_flags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                minimum_working_set_size: 0,
+                maximum_working_set_size: 0,
+                active_process_limit: 0,
+                affinity: 0,
+                priority_class: 0,
+                scheduling_class: 0,
+            },
+            io: IoCounters {
+                read_transfer: 0,
+                write_transfer: 0,
+                other_transfer: 0,
+                read_operation: 0,
+                write_operation: 0,
+                other_operation: 0,
+            },
+            process_memory_limit: 0,
+            job_memory_limit: 0,
+            peak_process_memory_used: 0,
+            peak_job_memory_used: 0,
+        };
+        let ok = unsafe {
+            SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                &mut limits,
+                std::mem::size_of::<ExtendedLimitInformation>() as u32,
+            )
+        } != 0
+            && unsafe { AssignProcessToJobObject(job, process) } != 0;
+        if ok {
+            job as usize
+        } else {
+            unsafe { CloseHandle(job) };
+            0
+        }
+    }
+
+    /// Arm a kill-on-close job and move `child` into it. Returns `0` when the
+    /// job could not be set up (the caller then behaves as before).
+    pub(super) fn bind(child: &Child) -> usize {
+        bind_raw_process(child.as_raw_handle() as Handle)
+    }
+
+    fn resume_process_threads(pid: u32) -> std::io::Result<()> {
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snap == 0 || snap == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut entry = ThreadEntry32 {
+            dw_size: std::mem::size_of::<ThreadEntry32>() as u32,
+            ..Default::default()
+        };
+        let mut resumed = 0usize;
+        let mut first_err: Option<std::io::Error> = None;
+        let mut ok = unsafe { Thread32First(snap, &mut entry) } != 0;
+        while ok {
+            if entry.th32_owner_process_id == pid {
+                let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32_thread_id) };
+                if thread == 0 || thread == INVALID_HANDLE_VALUE {
+                    if first_err.is_none() {
+                        first_err = Some(std::io::Error::last_os_error());
+                    }
+                } else {
+                    let prev = unsafe { ResumeThread(thread) };
+                    unsafe { CloseHandle(thread) };
+                    if prev == u32::MAX {
+                        if first_err.is_none() {
+                            first_err = Some(std::io::Error::last_os_error());
+                        }
+                    } else {
+                        resumed += 1;
+                    }
+                }
+            }
+            entry.dw_size = std::mem::size_of::<ThreadEntry32>() as u32;
+            ok = unsafe { Thread32Next(snap, &mut entry) } != 0;
+        }
+        unsafe { CloseHandle(snap) };
+        if resumed > 0 {
+            Ok(())
+        } else {
+            Err(first_err.unwrap_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "failed to find suspended main thread for child process",
+                )
+            }))
+        }
+    }
+
+    /// Spawn `cmd` suspended, assign to a kill-on-close Job Object BEFORE the
+    /// child executes a single instruction, and then resume its main thread.
+    /// Kills the suspended child immediately on any failure (`FIN-F09`).
+    pub(super) fn spawn_in_job(cmd: &mut Command) -> std::io::Result<(Child, usize)> {
+        cmd.creation_flags(CREATE_SUSPENDED);
+        let mut child = cmd.spawn()?;
+        let job = bind_raw_process(child.as_raw_handle() as Handle);
+        if job == 0 {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "failed to bind suspended child process to job object",
+            ));
+        }
+        if let Err(err) = resume_process_threads(child.id()) {
+            kill_tree(job);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
+        Ok((child, job))
+    }
+
+    /// Close the job handle: with `KILL_ON_JOB_CLOSE` armed this kills every
+    /// process still in the tree, unblocking the inherited stdout/stderr pipes.
+    pub(super) fn kill_tree(handle: usize) {
+        if handle != 0 {
+            unsafe { CloseHandle(handle as Handle) };
+        }
+    }
+}
+
+impl ProcessTreeJob {
+    pub(crate) fn bind(child: &Child) -> ProcessTreeJob {
+        #[cfg(windows)]
+        {
+            ProcessTreeJob {
+                handle: win32_job::bind(child),
+            }
+        }
+        #[cfg(unix)]
+        {
+            let _ = child;
+            ProcessTreeJob { pgid: 0 }
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = child;
+            ProcessTreeJob { _unused: () }
+        }
+    }
+
+    pub(crate) fn spawn_in_job(cmd: &mut Command) -> std::io::Result<(Child, ProcessTreeJob)> {
+        #[cfg(windows)]
+        {
+            let (child, handle) = win32_job::spawn_in_job(cmd)?;
+            Ok((child, ProcessTreeJob { handle }))
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+            let child = cmd.spawn()?;
+            let pgid = child.id();
+            Ok((child, ProcessTreeJob { pgid }))
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let child = cmd.spawn()?;
+            Ok((child, ProcessTreeJob { _unused: () }))
+        }
+    }
+
+    /// Disarm Unix PGID signalling after the group leader has been reaped so
+    /// a later `kill_tree` / `Drop` can never signal a recycled numeric PGID
+    /// (`FIN-F09`). Windows Jobs are kernel handles that cannot be recycled.
+    pub(crate) fn disarm_reaped_unix_pgid(&mut self) {
+        #[cfg(unix)]
+        {
+            self.pgid = 0;
+        }
+    }
+
+    pub(crate) fn kill_tree(&mut self) {
+        #[cfg(windows)]
+        {
+            win32_job::kill_tree(self.handle);
+            self.handle = 0;
+        }
+        #[cfg(unix)]
+        {
+            if self.pgid != 0 {
+                extern "C" {
+                    fn kill(pid: i32, sig: i32) -> i32;
+                }
+                const SIGKILL: i32 = 9;
+                unsafe {
+                    kill(-(self.pgid as i32), SIGKILL);
+                }
+                self.pgid = 0;
+            }
+        }
+    }
+}
+
+impl Drop for ProcessTreeJob {
+    fn drop(&mut self) {
+        // Also covers the success path: an interpreter that left a lingering
+        // grandchild behind must not keep the pipes (and this process) alive.
+        // On Windows the job close kills every process in the job; on Unix the
+        // group kill only fires while the PGID is still armed — a disarmed job
+        // (the wait-failure path) stays silent by design (`FIN-F09`).
+        self.kill_tree();
+    }
+}
 
 /// Fixed `ask.py` exit-code → recall code/status table (§3.3). Exported so the
 /// documentation-binding test can assert it instead of restating literals.
@@ -135,6 +452,44 @@ fn failure(
     }
 }
 
+/// The frozen hard-timeout envelope, shared by the single-shot and warm paths.
+fn kb_timeout_outcome(source: &SourceConfig, started: Instant, timeout_ms: u64) -> SourceOutcome {
+    let mut detail = Map::new();
+    detail.insert("code".into(), Value::String(codes::KB_TIMEOUT.to_string()));
+    detail.insert(
+        "reason".into(),
+        Value::String("kb_hard_timeout".to_string()),
+    );
+    detail.insert(
+        "budget".into(),
+        serde_json::json!({
+            "reason": codes::BUDGET_TIME,
+            "elapsed_ms": started.elapsed().as_millis() as u64,
+            "timeout_ms": timeout_ms,
+            "truncated": true,
+            // Not a rate limit: the child is warm on the second call, so an
+            // immediate retry is allowed.
+            "retryable": true,
+            "retry_after_ms": 0,
+        }),
+    );
+    SourceOutcome {
+        source_id: source.source_id.clone(),
+        status: status::TRUNCATED,
+        code: Some(codes::KB_TIMEOUT),
+        detail: Some(Value::Object(detail)),
+        hits: Vec::new(),
+        warnings: Vec::new(),
+        error_message: Some(format!(
+            "KB subprocess exceeded its {timeout_ms} ms hard timeout and was killed; \
+             retry once immediately (the child's index is warm after a cold start), \
+             or raise interpreter.kb.timeout_ms / budget.max_elapsed_ms_per_source"
+        )),
+        side_effects: Vec::new(),
+        violations: Vec::new(),
+    }
+}
+
 fn run(request: &KbRequest<'_>) -> SourceOutcome {
     let source = request.source;
     let script = request
@@ -147,15 +502,90 @@ fn run(request: &KbRequest<'_>) -> SourceOutcome {
             source,
             codes::SOURCE_ROOT_INVALID,
             "ask_script_missing",
-            format!("ask.py is not located inside the KB root: {}", script.display()),
+            format!(
+                "ask.py is not located inside the KB root: {}",
+                script.display()
+            ),
         );
     }
-
+    // Share ONE total per-source deadline across the warm worker attempt AND
+    // any single-shot fallback so a warm failure can never restart the budget
+    // (`FIN-F08`).
     let started = Instant::now();
     let timeout_ms = kb_hard_timeout_ms_with(
         request.budget.max_elapsed_ms_per_source,
         request.interpreter.timeout_ms,
     );
+    let total_deadline = started + Duration::from_millis(timeout_ms.max(1));
+
+    // Warm worker (`kb-ask-worker@1`): opt-in only, skipped under
+    // `--strict-snapshot` (`!observe_root`) and `--eval` (`frozen_decay`), and
+    // every failure or non-ok envelope without an explicit exit code falls back
+    // cleanly to the single-shot path (`W2-1-P1-8`, `INV-C3`/`INV-C6`).
+    if request.observe_root
+        && request.frozen_decay.is_none()
+        && crate::mcp_runtime::kb_worker_enabled()
+    {
+        let mode = if request.exact_terms.is_some() {
+            "bm25"
+        } else {
+            "dense"
+        };
+        let payload = serde_json::json!({
+            "query": request.query,
+            "top": request.budget.kb_top_k,
+            "mode": mode,
+        });
+        match crate::mcp_runtime::kb_warm_query(
+            &script,
+            &request.interpreter.command,
+            &request.interpreter.args,
+            &request.interpreter.env,
+            payload,
+            total_deadline.saturating_duration_since(Instant::now()),
+        ) {
+            Some(Ok(crate::mcp_runtime::KbWarmResponse {
+                exit_code,
+                envelope,
+            })) => {
+                if exit_code != 0 {
+                    return map_child_failure(
+                        source,
+                        exit_code,
+                        Some(&envelope),
+                        "ask.py exited non-zero".to_string(),
+                    );
+                }
+                return finish_envelope(request, envelope, exit_code);
+            }
+            Some(Err(crate::mcp_runtime::KbWarmError::Timeout)) => {
+                return kb_timeout_outcome(source, started, timeout_ms);
+            }
+            Some(Err(crate::mcp_runtime::KbWarmError::Fallback)) | None => {}
+        }
+    }
+    let remaining_for_cold = total_deadline.saturating_duration_since(Instant::now());
+    if remaining_for_cold.is_zero() {
+        return kb_timeout_outcome(source, started, timeout_ms);
+    }
+    let remaining_ms = (remaining_for_cold.as_millis() as u64).max(1);
+    let wait_cap_ms = (remaining_ms / 2).clamp(1, 5_000);
+    let slot_deadline = (started + Duration::from_millis(wait_cap_ms)).min(total_deadline);
+    // Atomically reserve 2 reader slots (stdout + stderr) BEFORE spawning the
+    // child so neither sequential calls near the ceiling nor concurrent callers
+    // can ever overshoot `MAX_OUTSTANDING_ORPHAN_READERS`. Reclaims idle warm
+    // workers or waits up to `slot_deadline` before failing (`FIN-F08`).
+    let Some(reservation) = try_reserve_reader_slots_until(slot_deadline) else {
+        return failure(
+            source,
+            codes::KB_TIMEOUT,
+            "kb_helper_reader_limit",
+            "kb helper reader limit reached: active or detached KB pipe readers are at capacity; \
+             retry after they exit"
+                .to_string(),
+        );
+    };
+
     let args = build_args(
         &request.interpreter.args,
         &script,
@@ -164,15 +594,14 @@ fn run(request: &KbRequest<'_>) -> SourceOutcome {
         request.exact_terms.is_some(),
         request.frozen_decay,
     );
-    let child = Command::new(&request.interpreter.command)
-        .args(&args)
+    let mut cmd = Command::new(&request.interpreter.command);
+    cmd.args(&args)
         .envs(&request.interpreter.env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
-    let child = match child {
-        Ok(child) => child,
+        .stderr(Stdio::piped());
+    let (child, job) = match ProcessTreeJob::spawn_in_job(&mut cmd) {
+        Ok(pair) => pair,
         Err(err) => {
             return failure(
                 source,
@@ -182,43 +611,14 @@ fn run(request: &KbRequest<'_>) -> SourceOutcome {
             )
         }
     };
-    let run = wait_with_timeout(child, timeout_ms);
+    let remaining_ms = total_deadline
+        .saturating_duration_since(Instant::now())
+        .as_millis()
+        .max(1) as u64;
+    let run = run_with_job_reserved(child, remaining_ms, job, Some(reservation));
 
     if run.timed_out {
-        let mut detail = Map::new();
-        detail.insert("code".into(), Value::String(codes::KB_TIMEOUT.to_string()));
-        detail.insert(
-            "reason".into(),
-            Value::String("kb_hard_timeout".to_string()),
-        );
-        detail.insert(
-            "budget".into(),
-            serde_json::json!({
-                "reason": codes::BUDGET_TIME,
-                "elapsed_ms": started.elapsed().as_millis() as u64,
-                "timeout_ms": timeout_ms,
-                "truncated": true,
-                // Not a rate limit: the child is warm on the second call, so an
-                // immediate retry is allowed.
-                "retryable": true,
-                "retry_after_ms": 0,
-            }),
-        );
-        return SourceOutcome {
-            source_id: source.source_id.clone(),
-            status: status::TRUNCATED,
-            code: Some(codes::KB_TIMEOUT),
-            detail: Some(Value::Object(detail)),
-            hits: Vec::new(),
-            warnings: Vec::new(),
-            error_message: Some(format!(
-                "KB subprocess exceeded its {timeout_ms} ms hard timeout and was killed; \
-                 retry once immediately (the child's index is warm after a cold start), \
-                 or raise interpreter.kb.timeout_ms / budget.max_elapsed_ms_per_source"
-            )),
-            side_effects: Vec::new(),
-            violations: Vec::new(),
-        };
+        return kb_timeout_outcome(source, started, timeout_ms);
     }
 
     let exit_code = run.status.unwrap_or(-1);
@@ -273,6 +673,14 @@ fn run(request: &KbRequest<'_>) -> SourceOutcome {
         );
     }
 
+    finish_envelope(request, envelope, exit_code)
+}
+
+/// Turn one successful `ask.py` envelope into a `SourceOutcome`. Shared by the
+/// single-shot child and the warm worker so both transports enforce the same
+/// `KB_CONTRACT_VERSION`, vault-root identity and hit-resolution rules.
+fn finish_envelope(request: &KbRequest<'_>, envelope: Value, exit_code: i32) -> SourceOutcome {
+    let source = request.source;
     let observed_version = envelope.get("contract_version").and_then(Value::as_u64);
     if observed_version != Some(KB_CONTRACT_VERSION as u64) {
         // The frozen `detail` key set has no `required`/`observed` pair, so the
@@ -342,7 +750,10 @@ fn run(request: &KbRequest<'_>) -> SourceOutcome {
         (score_kind_for_mode(&mode), rank_basis_for_mode(&mode))
     else {
         let mut detail = Map::new();
-        detail.insert("reason".into(), Value::String("ask_mode_invalid".to_string()));
+        detail.insert(
+            "reason".into(),
+            Value::String("ask_mode_invalid".to_string()),
+        );
         return SourceOutcome {
             source_id: source.source_id.clone(),
             status: status::ERROR,
@@ -416,7 +827,10 @@ fn run(request: &KbRequest<'_>) -> SourceOutcome {
     }
 
     let mut detail = Map::new();
-    detail.insert("kb_contract_version".into(), Value::from(KB_CONTRACT_VERSION));
+    detail.insert(
+        "kb_contract_version".into(),
+        Value::from(KB_CONTRACT_VERSION),
+    );
     if let Some(escalated) = detail_value.get("escalated") {
         let items = escalated.as_array().cloned().unwrap_or_default();
         if !items.is_empty() {
@@ -479,7 +893,9 @@ fn build_hit(
     let bytes = std::fs::read(&full).ok()?;
     let offset = unique_match(&bytes, chunk_text.as_bytes())?;
     let range = TextRange::from_span(&bytes, offset, offset + chunk_text.len());
-    let file_sha = file_sha256_streaming(&full).ok();
+    // The hash comes from the bytes already in hand; re-streaming the same file
+    // would read it twice for one hit.
+    let file_sha = Some(sha256_hex(&bytes));
     let (snippet, truncated) = truncate_utf8(chunk_text, request.snippet_bytes);
     let title = rel_path
         .rsplit('/')
@@ -515,8 +931,8 @@ fn build_hit(
         sort_time: 0,
         sort_id: format!("{chunk_index}:{rel_path}"),
         related: Vec::new(),
-                        exact: None,
-                        scan_meta: None,
+        exact: None,
+        scan_meta: None,
     })
 }
 
@@ -631,17 +1047,278 @@ fn row_carries_all_terms(row: &Value, terms: &[String]) -> bool {
     }
 }
 
+#[derive(Debug)]
 struct RunOutput {
     status: Option<i32>,
     timed_out: bool,
     stdout: Vec<u8>,
 }
 
-fn wait_with_timeout(mut child: Child, timeout_ms: u64) -> RunOutput {
+/// Grace periods for pipe recovery after the direct child is gone. A
+/// grandchild that inherited the pipes keeps them open; after the short grace
+/// the tree kill closes them — **on Windows the job close really terminates
+/// every process in the job; on Unix a disarmed job (the wait-failure path)
+/// cannot signal a group**, so the kill is a no-op there. The reader cleanup
+/// on Unix sets the cancellation flag and detaches the reader thread — it
+/// does not interrupt the blocking read (the cancellation function is a
+/// Windows no-op off Windows) — so a descendant that keeps a pipe open
+/// without writing can leave the reader blocked past the grace period, and
+/// the caller proceeds with partial output while the detached reader and the
+/// descendant outlive it. A second short grace covers the final drain. No
+/// path below ever joins without a deadline.
+const PIPE_DRAIN_GRACE_MS: u64 = 1_500;
+const PIPE_KILL_GRACE_MS: u64 = 1_500;
+
+/// Total budget for reaping the direct child after the tree kill. The job
+/// close kills the tree synchronously, but the direct child's exit can still
+/// lag behind; `wait()` has no deadline and is never the tool of choice.
+pub(crate) const PROCESS_REAP_GRACE_MS: u64 = 1_000;
+
+/// Hard cap for one pipe's collected bytes. A reader detached from the wait
+/// path (a job-binding failure with a live grandchild holding the pipe) must
+/// never buffer an unbounded `read_to_end`; ask.py's envelope is far below
+/// this. The +1 keeps "hit the cap" (more bytes may have followed) distinct
+/// from "exactly the cap" for callers that care.
+pub(crate) const MAX_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Process-wide ceiling on active + detached KB pipe readers. Every KB call
+/// atomically reserves both of its reader slots BEFORE spawning the child and
+/// hands one RAII [`ReaderSlotGuard`] to each reader thread (released only when
+/// that thread exits). That makes overshooting the ceiling mathematically
+/// impossible under both sequential calls near the cap and concurrent callers.
+static OUTSTANDING_ORPHAN_READERS: AtomicUsize = AtomicUsize::new(0);
+static READER_SLOT_WAIT: OnceLock<(Mutex<()>, Condvar)> = OnceLock::new();
+const MAX_OUTSTANDING_ORPHAN_READERS: usize = 4;
+
+/// One reserved pipe-reader slot; decrements [`OUTSTANDING_ORPHAN_READERS`]
+/// unconditionally on drop (whether the thread exits normally, is cancelled,
+/// panics, or finishes after detach) and notifies waiting callers (`FIN-F08`).
+pub(crate) struct ReaderSlotGuard;
+
+impl Drop for ReaderSlotGuard {
+    fn drop(&mut self) {
+        OUTSTANDING_ORPHAN_READERS.fetch_sub(1, Ordering::AcqRel);
+        if let Some((lock, cvar)) = READER_SLOT_WAIT.get() {
+            let _guard = lock.lock();
+            cvar.notify_all();
+        }
+    }
+}
+
+/// Pair of reserved slots for one KB helper's stdout + stderr readers.
+struct ReaderSlotReservation {
+    stdout: ReaderSlotGuard,
+    stderr: ReaderSlotGuard,
+}
+
+fn try_reserve_reader_slots() -> Option<ReaderSlotReservation> {
+    OUTSTANDING_ORPHAN_READERS
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            current
+                .checked_add(2)
+                .filter(|&next| next <= MAX_OUTSTANDING_ORPHAN_READERS)
+        })
+        .ok()
+        .map(|_| ReaderSlotReservation {
+            stdout: ReaderSlotGuard,
+            stderr: ReaderSlotGuard,
+        })
+}
+
+/// Reserve 2 reader slots, first reclaiming idle warm KB workers and then
+/// waiting on [`READER_SLOT_WAIT`] up to `deadline` before failing (`FIN-F08`).
+fn try_reserve_reader_slots_until(deadline: Instant) -> Option<ReaderSlotReservation> {
+    loop {
+        if let Some(res) = try_reserve_reader_slots() {
+            return Some(res);
+        }
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        if remaining.is_zero() {
+            return None;
+        }
+        // Evict an idle warm worker BEFORE locking `READER_SLOT_WAIT` so
+        // `ReaderSlotGuard::drop` inside `kill_worker` never deadlocks on it.
+        if crate::mcp_runtime::evict_one_idle_kb_worker() {
+            continue;
+        }
+        let (lock, cvar) = READER_SLOT_WAIT.get_or_init(|| (Mutex::new(()), Condvar::new()));
+        let guard = match lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(res) = try_reserve_reader_slots() {
+            return Some(res);
+        }
+        let wait_for = remaining.min(Duration::from_millis(50));
+        let _ = cvar.wait_timeout(guard, wait_for);
+    }
+}
+
+/// Reserve a single pipe-reader slot for a warm KB worker's stdout thread so
+/// warm workers share the exact `F5` orphan-reader ceiling.
+pub(crate) fn try_reserve_single_reader_slot() -> Option<ReaderSlotGuard> {
+    OUTSTANDING_ORPHAN_READERS
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            current
+                .checked_add(1)
+                .filter(|&next| next <= MAX_OUTSTANDING_ORPHAN_READERS)
+        })
+        .ok()
+        .map(|_| ReaderSlotGuard)
+}
+
+/// Spawn one pipe reader, transferring ownership of its pre-reserved slot so
+/// the slot lives for the exact lifetime of the thread and its buffer. Checks
+/// `cancelled` between chunks so a cancellation landing between `read` calls
+/// still exits promptly.
+fn spawn_pipe_reader<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    sender: std::sync::mpsc::Sender<Vec<u8>>,
+    slot: Option<ReaderSlotGuard>,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let _slot = slot;
+        let bytes = read_all(pipe, &cancelled);
+        let _ = sender.send(bytes);
+    })
+}
+
+/// Interrupt a reader blocked in a synchronous pipe read. `CancelSynchronousIo`
+/// makes the blocked `ReadFile` return `ERROR_OPERATION_ABORTED`, so the thread
+/// can exit and drop its (bounded) buffer instead of living until the pipe's
+/// last writer closes.
+#[cfg(windows)]
+fn cancel_blocked_reader(handle: &std::thread::JoinHandle<()>) {
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CancelSynchronousIo(thread: *mut std::ffi::c_void) -> i32;
+    }
+    // SAFETY: `handle` is a live thread handle owned by the JoinHandle for the
+    // duration of the call; cancellation only affects that thread's blocking
+    // I/O.
+    unsafe {
+        CancelSynchronousIo(handle.as_raw_handle());
+    }
+}
+
+#[cfg(not(windows))]
+fn cancel_blocked_reader(_handle: &std::thread::JoinHandle<()>) {}
+
+/// Give a reader a brief bounded chance to finish, then detach it. Its
+/// pre-reserved slot stays held until the thread actually exits and drops its
+/// buffer. Off Windows the cancellation flag only stops the read loop between
+/// chunks — a reader blocked inside the blocking `read` is never
+/// interrupted; detaching it (and its descendant pipe holder) past the grace
+/// period is the accepted bounded-recovery cost.
+pub(crate) fn finish_reader(
+    handle: std::thread::JoinHandle<()>,
+    cancelled: &std::sync::atomic::AtomicBool,
+) {
+    cancelled.store(true, Ordering::Release);
+    if handle.is_finished() {
+        let _ = handle.join();
+        return;
+    }
+    cancel_blocked_reader(&handle);
+    let deadline = Instant::now() + Duration::from_millis(100);
+    while !handle.is_finished() && Instant::now() < deadline {
+        cancel_blocked_reader(&handle);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if handle.is_finished() {
+        let _ = handle.join();
+        return;
+    }
+    drop(handle);
+}
+
+#[cfg(test)]
+fn outstanding_orphan_readers() -> usize {
+    OUTSTANDING_ORPHAN_READERS.load(Ordering::Acquire)
+}
+
+#[cfg(test)]
+fn set_outstanding_orphan_readers(value: usize) {
+    OUTSTANDING_ORPHAN_READERS.store(value, Ordering::Release);
+}
+
+/// Wait for one reader thread's buffer with a hard deadline.
+fn recv_bounded(
+    receiver: &std::sync::mpsc::Receiver<Vec<u8>>,
+    deadline: std::time::Instant,
+) -> Option<Vec<u8>> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match receiver.recv_timeout(remaining) {
+        Ok(buffer) => Some(buffer),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+        // The reader panicked: there is nothing to collect, and blocking
+        // longer cannot change that.
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Some(Vec::new()),
+    }
+}
+
+fn wait_with_timeout_reserved(
+    child: Child,
+    timeout_ms: u64,
+    reservation: ReaderSlotReservation,
+) -> RunOutput {
+    let job = ProcessTreeJob::bind(&child);
+    run_with_job_reserved(child, timeout_ms, job, Some(reservation))
+}
+
+#[cfg(test)]
+fn wait_with_timeout(child: Child, timeout_ms: u64) -> RunOutput {
+    let job = ProcessTreeJob::bind(&child);
+    run_with_job(child, timeout_ms, job)
+}
+
+/// The wait itself, with the job guard explicit: `handle == 0` is exactly what
+/// a failed job setup (or a non-Windows host) produces, which is the seam the
+/// degraded-binding path is tested through.
+#[cfg(test)]
+fn run_with_job(child: Child, timeout_ms: u64, job: ProcessTreeJob) -> RunOutput {
+    run_with_job_reserved(child, timeout_ms, job, None)
+}
+
+fn run_with_job_reserved(
+    mut child: Child,
+    timeout_ms: u64,
+    mut job: ProcessTreeJob,
+    reservation: Option<ReaderSlotReservation>,
+) -> RunOutput {
+    // Kill switch for the whole tree (Windows): grandchildren inherit the
+    // pipes below, so the direct child's death alone cannot end the readers.
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let stdout_reader = std::thread::spawn(move || read_all(stdout));
-    let stderr_reader = std::thread::spawn(move || read_all(stderr));
+    // Readers report through a channel instead of being joined without a
+    // deadline: a process that inherited the pipes (a grandchild outliving the
+    // direct child, or a job binding that failed under a restricted parent
+    // job) used to block the `join()` below forever.
+    let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
+    let (stdout_slot, stderr_slot) = match reservation {
+        Some(res) => (Some(res.stdout), Some(res.stderr)),
+        None => (None, None),
+    };
+    // Reader handles are kept (not dropped) so a still-blocked reader can be
+    // interrupted with `CancelSynchronousIo` and joined under a brief bound
+    // instead of leaking its thread and buffer.
+    let stdout_cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stderr_cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stdout_handle = spawn_pipe_reader(
+        stdout,
+        stdout_tx,
+        stdout_slot,
+        std::sync::Arc::clone(&stdout_cancelled),
+    );
+    let stderr_handle = spawn_pipe_reader(
+        stderr,
+        stderr_tx,
+        stderr_slot,
+        std::sync::Arc::clone(&stderr_cancelled),
+    );
 
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let mut timed_out = false;
@@ -649,36 +1326,121 @@ fn wait_with_timeout(mut child: Child, timeout_ms: u64) -> RunOutput {
     loop {
         match child.try_wait() {
             Ok(Some(exit)) => {
+                // The group leader is reaped: its numeric PGID can be recycled
+                // by the OS from this point on, so the PGID is disarmed FIRST
+                // and no group signal is ever sent after a successful reap
+                // (`FIN-F09`) — signalling a recycled group would kill
+                // innocent processes, which is worse than a lingering
+                // descendant. Lingering descendants are handled by the bounded
+                // recovery below: their pipe ends keep the readers blocked
+                // until the drain grace expires, then the tree kill terminates
+                // them on Windows (job close) and the readers are cancelled
+                // and joined on every platform. On Unix a disarmed job relies
+                // on the descendants exiting on their own once their
+                // grandparent-side pipes close.
+                job.disarm_reaped_unix_pgid();
                 status = exit.code();
                 break;
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
+                    // Terminate the whole tree FIRST: the job close kills
+                    // every grandchild (usually taking the direct child with
+                    // it), and only then is the direct child killed as a
+                    // belt-and-braces measure for a failed job binding. The
+                    // old order killed the child first and then waited on it
+                    // without a deadline — a kill that did not land parked
+                    // the caller forever, and the job close came too late to
+                    // help the wait.
+                    job.kill_tree();
                     let _ = child.kill();
-                    let _ = child.wait();
                     timed_out = true;
+                    // Bounded reap: poll `try_wait` under a total cutoff
+                    // instead of the unbounded `child.wait()`. Whatever is
+                    // still alive after the budget is detached; the caller
+                    // already sees `timed_out` and no status.
+                    let reap_deadline =
+                        Instant::now() + Duration::from_millis(PROCESS_REAP_GRACE_MS);
+                    loop {
+                        match child.try_wait() {
+                            Ok(Some(_)) => break,
+                            Ok(None) if Instant::now() < reap_deadline => {
+                                std::thread::sleep(Duration::from_millis(POLL_INTERVAL_MS));
+                            }
+                            _ => break,
+                        }
+                    }
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(POLL_INTERVAL_MS));
             }
-            Err(_) => break,
+            Err(_) => {
+                // The wait itself failed and the child's state is unknown, so
+                // the reaped-leader PGID is disarmed unconditionally: signalling
+                // a recycled numeric group is worse than leaking one descendant
+                // (`FIN-F09`). On Windows the job close below still terminates
+                // the tree. On Unix the disarmed job cannot signal a group: the
+                // bounded recovery drains the pipes for one grace and detaches
+                // any reader still blocked, so the caller stays bounded — but a
+                // descendant that keeps a pipe open without writing can outlive
+                // this call on Unix; leaking it is the accepted cost of never
+                // signalling a recycled group.
+                job.disarm_reaped_unix_pgid();
+                break;
+            }
         }
     }
-    let stdout = stdout_reader.join().unwrap_or_default();
-    // Diagnostics are never parsed; the reader is joined so the pipe is drained.
-    let _ = stderr_reader.join();
+    // Bounded recovery, shared by all three exits from the wait loop (normal
+    // exit, timeout, wait failure): one grace to drain, then the tree kill —
+    // on Windows the job close terminates every process in the job; on Unix
+    // a disarmed job (the wait-failure path above) cannot signal a group, so
+    // the kill is a no-op there and the blocked readers are cancelled and
+    // detached below — and one more grace for the readers the kill unblocks.
+    // Whatever is still stuck afterwards is detached; the caller sees partial
+    // output instead of a hang.
+    let drain_deadline = Instant::now() + Duration::from_millis(PIPE_DRAIN_GRACE_MS);
+    let mut stdout = recv_bounded(&stdout_rx, drain_deadline);
+    let stderr = recv_bounded(&stderr_rx, drain_deadline);
+    if stdout.is_none() || stderr.is_none() {
+        // At least one reader is still blocked (a grandchild holding the
+        // pipes, or a failed job binding): kill the tree and grant a final
+        // grace for the EOFs the kill produces.
+        job.kill_tree();
+        let kill_deadline = Instant::now() + Duration::from_millis(PIPE_KILL_GRACE_MS);
+        if stdout.is_none() {
+            stdout = recv_bounded(&stdout_rx, kill_deadline);
+        }
+        if stderr.is_none() {
+            let _ = recv_bounded(&stderr_rx, kill_deadline);
+        }
+    }
+    // Cancel any reader still blocked after the kill grace, then join briefly
+    // or detach it; its pre-reserved slot stays held until it exits.
+    finish_reader(stdout_handle, &stdout_cancelled);
+    finish_reader(stderr_handle, &stderr_cancelled);
 
     RunOutput {
         status: if timed_out { None } else { status },
         timed_out,
-        stdout,
+        stdout: stdout.unwrap_or_default(),
     }
 }
 
-fn read_all(pipe: Option<impl Read>) -> Vec<u8> {
+fn read_all(pipe: Option<impl Read>, cancelled: &std::sync::atomic::AtomicBool) -> Vec<u8> {
     let mut buffer = Vec::new();
     if let Some(mut pipe) = pipe {
-        let _ = pipe.read_to_end(&mut buffer);
+        // Hard cap: a detached reader must not buffer an unbounded stream.
+        let cap = MAX_STDOUT_BYTES + 1;
+        let mut scratch = [0u8; 8 * 1024];
+        while buffer.len() < cap && !cancelled.load(Ordering::Acquire) {
+            let want = scratch.len().min(cap - buffer.len());
+            match pipe.read(&mut scratch[..want]) {
+                Ok(0) => break,
+                Ok(n) => buffer.extend_from_slice(&scratch[..n]),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
     }
     buffer
 }
@@ -693,7 +1455,9 @@ fn normalize_rel_path(raw: &str) -> Option<String> {
     if normalized.is_empty()
         || normalized.starts_with('/')
         || normalized.contains(':')
-        || normalized.split('/').any(|part| part.is_empty() || part == "." || part == "..")
+        || normalized
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
     {
         return None;
     }
@@ -713,8 +1477,25 @@ fn unique_match(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || needle.len() > haystack.len() {
         return None;
     }
+    // Valid UTF-8 on both sides: `str::find` is the same byte substring search
+    // as `.windows()` (a valid UTF-8 needle can only start on a char boundary
+    // of a valid haystack) without re-scanning the bytes one window at a time.
+    if let (Ok(text), Ok(pattern)) = (std::str::from_utf8(haystack), std::str::from_utf8(needle)) {
+        let first = text.find(pattern)?;
+        // Overlap still counts as two occurrences (`aba` in `ababa`): the
+        // second probe starts one byte later, exactly like `.windows()`.
+        if haystack[first + 1..]
+            .windows(needle.len())
+            .any(|window| window == needle)
+        {
+            return None;
+        }
+        return Some(first);
+    }
     let width = needle.len();
-    let first = haystack.windows(width).position(|window| window == needle)?;
+    let first = haystack
+        .windows(width)
+        .position(|window| window == needle)?;
     if haystack[first + 1..]
         .windows(width)
         .any(|window| window == needle)
@@ -737,6 +1518,261 @@ pub fn unresolved_hits(outcome: &SourceOutcome) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn hard_timeout_kills_the_pipe_inheriting_tree_and_join_returns() {
+        // `cmd` waits on `ping`, and `ping` inherits cmd's stdout pipe. After
+        // the direct child is killed, only the job-handle close can end the
+        // grandchild and unblock the reader joins — without the job guard this
+        // test hangs forever.
+        let mut command = Command::new("cmd.exe");
+        command
+            .args(["/C", "ping -n 60 127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = command.spawn().expect("spawn cmd");
+        let started = Instant::now();
+        let run = wait_with_timeout(child, 1_000);
+        let elapsed = started.elapsed();
+        assert!(run.timed_out);
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "reader joins must return right after the tree kill, took {elapsed:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_normal_exit_with_a_lingering_grandchild_returns_within_the_deadline() {
+        // The direct child exits immediately but leaves a grandchild holding
+        // the inherited stdout pipe (`start /B ping`). Without the bounded
+        // recovery the readers were joined without a deadline and the success
+        // path hung until the grandchild died; with it, the tree kill fires
+        // after the grace and the call returns promptly with exit code 0.
+        let mut command = Command::new("cmd.exe");
+        command
+            .args(["/C", "start /B ping -n 60 127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = command.spawn().expect("spawn cmd");
+        let started = Instant::now();
+        let run = wait_with_timeout(child, 30_000);
+        let elapsed = started.elapsed();
+        assert!(!run.timed_out, "the direct child exited: {run:?}");
+        assert_eq!(run.status, Some(0), "cmd exits cleanly");
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "a lingering grandchild must not extend the call, took {elapsed:?}"
+        );
+    }
+
+    /// A reader detached from the wait path must never buffer an unbounded
+    /// stream: `read_all` stops at `MAX_STDOUT_BYTES + 1` no matter how much
+    /// the source still has.
+    #[test]
+    fn read_all_caps_one_pipe_at_the_hard_limit() {
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let total = (MAX_STDOUT_BYTES + 1) * 2;
+        let mut source = std::io::Cursor::new(vec![0xABu8; total]);
+        let buffer = read_all(Some(&mut source), &cancel);
+        assert_eq!(
+            buffer.len(),
+            MAX_STDOUT_BYTES + 1,
+            "the read must stop exactly at the cap"
+        );
+        // Below the cap everything is collected, and a missing pipe is empty.
+        let mut source = std::io::Cursor::new(vec![0xCDu8; 1024]);
+        assert_eq!(read_all(Some(&mut source), &cancel).len(), 1024);
+        assert_eq!(read_all(None::<&[u8]>, &cancel), Vec::<u8>::new());
+    }
+
+    /// `handle == 0` is exactly what a failed job setup produces (or what a
+    /// non-Windows host always has). The timeout path must still terminate
+    /// the direct child and return within bounded time — no unbounded
+    /// `child.wait()`, no unbounded join.
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_job_binding_degrades_to_bounded_termination_and_read() {
+        let mut command = Command::new("cmd.exe");
+        command
+            .args(["/C", "ping -n 60 127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = command.spawn().expect("spawn cmd");
+        let started = Instant::now();
+        let run = run_with_job(child, 1_000, ProcessTreeJob { handle: 0 });
+        let elapsed = started.elapsed();
+        assert!(run.timed_out, "{run:?}");
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "the degraded timeout path must stay bounded, took {elapsed:?}"
+        );
+    }
+
+    /// The degraded binding must not lose the plain success path either: a
+    /// child that exits normally still reports its status and its (capped)
+    /// output.
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_job_binding_keeps_the_normal_exit_path() {
+        let mut command = Command::new("cmd.exe");
+        command
+            .args(["/C", "echo bounded-ok"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = command.spawn().expect("spawn cmd");
+        let run = run_with_job(child, 30_000, ProcessTreeJob { handle: 0 });
+        assert!(!run.timed_out, "{run:?}");
+        assert_eq!(run.status, Some(0));
+        assert!(
+            run.stdout.windows(10).any(|window| window == b"bounded-ok"),
+            "the stdout must be collected: {:?}",
+            String::from_utf8_lossy(&run.stdout)
+        );
+    }
+
+    /// The reap after the tree kill is bounded: a child that survives its
+    /// kill must detach after the grace budget instead of parking the caller
+    /// in `wait()` forever.
+    #[cfg(windows)]
+    #[test]
+    fn the_post_kill_reap_has_a_total_deadline() {
+        let mut command = Command::new("cmd.exe");
+        command
+            .args(["/C", "ping -n 60 127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = command.spawn().expect("spawn cmd");
+        let started = Instant::now();
+        let run = wait_with_timeout(child, 500);
+        let elapsed = started.elapsed();
+        assert!(run.timed_out);
+        // timeout (500 ms) + reap grace (1 s) + two pipe graces (3 s) + slack.
+        assert!(
+            elapsed < Duration::from_secs(8),
+            "the whole timeout path must respect its budgets, took {elapsed:?}"
+        );
+    }
+
+    /// A process-wide saturated orphan-reader ceiling refuses new KB spawns
+    /// cleanly (no child is started, no allocation beyond the check).
+    #[test]
+    fn a_saturated_orphan_reader_ceiling_refuses_new_kb_spawns() {
+        let baseline = outstanding_orphan_readers();
+        // With 3 of 4 slots occupied, reserving 2 slots MUST fail (never overshooting 4).
+        set_outstanding_orphan_readers(MAX_OUTSTANDING_ORPHAN_READERS - 1);
+        assert!(try_reserve_reader_slots().is_none());
+        assert_eq!(
+            outstanding_orphan_readers(),
+            MAX_OUTSTANDING_ORPHAN_READERS - 1
+        );
+        // With 2 of 4 slots occupied, reserving 2 slots succeeds (exact 4) and
+        // a concurrent reservation immediately fails; dropping releases back to 2.
+        set_outstanding_orphan_readers(MAX_OUTSTANDING_ORPHAN_READERS - 2);
+        let held = try_reserve_reader_slots().expect("2 slots fit inside cap 4");
+        assert_eq!(outstanding_orphan_readers(), MAX_OUTSTANDING_ORPHAN_READERS);
+        assert!(try_reserve_reader_slots().is_none());
+        drop(held);
+        assert_eq!(
+            outstanding_orphan_readers(),
+            MAX_OUTSTANDING_ORPHAN_READERS - 2
+        );
+        set_outstanding_orphan_readers(baseline);
+    }
+
+    /// A reader whose pipe stays blocked past the kill grace is interrupted
+    /// with `CancelSynchronousIo` and exits; no orphan slot may remain after
+    /// the call (a leaked thread would leave the counter incremented).
+    #[cfg(windows)]
+    #[test]
+    fn a_stuck_pipe_reader_is_cancelled_and_releases_its_slot() {
+        let _guard = READER_SLOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let baseline = outstanding_orphan_readers();
+        // 1. Exercise `CancelSynchronousIo` directly against a blocked OS pipe
+        //    whose write-end stays OPEN (`W1-P2-08`): without cancellation
+        //    `ReadFile` blocks forever and `ReaderSlotGuard` can never drop.
+        let (pipe_rx, pipe_tx) = std::io::pipe().expect("create anonymous pipe");
+        let slot = try_reserve_single_reader_slot().expect("reserve reader slot");
+        assert_eq!(outstanding_orphan_readers(), baseline + 1);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handle = spawn_pipe_reader(
+            Some(pipe_rx),
+            tx,
+            Some(slot),
+            std::sync::Arc::clone(&cancelled),
+        );
+        std::thread::sleep(Duration::from_millis(30));
+        finish_reader(handle, &cancelled);
+        for _ in 0..100 {
+            if outstanding_orphan_readers() == baseline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            outstanding_orphan_readers(),
+            baseline,
+            "a cancelled reader must exit and release its slot even while pipe writer stays open"
+        );
+        drop(pipe_tx);
+
+        // 2. Also verify full subprocess `wait_with_timeout_reserved` releases both slots.
+        let reservation = try_reserve_reader_slots().expect("reserve real reader slots");
+        assert_eq!(outstanding_orphan_readers(), baseline + 2);
+        let mut command = Command::new("cmd.exe");
+        command
+            .args(["/C", "ping -n 60 127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = command.spawn().expect("spawn cmd");
+        let run = wait_with_timeout_reserved(child, 500, reservation);
+        assert!(run.timed_out, "{run:?}");
+        for _ in 0..100 {
+            if outstanding_orphan_readers() == baseline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            outstanding_orphan_readers(),
+            baseline,
+            "subprocess reserved reader slots must be released after exit"
+        );
+    }
+
+    static READER_SLOT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn try_reserve_reader_slots_until_wakes_when_slot_drops() {
+        let _guard = READER_SLOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let baseline = outstanding_orphan_readers();
+        // Hold 3 of 4 slots so 2-slot reservation must wait.
+        let mut held = Vec::new();
+        while outstanding_orphan_readers() < MAX_OUTSTANDING_ORPHAN_READERS - 1 {
+            held.push(try_reserve_single_reader_slot().expect("fill slot"));
+        }
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            drop(held);
+        });
+        let reserved = try_reserve_reader_slots_until(Instant::now() + Duration::from_secs(2));
+        releaser.join().expect("releaser");
+        assert!(reserved.is_some(), "waiter must wake when slots drop");
+        drop(reserved);
+        assert_eq!(outstanding_orphan_readers(), baseline);
+    }
 
     #[test]
     fn exit_table_matches_the_documented_mapping() {
@@ -779,14 +1815,27 @@ mod tests {
         assert_eq!(unique_match(b"x needle y", b"needle"), Some(2));
         assert_eq!(unique_match(b"x y z", b"needle"), None);
         assert_eq!(unique_match(b"needle needle", b"needle"), None);
-        assert_eq!(unique_match(b"aaa", b"aa"), None, "overlapping counts as two");
+        assert_eq!(
+            unique_match(b"aaa", b"aa"),
+            None,
+            "overlapping counts as two"
+        );
+        assert_eq!(
+            unique_match(b"ababa", b"aba"),
+            None,
+            "a two-way find must still see the overlap at +1"
+        );
+        assert_eq!(unique_match("éé".as_bytes(), "é".as_bytes()), None);
         assert_eq!(unique_match(b"anything", b""), None);
     }
 
     #[test]
     fn envelope_parsing_requires_exactly_one_document() {
         assert_eq!(parse_envelope(b"").unwrap_err(), ParseProblem::Empty);
-        assert_eq!(parse_envelope(b"not json").unwrap_err(), ParseProblem::Invalid);
+        assert_eq!(
+            parse_envelope(b"not json").unwrap_err(),
+            ParseProblem::Invalid
+        );
         assert_eq!(
             parse_envelope(b"{\"a\":1}\n{\"b\":2}").unwrap_err(),
             ParseProblem::Multiple
@@ -916,7 +1965,10 @@ mod tests {
         let terms = tokenize("AlphaBETA gamma");
         assert_eq!(terms, vec!["alphabeta", "gamma"]);
         // ASCII case folding on the row side, multi-word AND.
-        assert!(row_carries_all_terms(&json_row("ALPHABETA gamma body"), &terms));
+        assert!(row_carries_all_terms(
+            &json_row("ALPHABETA gamma body"),
+            &terms
+        ));
         // Missing either term drops the row.
         assert!(!row_carries_all_terms(&json_row("only alpha"), &terms));
         assert!(!row_carries_all_terms(&json_row("gamma alone"), &terms));
@@ -928,7 +1980,10 @@ mod tests {
         assert!(!row_carries_all_terms(&json_row("只有统一没有回忆"), &cjk));
 
         // No `chunk_text`: not judged here (keeps CONTENT_UNRESOLVED).
-        assert!(row_carries_all_terms(&serde_json::json!({"path": "a.md"}), &terms));
+        assert!(row_carries_all_terms(
+            &serde_json::json!({"path": "a.md"}),
+            &terms
+        ));
     }
 
     fn json_row(chunk_text: &str) -> Value {

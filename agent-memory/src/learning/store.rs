@@ -31,6 +31,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -222,6 +223,23 @@ CREATE TABLE rejection_overrides (
 );
 
 CREATE INDEX rejection_overrides_new_candidate_idx ON rejection_overrides(new_candidate_id, seq);
+
+-- Additive lookup indexes (no user_version change).
+CREATE INDEX IF NOT EXISTS candidates_status_updated_idx ON candidates(status, updated_at);
+CREATE INDEX IF NOT EXISTS task_events_event_seq_idx ON task_events(event_seq);
+CREATE INDEX IF NOT EXISTS qualification_history_state_idx
+    ON qualification_history(state, candidate_id, seq);
+";
+
+/// Additive lookup indexes introduced after `DB_SCHEMA_V4`. They carry no
+/// `user_version` change: an existing v4/v5 store gains them on its next
+/// writable open ([`ensure_v4_indexes`]), and every schema-creating or
+/// migrating path emits them as well. All statements are idempotent.
+const ADDITIVE_V4_INDEXES_SQL: &str = "
+CREATE INDEX IF NOT EXISTS candidates_status_updated_idx ON candidates(status, updated_at);
+CREATE INDEX IF NOT EXISTS task_events_event_seq_idx ON task_events(event_seq);
+CREATE INDEX IF NOT EXISTS qualification_history_state_idx
+    ON qualification_history(state, candidate_id, seq);
 ";
 
 /// v1 -> v2: add the dedup history table and its index. Every statement is
@@ -291,6 +309,8 @@ CREATE TABLE IF NOT EXISTS task_events (
 );
 
 CREATE INDEX IF NOT EXISTS task_events_candidate_idx ON task_events(candidate_id, seq);
+CREATE INDEX IF NOT EXISTS task_events_event_seq_idx ON task_events(event_seq);
+CREATE INDEX IF NOT EXISTS candidates_status_updated_idx ON candidates(status, updated_at);
 ";
 
 /// v3 -> v4: rebuild `reuse_history` into the v4 shape (SQLite cannot drop a
@@ -383,6 +403,11 @@ CREATE TABLE IF NOT EXISTS rejection_overrides (
 
 CREATE INDEX IF NOT EXISTS rejection_overrides_new_candidate_idx
     ON rejection_overrides(new_candidate_id, seq);
+
+CREATE INDEX IF NOT EXISTS candidates_status_updated_idx ON candidates(status, updated_at);
+CREATE INDEX IF NOT EXISTS task_events_event_seq_idx ON task_events(event_seq);
+CREATE INDEX IF NOT EXISTS qualification_history_state_idx
+    ON qualification_history(state, candidate_id, seq);
 ";
 
 /// v4 -> v3: rebuild `reuse_history` into the exact v3 shape. Rows are copied
@@ -787,8 +812,24 @@ fn parse_stored_timestamp(
 fn apply_pragmas(conn: &Connection) -> Result<(), LearningError> {
     conn.busy_timeout(Duration::from_secs(BUSY_TIMEOUT_SECS))
         .map_err(db_error)?;
-    conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")
+    // `synchronous=FULL` is the durability contract (INV-R5) and must never be
+    // relaxed. `temp_store=MEMORY` keeps transient b-tree pages off disk and
+    // `cache_size=-16000` pins a ~16 MiB page cache for the hot read paths.
+    conn.execute_batch(
+        "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY; \
+         PRAGMA cache_size=-16000;",
+    )
+    .map_err(db_error)?;
+    // Read the current mode first: setting `journal_mode=WAL` on a connection
+    // that already uses WAL still takes a write lock on the database header,
+    // and every `open` of a live WAL store would pay for it. Only switch when
+    // the file is genuinely not in WAL mode yet.
+    let current: String = conn
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
         .map_err(db_error)?;
+    if current.eq_ignore_ascii_case("wal") {
+        return Ok(());
+    }
     let mode: String = conn
         .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
         .map_err(db_error)?;
@@ -800,9 +841,54 @@ fn apply_pragmas(conn: &Connection) -> Result<(), LearningError> {
     Ok(())
 }
 
+/// Run `f` inside one `BEGIN DEFERRED` read snapshot.
+///
+/// Every read surface that issues more than one query (the inject block, the
+/// anomaly scan, the workspace projection) must observe one consistent state:
+/// without the snapshot a concurrent writer can be interleaved between the
+/// task scan and the anomaly scan, producing torn counts.
+pub(crate) fn read_snapshot<T>(
+    conn: &Connection,
+    f: impl FnOnce() -> Result<T, LearningError>,
+) -> Result<T, LearningError> {
+    conn.execute_batch("BEGIN DEFERRED").map_err(db_error)?;
+    match f() {
+        Ok(value) => {
+            conn.execute_batch("COMMIT").map_err(db_error)?;
+            Ok(value)
+        }
+        Err(error) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(error)
+        }
+    }
+}
+
 pub(crate) fn parse_record(json: &str) -> Result<CandidateRecord, LearningError> {
     serde_json::from_str(json).map_err(|error| {
         LearningError::schema_invalid(format!("stored candidate record is not readable: {error}"))
+    })
+}
+
+/// The handful of fields the task read paths need, decoded with unknown fields
+/// ignored. A full [`CandidateRecord`] parse also materializes the evidence,
+/// dedup, reuse and validation arrays, which is pure waste for a scan that only
+/// tests `target_kind` and (for the rejection pre-check) reads the claim.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub(crate) struct TaskHeader {
+    #[serde(default)]
+    pub target_kind: Option<String>,
+    #[serde(default)]
+    pub candidate_id: Option<String>,
+    #[serde(default)]
+    pub claim: Option<String>,
+}
+
+pub(crate) fn parse_task_header(stored_id: &str, json: &str) -> Result<TaskHeader, LearningError> {
+    serde_json::from_str(json).map_err(|error| {
+        LearningError::schema_invalid(format!(
+            "stored candidate {stored_id} is not readable: {error}"
+        ))
     })
 }
 
@@ -1017,9 +1103,7 @@ fn migrate_v2_to_v3(conn: &mut Connection, db_path: &Path) -> Result<(), Learnin
     let version: i64 = tx
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(db_error)?;
-    if version == DB_SCHEMA_V3
-        || version == DB_SCHEMA_V4
-        || version == i64::from(DB_SCHEMA_VERSION)
+    if version == DB_SCHEMA_V3 || version == DB_SCHEMA_V4 || version == i64::from(DB_SCHEMA_VERSION)
     {
         tx.commit().map_err(db_error)?;
         return Ok(());
@@ -1292,6 +1376,17 @@ fn probe_v5(conn: &Connection, db_path: &Path) -> Result<(), LearningError> {
     probe_schema(conn, &[PROBE_V4_VALIDATION], db_path)
 }
 
+/// Create the additive v4-era lookup indexes on a writable open.
+///
+/// This is the seam that lets an existing v4/v5 store created before the
+/// indexes gain them without a schema bump: `CREATE INDEX IF NOT EXISTS` is a
+/// no-op read on every later open. Read-only opens never call it, so no query
+/// path can write to `learning.db` implicitly.
+fn ensure_v4_indexes(conn: &Connection) -> Result<(), LearningError> {
+    conn.execute_batch(ADDITIVE_V4_INDEXES_SQL)
+        .map_err(db_error)
+}
+
 /// S3 §4: an accepted conclusion is only replaced by a *later* revision.
 ///
 /// A submission that claims `revision = current + 1` must not carry an
@@ -1339,12 +1434,121 @@ fn ensure_supersession_order(
 /// Every other field — including `claim`, `promotion` and `created_at` — keeps
 /// S1's strict equality, and the merged record keeps the stored event state (an
 /// append never resets it to `pending`/empty).
+/// Deterministic SHA-256 digest of the complete logical database contents
+/// (every non-stat table's schema and rows in canonical order, including
+/// `sqlite_sequence`). Used by `downgrade_to_v3` under `BEGIN IMMEDIATE` to
+/// prove the locked database matches its `VACUUM INTO` recovery backup before
+/// deleting any history (`FIN-F18`).
+fn logical_db_digest(conn: &Connection) -> Result<[u8; 32], LearningError> {
+    use rusqlite::types::ValueRef;
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    let mut tables: Vec<(String, String)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT name, COALESCE(sql, '') FROM sqlite_master \
+                 WHERE type = 'table' AND name NOT LIKE 'sqlite_stat%' \
+                 ORDER BY name",
+            )
+            .map_err(db_error)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(db_error)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(db_error)?
+    };
+    tables.sort();
+
+    for (name, sql) in tables {
+        hasher.update(b"TABLE\0");
+        hasher.update((name.len() as u64).to_le_bytes());
+        hasher.update(name.as_bytes());
+        hasher.update((sql.len() as u64).to_le_bytes());
+        hasher.update(sql.as_bytes());
+
+        let quoted = name.replace('"', "\"\"");
+        let query = format!("SELECT * FROM \"{quoted}\"");
+        let mut stmt = conn.prepare(&query).map_err(db_error)?;
+        let col_count = stmt.column_count();
+        let mut encoded_rows: Vec<Vec<u8>> = Vec::new();
+        let mut rows = stmt.query([]).map_err(db_error)?;
+        while let Some(row) = rows.next().map_err(db_error)? {
+            let mut buf = Vec::new();
+            for idx in 0..col_count {
+                match row.get_ref(idx).map_err(db_error)? {
+                    ValueRef::Null => buf.push(0),
+                    ValueRef::Integer(v) => {
+                        buf.push(1);
+                        buf.extend_from_slice(&v.to_le_bytes());
+                    }
+                    ValueRef::Real(v) => {
+                        buf.push(2);
+                        buf.extend_from_slice(&v.to_bits().to_le_bytes());
+                    }
+                    ValueRef::Text(bytes) => {
+                        buf.push(3);
+                        buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+                        buf.extend_from_slice(bytes);
+                    }
+                    ValueRef::Blob(bytes) => {
+                        buf.push(4);
+                        buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+                        buf.extend_from_slice(bytes);
+                    }
+                }
+            }
+            encoded_rows.push(buf);
+        }
+        // Sort encoded rows so digest is invariant to physical storage order
+        // differences introduced by `VACUUM INTO`.
+        encoded_rows.sort_unstable();
+        hasher.update((encoded_rows.len() as u64).to_le_bytes());
+        for row_bytes in encoded_rows {
+            hasher.update((row_bytes.len() as u64).to_le_bytes());
+            hasher.update(&row_bytes);
+        }
+    }
+    Ok(hasher.finalize().into())
+}
+
+/// Hash a file without loading it into memory: 64 KiB chunks into one `Sha256`.
+fn hex_sha256_file(path: &Path) -> Result<String, LearningError> {
+    use sha2::{Digest, Sha256};
+    let mut file = fs::File::open(path).map_err(|error| LearningError::io(path, error))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|error| LearningError::io(path, error))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(crate::archive::hex_lower(&hasher.finalize()))
+}
+
 fn same_revision_content(current: &CandidateRecord, incoming: &CandidateRecord) -> bool {
-    let mut probe = current.clone();
-    probe.dedup = incoming.dedup.clone();
-    probe.reuse = incoming.reuse.clone();
-    probe.validation = incoming.validation.clone();
-    probe.same_revision_fields(incoming)
+    // Zero-clone form of `same_revision_fields` without the three append-only
+    // event blocks (`dedup`, `reuse`, `validation`): those are the fields an
+    // append may refresh, every other field must be byte-equal.
+    current.schema_version == incoming.schema_version
+        && current.candidate_id == incoming.candidate_id
+        && current.revision == incoming.revision
+        && current.status == incoming.status
+        && current.claim == incoming.claim
+        && current.target_kind == incoming.target_kind
+        && current.proposed_target == incoming.proposed_target
+        && current.derived_from == incoming.derived_from
+        && current.origin_tasks == incoming.origin_tasks
+        && current.applicability == incoming.applicability
+        && current.counterexamples == incoming.counterexamples
+        && current.unknowns == incoming.unknowns
+        && current.promotion == incoming.promotion
+        && current.created_at == incoming.created_at
 }
 
 impl LearningStore {
@@ -1421,11 +1625,16 @@ impl LearningStore {
             fs::create_dir_all(&root).map_err(|error| LearningError::io(&root, error))?;
         }
 
-        let conn = Connection::open(&db_path)
+        let mut conn = Connection::open(&db_path)
             .map_err(|error| LearningError::io(&db_path, std::io::Error::other(error)))?;
         let created = (|| -> Result<(), LearningError> {
             apply_pragmas(&conn)?;
-            let tx = conn.unchecked_transaction().map_err(db_error)?;
+            // `BEGIN IMMEDIATE` takes the write lock up front so two
+            // initializers serialize on the schema transaction instead of
+            // discovering the conflict at commit time.
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_error)?;
             tx.execute_batch(SCHEMA_SQL).map_err(db_error)?;
             tx.pragma_update(None, "user_version", i64::from(DB_SCHEMA_VERSION))
                 .map_err(db_error)?;
@@ -1482,13 +1691,24 @@ impl LearningStore {
         }
         let mut conn = Connection::open(&db_path)
             .map_err(|error| LearningError::io(&db_path, std::io::Error::other(error)))?;
+        // The busy timeout must be set before the first PRAGMA read: even
+        // `PRAGMA user_version` can hit SQLITE_BUSY/SQLITE_LOCKED while
+        // another process holds the store, and that contention is a
+        // `LEARNING_LOCKED` retry (see [`LearningStore::init`]), never a
+        // misdiagnosis of the schema as invalid.
+        conn.busy_timeout(Duration::from_secs(BUSY_TIMEOUT_SECS))
+            .map_err(db_error)?;
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(|error| {
-                LearningError::schema_invalid(format!(
-                    "{} is not a readable SQLite learning database: {error}",
-                    db_path.display()
-                ))
+                if is_busy(&error) {
+                    LearningError::locked(format!("learning database is locked: {error}"))
+                } else {
+                    LearningError::schema_invalid(format!(
+                        "{} is not a readable SQLite learning database: {error}",
+                        db_path.display()
+                    ))
+                }
             })?;
         match version {
             1 => {
@@ -1535,6 +1755,9 @@ impl LearningStore {
             }
         }
         probe_v5(&conn, &db_path)?;
+        // Additive lookup indexes: a v4/v5 store written by an earlier build
+        // gains them here, with no `user_version` change.
+        ensure_v4_indexes(&conn)?;
         apply_pragmas(&conn)?;
         Ok(Self {
             root,
@@ -1585,9 +1808,12 @@ impl LearningStore {
             )));
         }
         // Belt and braces: even a future code path cannot write through this
-        // connection.
-        conn.execute_batch("PRAGMA query_only=ON;")
-            .map_err(db_error)?;
+        // connection. The page cache and transient-store pragmas are read-only
+        // connection settings, never database writes.
+        conn.execute_batch(
+            "PRAGMA query_only=ON; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16000;",
+        )
+        .map_err(db_error)?;
         Ok(Self {
             root,
             db_path,
@@ -1706,8 +1932,7 @@ impl LearningStore {
         let source_bytes = fs::metadata(&db_path)
             .map_err(|error| LearningError::io(&db_path, error))?
             .len();
-        let source_sha256 =
-            hex_sha256(&fs::read(&db_path).map_err(|error| LearningError::io(&db_path, error))?);
+        let source_sha256 = hex_sha256_file(&db_path)?;
         conn.execute(
             "VACUUM INTO ?1",
             params![backup_path.to_string_lossy().to_string()],
@@ -1716,9 +1941,7 @@ impl LearningStore {
         let backup_bytes = fs::metadata(&backup_path)
             .map_err(|error| LearningError::io(&backup_path, error))?
             .len();
-        let backup_sha256 = hex_sha256(
-            &fs::read(&backup_path).map_err(|error| LearningError::io(&backup_path, error))?,
-        );
+        let backup_sha256 = hex_sha256_file(&backup_path)?;
         let created_at = now_rfc3339();
         let sidecar = serde_json::json!({
             "ok": true,
@@ -1742,9 +1965,16 @@ impl LearningStore {
         })?;
         sidecar_bytes.push(b'\n');
         // The sidecar is written before the data transaction: a failure here
-        // aborts with the source untouched (only the backup pair exists).
-        fs::write(&sidecar_path, sidecar_bytes)
-            .map_err(|error| LearningError::io(&sidecar_path, error))?;
+        // aborts with the source untouched (only the backup pair exists). It
+        // goes through the hardened atomic writer (sibling temp file,
+        // `sync_all`, bounded Windows rename retry) so a crash never publishes
+        // a partial fingerprint record.
+        crate::grounding::write_atomic(&sidecar_path, &sidecar_bytes).map_err(|error| {
+            LearningError::io(
+                &sidecar_path,
+                std::io::Error::other(format!("{}: {}", error.code, error.message)),
+            )
+        })?;
 
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1757,6 +1987,35 @@ impl LearningStore {
                 "{} changed to user_version {locked_version} while downgrading",
                 db_path.display()
             )));
+        }
+        // Re-check origin-task blockers AND verify that the live database
+        // locked under `BEGIN IMMEDIATE` has the EXACT same logical content as
+        // the `VACUUM INTO` recovery copy before deleting any history
+        // (`FIN-F18` / `INV-R5`). If a concurrent v4 writer committed between
+        // backup creation and lock acquisition, refuse without deleting a row.
+        let locked_origin_blockers = origin_tasks_blockers(&tx)?;
+        if !locked_origin_blockers.is_empty() {
+            return Err(origin_tasks_blocked_error(&locked_origin_blockers));
+        }
+        let backup_conn = Connection::open_with_flags(
+            &backup_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(db_error)?;
+        let live_digest = logical_db_digest(&tx)?;
+        let backup_digest = logical_db_digest(&backup_conn)?;
+        drop(backup_conn);
+        if live_digest != backup_digest {
+            return Err(LearningError::new(
+                "MIGRATION_CONCURRENT_WRITE",
+                super::LearningErrorKind::Conflict,
+                format!(
+                    "{} was modified by a concurrent writer after its recovery backup was \
+                     captured; refusing to delete history absent from {}",
+                    db_path.display(),
+                    backup_path.display()
+                ),
+            ));
         }
 
         // Collect task candidates in Rust: the candidate payload carries
@@ -1958,7 +2217,10 @@ impl LearningStore {
             .map_err(db_error)?;
 
         tx.execute_batch(
-            "DROP TABLE IF EXISTS task_events; \
+            "DROP INDEX IF EXISTS candidates_status_updated_idx; \
+             DROP INDEX IF EXISTS task_events_event_seq_idx; \
+             DROP INDEX IF EXISTS qualification_history_state_idx; \
+             DROP TABLE IF EXISTS task_events; \
              DROP TABLE IF EXISTS event_clock; \
              DROP TABLE IF EXISTS migrate_task_ids;",
         )

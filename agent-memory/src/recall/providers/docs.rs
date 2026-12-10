@@ -161,7 +161,13 @@ fn scan(request: &DocsRequest<'_>) -> SourceOutcome {
         let file_title = crate::recall::docs::file_title(&rel, body);
         // One file hash per file, not one per chunk: a 4 MiB file scanned in
         // 4 KiB chunks would otherwise hash the same bytes a thousand times.
-        let file_sha = file_sha256_streaming(&path).ok();
+        // A truncated read keeps the streaming full-file hash (the bytes in
+        // hand are only the prefix); an untruncated read hashes them directly.
+        let file_sha = if truncated {
+            file_sha256_streaming(&path).ok()
+        } else {
+            Some(sha256_hex(&bytes))
+        };
         let modified = std::fs::metadata(&path)
             .and_then(|meta| meta.modified())
             .ok()
@@ -213,11 +219,11 @@ fn scan(request: &DocsRequest<'_>) -> SourceOutcome {
                 sort_id: format!("{rel}#{}", chunk.start),
                 related: Vec::new(),
                 exact: None,
-                        scan_meta: Some(ScanMeta {
-                            role: ROLE_DOC,
-                            kind: UNIT_KIND_TEXT,
-                            session_kind: SESSION_KIND_UNKNOWN,
-                        }),
+                scan_meta: Some(ScanMeta {
+                    role: ROLE_DOC,
+                    kind: UNIT_KIND_TEXT,
+                    session_kind: SESSION_KIND_UNKNOWN,
+                }),
             });
         }
     }
@@ -249,11 +255,17 @@ fn scan(request: &DocsRequest<'_>) -> SourceOutcome {
         let mut budget = Map::new();
         match reason {
             StopReason::Bytes => {
-                budget.insert("reason".into(), Value::String(codes::BUDGET_BYTES.to_string()));
+                budget.insert(
+                    "reason".into(),
+                    Value::String(codes::BUDGET_BYTES.to_string()),
+                );
                 budget.insert("consumed_bytes".into(), Value::from(consumed));
             }
             StopReason::Time => {
-                budget.insert("reason".into(), Value::String(codes::BUDGET_TIME.to_string()));
+                budget.insert(
+                    "reason".into(),
+                    Value::String(codes::BUDGET_TIME.to_string()),
+                );
                 budget.insert(
                     "elapsed_ms".into(),
                     Value::from(started.elapsed().as_millis() as u64),

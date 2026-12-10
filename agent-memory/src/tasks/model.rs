@@ -13,8 +13,16 @@ pub const RUN_STATES: [&str; 5] = ["waiting", "running", "stopped", "failed", "u
 pub const FRESHNESS: [&str; 3] = ["fresh", "stale", "source-unavailable"];
 
 /// Kinds the store understands; anything else is rejected at ingest.
-pub const EVENT_KINDS: [&str; 8] =
-    ["start", "end", "heartbeat", "claim", "accept", "abandon", "artifact", "observe"];
+pub const EVENT_KINDS: [&str; 8] = [
+    "start",
+    "end",
+    "heartbeat",
+    "claim",
+    "accept",
+    "abandon",
+    "artifact",
+    "observe",
+];
 
 /// One identity-bearing observation. `(source, event_id)` makes replay
 /// idempotent: the same observation delivered twice is ingested once.
@@ -176,7 +184,7 @@ impl SourceStatus {
 
 /// An activity observed without an explicit task binding. Listed, never
 /// promoted into a task.
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, Hash)]
 pub struct UnboundActivity {
     pub source: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -261,7 +269,6 @@ struct TaskRecord {
     parent_task_id: Option<String>,
     acceptance: String,
     runs: BTreeMap<String, RunRecord>,
-    events: Vec<Event>,
 }
 
 #[derive(Clone, Default)]
@@ -299,80 +306,16 @@ fn stable_run_id(task_id: &str, execution_id: &str) -> String {
     out
 }
 
-/// Minimal SHA-256 (no external dependency; only used for opaque run ids).
+/// Standard SHA-256 via the `sha2` crate (already a dependency; the previous
+/// hand-rolled implementation mis-indexed the round constants and produced
+/// non-standard digests). Only used for opaque run ids.
 fn sha256_hex(data: &[u8]) -> [u8; 32] {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let bitlen = (data.len() as u64) * 8;
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bitlen.to_be_bytes());
-    for chunk in msg.chunks(64) {
-        let mut w = [0u32; 64];
-        for (i, word) in chunk.chunks(4).enumerate() {
-            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
-            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
-        for &wi in &w {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[wi as usize % 64])
-                .wrapping_add(wi);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
-    }
-    let mut out = [0u8; 32];
-    for (i, word) in h.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(data);
+    let mut digest = [0u8; 32];
+    digest.copy_from_slice(&hasher.finalize());
+    digest
 }
 
 /// Line-level redaction for registration hints (defence in depth; sources
@@ -412,12 +355,13 @@ impl TaskStore {
                 parent_task_id: None,
                 acceptance: "unclaimed".to_string(),
                 runs: BTreeMap::new(),
-                events: Vec::new(),
             });
         for alias in aliases {
             let key = format!("{source}:{alias}");
             if !self.aliases.contains_key(&key) {
-                self.aliases.entry(key).or_insert_with(|| task_id.to_string());
+                self.aliases
+                    .entry(key)
+                    .or_insert_with(|| task_id.to_string());
                 if !task.aliases.iter().any(|a| a == alias) {
                     task.aliases.push(alias.clone());
                 }
@@ -444,7 +388,11 @@ impl TaskStore {
     /// Merge events. Duplicate delivery is a no-op; unknown kinds are
     /// rejected rather than silently dropped.
     pub fn ingest(&mut self, events: &[Event]) -> IngestCounts {
-        let mut counts = IngestCounts { added: 0, duplicated: 0, rejected: 0 };
+        let mut counts = IngestCounts {
+            added: 0,
+            duplicated: 0,
+            rejected: 0,
+        };
         for event in events {
             if !EVENT_KINDS.contains(&event.kind.as_str()) {
                 counts.rejected += 1;
@@ -463,15 +411,41 @@ impl TaskStore {
 
     pub fn project(&self) -> TasksView {
         let mut ordered: Vec<&Event> = self.events.values().collect();
-        ordered.sort_by(|a, b| {
-            (a.ts, a.seq, &a.event_id).cmp(&(b.ts, b.seq, &b.event_id))
-        });
+        ordered.sort_by(|a, b| (a.ts, a.seq, &a.event_id).cmp(&(b.ts, b.seq, &b.event_id)));
 
         let mut unbound: Vec<UnboundActivity> = Vec::new();
-        let mut records: BTreeMap<String, TaskRecord> = self.tasks.clone();
+        let mut seen_unbound: std::collections::HashSet<UnboundActivity> =
+            std::collections::HashSet::new();
+        // Only the mutable projection state is cloned: the event bodies are
+        // never copied (the previous code cloned the whole `BTreeMap` and then
+        // every `Event` into `record.events`).
+        let mut records: BTreeMap<String, TaskRecord> = self
+            .tasks
+            .iter()
+            .map(|(task_id, task)| {
+                (
+                    task_id.clone(),
+                    TaskRecord {
+                        aliases: task.aliases.clone(),
+                        title_hint: task.title_hint.clone(),
+                        owner: task.owner.clone(),
+                        actors: Vec::new(),
+                        parent_task_id: task.parent_task_id.clone(),
+                        acceptance: task.acceptance.clone(),
+                        runs: BTreeMap::new(),
+                    },
+                )
+            })
+            .collect();
+        // Per-task observation facts (what `record.events` used to provide):
+        // the newest timestamp and the set of contributing sources.
+        let mut newest: BTreeMap<String, i64> = BTreeMap::new();
+        let mut sources: BTreeMap<String, std::collections::BTreeSet<&'static str>> =
+            BTreeMap::new();
 
         for event in &ordered {
-            let Some(task_id) = self.resolve_task(&event.task_ref.clone().unwrap_or_default(), event.source)
+            let Some(task_id) =
+                self.resolve_task(&event.task_ref.clone().unwrap_or_default(), event.source)
             else {
                 if let Some(task_ref) = &event.task_ref {
                     let marker = UnboundActivity {
@@ -483,14 +457,22 @@ impl TaskStore {
                         session_id: event.session_id.clone(),
                         note: "unbound activity; explicit association required".to_string(),
                     };
-                    if !unbound.contains(&marker) {
+                    if seen_unbound.insert(marker.clone()) {
                         unbound.push(marker);
                     }
                 }
                 continue;
             };
+            newest
+                .entry(task_id.clone())
+                .and_modify(|current| *current = (*current).max(event.ts))
+                .or_insert(event.ts);
+            sources
+                .entry(task_id.clone())
+                .or_default()
+                .insert(event.source);
             let record = records.get_mut(&task_id).expect("registered task");
-            record.events.push(Event::clone(event));            match event.kind.as_str() {
+            match event.kind.as_str() {
                 "claim" => {
                     record.acceptance = "claimed".to_string();
                     if let Some(actor) = event.meta.get("actor").and_then(|v| v.as_str()) {
@@ -554,7 +536,11 @@ impl TaskStore {
                     }
                     run.outcome = event.outcome.clone();
                     if matches!(
-                        event.outcome.as_deref().map(str::to_ascii_lowercase).as_deref(),
+                        event
+                            .outcome
+                            .as_deref()
+                            .map(str::to_ascii_lowercase)
+                            .as_deref(),
                         Some("failed" | "error" | "timeout" | "crash" | "killed")
                     ) {
                         run.failed = true;
@@ -613,10 +599,10 @@ impl TaskStore {
                 });
             }
             runs.sort_by_key(|r| (r.started.unwrap_or(0), r.run_id.clone()));
-            let newest = record.events.iter().map(|e| e.ts).max().unwrap_or(0);
-            let freshness = if record.events.is_empty() {
+            let newest_ts = newest.get(task_id).copied().unwrap_or(0);
+            let freshness = if !sources.contains_key(task_id) {
                 "source-unavailable"
-            } else if newest == 0 || self.now - newest > self.window {
+            } else if newest_ts == 0 || self.now - newest_ts > self.window {
                 "stale"
             } else {
                 "fresh"
@@ -645,23 +631,20 @@ impl TaskStore {
                 observation: ObservationView {
                     at: self.now,
                     freshness: freshness.to_string(),
-                    sources: {
-                        let mut sources: Vec<String> = record
-                            .events
-                            .iter()
-                            .map(|e| e.source.to_string())
-                            .collect();
-                        sources.sort();
-                        sources.dedup();
-                        sources
-                    },
+                    sources: sources
+                        .get(task_id)
+                        .map(|set| set.iter().map(|source| source.to_string()).collect())
+                        .unwrap_or_default(),
                     authority: OBSERVER_AUTHORITY.to_string(),
                 },
                 runs,
             });
         }
         tasks.sort_by(|a, b| a.task_id.cmp(&b.task_id));
-        TasksView { tasks, unbound_activities: unbound }
+        TasksView {
+            tasks,
+            unbound_activities: unbound,
+        }
     }
 }
 
@@ -692,4 +675,63 @@ fn combine_run_states(states: &[String]) -> &'static str {
         }
     }
     "waiting"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex(data: &[u8]) -> String {
+        sha256_hex(data)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    /// FIPS 180-4 one-block vector.
+    #[test]
+    fn sha256_matches_standard_vectors() {
+        assert_eq!(
+            hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    /// FIPS 180-4 two-block vector (exercises the message schedule, the part
+    /// the hand-rolled code corrupted via `K[wi % 64]`).
+    #[test]
+    fn sha256_matches_the_two_block_vector() {
+        assert_eq!(
+            hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    /// A multi-block, non-multiple-of-64 input: the length padding must land
+    /// in the third block, not wrap.
+    #[test]
+    fn sha256_matches_a_long_multiblock_vector() {
+        let input = "a".repeat(1_000);
+        assert_eq!(
+            hex(input.as_bytes()),
+            "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3"
+        );
+    }
+
+    #[test]
+    fn stable_run_id_is_deterministic_hex() {
+        let a = stable_run_id("kanban:k1", "kanban-run-1");
+        let b = stable_run_id("kanban:k1", "kanban-run-1");
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 24);
+        assert!(a
+            .chars()
+            .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase()));
+        assert_ne!(a, stable_run_id("kanban:k1", "kanban-run-2"));
+        assert_ne!(a, stable_run_id("kanban:k2", "kanban-run-1"));
+    }
 }

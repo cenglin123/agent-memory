@@ -48,19 +48,18 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::types::Value as SqlValue;
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 
 use crate::archive::{
     attachment_id, hex_sha256, new_id, now_ms, Archive, ArchiveError, AttachmentCounts,
     AttachmentState, Manifest, ManifestAttachment, ManifestObject, ManifestSource,
     SourceFingerprint, SourceState, StorageHint, ATTACHMENT_SOURCE_KIND,
-    ATTACHMENT_STATUS_ARCHIVED, ATTACHMENT_STATUS_EXTERNAL_REFERENCE,
-    ATTACHMENT_STATUS_MISSING, ATTACHMENT_STATUS_OUT_OF_BOUNDS,
-    ATTACHMENT_STATUS_OVER_LIMIT, ATTACHMENT_STATUS_PATH_TRAVERSAL,
-    ATTACHMENT_STATUS_READ_FAILED, ATTACHMENT_STATUS_RECORD_MISMATCH,
-    ATTACHMENT_STATUS_SOURCE_MISSING, ATTACHMENT_STATUS_UNAUTHORIZED,
-    ATTACHMENT_STATUS_UNSUPPORTED_REFERENCE, MANIFEST_SCHEMA,
+    ATTACHMENT_STATUS_ARCHIVED, ATTACHMENT_STATUS_EXTERNAL_REFERENCE, ATTACHMENT_STATUS_MISSING,
+    ATTACHMENT_STATUS_OUT_OF_BOUNDS, ATTACHMENT_STATUS_OVER_LIMIT,
+    ATTACHMENT_STATUS_PATH_TRAVERSAL, ATTACHMENT_STATUS_READ_FAILED,
+    ATTACHMENT_STATUS_RECORD_MISMATCH, ATTACHMENT_STATUS_SOURCE_MISSING,
+    ATTACHMENT_STATUS_UNAUTHORIZED, ATTACHMENT_STATUS_UNSUPPORTED_REFERENCE, MANIFEST_SCHEMA,
 };
 use crate::capture::canonical_key;
 use crate::error::AppError;
@@ -70,6 +69,12 @@ use crate::SUPPORTED_PROVIDERS;
 /// Default per-reference size limit (32 MiB). A reference larger than this is
 /// `over_limit` and writes no object; callers may raise or lower it per request.
 pub const DEFAULT_MAX_ATTACHMENT_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Container ceiling for pointer-based reads. The located value's own `limit`
+/// still governs the archived bytes (the exact check runs on the extracted
+/// content); this bound exists only so a forged container length cannot make
+/// the resolver allocate an unbounded buffer before it ever sees the value.
+const MAX_CONTAINER_BYTES: u64 = 256 * 1024 * 1024;
 
 /// SQLite busy timeout for read-only reference resolution.
 const SQLITE_BUSY_TIMEOUT_MS: u64 = 250;
@@ -230,9 +235,7 @@ pub fn capture_attachment(
             request.target
         )));
     }
-    if request.record_sha256.is_some()
-        && !matches!(request.content_ref, ContentRef::Jsonl { .. })
-    {
+    if request.record_sha256.is_some() && !matches!(request.content_ref, ContentRef::Jsonl { .. }) {
         return Err(ArchiveError::Corrupt(
             "recordSha256 only applies to jsonl references".to_string(),
         ));
@@ -299,8 +302,11 @@ pub fn capture_attachment(
                 ));
             } else {
                 let mut cursor = Cursor::new(content);
-                let (sha, written, is_new, _) =
-                    archive.put_object_stream_encoded(&mut cursor, limit, StorageHint::Compressible)?;
+                let (sha, written, is_new, _) = archive.put_object_stream_encoded(
+                    &mut cursor,
+                    limit,
+                    StorageHint::Compressible,
+                )?;
                 archive.verify_object_stream(&sha)?;
                 status = ATTACHMENT_STATUS_ARCHIVED.to_string();
                 sha256 = Some(sha);
@@ -322,7 +328,8 @@ pub fn capture_attachment(
                 ));
             } else {
                 let mut file = File::open(&path).map_err(|e| AppError::io(&path, e))?;
-                match archive.put_object_stream_encoded(&mut file, limit, StorageHint::Compressible) {
+                match archive.put_object_stream_encoded(&mut file, limit, StorageHint::Compressible)
+                {
                     Ok((sha, written, is_new, _)) => {
                         archive.verify_object_stream(&sha)?;
                         status = ATTACHMENT_STATUS_ARCHIVED.to_string();
@@ -529,13 +536,18 @@ fn plan_inner(
                 *len,
                 pointer,
                 request.record_sha256.as_deref(),
+                limit,
             )?;
             if want_file {
                 let base = roots.first().expect("roots checked by caller");
                 file_plan(located, base, roots, limit)
             } else {
-                let mode = if pointer.is_empty() { "record" } else { "content" };
-                content_plan(located, mode)
+                let mode = if pointer.is_empty() {
+                    "record"
+                } else {
+                    "content"
+                };
+                content_plan(located, mode, limit)
             }
         }
         ContentRef::Sqlite {
@@ -544,7 +556,7 @@ fn plan_inner(
             column,
             pointer,
         } => {
-            let located = locate_sqlite(source, table, id, column, pointer)?;
+            let located = locate_sqlite(source, table, id, column, pointer, limit)?;
             if want_file {
                 let base = roots.first().expect("roots checked by caller");
                 file_plan(located, base, roots, limit)
@@ -552,8 +564,8 @@ fn plan_inner(
                 // `content_plan` overwrites the mode for raw blobs; a raw blob
                 // stays a blob, text stays a sqlite column value.
                 match &located {
-                    Located::Raw(_) => content_plan(located, "sqlite_blob"),
-                    Located::Text(_) => content_plan(located, "sqlite_text"),
+                    Located::Raw(_) => content_plan(located, "sqlite_blob", limit),
+                    Located::Text(_) => content_plan(located, "sqlite_text", limit),
                 }
             }
         }
@@ -573,8 +585,9 @@ fn plan_inner(
         ContentRef::File { rel_path, pointer } => {
             let base = roots.first().expect("roots checked by caller");
             let json_path = resolve_path_with_base(rel_path, base, roots)?;
-            let meta = fs::metadata(&json_path)
-                .map_err(|e| Failure::new(ATTACHMENT_STATUS_READ_FAILED, io_message(&json_path, &e)))?;
+            let meta = fs::metadata(&json_path).map_err(|e| {
+                Failure::new(ATTACHMENT_STATUS_READ_FAILED, io_message(&json_path, &e))
+            })?;
             if meta.len() > limit {
                 return Err(Failure::new(
                     ATTACHMENT_STATUS_OVER_LIMIT,
@@ -604,10 +617,7 @@ fn plan_inner(
                     other => {
                         return Err(Failure::new(
                             ATTACHMENT_STATUS_UNSUPPORTED_REFERENCE,
-                            format!(
-                                "pointer resolves to {}, not a string",
-                                json_kind(other)
-                            ),
+                            format!("pointer resolves to {}, not a string", json_kind(other)),
                         ))
                     }
                 }
@@ -618,14 +628,14 @@ fn plan_inner(
                 // reference value: one rule, no part-directory special case.
                 file_plan(located, base, roots, limit)
             } else {
-                content_plan(located, "file_json")
+                content_plan(located, "file_json", limit)
             }
         }
     }
 }
 
 /// Archive the bytes a reference locates (`target = "content"`).
-fn content_plan(located: Located, read_mode: &'static str) -> Result<Plan, Failure> {
+fn content_plan(located: Located, read_mode: &'static str, limit: u64) -> Result<Plan, Failure> {
     match located {
         Located::Raw(bytes) => {
             let media_type = detect_media_type(&bytes);
@@ -637,7 +647,7 @@ fn content_plan(located: Located, read_mode: &'static str) -> Result<Plan, Failu
         }
         Located::Text(text) => match classify_uri(&text) {
             Some(UriKind::Data) => {
-                let (media_type, bytes) = parse_data_uri(&text)?;
+                let (media_type, bytes) = parse_data_uri(&text, limit)?;
                 Ok(Plan::Content {
                     bytes,
                     read_mode: "inline_base64",
@@ -742,7 +752,28 @@ fn locate_jsonl(
     len: u32,
     pointer: &str,
     expected_record_sha: Option<&str>,
+    limit: u64,
 ) -> Result<Located, Failure> {
+    // Bound the allocation before it exists: a forged record length used to
+    // allocate the whole buffer first and only then fail with `over_limit`.
+    // An empty pointer archives the record itself, so `limit` bounds it
+    // directly; with a pointer the record is only the container — a container
+    // above the ceiling is rejected before the read, and the located value
+    // still faces the exact `limit` check on its own bytes below.
+    let container_limit = if pointer.is_empty() {
+        limit
+    } else {
+        MAX_CONTAINER_BYTES
+    };
+    if u64::from(len) > container_limit {
+        return Err(Failure::new(
+            ATTACHMENT_STATUS_OVER_LIMIT,
+            format!(
+                "record is {len} bytes, over the {container_limit}-byte limit; nothing archived"
+            ),
+        )
+        .with_observed(u64::from(len)));
+    }
     let meta = fs::metadata(source).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => Failure::new(
             ATTACHMENT_STATUS_SOURCE_MISSING,
@@ -818,6 +849,7 @@ fn locate_sqlite(
     id: &str,
     column: &str,
     pointer: &str,
+    limit: u64,
 ) -> Result<Located, Failure> {
     let meta = fs::metadata(source).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => Failure::new(
@@ -834,18 +866,68 @@ fn locate_sqlite(
     }
     validate_ident(table)?;
     validate_ident(column)?;
-    let connection = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|e| {
-            Failure::new(
-                ATTACHMENT_STATUS_READ_FAILED,
-                format!("sqlite open (read-only) failed: {e}"),
-            )
-        })?;
+    let connection = crate::grounding::tcf::open_host_sqlite_readonly(source).map_err(|e| {
+        Failure::new(
+            ATTACHMENT_STATUS_READ_FAILED,
+            format!("sqlite open (read-only) failed: {e}"),
+        )
+    })?;
     let _ = connection.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS));
-    let sql = format!(
-        "SELECT \"{column}\" FROM \"{table}\" WHERE \"id\" = ?1 LIMIT 1"
-    );
-    let row: Option<SqlValue> = connection
+    // One deferred read transaction holds a single snapshot for the size probe
+    // and the value read. Probing in one statement and fetching in another let
+    // a live writer swap a small value for a huge one between the two reads —
+    // the probe passed, the fetch materialized an unbounded cell.
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|e| classify_sqlite_error(&e))?;
+    // Size probe before the value read: `octet_length(x)` (SQLite 3.43+, the
+    // bundled build is newer) answers through the `Column` length fast path —
+    // it never loads or casts the value, so a multi-gigabyte TEXT/BLOB cell is
+    // rejected before a single byte is materialized. The old
+    // `length(CAST(x AS BLOB))` loaded and converted the whole cell first,
+    // which defeated the point of probing. A direct (pointerless) value is
+    // the attachment itself, so the probe rejects at `limit`; a container for
+    // pointer extraction is held to the container ceiling instead, and the
+    // extracted string faces the exact `limit` check on its own bytes
+    // afterwards.
+    let probe_limit = if pointer.is_empty() {
+        limit
+    } else {
+        MAX_CONTAINER_BYTES
+    };
+    let size_sql =
+        format!("SELECT octet_length(\"{column}\") FROM \"{table}\" WHERE \"id\" = ?1 LIMIT 1");
+    let value_size: Option<Option<i64>> = transaction
+        .query_row(&size_sql, [id], |row| row.get(0))
+        .optional()
+        .map_err(|e| classify_sqlite_error(&e))?;
+    match value_size {
+        None => {
+            return Err(Failure::new(
+                ATTACHMENT_STATUS_MISSING,
+                format!("sqlite row not found: table={table} id={id}"),
+            ));
+        }
+        Some(None) => {
+            return Err(Failure::new(
+                ATTACHMENT_STATUS_MISSING,
+                format!("sqlite column is NULL: table={table} id={id} column={column}"),
+            ));
+        }
+        Some(Some(size)) if size < 0 => {}
+        Some(Some(size)) if u64::try_from(size).unwrap_or(u64::MAX) > probe_limit => {
+            return Err(Failure::new(
+                ATTACHMENT_STATUS_OVER_LIMIT,
+                format!(
+                    "sqlite value is {size} bytes, over the {probe_limit}-byte limit; nothing archived"
+                ),
+            )
+            .with_observed(size.max(0) as u64));
+        }
+        Some(Some(_)) => {}
+    }
+    let sql = format!("SELECT \"{column}\" FROM \"{table}\" WHERE \"id\" = ?1 LIMIT 1");
+    let row: Option<SqlValue> = transaction
         .query_row(&sql, [id], |row| row.get(0))
         .optional()
         .map_err(|e| classify_sqlite_error(&e))?;
@@ -1058,11 +1140,7 @@ fn normalize_tags(raw: &[String]) -> Vec<String> {
 }
 
 /// Resolve a reference value against `base` while enforcing the root boundary.
-fn resolve_path_with_base(
-    value: &str,
-    base: &Path,
-    roots: &[PathBuf],
-) -> Result<PathBuf, Failure> {
+fn resolve_path_with_base(value: &str, base: &Path, roots: &[PathBuf]) -> Result<PathBuf, Failure> {
     if value.is_empty() {
         return Err(Failure::new(
             ATTACHMENT_STATUS_UNSUPPORTED_REFERENCE,
@@ -1119,10 +1197,7 @@ fn resolve_path_with_base(
             }
             // Symlinks / junctions must not carry the read outside the roots.
             let canonical = fs::canonicalize(&normalized).map_err(|e| {
-                Failure::new(
-                    ATTACHMENT_STATUS_READ_FAILED,
-                    io_message(&normalized, &e),
-                )
+                Failure::new(ATTACHMENT_STATUS_READ_FAILED, io_message(&normalized, &e))
             })?;
             let canonical_ok = roots.iter().any(|root| {
                 let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
@@ -1177,7 +1252,10 @@ fn lexical_relative(path: &Path) -> Result<PathBuf, Failure> {
             Component::RootDir | Component::Prefix(_) => {
                 return Err(Failure::new(
                     ATTACHMENT_STATUS_OUT_OF_BOUNDS,
-                    format!("rooted component inside a relative path: {}", path.display()),
+                    format!(
+                        "rooted component inside a relative path: {}",
+                        path.display()
+                    ),
                 ))
             }
         }
@@ -1210,7 +1288,10 @@ fn lexical_absolute(path: &Path) -> Result<PathBuf, Failure> {
     if !out.is_absolute() {
         return Err(Failure::new(
             ATTACHMENT_STATUS_OUT_OF_BOUNDS,
-            format!("path is not absolute after normalization: {}", path.display()),
+            format!(
+                "path is not absolute after normalization: {}",
+                path.display()
+            ),
         ));
     }
     Ok(out)
@@ -1259,11 +1340,13 @@ fn is_under(child: &Path, root: &Path) -> bool {
 // ---------------------------------------------------------------------------
 
 fn classify_uri(value: &str) -> Option<UriKind> {
-    let lower = value.to_ascii_lowercase();
-    if lower.starts_with("data:") {
+    // Prefix checks on slices: the payload of a data URI can be tens of
+    // megabytes, and lowercasing the whole value just to test two short
+    // prefixes used to clone every byte of it.
+    if value.len() >= 5 && value.as_bytes()[..5].eq_ignore_ascii_case(b"data:") {
         return Some(UriKind::Data);
     }
-    if lower.starts_with("file://") {
+    if value.len() >= 7 && value.as_bytes()[..7].eq_ignore_ascii_case(b"file://") {
         return Some(UriKind::File);
     }
     if let Some(index) = value.find("://") {
@@ -1291,7 +1374,7 @@ fn file_url_to_path(value: &str) -> String {
     rest.to_string()
 }
 
-fn parse_data_uri(value: &str) -> Result<(String, Vec<u8>), Failure> {
+fn parse_data_uri(value: &str, limit: u64) -> Result<(String, Vec<u8>), Failure> {
     let rest = &value["data:".len()..];
     let (meta, data) = rest.split_once(',').ok_or_else(|| {
         Failure::new(
@@ -1299,11 +1382,43 @@ fn parse_data_uri(value: &str) -> Result<(String, Vec<u8>), Failure> {
             "data URI has no comma separator",
         )
     })?;
-    if !meta.to_ascii_lowercase().contains(";base64") {
+    // No clone: the header is small but the same rule keeps this allocation
+    // free for pathological inputs.
+    let is_base64 = meta
+        .split(';')
+        .any(|part| part.eq_ignore_ascii_case("base64"));
+    if !is_base64 {
         return Err(Failure::new(
             ATTACHMENT_STATUS_UNSUPPORTED_REFERENCE,
             "only base64 data URIs are archived (percent-encoded payloads are not decoded)",
         ));
+    }
+    // Bound the decode before it allocates, with the EXACT decoded length:
+    // trailing `=` padding removes bits the naive `len/4*3` floor counted as
+    // full output bytes. That floor rejected legal payloads at the boundary —
+    // a 2-byte payload (`AA==`) decoded to 2 but was judged as 3, and an
+    // exactly-32-MiB attachment was judged one byte over the limit. Padding
+    // characters are simply excluded from the payload count; the decoder
+    // below still rejects any `=` that is followed by data, so the count is
+    // exact for every payload that decodes at all.
+    let encoded = data.len() as u64;
+    let mut data_chars = 0u64;
+    for byte in data.bytes() {
+        if byte.is_ascii_whitespace() || byte == b'=' {
+            continue;
+        }
+        data_chars += 1;
+    }
+    let decoded_len = data_chars * 6 / 8;
+    if decoded_len > limit {
+        return Err(Failure::new(
+            ATTACHMENT_STATUS_OVER_LIMIT,
+            format!(
+                "data URI payload decodes to {decoded_len} bytes, over the \
+                 {limit}-byte limit; nothing archived"
+            ),
+        )
+        .with_observed(encoded));
     }
     let media_type = meta
         .split(';')
@@ -1409,9 +1524,7 @@ fn read_head(path: &Path, max: u64) -> Result<Vec<u8>, ArchiveError> {
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn source_fingerprint(
-    path: &Path,
-) -> Result<(SourceFingerprint, String), ArchiveError> {
+fn source_fingerprint(path: &Path) -> Result<(SourceFingerprint, String), ArchiveError> {
     match fs::metadata(path) {
         Ok(_) => Ok((crate::capture::fingerprint(path)?, "present".to_string())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((
@@ -1446,5 +1559,89 @@ fn describe_ref(content_ref: &ContentRef) -> String {
         } => format!("sqlite:{table}[id={id}].{column}#{pointer}"),
         ContentRef::File { rel_path, pointer } => format!("file:{rel_path}#{pointer}"),
         ContentRef::Sidecar { rel_path } => format!("sidecar:{rel_path}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The SQLite size probe answers exact BYTE counts for multi-byte UTF-8
+    /// TEXT and BLOB cells without materializing them, and an oversized cell
+    /// is rejected on the probe alone. The old probe
+    /// `length(CAST(x AS BLOB))` loaded and converted the whole cell just to
+    /// measure it; `octet_length` (SQLite 3.43+, the bundled build is newer)
+    /// answers through the column length fast path.
+    #[test]
+    fn the_sqlite_probe_answers_exact_bytes_and_intercepts_oversized_values() {
+        // The probe SQL relies on `octet_length`, added in SQLite 3.43.
+        let mut parts = rusqlite::version().split('.');
+        let major: u32 = parts.next().unwrap().parse().unwrap();
+        let minor: u32 = parts.next().unwrap().parse().unwrap();
+        assert!(
+            (major, minor) >= (3, 43),
+            "bundled sqlite {} lacks octet_length",
+            rusqlite::version()
+        );
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = dir.path().join("probe.db");
+        // 7 CJK characters, 3 UTF-8 bytes each = 21 bytes (not 7 — the probe
+        // is byte-exact, never character-exact).
+        let chinese = "你好，聊天记录";
+        assert_eq!(chinese.len(), 21);
+        let blob: Vec<u8> = b"\x89PNG\r\n\x1a\nbinary\x00\x01\x02".to_vec();
+        {
+            let connection = rusqlite::Connection::open(&db).expect("open fixture");
+            connection
+                .execute_batch("CREATE TABLE part (id TEXT PRIMARY KEY, data TEXT, raw BLOB);")
+                .expect("fixture schema");
+            connection
+                .execute(
+                    "INSERT INTO part (id, data, raw) VALUES (?1, ?2, ?3)",
+                    rusqlite::params!["p_cn", chinese, blob],
+                )
+                .expect("fixture row");
+            connection
+                .execute(
+                    "INSERT INTO part (id, data, raw) VALUES (?1, ?2, ?3)",
+                    rusqlite::params!["p_big", "x".repeat(8192), vec![7u8; 8192]],
+                )
+                .expect("oversized fixture row");
+        }
+
+        // Multi-byte TEXT below the limit: located, byte-exact.
+        let text = match locate_sqlite(&db, "part", "p_cn", "data", "", 64) {
+            Ok(Located::Text(text)) => text,
+            Ok(Located::Raw(_)) => panic!("a text column must locate as text"),
+            Err(failure) => panic!(
+                "multi-byte text must locate: {} {}",
+                failure.status, failure.error
+            ),
+        };
+        assert_eq!(text.len(), 21, "the probe is byte-exact for UTF-8 text");
+        assert_eq!(text, chinese);
+        // BLOB below the limit: exact bytes.
+        let located = match locate_sqlite(&db, "part", "p_cn", "raw", "", 64) {
+            Ok(Located::Raw(bytes)) => bytes,
+            Ok(Located::Text(_)) => panic!("a blob column must locate as raw bytes"),
+            Err(failure) => panic!("a blob must locate: {} {}", failure.status, failure.error),
+        };
+        assert_eq!(located, blob);
+        // An oversized TEXT cell is rejected on the probe alone, with the
+        // exact byte length as the observed size.
+        let failure = match locate_sqlite(&db, "part", "p_big", "data", "", 1024) {
+            Err(failure) => failure,
+            Ok(_) => panic!("the oversized text must be intercepted by the probe"),
+        };
+        assert_eq!(failure.status, ATTACHMENT_STATUS_OVER_LIMIT);
+        assert_eq!(failure.observed_bytes, 8192);
+        // The same for an oversized BLOB cell.
+        let failure = match locate_sqlite(&db, "part", "p_big", "raw", "", 1024) {
+            Err(failure) => failure,
+            Ok(_) => panic!("the oversized blob must be intercepted by the probe"),
+        };
+        assert_eq!(failure.status, ATTACHMENT_STATUS_OVER_LIMIT);
+        assert_eq!(failure.observed_bytes, 8192);
     }
 }

@@ -10,7 +10,9 @@ use agent_memory::archive::{Archive, Manifest};
 use agent_memory::capture::capture_source;
 use agent_memory::recall::config::load_config;
 use agent_memory::recall::contract::codes;
-use agent_memory::recall::graph::{RELATED_MAX_HOPS, RELATED_NODES_PER_HIT, RELATED_NODES_PER_SOURCE};
+use agent_memory::recall::graph::{
+    RELATED_MAX_HOPS, RELATED_NODES_PER_HIT, RELATED_NODES_PER_SOURCE,
+};
 use agent_memory::recall::read::{memory_read, ReadRequest, ReadResponse};
 use agent_memory::recall::search::{memory_search, SearchRequest, SearchResponse};
 use serde_json::{json, Value};
@@ -151,7 +153,8 @@ fn set_record_access(fixture: &Fixture, marker: &str, labels: &[&str]) -> usize 
         if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
             continue;
         }
-        let mut manifest: Manifest = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let mut manifest: Manifest =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         let mut changed = false;
         for record in &mut manifest.records {
             let (_, object) = support::read_object_file(&fixture.root, &record.object);
@@ -200,7 +203,11 @@ fn turn_context_returns_the_whole_turn_and_every_segment_reads_back() {
 
     let page = search(&config, json!({"query": "targetonly"}));
     assert_eq!(page.results.len(), 1, "{:?}", titles(&page.results));
-    assert!(page.results[0].title.ends_with("line 5"), "{}", page.results[0].title);
+    assert!(
+        page.results[0].title.ends_with("line 5"),
+        "{}",
+        page.results[0].title
+    );
     let as_json = serde_json::to_value(&page).unwrap();
     assert!(as_json["results"][0].get("related").is_none());
 
@@ -231,7 +238,8 @@ fn turn_context_returns_the_whole_turn_and_every_segment_reads_back() {
         assert_eq!(back.text.as_deref(), Some(segment.text.as_str()));
         assert_eq!(back.range_sha256.as_ref(), Some(&segment.range_sha256));
         assert_eq!(
-            back.text_range, Some(segment.text_range),
+            back.text_range,
+            Some(segment.text_range),
             "a segment ref must address exactly its own text range"
         );
     }
@@ -369,10 +377,22 @@ fn related_reports_adjacent_turns_for_one_and_two_hops() {
     let related = &one.results[0].related;
     let names: Vec<&str> = related.iter().map(|item| item.title.as_str()).collect();
     assert_eq!(related.len(), 3, "{names:?}");
-    assert!(names.iter().any(|title| title.ends_with("line 2")), "{names:?}");
-    assert!(names.iter().any(|title| title.ends_with("line 5")), "{names:?}");
-    assert!(names.iter().any(|title| title.ends_with("line 6")), "{names:?}");
-    assert!(!names.iter().any(|title| title.ends_with("line 8")), "{names:?}");
+    assert!(
+        names.iter().any(|title| title.ends_with("line 2")),
+        "{names:?}"
+    );
+    assert!(
+        names.iter().any(|title| title.ends_with("line 5")),
+        "{names:?}"
+    );
+    assert!(
+        names.iter().any(|title| title.ends_with("line 6")),
+        "{names:?}"
+    );
+    assert!(
+        !names.iter().any(|title| title.ends_with("line 8")),
+        "{names:?}"
+    );
     for item in related {
         assert_eq!(item.edge, "next");
         assert_eq!(item.hops, 1);
@@ -393,7 +413,10 @@ fn related_reports_adjacent_turns_for_one_and_two_hops() {
     let detail = archive_detail(&two, "ar");
     assert_eq!(detail["related"]["edge"], json!("next"));
     assert_eq!(detail["related"]["hops"], json!(2));
-    assert_eq!(detail["related"]["limits"]["maxHops"], json!(RELATED_MAX_HOPS));
+    assert_eq!(
+        detail["related"]["limits"]["maxHops"],
+        json!(RELATED_MAX_HOPS)
+    );
 
     // Every related ref reads back on its own.
     for item in &two.results[0].related {
@@ -471,7 +494,9 @@ fn related_expansion_is_bounded_per_source() {
     let fixture = fixture();
     let mut lines = vec![support::codex_meta("s-source-cap")];
     for turn in 0..10 {
-        lines.push(support::codex_user(&format!("needlealpha turn {turn} 问题")));
+        lines.push(support::codex_user(&format!(
+            "needlealpha turn {turn} 问题"
+        )));
         lines.push(support::codex_assistant(&format!("turn {turn} 回答")));
     }
     let path = write_jsonl(&fixture, "rollout-source-cap.jsonl", &lines);
@@ -490,17 +515,16 @@ fn related_expansion_is_bounded_per_source() {
         json!({"query": "needlealpha", "limit": 20, "related_hops": 1}),
     );
     assert_eq!(page.results.len(), 10);
-    let total: usize = page
-        .results
-        .iter()
-        .map(|result| result.related.len())
-        .sum();
+    let total: usize = page.results.iter().map(|result| result.related.len()).sum();
     assert_eq!(
         total, RELATED_NODES_PER_SOURCE,
         "the per-source node budget caps the whole expansion"
     );
     let detail = archive_detail(&page, "ar");
-    assert!(detail["related"]["truncated"].as_u64().unwrap() >= 1, "{detail}");
+    assert!(
+        detail["related"]["truncated"].as_u64().unwrap() >= 1,
+        "{detail}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -512,8 +536,12 @@ fn related_does_not_change_the_main_result_order_or_the_gate() {
     let fixture = fixture();
     let mut lines = vec![support::codex_meta("s-order")];
     for turn in 0..5 {
-        lines.push(support::codex_user(&format!("needlealpha turn {turn} 问题")));
-        lines.push(support::codex_assistant(&format!("needlealpha turn {turn} 回答")));
+        lines.push(support::codex_user(&format!(
+            "needlealpha turn {turn} 问题"
+        )));
+        lines.push(support::codex_assistant(&format!(
+            "needlealpha turn {turn} 回答"
+        )));
     }
     let path = write_jsonl(&fixture, "rollout-order.jsonl", &lines);
     capture(&fixture, &path, "codex", "default");
@@ -548,7 +576,10 @@ fn related_does_not_change_the_main_result_order_or_the_gate() {
     let mut expanded_detail = archive_detail(&expanded, "ar");
     plain_detail.as_object_mut().unwrap().remove("related");
     expanded_detail.as_object_mut().unwrap().remove("related");
-    assert_eq!(plain_detail, expanded_detail, "counters and gate are unchanged");
+    assert_eq!(
+        plain_detail, expanded_detail,
+        "counters and gate are unchanged"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -572,7 +603,10 @@ fn related_off_keeps_the_p3_response_shape() {
     let page = search(&config, json!({"query": "needletarget"}));
     let value = serde_json::to_value(&page).unwrap();
     let text = serde_json::to_string(&page).unwrap();
-    assert!(!text.contains("\"related\""), "no related key without opt-in");
+    assert!(
+        !text.contains("\"related\""),
+        "no related key without opt-in"
+    );
     let result_keys: std::collections::BTreeSet<&str> = value["results"][0]
         .as_object()
         .unwrap()

@@ -149,7 +149,36 @@ fn run_args(args: &[String]) -> Output {
 
 fn run_json(args: &[&str]) -> (i32, Value) {
     let output = run_cli(args);
-    parse_json(output)
+    let value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        // Retain the exact shell invocation and the cache root the config
+        // names, so a flake report carries the paths needed to reproduce it
+        // (`W1-F29` call_surface diagnostics: never retry blindly, always
+        // keep the failing command and its cache).
+        let config = args
+            .iter()
+            .zip(args.iter().skip(1))
+            .find(|(flag, _)| (*flag).as_bytes() == b"--config")
+            .map(|(_, path)| std::path::PathBuf::from(path));
+        let cache = config.as_deref().and_then(|path| {
+            let text = std::fs::read_to_string(path).ok()?;
+            serde_json::from_str::<serde_json::Value>(&text)
+                .ok()?
+                .get("cache_root")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        });
+        panic!(
+            "stdout is not JSON ({error}) for args {args:?}\nconfig: {}\ncache_root: {}\nstdout: {}\nstderr: {}",
+            config
+                .as_deref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "<no --config arg>".into()),
+            cache.as_deref().unwrap_or("<config unreadable>"),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    (output.status.code().expect("exit code"), value)
 }
 
 fn parse_json(output: Output) -> (i32, Value) {

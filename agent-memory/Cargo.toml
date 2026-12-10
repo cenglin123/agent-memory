@@ -4,7 +4,7 @@ version = "0.3.3"
 description = "Headless agent session evidence archive (P0/P1 slice), adapted from cc-switch v4.0.20 session_manager"
 license = "MIT"
 edition = "2021"
-rust-version = "1.85.0"
+rust-version = "1.89.0"
 
 [lib]
 name = "agent_memory"
@@ -25,16 +25,33 @@ chrono = { version = "0.4", features = ["serde"] }
 toml_edit = "0.22"
 regex = "1.10"
 zstd = "0.13"
-rusqlite = { version = "0.31", features = ["bundled", "hooks"] }
+# `default-features = false` drops the `ffi-sqlite-wasm-rs` default (this crate
+# never targets wasm) while `cache` keeps the statement cache and `bundled`
+# compiles the pinned SQLite amalgamation (3.54.1 >= the 3.53.2 FTS-00 floor).
+rusqlite = { version = "0.43", default-features = false, features = ["cache", "bundled", "hooks"] }
 sha2 = "0.10"
 unicode-normalization = "0.1"
+# V-12 / BLD-02: the CLI binary's global allocator. Declared only in
+# `src/bin/agent-memory.rs`; the library never names it.
+mimalloc = { version = "0.1", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"
 zstd = "0.13"
-rusqlite = { version = "0.31", features = ["bundled"] }
+rusqlite = { version = "0.43", default-features = false, features = ["cache", "bundled"] }
 
 [features]
 # Deterministic seams for the D acceptance matrix (design §8.0). The release
 # build has no hooks and never reads an environment variable.
 test-hooks = []
+
+# BLD-01 / V-12: size- and speed-oriented release profile. `panic = "unwind"`
+# is load-bearing: `recall/brief.rs` and `recall/recent_hook.rs` defer cleanup
+# through `std::panic::catch_unwind` (INV-5.2), so `panic = "abort"` would turn
+# a recoverable tool failure into a process exit.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "unwind"

@@ -47,8 +47,9 @@
 //! `PROCESS_MODE_BACKGROUND_END` on every exit path, including errors. A
 //! failure to enter or leave the mode is reported, never raised.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use serde::Serialize;
@@ -139,41 +140,95 @@ struct Recorder {
     counters: BTreeMap<String, u64>,
 }
 
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        ACTIVE_RECORDERS.fetch_sub(1, Ordering::Relaxed);
+        let _ = THREAD_RECORDING.try_with(|flag| flag.set(false));
+    }
+}
+
 thread_local! {
     static RECORDER: RefCell<Option<Recorder>> = const { RefCell::new(None) };
+    static THREAD_RECORDING: Cell<bool> = const { Cell::new(false) };
 }
+
+/// Process-wide fast path: `0` means no thread is recording, so `counter` and
+/// `phase` return without touching thread-local storage at all. Per-thread
+/// `THREAD_RECORDING` avoids borrowing `RECORDER` on idle threads even while
+/// sibling threads record concurrently, and `Recorder::drop` guarantees the
+/// counter is released even if a thread exits or panics without calling
+/// `finish_recording`.
+static ACTIVE_RECORDERS: AtomicUsize = AtomicUsize::new(0);
 
 /// Start (or restart) phase recording for the current thread. A build that is
 /// already recording is replaced: one recorder per source/run.
 pub fn begin_recording() {
     let start_io = sample_io().ok();
     RECORDER.with(|slot| {
+        // Drop any previous recorder first so its `Drop` decrements
+        // `ACTIVE_RECORDERS` cleanly before we register the replacement.
+        slot.borrow_mut().take();
+        ACTIVE_RECORDERS.fetch_add(1, Ordering::Relaxed);
+        THREAD_RECORDING.with(|flag| flag.set(true));
         *slot.borrow_mut() = Some(Recorder {
             started: Instant::now(),
             start_io,
             phases: BTreeMap::new(),
             counters: BTreeMap::new(),
-        })
+        });
     });
 }
 
+/// RAII guard paired with [`begin_recording`]: thread-bound (`!Send` / `!Sync`)
+/// so its drop always clears the originating thread's TLS slot even on early
+/// returns, panics, or TLS teardown.
+pub struct RecordingGuard {
+    active: bool,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl RecordingGuard {
+    pub fn start() -> RecordingGuard {
+        begin_recording();
+        RecordingGuard {
+            active: true,
+            _not_send: std::marker::PhantomData,
+        }
+    }
+
+    pub fn finish(mut self) -> Cost {
+        self.active = false;
+        finish_recording().unwrap_or_default()
+    }
+}
+
+impl Drop for RecordingGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = RECORDER.try_with(|slot| slot.borrow_mut().take());
+        }
+    }
+}
+
 fn recording() -> bool {
-    RECORDER.with(|slot| slot.borrow().is_some())
+    ACTIVE_RECORDERS.load(Ordering::Relaxed) != 0
+        && THREAD_RECORDING.try_with(Cell::get).unwrap_or(false)
 }
 
 /// Take the recorded cost and stop recording. Returns `None` when nothing was
 /// being recorded.
 pub fn finish_recording() -> Option<Cost> {
-    RECORDER
-        .with(|slot| slot.borrow_mut().take())
-        .map(|recorder| {
-            let elapsed_ms = recorder.started.elapsed().as_millis() as u64;
-            let end_io = sample_io().ok();
-            let mut cost = Cost::sample(elapsed_ms, recorder.start_io, end_io);
-            cost.phases = recorder.phases;
-            cost.counters = recorder.counters;
-            cost
-        })
+    let recorded = RECORDER.with(|slot| slot.borrow_mut().take());
+    recorded.map(|mut recorder| {
+        let elapsed_ms = recorder.started.elapsed().as_millis() as u64;
+        let end_io = sample_io().ok();
+        let mut cost = Cost::sample(elapsed_ms, recorder.start_io, end_io);
+        cost.phases = std::mem::take(&mut recorder.phases);
+        cost.counters = std::mem::take(&mut recorder.counters);
+        // `recorder` drops here, decrementing `ACTIVE_RECORDERS` and clearing
+        // `THREAD_RECORDING`.
+        cost
+    })
 }
 
 /// A recording guard for one phase. Inactive (cheap no-op) unless a recorder is
@@ -220,7 +275,7 @@ impl Drop for PhaseGuard {
 }
 
 fn add_phase(name: &str, elapsed_ms: u64, delta: Option<(u64, u64, u64)>) {
-    RECORDER.with(|slot| {
+    let _ = RECORDER.try_with(|slot| {
         let mut slot = slot.borrow_mut();
         let Some(recorder) = slot.as_mut() else {
             return;
@@ -299,7 +354,7 @@ pub fn counter(name: &str, delta: u64) {
     if !recording() {
         return;
     }
-    RECORDER.with(|slot| {
+    let _ = RECORDER.try_with(|slot| {
         let mut slot = slot.borrow_mut();
         let Some(recorder) = slot.as_mut() else {
             return;
@@ -563,6 +618,49 @@ mod tests {
         let _ = finish_recording();
         counter("anything", 1);
         assert!(finish_recording().is_none());
+    }
+
+    #[test]
+    fn idle_fast_path_never_borrows_the_recorder() {
+        // Ensure no recorder is active anywhere in this test.
+        let _ = finish_recording();
+        // Holding the only `RefCell` borrow proves `counter` / `phase` /
+        // `record_duration` returned from the `ACTIVE_RECORDERS` fast path
+        // without touching thread-local storage (a borrow would panic).
+        RECORDER.with(|slot| {
+            let _held = slot.borrow_mut();
+            counter("idle.counter", 1);
+            let _guard = phase("idle.phase");
+            record_duration("idle.duration", std::time::Duration::from_millis(1));
+        });
+        assert!(finish_recording().is_none(), "nothing was recorded");
+    }
+
+    #[test]
+    fn parallel_workers_keep_exact_counts_and_release_the_fast_path() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let totals = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for _worker in 0..4u64 {
+                let totals = &totals;
+                scope.spawn(move || {
+                    begin_recording();
+                    for _ in 0..100 {
+                        counter("parallel.counter", 1);
+                    }
+                    let cost = finish_recording().expect("worker recorded");
+                    assert_eq!(cost.counters["parallel.counter"], 100);
+                    totals.fetch_add(cost.counters["parallel.counter"], Ordering::Relaxed);
+                });
+            }
+        });
+        assert_eq!(totals.load(Ordering::Relaxed), 400);
+        // All workers finished: the shared fast path is closed again.
+        assert!(finish_recording().is_none());
+        RECORDER.with(|slot| {
+            let _held = slot.borrow_mut();
+            counter("idle.after_parallel", 1);
+        });
     }
 
     thread_local! {

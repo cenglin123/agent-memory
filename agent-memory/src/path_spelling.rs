@@ -50,7 +50,9 @@ mod tests {
         let dotted = format!("{}/./proj/..", dir.path().display());
         let root = canonical_spelling(Path::new(&dotted)).expect("root spelling");
         let child = canonical_spelling(&file).expect("child spelling");
-        assert!(child.to_ascii_lowercase().starts_with(&root.to_ascii_lowercase()));
+        assert!(child
+            .to_ascii_lowercase()
+            .starts_with(&root.to_ascii_lowercase()));
         assert!(child.ends_with("proj/carrier.jsonl"));
         assert!(!child.starts_with("\\\\?\\"));
     }

@@ -208,8 +208,7 @@ fn save_ledger(root: &Path, ledger: &CaptureLedger) -> Result<(), ArchiveError> 
     let mut text = serde_json::to_string_pretty(ledger)
         .map_err(|e| ArchiveError::Corrupt(format!("capture-all ledger: {e}")))?;
     text.push('\n');
-    atomic_write(&ledger_path(root), text.as_bytes())
-        .map_err(|e| ArchiveError::Io(e))
+    atomic_write(&ledger_path(root), text.as_bytes()).map_err(|e| ArchiveError::Io(e))
 }
 
 // ---------------------------------------------------------------------------
@@ -298,9 +297,8 @@ impl ChangeCounts {
             "recovered_after_crash" => self.recovered_after_crash += 1,
             "forced_recapture" => {
                 self.forced_recapture_files += 1;
-                self.forced_recapture_bytes = self
-                    .forced_recapture_bytes
-                    .saturating_add(report.file_len);
+                self.forced_recapture_bytes =
+                    self.forced_recapture_bytes.saturating_add(report.file_len);
                 match report.change_reason.as_deref() {
                     Some("same_length_rewrite") => self.same_length_rewrite += 1,
                     Some("prefix_rewritten") => self.prefix_rewritten += 1,
@@ -435,7 +433,8 @@ fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>, errors: &mut Vec<SourceError>) {
 }
 
 fn is_sqlite_db_path(path: &Path) -> bool {
-    crate::capture_sqlite::is_sqlite_file(path) || crate::capture_sqlite::looks_like_sqlite_path(path)
+    crate::capture_sqlite::is_sqlite_file(path)
+        || crate::capture_sqlite::looks_like_sqlite_path(path)
 }
 
 /// The central enumeration rules (see the module docs). The configured roots
@@ -452,9 +451,7 @@ fn enumerate_source(source: &SourceConfig) -> Enumerated {
                 push_enum_error(&mut errors, root, CODE_SOURCE_MISSING);
             } else {
                 walk_dir(root, &mut files, &mut errors);
-                files.retain(|path| {
-                    path.extension().and_then(|e| e.to_str()) == Some("jsonl")
-                });
+                files.retain(|path| path.extension().and_then(|e| e.to_str()) == Some("jsonl"));
             }
         }
         SourceKind::Codex => {
@@ -467,7 +464,11 @@ fn enumerate_source(source: &SourceConfig) -> Enumerated {
                 bases.push(archived);
             }
             if bases.is_empty() {
-                push_enum_error(&mut errors, root.join("sessions").as_path(), CODE_SOURCE_MISSING);
+                push_enum_error(
+                    &mut errors,
+                    root.join("sessions").as_path(),
+                    CODE_SOURCE_MISSING,
+                );
             } else {
                 for base in bases {
                     walk_dir(&base, &mut files, &mut errors);
@@ -505,9 +506,7 @@ fn enumerate_source(source: &SourceConfig) -> Enumerated {
                         walk_dir(&dir, &mut legacy, &mut errors);
                     }
                 }
-                legacy.retain(|path| {
-                    path.extension().and_then(|e| e.to_str()) == Some("json")
-                });
+                legacy.retain(|path| path.extension().and_then(|e| e.to_str()) == Some("json"));
                 files.extend(legacy);
             } else if !has_sqlite {
                 push_enum_error(&mut errors, &db, CODE_SOURCE_MISSING);
@@ -583,17 +582,20 @@ fn file_stamp(path: &Path) -> Option<(u64, i64)> {
     Some((meta.len(), mtime_ms))
 }
 
-fn resolve_runtime_root(config: &RecallConfig, options: &CaptureAllOptions) -> Result<String, CaptureAllSetupError> {
+fn resolve_runtime_root(
+    config: &RecallConfig,
+    options: &CaptureAllOptions,
+) -> Result<String, CaptureAllSetupError> {
     if let Some(root) = options.root.as_deref() {
         if root.trim().is_empty() {
-            return Err((
-                EXIT_USAGE,
-                "--root must not be empty".to_string(),
-            ));
+            return Err((EXIT_USAGE, "--root must not be empty".to_string()));
         }
         return Ok(root.to_string());
     }
-    let archive = config.sources.iter().find(|s| s.kind == SourceKind::Archive);
+    let archive = config
+        .sources
+        .iter()
+        .find(|s| s.kind == SourceKind::Archive);
     match archive {
         Some(source) => Ok(source.root.clone()),
         None => Err((
@@ -612,9 +614,7 @@ fn select_sources<'a>(
     let mut selected: Vec<&SourceConfig> = config
         .sources
         .iter()
-        .filter(|source| {
-            source.enabled && capture_provider(source.kind).is_some()
-        })
+        .filter(|source| source.enabled && capture_provider(source.kind).is_some())
         .collect();
     if let Some(id) = only_source {
         let source = config.source(id).ok_or_else(|| {
@@ -632,7 +632,10 @@ fn select_sources<'a>(
         if capture_provider(source.kind).is_none() {
             return Err((
                 EXIT_USAGE,
-                format!("--source {id:?} has kind {:?}, which has no capture files", source.kind.as_str()),
+                format!(
+                    "--source {id:?} has kind {:?}, which has no capture files",
+                    source.kind.as_str()
+                ),
             ));
         }
         selected.retain(|source| source.source_id == id);
@@ -678,8 +681,12 @@ pub fn capture_all(
         // `load_ledger` only reads, so the plan reports the real ledger state.
         let (_, ledger_status) = load_ledger(Path::new(&root));
         let mut report = finalize_report(
-            reports, &root, true, ledger_status,
-            options.session_since.clone(), started,
+            reports,
+            &root,
+            true,
+            ledger_status,
+            options.session_since.clone(),
+            started,
         );
         report.cost = Cost::sample(
             started.elapsed().as_millis() as u64,
@@ -691,24 +698,32 @@ pub fn capture_all(
     }
 
     let archive = Archive::open(Path::new(&root)).map_err(|error| (EXIT_IO, error.to_string()))?;
-    if archive.lock_held() {
-        if options.skip_if_locked {
-            let (_, ledger_status) = load_ledger(Path::new(&root));
-            let mut report =
-                empty_report(&root, ledger_status, options.session_since.clone(), started);
-            report.skipped = Some("locked".to_string());
-            report.cost = Cost::sample(
-                started.elapsed().as_millis() as u64,
-                start_io,
-                cost::sample_io().ok(),
-            );
-            return Ok((report, 0));
+    // Hold the single-writer lock for the whole round — not just as a probe.
+    // The old `if archive.lock_held()` check-then-act window let a second
+    // process begin a round between the probe and the first per-file lock,
+    // and the per-file create/fsync/delete of `capture.lock` churned once per
+    // captured file. From here the round owns the lock through
+    // `session.finish()` and `save_ledger()`; per-file capture units re-enter
+    // it as nested same-process guards.
+    let _round_lock = match archive.acquire_lock() {
+        Ok(guard) => Some(guard),
+        Err(ArchiveError::LockHeld(path)) => {
+            if options.skip_if_locked {
+                let (_, ledger_status) = load_ledger(Path::new(&root));
+                let mut report =
+                    empty_report(&root, ledger_status, options.session_since.clone(), started);
+                report.skipped = Some("locked".to_string());
+                report.cost = Cost::sample(
+                    started.elapsed().as_millis() as u64,
+                    start_io,
+                    cost::sample_io().ok(),
+                );
+                return Ok((report, 0));
+            }
+            return Err((EXIT_LOCK, ArchiveError::LockHeld(path).to_string()));
         }
-        return Err((
-            EXIT_LOCK,
-            ArchiveError::LockHeld(Path::new(&root).join("locks").join("capture.lock")).to_string(),
-        ));
-    }
+        Err(error) => return Err((EXIT_IO, error.to_string())),
+    };
 
     let (mut ledger, ledger_status) = load_ledger(Path::new(&root));
     // One capture-all round: the record ledger and the source state are staged
@@ -728,7 +743,9 @@ pub fn capture_all(
         ledger.sources.insert(
             source.source_id.clone(),
             LedgerSource {
-                provider: capture_provider(source.kind).unwrap_or_default().to_string(),
+                provider: capture_provider(source.kind)
+                    .unwrap_or_default()
+                    .to_string(),
                 files,
             },
         );
@@ -742,8 +759,7 @@ pub fn capture_all(
     finished.map_err(|error| (EXIT_IO, error.to_string()))?;
     ledger.updated_at_ms = now_ms();
     ledger.version = LEDGER_VERSION;
-    save_ledger(Path::new(&root), &ledger)
-        .map_err(|error| (EXIT_IO, error.to_string()))?;
+    save_ledger(Path::new(&root), &ledger).map_err(|error| (EXIT_IO, error.to_string()))?;
 
     let mut report = finalize_report(
         reports,
@@ -779,7 +795,10 @@ pub fn capture_all(
         .cost
         .phases
         .insert("ledger_flush".to_string(), flush_phase);
-    report.cost.phases.insert("reconcile".to_string(), reconcile_phase);
+    report
+        .cost
+        .phases
+        .insert("reconcile".to_string(), reconcile_phase);
     // These counters go in **after** `Cost::sample` replaced the map: inserting
     // them before it would drop them again. The reconcile counts are the same
     // numbers as the `report.reconcile` block, in the machine-consumed shape the
@@ -918,7 +937,9 @@ fn plan_source(source: &SourceConfig, since_ms: Option<i64>) -> SourceReport {
     SourceReport {
         source_id: source.source_id.clone(),
         kind: source.kind.as_str().to_string(),
-        provider: capture_provider(source.kind).unwrap_or_default().to_string(),
+        provider: capture_provider(source.kind)
+            .unwrap_or_default()
+            .to_string(),
         root: source.root.clone(),
         files_total: enumerated.files.len() as u64,
         files_captured: 0,
@@ -960,17 +981,13 @@ fn run_source(
     previous: BTreeMap<String, LedgerFile>,
 ) -> (SourceReport, BTreeMap<String, LedgerFile>) {
     let started = Instant::now();
-    let provider = capture_provider(source.kind).unwrap_or_default().to_string();
+    let provider = capture_provider(source.kind)
+        .unwrap_or_default()
+        .to_string();
     let enumerated = cost::measure("enumerate", || enumerate_source(source));
     if source.kind == SourceKind::Dsh {
         return run_dsh_source(
-            archive,
-            source,
-            domain,
-            since_ms,
-            previous,
-            enumerated,
-            started,
+            archive, source, domain, since_ms, previous, enumerated, started,
         );
     }
     let mut errors = enumerated.errors;
@@ -986,10 +1003,16 @@ fn run_source(
     // future source kind cannot honour.
     let unsupported_option = Vec::new();
 
-    for path in &enumerated.files {
+    // Independent metadata probes fan out over at most `min(cores, 8)` workers
+    // (network/AV-bound stat calls dominate a large unchanged corpus); the
+    // results are merged in the enumeration's deterministic path order, so the
+    // per-file decisions, ledger map and report counters are unchanged.
+    let stamps = crate::parallel::map_ordered(&enumerated.files, 8, |_, path| file_stamp(path));
+
+    for (path, stamp) in enumerated.files.iter().zip(stamps) {
         let key = canonical_key(path);
         let sqlite_entry = enumerated.has_sqlite && is_sqlite_db_path(path);
-        let Some((size, mtime_ms)) = file_stamp(path) else {
+        let Some((size, mtime_ms)) = stamp else {
             files_failed += 1;
             push_enum_error(&mut errors, path, CODE_STAT_IO);
             continue;
@@ -1109,7 +1132,9 @@ fn run_dsh_source(
     enumerated: Enumerated,
     started: Instant,
 ) -> (SourceReport, BTreeMap<String, LedgerFile>) {
-    let provider = capture_provider(source.kind).unwrap_or_default().to_string();
+    let provider = capture_provider(source.kind)
+        .unwrap_or_default()
+        .to_string();
     let mut dsh_report = plan_dsh_report(&enumerated).unwrap_or_default();
     let inventory = enumerated.dsh.clone().unwrap_or_default();
     let mut errors = enumerated.errors;
@@ -1123,12 +1148,17 @@ fn run_dsh_source(
     let mut bytes_added = 0u64;
     let mut changes = ChangeCounts::default();
 
-    for session in &inventory.sessions {
+    // Same bounded metadata pre-pass as the file sources, in inventory order.
+    let stamps = crate::parallel::map_ordered(&inventory.sessions, 8, |_, session| {
+        file_stamp(&session.path)
+    });
+
+    for (session, stamp) in inventory.sessions.iter().zip(stamps) {
         let path = &session.path;
         // One stable identity per session: the directory, not the generation
         // file (which changes on a DSH format migration).
         let key = capture_dsh::source_key(path);
-        let Some((size, mtime_ms)) = file_stamp(path) else {
+        let Some((size, mtime_ms)) = stamp else {
             files_failed += 1;
             push_enum_error(&mut errors, path, CODE_STAT_IO);
             continue;
@@ -1151,7 +1181,14 @@ fn run_dsh_source(
                 continue;
             }
         }
-        match capture_dsh::capture_dsh_source(archive, path, &session.rel_path, &provider, domain, None) {
+        match capture_dsh::capture_dsh_source(
+            archive,
+            path,
+            &session.rel_path,
+            &provider,
+            domain,
+            None,
+        ) {
             Ok((report, facts)) if report.ok => {
                 changes.observe(&report);
                 files_captured += 1;
@@ -1171,7 +1208,13 @@ fn run_dsh_source(
                     .change_reason
                     .as_deref()
                     .filter(|reason| {
-                        matches!(*reason, "generation_switch" | "last_line_rewritten" | "prefix_rewritten" | "logical_lines_shrunk")
+                        matches!(
+                            *reason,
+                            "generation_switch"
+                                | "last_line_rewritten"
+                                | "prefix_rewritten"
+                                | "logical_lines_shrunk"
+                        )
                     })
                     .map(|reason| DshLink {
                         rel_path: facts.rel_path.clone(),
@@ -1186,9 +1229,7 @@ fn run_dsh_source(
                 // forgetting the migration on the next append.
                 let previous_link = link.clone().or_else(|| {
                     previous.get(&key).and_then(|entry| {
-                        if entry.dsh_rel_path.as_deref()
-                            == Some(facts.rel_path.as_str())
-                        {
+                        if entry.dsh_rel_path.as_deref() == Some(facts.rel_path.as_str()) {
                             entry.dsh_previous.clone()
                         } else {
                             None

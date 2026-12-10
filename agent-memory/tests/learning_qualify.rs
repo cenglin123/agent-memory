@@ -140,19 +140,8 @@ fn ingest_ok(root: &Path, payload: &Value) -> String {
     value["candidate_id"].as_str().unwrap().to_string()
 }
 
-fn qualify_cli(
-    root: &Path,
-    candidate_id: &str,
-    state: &str,
-    extra: &[&str],
-) -> (Value, i32) {
-    qualify_as(
-        root,
-        candidate_id,
-        state,
-        "opencode:test-qualifier",
-        extra,
-    )
+fn qualify_cli(root: &Path, candidate_id: &str, state: &str, extra: &[&str]) -> (Value, i32) {
+    qualify_as(root, candidate_id, state, "opencode:test-qualifier", extra)
 }
 
 fn qualify_as(
@@ -352,10 +341,8 @@ fn write_versioned_database(root: &Path, version: i64) -> String {
     }
     if version >= 4 {
         // v4 rebuilds both event tables with `event_seq` and adds the clock.
-        conn.execute_batch(
-            "DROP TABLE reuse_history; DROP TABLE validation_history;",
-        )
-        .expect("drop v3 event tables");
+        conn.execute_batch("DROP TABLE reuse_history; DROP TABLE validation_history;")
+            .expect("drop v3 event tables");
         conn.execute_batch(V4_SCHEMA_EXTRA).expect("v4 extra");
         conn.execute_batch(
             "CREATE TABLE reuse_history (
@@ -821,7 +808,10 @@ fn qualify_is_idempotent_only_on_the_same_state_and_basis() {
         .expect("show");
     let view = stdout_json(&show);
     assert_eq!(view["qualification"]["state"], STATE_CLEARED);
-    assert_eq!(view["qualification"]["history"].as_array().unwrap().len(), 4);
+    assert_eq!(
+        view["qualification"]["history"].as_array().unwrap().len(),
+        4
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1042,13 +1032,7 @@ fn ingest_blocks_rejected_claims_and_records_an_override() {
 
     // The explicit override writes one row, echoes it, and `show` reads it back.
     let out = cli()
-        .args([
-            "learning",
-            "ingest",
-            "--root",
-            &text(&root),
-            "--candidate",
-        ])
+        .args(["learning", "ingest", "--root", &text(&root), "--candidate"])
         .arg(second.to_string())
         .args([
             "--override-rejected",
@@ -1058,10 +1042,18 @@ fn ingest_blocks_rejected_claims_and_records_an_override() {
         ])
         .output()
         .expect("override ingest");
-    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let overridden = stdout_json(&out);
     let new_id = overridden["candidate_id"].as_str().unwrap().to_string();
-    assert_eq!(overridden["override"]["reason"], "user reviewed the distinct note");
+    assert_eq!(
+        overridden["override"]["reason"],
+        "user reviewed the distinct note"
+    );
     assert_eq!(overridden["override"]["actor"], "opencode:override");
     assert_eq!(overridden["override"]["matched_candidate_id"], rejected);
 
@@ -1119,9 +1111,7 @@ fn ingest_override_without_a_match_writes_no_row() {
     let (_dir, root) = new_root();
     let out = cli()
         .args(["learning", "ingest", "--root", &text(&root), "--candidate"])
-        .arg(
-            knowledge_payload("An unrelated claim", "note", "cp-unrelated").to_string(),
-        )
+        .arg(knowledge_payload("An unrelated claim", "note", "cp-unrelated").to_string())
         .args(["--override-rejected", "not needed", "--actor", "opencode:o"])
         .output()
         .expect("ingest");
@@ -1164,7 +1154,12 @@ fn gate_target_show_and_export_carry_the_qualification() {
         &root,
         &candidate,
         "deferred",
-        &["--owner", "user", "--trigger", "when the new evidence arrives"],
+        &[
+            "--owner",
+            "user",
+            "--trigger",
+            "when the new evidence arrives",
+        ],
     );
     let deferred = cli()
         .args([
@@ -1180,10 +1175,7 @@ fn gate_target_show_and_export_carry_the_qualification() {
     let deferred = stdout_json(&deferred);
     assert_eq!(deferred["verdict"], "deferred");
     assert_eq!(deferred["ok"], false);
-    assert_eq!(
-        deferred["qualification"]["latest"]["owner"],
-        "user"
-    );
+    assert_eq!(deferred["qualification"]["latest"]["owner"], "user");
     assert!(deferred["blocking"]
         .as_array()
         .unwrap()
@@ -1236,7 +1228,10 @@ fn gate_target_show_and_export_carry_the_qualification() {
     let package = stdout_json(&export);
     assert_eq!(package["qualification"]["state"], STATE_REJECTED);
     assert_eq!(
-        package["qualification"]["history"].as_array().unwrap().len(),
+        package["qualification"]["history"]
+            .as_array()
+            .unwrap()
+            .len(),
         3
     );
     assert_eq!(package["target_report"]["verdict"], "rejected");
@@ -1771,6 +1766,9 @@ fn reassigning_a_deferral_is_recorded() {
         "deferred",
         &["--owner", "bob", "--trigger", "when the vendor replies"],
     );
-    assert_eq!(retriggered["duplicate"], false, "a new trigger appends a row");
+    assert_eq!(
+        retriggered["duplicate"], false,
+        "a new trigger appends a row"
+    );
     assert_eq!(count(&root.join(DB_FILE), "qualification_history"), 3);
 }

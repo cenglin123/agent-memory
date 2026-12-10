@@ -96,7 +96,11 @@ fn capture(archive: &Archive, src: &Path) -> CaptureReport {
 fn first_repeat_and_append_are_idempotent() {
     let (temp, archive) = make_root();
     let src = temp.path().join("rollout-a.jsonl");
-    let lines = vec![meta_line("sess-a"), rec_line(1, "hello"), rec_line(2, "world")];
+    let lines = vec![
+        meta_line("sess-a"),
+        rec_line(1, "hello"),
+        rec_line(2, "world"),
+    ];
     write_lines(&src, &lines);
     let len1 = fs::metadata(&src).unwrap().len();
 
@@ -157,7 +161,10 @@ fn first_repeat_and_append_are_idempotent() {
     assert_eq!(appended.records.len(), 1);
     assert_eq!(appended.records[0].source_offset, Some(len1));
     assert_eq!(appended.records[0].source_line, Some(4));
-    assert_eq!(appended.records[0].seq, 3, "seq continues across increments");
+    assert_eq!(
+        appended.records[0].seq, 3,
+        "seq continues across increments"
+    );
 
     // A further repeat is still a no-op (no duplicate messages or objects).
     let r4 = capture(&archive, &src);
@@ -203,7 +210,10 @@ fn incomplete_tail_is_held_back_then_completed() {
     let r1 = capture(&archive, &src);
     assert_eq!(r1.status, "captured");
     assert_eq!(r1.records_new, 2);
-    assert_eq!(r1.offset, complete_end, "watermark stops at the last complete line");
+    assert_eq!(
+        r1.offset, complete_end,
+        "watermark stops at the last complete line"
+    );
     assert_eq!(r1.file_len, file_len);
     assert_eq!(r1.incomplete_tail_bytes, file_len - complete_end);
     assert_eq!(r1.line, 2);
@@ -284,10 +294,17 @@ fn crash_on_append_keeps_watermark_and_recovers_without_duplicates() {
     assert!(crashed.is_err(), "failpoint must fire");
 
     let wm_after_crash = watermark(&archive, &key);
-    assert_eq!(wm_after_crash.offset, wm_before.offset, "watermark not advanced");
+    assert_eq!(
+        wm_after_crash.offset, wm_before.offset,
+        "watermark not advanced"
+    );
     assert_eq!(archive.manifests().unwrap().len(), manifests_before);
     let orphans = archive.reconcile(&[]).unwrap().orphan_objects;
-    assert_eq!(orphans.len(), 1, "the uncommitted chunk is an orphan: {orphans:?}");
+    assert_eq!(
+        orphans.len(),
+        1,
+        "the uncommitted chunk is an orphan: {orphans:?}"
+    );
     assert!(!archive.lock_held(), "lock released by unwinding");
 
     // Rerun: the orphan is adopted (same content address), nothing duplicates.
@@ -307,7 +324,10 @@ fn crash_on_append_keeps_watermark_and_recovers_without_duplicates() {
 fn growth_with_unchanged_mtime_is_detected() {
     let (temp, archive) = make_root();
     let src = temp.path().join("rollout-mtime.jsonl");
-    write_lines(&src, &[meta_line("sess-m"), rec_line(1, "one"), rec_line(2, "two")]);
+    write_lines(
+        &src,
+        &[meta_line("sess-m"), rec_line(1, "one"), rec_line(2, "two")],
+    );
     let past = SystemTime::now() - Duration::from_secs(3600);
     set_mtime(&src, past);
     let mtime_before_append = mtime_of(&src);
@@ -396,7 +416,11 @@ fn active_to_archived_move_keeps_state_and_dedupes_content() {
 fn resume_fork_segments_are_captured_per_physical_file() {
     let (temp, archive) = make_root();
     let a = temp.path().join("rollout-parent.jsonl");
-    let shared = vec![meta_line("sess-fork"), rec_line(1, "shared"), rec_line(2, "shared-2")];
+    let shared = vec![
+        meta_line("sess-fork"),
+        rec_line(1, "shared"),
+        rec_line(2, "shared-2"),
+    ];
     write_lines(&a, &shared);
     let ra = capture(&archive, &a);
     assert_eq!(ra.records_new, 3);
@@ -525,8 +549,16 @@ fn discontinuity_forces_recapture_and_keeps_old_versions() {
         vec![1, 2, 3, 4]
     );
     assert_eq!(
-        captures.iter().map(|c| c.capture_reason.as_str()).collect::<Vec<_>>(),
-        vec!["initial", "forced_recapture", "forced_recapture", "forced_recapture"]
+        captures
+            .iter()
+            .map(|c| c.capture_reason.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "initial",
+            "forced_recapture",
+            "forced_recapture",
+            "forced_recapture"
+        ]
     );
 
     // Every generation's object is still on disk and referenced.
@@ -535,6 +567,35 @@ fn discontinuity_forces_recapture_and_keeps_old_versions() {
     assert!(reconcile.missing_objects.is_empty(), "{reconcile:?}");
     assert_eq!(reconcile.objects_on_disk, 4);
     assert_eq!(watermark(&archive, &key).generation, 4);
+
+    // COV-01: the coverage row's capture history must equal the manifest
+    // projection exactly — same count, same order, same per-capture facts —
+    // after the coverage build moved to the single-pass per-source map.
+    let coverage = archive.coverage().unwrap();
+    let row = coverage
+        .sources
+        .iter()
+        .find(|s| s.source == key)
+        .expect("coverage row for the rewritten source");
+    assert_eq!(
+        row.captures.len(),
+        captures.len(),
+        "{:?}",
+        row.captures.len()
+    );
+    for (coverage_capture, manifest_capture) in row.captures.iter().zip(&captures) {
+        assert_eq!(coverage_capture.capture_id, manifest_capture.capture_id);
+        assert_eq!(coverage_capture.generation, manifest_capture.generation);
+        assert_eq!(
+            coverage_capture.capture_reason,
+            manifest_capture.capture_reason
+        );
+        assert_eq!(coverage_capture.records, manifest_capture.records);
+        assert_eq!(coverage_capture.bytes, manifest_capture.bytes);
+    }
+    // The storage projection through the reused reference map agrees with a
+    // fresh storage_stats walk (same rules, one manifest walk instead of two).
+    assert_eq!(coverage.storage, archive.storage_stats().unwrap());
 }
 
 // ---------------------------------------------------------------------------
@@ -644,7 +705,11 @@ fn concurrent_rewrite_degrades_explicitly_without_advancing_the_watermark() {
 fn source_deletion_is_state_only_and_second_instance_is_refused() {
     let (temp, archive) = make_root();
     let src = temp.path().join("rollout-del.jsonl");
-    let lines = vec![meta_line("sess-del"), rec_line(1, "keep"), rec_line(2, "me")];
+    let lines = vec![
+        meta_line("sess-del"),
+        rec_line(1, "keep"),
+        rec_line(2, "me"),
+    ];
     write_lines(&src, &lines);
     let r1 = capture(&archive, &src);
     let key = r1.source.clone();
@@ -672,7 +737,10 @@ fn source_deletion_is_state_only_and_second_instance_is_refused() {
 
     let state = archive.load_sources().unwrap();
     assert_eq!(state.sources[&key].status, "source_missing");
-    assert!(state.sources[&key].watermark.is_some(), "watermark is kept as evidence");
+    assert!(
+        state.sources[&key].watermark.is_some(),
+        "watermark is kept as evidence"
+    );
     assert!(state.sources[&key].last_error.is_none());
 
     let handle = archive.reader(DOMAIN);
@@ -730,7 +798,10 @@ fn malformed_records_are_captured_and_counted() {
     fs::write(&src, format!("{good}\n{broken}\n{tail}\n")).unwrap();
 
     let r = capture(&archive, &src);
-    assert_eq!(r.records_new, 3, "raw bytes are evidence even when unparsable");
+    assert_eq!(
+        r.records_new, 3,
+        "raw bytes are evidence even when unparsable"
+    );
     assert_eq!(r.records_malformed, 1);
     assert_eq!(r.errors, 1);
     assert!(r.anomalies.iter().any(|a| a.contains("malformed_json")));
@@ -765,7 +836,10 @@ fn malformed_records_are_captured_and_counted() {
     assert_eq!(row.errors_total, 1, "lifetime counter is kept");
     assert_eq!(row.observed_len, 0, "a missing source observed no bytes");
     assert_eq!(row.incomplete_tail_bytes, 0, "no tail for a missing source");
-    assert!(row.watermark_len > 0, "the last commit length is kept as evidence");
+    assert!(
+        row.watermark_len > 0,
+        "the last commit length is kept as evidence"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -786,7 +860,10 @@ fn empty_and_partial_first_line_are_tracked_without_records() {
     assert!(r1.sha256.is_none(), "no object for zero committed bytes");
     let key = r1.source.clone();
     let wm = watermark(&archive, &key);
-    assert_eq!((wm.offset, wm.line, wm.records, wm.generation), (0, 0, 0, 1));
+    assert_eq!(
+        (wm.offset, wm.line, wm.records, wm.generation),
+        (0, 0, 0, 1)
+    );
 
     let line = meta_line("sess-empty");
     fs::write(&empty, format!("{line}\n")).unwrap();
@@ -829,7 +906,14 @@ fn empty_and_partial_first_line_are_tracked_without_records() {
 fn repeated_full_capture_without_a_watermark_does_not_duplicate() {
     let (temp, archive) = make_root();
     let src = temp.path().join("rollout-replay.jsonl");
-    write_lines(&src, &[meta_line("sess-replay"), rec_line(1, "one"), rec_line(2, "two")]);
+    write_lines(
+        &src,
+        &[
+            meta_line("sess-replay"),
+            rec_line(1, "one"),
+            rec_line(2, "two"),
+        ],
+    );
     let r1 = capture(&archive, &src);
     assert_eq!(r1.records_new, 3);
     assert_eq!(archive.reconcile(&[]).unwrap().objects_on_disk, 1);
@@ -928,7 +1012,11 @@ fn cli_coverage_reports_counts_and_anomalies() {
     assert_eq!(v["recordsNew"], 2);
     assert_eq!(v["offset"], v["fileLen"]);
 
-    let out = cli().args(["coverage", "--root"]).arg(&root).output().unwrap();
+    let out = cli()
+        .args(["coverage", "--root"])
+        .arg(&root)
+        .output()
+        .unwrap();
     assert_eq!(out.status.code(), Some(0));
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["ok"], true);

@@ -1239,6 +1239,39 @@ fn cli_has_no_default_learning_root() {
 }
 
 // ---------------------------------------------------------------------------
+// Lock conflicts surface as LEARNING_LOCKED, never as a corrupt schema
+// ---------------------------------------------------------------------------
+
+/// A store held under another connection's exclusive lock must map to
+/// `LEARNING_LOCKED` (the `LearningStore::init` retry class), and the open
+/// must have waited for it (busy timeout) instead of misreading a busy
+/// database as an invalid schema. After the lock is released the same root
+/// opens normally.
+#[test]
+fn a_locked_store_is_learning_locked_not_schema_invalid() {
+    let dir = tempfile::tempdir().expect("temp root");
+    let root = dir.path().join("learning");
+    LearningStore::init(&root).expect("init learning root");
+
+    let locker = Connection::open(root.join(DB_FILE)).expect("open locker");
+    locker
+        .execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;")
+        .expect("hold the store exclusively");
+
+    let error = LearningStore::open(&root).expect_err("the store is locked");
+    assert_eq!(
+        error.kind,
+        agent_memory::learning::LearningErrorKind::Lock,
+        "{error:?}"
+    );
+    assert_eq!(error.code, "LEARNING_LOCKED", "{error:?}");
+
+    locker.execute_batch("COMMIT;").expect("release the lock");
+    drop(locker);
+    LearningStore::open(&root).expect("reopen after the lock is released");
+}
+
+// ---------------------------------------------------------------------------
 // CLI error surface
 // ---------------------------------------------------------------------------
 

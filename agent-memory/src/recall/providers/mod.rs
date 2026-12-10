@@ -3,9 +3,7 @@
 //! `providers -> port` is the only allowed direction. Mapping `PortError` to
 //! `DB_*` / `SCHEMA_UNSUPPORTED`, budget progress and `coverage` live here.
 
-use crate::recall::contract::{
-    codes, status, status_for_code, SideEffect, SourceStatus,
-};
+use crate::recall::contract::{codes, status, status_for_code, SideEffect, SourceStatus};
 use crate::recall::port::{PortError, SessionMeta};
 use crate::recall::refs::HitRef;
 use serde_json::{Map, Value};
@@ -193,5 +191,8 @@ pub fn rank_hits(hits: &mut [SourceHit]) {
 
 /// Searchable sessions with the same predicate used for `total_sessions`.
 pub fn searchable_sessions(sessions: &[SessionMeta]) -> Vec<&SessionMeta> {
-    sessions.iter().filter(|session| session.is_searchable()).collect()
+    sessions
+        .iter()
+        .filter(|session| session.is_searchable())
+        .collect()
 }

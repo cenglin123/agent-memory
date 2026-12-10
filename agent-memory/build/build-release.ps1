@@ -24,6 +24,10 @@ if (-not (Test-Path -LiteralPath (Join-Path $crateRoot 'Cargo.toml') -PathType L
 $target = 'x86_64-pc-windows-msvc'
 # /Brepro：链接器用内容哈希代替时间戳与随机 PDB GUID，使不同目录、不同时间的构建字节一致。
 $baseRustflags = '-C target-feature=+crt-static -C link-arg=/Brepro'
+# bundled SQLite 的 C 编译宏。libsqlite3-sys 0.40 的 build.rs 只追加本变量，
+# 内置的 FTS5/JSON1/MATH/preupdate/hooks 宏不会被覆盖；`SQLITE_THREADSAFE=1`
+# 是 Hermes D-scheme FULLMUTEX 与并行查询/索引用例的硬前提，禁止改为 0。
+$libsqlite3Flags = '-DSQLITE_THREADSAFE=1 -DSQLITE_DEFAULT_MEMSTATUS=0 -DSQLITE_LIKE_DOESNT_MATCH_BLOBS -DSQLITE_OMIT_DEPRECATED -DSQLITE_USE_URI=1 -DSQLITE_ENABLE_FTS5'
 # 清单与日志仅记录占位符形式，严禁写入本机真实用户/仓库绝对路径。
 $rustflags = "$baseRustflags --remap-path-prefix=<cargo-home>=/cargo --remap-path-prefix=<rustup-home>=/rustup --remap-path-prefix=<user-home>=/user --remap-path-prefix=<repo-root>=/src"
 $manifestPath = Join-Path $DistDir 'build-manifest.json'
@@ -72,6 +76,7 @@ function Format-Manifest {
     "script": "agent-memory/build/build-release.ps1",
     "builtAtUtc": "$($Values.BuiltAtUtc)",
     "rustflags": "$($Values.Rustflags)",
+    "libsqlite3Flags": "$($Values.Libsqlite3Flags)",
     "reproducibleDoubleBuild": $reproJson
   },
   "source": {
@@ -134,6 +139,7 @@ if ($RefreshLineage) {
         PinnedChannel = $manifest.toolchain.pinnedChannel; RustcVersion = $manifest.toolchain.rustcVersion
         CargoVersion = $manifest.toolchain.cargoVersion; BuiltAtUtc = $manifest.build.builtAtUtc
         Rustflags = $manifest.build.rustflags; Reproducible = [bool]$manifest.build.reproducibleDoubleBuild
+        Libsqlite3Flags = $manifest.build.libsqlite3Flags
         BaseCommit = $commit; TreeDirty = ($dirtyFiles -gt 0); TreeDirtyFiles = $dirtyFiles
         TreeSha256 = $sourceTreeSha256; TreeFiles = $sourceFiles.Count
     }
@@ -195,11 +201,16 @@ function Get-RemapRustflags([string]$TargetDir) {
 }
 
 function Invoke-CargoBuild([string]$TargetDir) {
-    # 静态 CRT 与路径重映射只作用于本次构建：临时设置 RUSTFLAGS，构建后还原调用方环境
+    # 静态 CRT、路径重映射与 bundled SQLite 的 C 宏只作用于本次构建：临时设置
+    # 环境变量，构建后还原调用方环境
     $savedRustflags = $env:RUSTFLAGS
+    $savedLibsqlite3Flags = $env:LIBSQLITE3_FLAGS
     $remapFlags = Get-RemapRustflags -TargetDir $TargetDir
     $effectiveRustflags = if ($remapFlags) { "$baseRustflags $remapFlags" } else { $baseRustflags }
-    $env:RUSTFLAGS = if ($savedRustflags) { "$savedRustflags $effectiveRustflags" } else { $effectiveRustflags }
+    # 固定构建标志：不继承调用方环境中的 RUSTFLAGS / LIBSQLITE3_FLAGS，确保
+    # 双构建哈希与 build-manifest.json 声明的编译宏完全一致（FIN-F17）。
+    $env:RUSTFLAGS = $effectiveRustflags
+    $env:LIBSQLITE3_FLAGS = $libsqlite3Flags
     try {
         Push-Location $crateRoot
         try {
@@ -209,6 +220,7 @@ function Invoke-CargoBuild([string]$TargetDir) {
         } finally { Pop-Location }
     } finally {
         $env:RUSTFLAGS = $savedRustflags
+        $env:LIBSQLITE3_FLAGS = $savedLibsqlite3Flags
     }
     if ($code -ne 0) { throw "cargo build 失败（exit $code）：`n$out" }
     return $out
@@ -257,7 +269,55 @@ if ($Verify) {
     exit 0
 }
 
-# --- 6. 发布分发物（幂等覆盖；exe 为二进制分发物，按套件惯例不入 Git） ---
+# --- 6. 发布前冒烟：对新构建产物验证 CLI / 空运行时根 / SQLite FTS5+learning 能力，通过后再发布 ---
+if (-not $SkipSmoke) {
+    $smokeRoot = Join-Path $env:TEMP ("agent-memory-build-smoke-" + [guid]::NewGuid().ToString('N'))
+    try {
+        $init = Invoke-AgentMemoryCli -ExePath $exe -Arguments @('init', '--root', $smokeRoot)
+        if ($init.ExitCode -ne 0) { throw "init 冒烟失败：$($init.Stderr)" }
+        $help = Invoke-AgentMemoryCli -ExePath $exe -Arguments @('--help')
+        if ($help.ExitCode -ne 0 -or $help.Stdout -notmatch 'agent-memory <init') { throw "help 冒烟失败：$($help.Stderr)" }
+        $status = Invoke-AgentMemoryCli -ExePath $exe -Arguments @('status', '--root', $smokeRoot)
+        if ($status.ExitCode -ne 0) { throw "status 冒烟失败：$($status.Stderr)" }
+        if (($status.Stdout | ConvertFrom-Json).ok -ne $true) { throw "status 冒烟未返回 ok:true：$($status.Stdout)" }
+        $empty = Test-AgentMemoryRuntimeRootEmpty -RuntimeRoot $smokeRoot
+        if (-not $empty.Ok) { throw "init 建立的运行时根不干净：$($empty.Problems -join '；')" }
+        # SQLite 能力冒烟：验证静态链接的 bundled SQLite 具备 FTS5 / URI / JSON / THREADSAFE=1
+        $smokeDocs = Join-Path $smokeRoot 'smoke-docs'
+        $smokeCache = Join-Path $smokeRoot 'smoke-cache'
+        New-Item -ItemType Directory -Path $smokeDocs -Force | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $smokeDocs 'smoke.md'), "agent-memory release smoke fts5 capability check`n", (New-Object System.Text.UTF8Encoding($false)))
+        $smokeCfgPath = Join-Path $smokeRoot 'smoke-recall.json'
+        $smokeCfgObj = @{
+            version = 2
+            domain = 'default'
+            cache_root = $smokeCache
+            interpreter = @{ kb = @{ command = 'python' } }
+            sources = @(
+                @{ source_id = 'smoke_docs'; kind = 'docs'; root = $smokeDocs; enabled = $true; index = $true }
+            )
+            source_order = @('smoke_docs')
+        }
+        [System.IO.File]::WriteAllText($smokeCfgPath, ($smokeCfgObj | ConvertTo-Json -Depth 5), (New-Object System.Text.UTF8Encoding($false)))
+        $idxSmoke = Invoke-AgentMemoryCli -ExePath $exe -Arguments @('index', '--config', $smokeCfgPath)
+        if ($idxSmoke.ExitCode -ne 0) { throw "FTS5 index 冒烟失败：$($idxSmoke.Stderr)" }
+        $smokeReqPath = Join-Path $smokeRoot 'smoke-req.json'
+        [System.IO.File]::WriteAllText($smokeReqPath, '{"query":"capability","mode":"exact"}', (New-Object System.Text.UTF8Encoding($false)))
+        $searchSmoke = Invoke-AgentMemoryCli -ExePath $exe -Arguments @('memory_search', '--config', $smokeCfgPath, '--request', "@$smokeReqPath")
+        if ($searchSmoke.ExitCode -ne 0) { throw "FTS5 search 冒烟失败：$($searchSmoke.Stderr)" }
+        $searchJson = $searchSmoke.Stdout | ConvertFrom-Json
+        if ($searchJson.results.Count -lt 1) { throw "FTS5 search 冒烟未命中：$($searchSmoke.Stdout)" }
+        $healthSmoke = Invoke-AgentMemoryCli -ExePath $exe -Arguments @('index-health', '--config', $smokeCfgPath, '--json', '--check-integrity')
+        if ($healthSmoke.ExitCode -ne 0) { throw "FTS5 index-health 冒烟失败：$($healthSmoke.Stderr)" }
+        $learnSmoke = Invoke-AgentMemoryCli -ExePath $exe -Arguments @('learning', 'init', '--root', (Join-Path $smokeRoot 'smoke-learning'))
+        if ($learnSmoke.ExitCode -ne 0) { throw "learning SQLite 冒烟失败：$($learnSmoke.Stderr)" }
+        Write-Host "冒烟：help / version / init / status / FTS5(index+search+integrity) / learning 通过"
+    } finally {
+        Remove-Item -LiteralPath $smokeRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# --- 7. 发布分发物（冒烟通过后幂等覆盖；exe 为二进制分发物，按套件惯例不入 Git） ---
 New-Item -ItemType Directory -Path $DistDir -Force | Out-Null
 foreach ($name in @('NOTICE', 'LICENSE')) {
     Copy-Item -LiteralPath (Join-Path $crateRoot $name) -Destination (Join-Path $DistDir $name) -Force
@@ -273,32 +333,15 @@ $values = @{
     PinnedChannel = $pinnedChannel; RustcVersion = $rustcVersion; CargoVersion = $cargoVersion
     BuiltAtUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
     Rustflags = $rustflags; Reproducible = [bool]$reproducible
+    Libsqlite3Flags = $libsqlite3Flags
     BaseCommit = $commit; TreeDirty = ($dirtyFiles -gt 0); TreeDirtyFiles = $dirtyFiles
     TreeSha256 = $sourceTreeSha256; TreeFiles = $sourceFiles.Count
 }
 Write-ManifestFile -Values $values | Out-Null
 Write-Host "已发布：$distExe（$distBytes 字节，SHA256 $distHash）"
 
-# --- 7. 冒烟：分发物自身的内容校验 + CLI + 空运行时根（临时目录，不碰真实运行时根） ---
 $intact = Assert-AgentMemoryDistIntact -SuiteRoot $SuiteRoot -DistDir $DistDir
 if ($intact.Sha256 -ne $distHash) { throw '分发物内容校验结果与发布哈希不一致' }
-if (-not $SkipSmoke) {
-    $smokeRoot = Join-Path $env:TEMP ("agent-memory-build-smoke-" + [guid]::NewGuid().ToString('N'))
-    try {
-        $init = Invoke-AgentMemoryCli -ExePath $distExe -Arguments @('init', '--root', $smokeRoot)
-        if ($init.ExitCode -ne 0) { throw "init 冒烟失败：$($init.Stderr)" }
-        $help = Invoke-AgentMemoryCli -ExePath $distExe -Arguments @('--help')
-        if ($help.ExitCode -ne 0 -or $help.Stdout -notmatch 'agent-memory <init') { throw "help 冒烟失败：$($help.Stderr)" }
-        $status = Invoke-AgentMemoryCli -ExePath $distExe -Arguments @('status', '--root', $smokeRoot)
-        if ($status.ExitCode -ne 0) { throw "status 冒烟失败：$($status.Stderr)" }
-        if (($status.Stdout | ConvertFrom-Json).ok -ne $true) { throw "status 冒烟未返回 ok:true：$($status.Stdout)" }
-        $empty = Test-AgentMemoryRuntimeRootEmpty -RuntimeRoot $smokeRoot
-        if (-not $empty.Ok) { throw "init 建立的运行时根不干净：$($empty.Problems -join '；')" }
-        Write-Host "冒烟：help / version / init / status 通过，运行时根为空白骨架"
-    } finally {
-        Remove-Item -LiteralPath $smokeRoot -Recurse -Force -ErrorAction SilentlyContinue
-    }
-}
 
 Write-Host "===== agent-memory $version 分发物构建完成 ====="
 Write-Host "清单：$manifestPath"

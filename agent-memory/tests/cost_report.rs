@@ -46,9 +46,8 @@ fn run(args: &[&str]) -> Run {
     let out = cli().args(args).output().expect("run agent-memory");
     let stdout = String::from_utf8(out.stdout).expect("stdout utf-8");
     let stderr = String::from_utf8(out.stderr).expect("stderr utf-8");
-    let report = serde_json::from_str(stdout.trim()).unwrap_or_else(|error| {
-        panic!("report is not JSON ({error}): {stdout} / {stderr}")
-    });
+    let report = serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|error| panic!("report is not JSON ({error}): {stdout} / {stderr}"));
     Run {
         code: out.status.code().unwrap_or(-1),
         report,
@@ -106,7 +105,9 @@ fn build_fixture(name: &str) -> Fixture {
 
     let claude_root = env.root("claude-projects");
     write_lines(
-        &claude_root.join("proj").join("11111111-1111-4111-8111-111111111111.jsonl"),
+        &claude_root
+            .join("proj")
+            .join("11111111-1111-4111-8111-111111111111.jsonl"),
         &[claude_line(
             "11111111-1111-4111-8111-111111111111",
             "cost needle claude",
@@ -252,10 +253,7 @@ impl Fixture {
 /// On Windows the counters are numbers; elsewhere the fields are `null` and the
 /// reason is named (never an error).
 fn assert_cost_shape(cost: &Value, what: &str) {
-    assert!(
-        cost.is_object(),
-        "{what}: cost must be an object: {cost}"
-    );
+    assert!(cost.is_object(), "{what}: cost must be an object: {cost}");
     assert!(
         cost["elapsed_ms"].is_number(),
         "{what}: elapsed_ms must be measured: {cost}"
@@ -264,8 +262,14 @@ fn assert_cost_shape(cost: &Value, what: &str) {
     let write = &cost["write_bytes"];
     let ops = &cost["read_ops"];
     if cfg!(windows) {
-        assert!(read.is_number(), "{what}: read_bytes must be numeric: {cost}");
-        assert!(write.is_number(), "{what}: write_bytes must be numeric: {cost}");
+        assert!(
+            read.is_number(),
+            "{what}: read_bytes must be numeric: {cost}"
+        );
+        assert!(
+            write.is_number(),
+            "{what}: write_bytes must be numeric: {cost}"
+        );
         assert!(ops.is_number(), "{what}: read_ops must be numeric: {cost}");
     } else {
         assert!(read.is_null() && write.is_null() && ops.is_null(), "{cost}");
@@ -422,7 +426,8 @@ fn capture_all_reports_cost_and_per_source_phases() {
             "{source_id}: the first capture is classified: {source}"
         );
         assert_eq!(
-            source["changes"]["forced_recapture_bytes"], json!(0),
+            source["changes"]["forced_recapture_bytes"],
+            json!(0),
             "{source_id}: an initial capture is not a forced re-read: {source}"
         );
     }
@@ -450,7 +455,10 @@ fn background_is_reported_and_absent_without_the_flag() {
         "applied is reported either way: {}",
         with.report["background"]
     );
-    if !with.report["background"]["applied"].as_bool().unwrap_or(false) {
+    if !with.report["background"]["applied"]
+        .as_bool()
+        .unwrap_or(false)
+    {
         assert!(
             with.report["background"]["error"].is_string(),
             "a failed begin names the reason: {}",
@@ -529,12 +537,7 @@ fn index_reports_cost_with_live_scan_phase() {
 fn audit_grounding_reports_cost() {
     let fixture = build_fixture("cost-grounding");
     let kb = fixture.kb_root.to_string_lossy().to_string();
-    let measured = run(&[
-        "audit-grounding",
-        "--kb-summaries",
-        &kb,
-        "--background",
-    ]);
+    let measured = run(&["audit-grounding", "--kb-summaries", &kb, "--background"]);
     assert_eq!(measured.code, 0, "{} {}", measured.stdout, measured.stderr);
     assert_cost_shape(&measured.report["cost"], "audit-grounding");
     assert_eq!(measured.report["background"]["requested"], true);
@@ -579,10 +582,9 @@ fn measurement_changes_no_evidence() {
     let archive = Archive::open(&fixture.archive_root).expect("open archive");
     let manifests_quiet = archive.manifests().expect("manifests").len();
     drop(archive);
-    let ledger_quiet = fs::read_to_string(
-        fixture.archive_root.join("state").join("capture-all.json"),
-    )
-    .expect("ledger");
+    let ledger_quiet =
+        fs::read_to_string(fixture.archive_root.join("state").join("capture-all.json"))
+            .expect("ledger");
     let records_quiet = quiet.report["totals"]["records_added"].clone();
 
     // A second run with the counters sees the same unchanged files.
@@ -594,11 +596,13 @@ fn measurement_changes_no_evidence() {
     ]);
     assert_eq!(measured.code, 0, "{} {}", measured.stdout, measured.stderr);
     let archive = Archive::open(&fixture.archive_root).expect("open archive");
-    assert_eq!(archive.manifests().expect("manifests").len(), manifests_quiet);
+    assert_eq!(
+        archive.manifests().expect("manifests").len(),
+        manifests_quiet
+    );
     drop(archive);
     assert_eq!(
-        measured.report["totals"]["records_added"],
-        0,
+        measured.report["totals"]["records_added"], 0,
         "the unchanged ledger skips everything: {}",
         measured.report
     );
@@ -609,31 +613,27 @@ fn measurement_changes_no_evidence() {
             "{source_id}: the unchanged round is classified: {source}"
         );
         assert_eq!(
-            source["changes"]["forced_recapture_files"], json!(0),
+            source["changes"]["forced_recapture_files"],
+            json!(0),
             "{source_id}: nothing is re-read: {source}"
         );
     }
-    // The delta observation path carries the per-table watermark sub-phases and
-    // their row counters (the first capture is a baseline and observes nothing).
+    // An unchanged `opencode-v1` SQLite source takes the stat-guarded idle fast
+    // path (`SQL-01`) without opening SQLite or scanning watermarks.
     let opencode = fixture.source(&measured.report, "opencode");
-    for table in ["session", "message", "part"] {
-        let phase = format!("watermark_read.tables.{table}");
-        assert!(
-            Fixture::has_phase(opencode, &phase),
-            "opencode: missing {phase}: {opencode}"
-        );
-        assert!(
-            opencode["cost"]["counters"][format!("watermark_rows.{table}")]
-                .as_u64()
-                .unwrap_or(0)
-                > 0,
-            "opencode: rows scanned for {table}: {opencode}"
-        );
-    }
-    let ledger_measured = fs::read_to_string(
-        fixture.archive_root.join("state").join("capture-all.json"),
-    )
-    .expect("ledger");
+    assert_eq!(
+        opencode["changes"]["skipped_unchanged"].as_u64(),
+        Some(1),
+        "opencode: unchanged round must be classified as skipped: {opencode}"
+    );
+    assert_eq!(
+        opencode["cost"]["counters"]["sqlite_capture.idle_fast_path"].as_u64(),
+        Some(1),
+        "opencode: unchanged round must take the idle fast path: {opencode}"
+    );
+    let ledger_measured =
+        fs::read_to_string(fixture.archive_root.join("state").join("capture-all.json"))
+            .expect("ledger");
     // The ledger describes the same files with the same size and mtime; only
     // the bookkeeping timestamps may differ.
     let stamps = |text: &str| -> Value {
@@ -659,7 +659,6 @@ fn measurement_changes_no_evidence() {
     // No fixture path or body leaks into either report.
     assert!(!measured.stdout.contains("cost needle"));
 }
-
 
 // ---------------------------------------------------------------------------
 // 7. SQLite verification rounds are measured as their own stage.
@@ -697,11 +696,33 @@ fn sqlite_verification_is_measured_as_its_own_phase() {
     .expect("sqlite capture");
     assert!(report.ok, "capture failed: {report:?}");
     let cost = agent_memory::cost::finish_recording().expect("recording was active");
-    for phase in ["watermark_read", "key_compare", "excluded_table_count", "verify"] {
+    for phase in [
+        "watermark_read",
+        "key_compare",
+        "excluded_table_count",
+        "verify",
+    ] {
         assert!(
             cost.phases.contains_key(phase),
             "missing {phase}: {:?}",
             cost.phases.keys().collect::<Vec<_>>()
+        );
+    }
+    for table in ["session", "message", "part"] {
+        let phase = format!("watermark_read.tables.{table}");
+        assert!(
+            cost.phases.contains_key(&phase),
+            "missing {phase}: {:?}",
+            cost.phases.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            cost.counters
+                .get(&format!("watermark_rows.{table}"))
+                .copied()
+                .unwrap_or(0)
+                > 0,
+            "rows scanned for {table}: {:?}",
+            cost.counters
         );
     }
 }

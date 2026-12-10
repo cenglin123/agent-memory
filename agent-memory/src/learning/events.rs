@@ -655,7 +655,7 @@ fn record_validation_in_transaction(
     tx: &Transaction<'_>,
     request: &ValidationRequest,
 ) -> Result<ValidationOutcome, LearningError> {
-    let (mut record, _) = load_record(tx, &request.candidate_id)?;
+    let (mut record, stored_payload_sha256) = load_record(tx, &request.candidate_id)?;
     guard_validation(tx, &record, request)?;
 
     let recorded_at = store::storage_now();
@@ -678,7 +678,8 @@ fn record_validation_in_transaction(
 
     if record.target_kind == super::model::TASK_TARGET_KIND {
         // A task candidate's payload stays untouched; the projection reads the
-        // validation stream, never `validation[]` (S8).
+        // validation stream, never `validation[]` (S8). The payload hash was
+        // already loaded with the record, so no second point query is needed.
         let validation_total: i64 = tx
             .query_row(
                 "SELECT COUNT(*) FROM validation_history WHERE candidate_id = ?1",
@@ -686,13 +687,7 @@ fn record_validation_in_transaction(
                 |row| row.get(0),
             )
             .map_err(store::db_error)?;
-        let payload_sha256: String = tx
-            .query_row(
-                "SELECT payload_sha256 FROM candidates WHERE candidate_id = ?1",
-                params![record.candidate_id],
-                |row| row.get(0),
-            )
-            .map_err(store::db_error)?;
+        let payload_sha256 = stored_payload_sha256;
         return Ok(ValidationOutcome {
             ok: true,
             candidate_id: record.candidate_id,

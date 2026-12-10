@@ -891,7 +891,7 @@ pub fn search_at(
                             sort_id: format!("{}:{:020}", session_id, line_index),
                             related: Vec::new(),
                             exact: None,
-                        scan_meta: None,
+                            scan_meta: None,
                         };
                         hits.push(hit);
                     }

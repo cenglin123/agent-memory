@@ -459,7 +459,12 @@ mod tests {
     #[test]
     fn metadata_records_keep_the_chain_but_are_never_nodes() {
         let mut graph = SourceGraph::new();
-        graph.push(0, "codex", r#"{"type":"session_meta","payload":{"id":"s"}}"#, false);
+        graph.push(
+            0,
+            "codex",
+            r#"{"type":"session_meta","payload":{"id":"s"}}"#,
+            false,
+        );
         graph.push(1, "codex", &record("codex", "user"), true);
         graph.push(2, "codex", &record("codex", "assistant"), true);
         graph.push(3, "codex", r#"{"type":"turn_context"}"#, false);

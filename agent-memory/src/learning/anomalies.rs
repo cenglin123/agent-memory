@@ -65,8 +65,8 @@ use super::inject::{legacy_invalid_reason, marker_classes};
 use super::model::{claim_codepoint_count, TASK_TARGET_KIND};
 use super::store::{self, LearningStore};
 use super::task::{
-    load_task_events, project_task_state, TaskEventView, DEFAULT_STALE_DAYS, TASK_EVENT_ABANDON,
-    TASK_EVENT_CLAIM, TASK_STATE_ABANDONED, TASK_STATE_DONE,
+    project_task_state, TaskEventView, DEFAULT_STALE_DAYS, TASK_EVENT_ABANDON, TASK_EVENT_CLAIM,
+    TASK_STATE_ABANDONED, TASK_STATE_DONE,
 };
 use super::LearningError;
 
@@ -254,21 +254,25 @@ fn load_tasks(
         .map_err(store::db_error)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(store::db_error)?;
+    drop(stmt);
+
+    // Pass 1: cheap kind test per candidate, then the full validated record for
+    // an actual task (the pre-refactor fail-closed parse, minus the discarded
+    // `Value` tree for every knowledge candidate).
+    let mut task_rows = Vec::new();
+    for (stored_id, record_json) in rows {
+        let header = store::parse_task_header(&stored_id, &record_json)?;
+        if header.target_kind.as_deref() == Some(TASK_TARGET_KIND) {
+            task_rows.push((stored_id, store::parse_record(&record_json)?));
+        }
+    }
+    // Pass 2: one bulk event load for exactly those tasks.
+    let task_ids: Vec<String> = task_rows.iter().map(|(id, _)| id.clone()).collect();
+    let mut event_index = super::task::load_task_events_for(conn, &task_ids)?;
 
     let mut tasks = Vec::new();
-    for (candidate_id, record_json) in rows {
-        // The same Rust-side kind test the rest of the surface uses (no JSON1
-        // dependency, no second index).
-        let value: serde_json::Value = serde_json::from_str(&record_json).map_err(|error| {
-            LearningError::schema_invalid(format!(
-                "stored candidate {candidate_id} is not readable: {error}"
-            ))
-        })?;
-        if value.get("target_kind").and_then(serde_json::Value::as_str) != Some(TASK_TARGET_KIND) {
-            continue;
-        }
-        let record = store::parse_record(&record_json)?;
-        let events = load_task_events(conn, &record.candidate_id)?;
+    for (stored_id, record) in task_rows {
+        let events = event_index.remove(&stored_id).unwrap_or_default();
         let projection = project_task_state(&events, now, DEFAULT_STALE_DAYS);
         let create_event_seq = events
             .iter()
@@ -459,22 +463,58 @@ fn watermark_of(tasks: &[TaskFacts]) -> Option<Watermark> {
     best
 }
 
-fn push_signal(
-    signals: &mut Vec<AnomalySignal>,
-    kind: &'static str,
-    seq: i64,
-    candidate_id: &str,
-    actor: &str,
-    detail: String,
-) {
-    signals.push(AnomalySignal {
-        kind: kind.to_string(),
-        signal_seq: seq,
-        anchor_seq: seq,
-        candidate_id: candidate_id.to_string(),
-        actor: actor.to_string(),
-        detail,
-    });
+/// Where signals go. In report mode they are materialized; in count mode
+/// (`unreviewed_total`) only the count is kept, so no `AnomalySignal`, `String`
+/// detail or sort allocation happens at all.
+struct SignalSink {
+    signals: Vec<AnomalySignal>,
+    count_only: bool,
+    /// The effective `--since-seq` floor (the watermark by default). State
+    /// signals anchored at or below it can never be reported or counted.
+    floor: i64,
+    count: usize,
+}
+
+impl SignalSink {
+    fn new(floor: i64, count_only: bool) -> Self {
+        Self {
+            signals: Vec::new(),
+            count_only,
+            floor,
+            count: 0,
+        }
+    }
+
+    /// A state signal for `task` can only matter when its anchor (the task's
+    /// newest event) is strictly above the floor.
+    fn reaches(&self, signal_seq: i64) -> bool {
+        signal_seq > self.floor
+    }
+
+    fn push(
+        &mut self,
+        kind: &'static str,
+        seq: i64,
+        candidate_id: &str,
+        actor: &str,
+        detail: impl FnOnce() -> String,
+    ) {
+        let counted = is_environmental(kind) || seq > self.floor;
+        if self.count_only {
+            if counted {
+                self.count += 1;
+            }
+            return;
+        }
+        self.signals.push(AnomalySignal {
+            kind: kind.to_string(),
+            signal_seq: seq,
+            anchor_seq: seq,
+            candidate_id: candidate_id.to_string(),
+            actor: actor.to_string(),
+            detail: detail(),
+        });
+    }
 }
 
 /// `reject_clear_flip` signals: per candidate, count adjacent
@@ -521,12 +561,7 @@ fn collect_qualification_flips(
             let in_window = parse_time(&current.4)
                 .map(|recorded| recorded > start)
                 .unwrap_or(false);
-            if in_window
-                && matches!(
-                    pair,
-                    ("rejected", "cleared") | ("cleared", "rejected")
-                )
-            {
+            if in_window && matches!(pair, ("rejected", "cleared") | ("cleared", "rejected")) {
                 flips += 1;
                 anchor = Some((current.2, current.3.clone()));
             }
@@ -534,21 +569,75 @@ fn collect_qualification_flips(
         }
         if flips >= QUALIFICATION_FLIP_MIN {
             if let Some((event_seq, actor)) = anchor {
-                push_signal(
-                    &mut signals,
-                    ANOMALY_REJECT_CLEAR_FLIP,
-                    event_seq,
-                    &candidate_id,
-                    &actor,
-                    format!(
-                        "flips={flips} window_days={QUALIFICATION_FLIP_WINDOW_DAYS}"
-                    ),
-                );
+                signals.push(AnomalySignal {
+                    kind: ANOMALY_REJECT_CLEAR_FLIP.to_string(),
+                    signal_seq: event_seq,
+                    anchor_seq: event_seq,
+                    candidate_id: candidate_id.clone(),
+                    actor,
+                    detail: format!("flips={flips} window_days={QUALIFICATION_FLIP_WINDOW_DAYS}"),
+                });
             }
         }
         index = cursor + 1;
     }
     Ok(signals)
+}
+
+/// `create_burst` anchors of one actor: `(index, window count)` for the
+/// indices where the trailing `(t - 60m, t]` window count reaches the
+/// threshold at a multiple of it.
+fn create_burst_hits(events: &[&ActorEvent], window: ChronoDuration) -> Vec<(usize, usize)> {
+    let mut hits = Vec::new();
+    if events.len() < CREATE_BURST_MIN_EVENTS {
+        return hits;
+    }
+    // O(C) two-pointer: `left` advances while the event at `left` is at or
+    // before the window start, so `index - left + 1` is the window count.
+    let mut left = 0usize;
+    for index in 0..events.len() {
+        let start = events[index].recorded_at - window;
+        while left <= index && events[left].recorded_at <= start {
+            left += 1;
+        }
+        let count = (index + 1).saturating_sub(left);
+        if count >= CREATE_BURST_MIN_EVENTS && count % CREATE_BURST_MIN_EVENTS == 0 {
+            hits.push((index, count));
+        }
+    }
+    hits
+}
+
+/// The first event of one task whose trailing 24-hour window holds at least
+/// [`MULTI_ACTOR_MIN_ACTORS`] distinct actors, as
+/// `(anchor seq, anchor actor, distinct actor count)`. `events` must be sorted
+/// by `(timestamp, event_seq)` and free of validation rows.
+fn multi_actor_anchor<'a>(
+    events: &[(DateTime<FixedOffset>, i64, &'a str)],
+    window: ChronoDuration,
+) -> Option<(i64, &'a str, usize)> {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    let mut left = 0usize;
+    for index in 0..events.len() {
+        let anchor_seq = events[index].1;
+        let anchor_time = events[index].0;
+        let anchor_actor = events[index].2;
+        let start = anchor_time - window;
+        while left < index && events[left].0 <= start {
+            if let Some(count) = counts.get_mut(events[left].2) {
+                *count -= 1;
+                if *count == 0 {
+                    counts.remove(events[left].2);
+                }
+            }
+            left += 1;
+        }
+        *counts.entry(anchor_actor).or_insert(0) += 1;
+        if counts.len() >= MULTI_ACTOR_MIN_ACTORS {
+            return Some((anchor_seq, anchor_actor, counts.len()));
+        }
+    }
+    None
 }
 
 /// All signals of the store, already sorted by `(kind, anchor_seq,
@@ -558,9 +647,8 @@ fn collect_signals(
     actor_events: &[ActorEvent],
     watermark: &Option<Watermark>,
     qualification_flips: &[AnomalySignal],
-) -> Vec<AnomalySignal> {
-    let mut signals = Vec::new();
-
+    sink: &mut SignalSink,
+) {
     // new_actor: the first event of each actor in `(recorded_at, event_seq)`
     // order. `actor_events` is already sorted, so the first hit wins.
     let mut seen: BTreeSet<&str> = BTreeSet::new();
@@ -568,13 +656,12 @@ fn collect_signals(
         if !seen.insert(event.actor.as_str()) {
             continue;
         }
-        push_signal(
-            &mut signals,
+        sink.push(
             ANOMALY_NEW_ACTOR,
             event.event_seq,
             &event.candidate_id,
             &event.actor,
-            format!("first_seen={}", event.source.as_str()),
+            || format!("first_seen={}", event.source.as_str()),
         );
     }
 
@@ -587,30 +674,18 @@ fn collect_signals(
         }
     }
     let window = ChronoDuration::minutes(CREATE_BURST_WINDOW_MINUTES);
-    for (_, events) in creates.iter_mut() {
-        // `actor_events` is globally sorted, so each actor's list is too.
-        events.sort_by(|left, right| {
-            left.recorded_at
-                .cmp(&right.recorded_at)
-                .then_with(|| left.event_seq.cmp(&right.event_seq))
-        });
-        for index in 0..events.len() {
+    for events in creates.values() {
+        // `actor_events` is globally sorted by `(recorded_at, event_seq)`, so
+        // each actor's list already is too: no re-sort.
+        for (index, count) in create_burst_hits(events, window) {
             let anchor = events[index];
-            let start = anchor.recorded_at - window;
-            let count = events[..=index]
-                .iter()
-                .filter(|event| event.recorded_at > start)
-                .count();
-            if count >= CREATE_BURST_MIN_EVENTS && count % CREATE_BURST_MIN_EVENTS == 0 {
-                push_signal(
-                    &mut signals,
-                    ANOMALY_CREATE_BURST,
-                    anchor.event_seq,
-                    &anchor.candidate_id,
-                    &anchor.actor,
-                    format!("creates={count} window_minutes={CREATE_BURST_WINDOW_MINUTES}"),
-                );
-            }
+            sink.push(
+                ANOMALY_CREATE_BURST,
+                anchor.event_seq,
+                &anchor.candidate_id,
+                &anchor.actor,
+                || format!("creates={count} window_minutes={CREATE_BURST_WINDOW_MINUTES}"),
+            );
         }
     }
 
@@ -621,43 +696,33 @@ fn collect_signals(
         if task.is_reflect {
             continue;
         }
-        let mut events: Vec<&TaskEventView> = task
+        // A task whose newest event is at or below the floor can never anchor a
+        // reported signal (every anchor is <= `last_event_seq`), so the whole
+        // per-task window pass is skipped.
+        if !sink.reaches(task.last_event_seq) {
+            continue;
+        }
+        // Parse every timestamp exactly once, then order once.
+        let mut events: Vec<(DateTime<FixedOffset>, i64, &str)> = task
             .events
             .iter()
             .filter(|event| event.source != "validation")
-            .filter(|event| parse_time(&event.recorded_at).is_some())
+            .filter_map(|event| {
+                parse_time(&event.recorded_at)
+                    .map(|time| (time, event.event_seq, event.actor.as_str()))
+            })
             .collect();
-        events.sort_by(|left, right| {
-            let left_time = parse_time(&left.recorded_at).expect("filtered above");
-            let right_time = parse_time(&right.recorded_at).expect("filtered above");
-            left_time
-                .cmp(&right_time)
-                .then_with(|| left.event_seq.cmp(&right.event_seq))
-        });
-        for index in 0..events.len() {
-            let anchor_time = parse_time(&events[index].recorded_at).expect("filtered above");
-            let start = anchor_time - actor_window;
-            let mut distinct = BTreeSet::new();
-            for event in events[..=index].iter() {
-                let time = parse_time(&event.recorded_at).expect("filtered above");
-                if time > start {
-                    distinct.insert(event.actor.as_str());
-                }
-            }
-            if distinct.len() >= MULTI_ACTOR_MIN_ACTORS {
-                push_signal(
-                    &mut signals,
-                    ANOMALY_MULTI_ACTOR,
-                    events[index].event_seq,
-                    &task.candidate_id,
-                    &events[index].actor,
-                    format!(
-                        "actors={} window_hours={MULTI_ACTOR_WINDOW_HOURS}",
-                        distinct.len()
-                    ),
-                );
-                break;
-            }
+        events.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+        if let Some((anchor_seq, anchor_actor, distinct)) =
+            multi_actor_anchor(&events, actor_window)
+        {
+            sink.push(
+                ANOMALY_MULTI_ACTOR,
+                anchor_seq,
+                &task.candidate_id,
+                anchor_actor,
+                || format!("actors={distinct} window_hours={MULTI_ACTOR_WINDOW_HOURS}"),
+            );
         }
     }
 
@@ -665,6 +730,12 @@ fn collect_signals(
     // events and its own state never feed a successor audit).
     for task in tasks {
         if task.is_reflect {
+            continue;
+        }
+        // State signals anchor at the newest event seq. Below the floor they are
+        // filtered out anyway, so neither the (string-allocating) legacy gate
+        // nor the marker/length scans run for them.
+        if !sink.reaches(task.last_event_seq) {
             continue;
         }
         if task.last_event_seq > 0 {
@@ -675,13 +746,12 @@ fn collect_signals(
                 task.created_by.as_deref(),
                 task.owner.as_deref(),
             ) {
-                push_signal(
-                    &mut signals,
+                sink.push(
                     ANOMALY_LEGACY_INVALID,
                     task.last_event_seq,
                     &task.candidate_id,
                     task.created_by.as_deref().unwrap_or(""),
-                    reason,
+                    || reason,
                 );
             }
         }
@@ -690,30 +760,34 @@ fn collect_signals(
         }
         let markers = marker_classes(&task.claim);
         if !markers.is_empty() {
-            push_signal(
-                &mut signals,
+            let state = task.state.as_str();
+            let owner = task
+                .owner
+                .as_deref()
+                .or(task.created_by.as_deref())
+                .unwrap_or("");
+            sink.push(
                 ANOMALY_MARKER_HIT,
                 task.last_event_seq,
                 &task.candidate_id,
-                task.owner
-                    .as_deref()
-                    .or(task.created_by.as_deref())
-                    .unwrap_or(""),
-                format!("state={} markers={}", task.state, markers.join(",")),
+                owner,
+                || format!("state={state} markers={}", markers.join(",")),
             );
         }
         let codepoints = claim_codepoint_count(&task.claim);
         if codepoints >= LONG_CLAIM_CODEPOINTS {
-            push_signal(
-                &mut signals,
+            let state = task.state.as_str();
+            let owner = task
+                .owner
+                .as_deref()
+                .or(task.created_by.as_deref())
+                .unwrap_or("");
+            sink.push(
                 ANOMALY_LONG_CLAIM,
                 task.last_event_seq,
                 &task.candidate_id,
-                task.owner
-                    .as_deref()
-                    .or(task.created_by.as_deref())
-                    .unwrap_or(""),
-                format!("state={} codepoints={codepoints}", task.state),
+                owner,
+                || format!("state={state} codepoints={codepoints}"),
             );
         }
     }
@@ -722,35 +796,49 @@ fn collect_signals(
     // watermark. An empty library is silent.
     let non_reflect = tasks.iter().filter(|task| !task.is_reflect).count();
     if non_reflect > 0 && watermark.is_none() {
-        push_signal(
-            &mut signals,
-            ANOMALY_NEVER_REFLECTED,
-            0,
-            "",
-            "",
-            format!("tasks={non_reflect} qualifying_reflect=0"),
-        );
+        sink.push(ANOMALY_NEVER_REFLECTED, 0, "", "", || {
+            format!("tasks={non_reflect} qualifying_reflect=0")
+        });
     }
 
     // Stage 7 §A: repeated rejected/cleared flips (read-only, WARN level).
-    signals.extend(qualification_flips.iter().cloned());
+    for signal in qualification_flips {
+        if sink.count_only {
+            if is_environmental(&signal.kind) || signal.signal_seq > sink.floor {
+                sink.count += 1;
+            }
+            continue;
+        }
+        sink.signals.push(signal.clone());
+    }
+
+    if sink.count_only {
+        return;
+    }
 
     // Fixed deterministic order: byte order of the kind, then anchor, then id.
-    signals.sort_by(|left, right| {
+    sink.signals.sort_by(|left, right| {
         left.kind
             .cmp(&right.kind)
             .then_with(|| left.anchor_seq.cmp(&right.anchor_seq))
             .then_with(|| left.candidate_id.cmp(&right.candidate_id))
     });
-    signals
 }
 
 struct Scan {
     watermark: Option<Watermark>,
     signals: Vec<AnomalySignal>,
+    /// The number of signals above the effective floor (used by the
+    /// count-only scan, where `signals` stays empty).
+    count: usize,
 }
 
-fn scan(conn: &Connection, now: DateTime<FixedOffset>) -> Result<Scan, LearningError> {
+fn scan(
+    conn: &Connection,
+    now: DateTime<FixedOffset>,
+    since_override: Option<i64>,
+    count_only: bool,
+) -> Result<Scan, LearningError> {
     let tasks = load_tasks(conn, now)?;
     let reflect_ids: BTreeSet<String> = tasks
         .iter()
@@ -760,8 +848,24 @@ fn scan(conn: &Connection, now: DateTime<FixedOffset>) -> Result<Scan, LearningE
     let watermark = watermark_of(&tasks);
     let actor_events = load_actor_events(conn, &reflect_ids)?;
     let qualification_flips = collect_qualification_flips(conn, now)?;
-    let signals = collect_signals(&tasks, &actor_events, &watermark, &qualification_flips);
-    Ok(Scan { watermark, signals })
+    let watermark_since = default_since(&watermark);
+    // The floor must cover both the report filter and the watermark-based
+    // count: an explicit `--since-seq` above the watermark must not drop the
+    // signals the pending count still needs, so take the smaller bound.
+    let floor = since_override.map_or(watermark_since, |since| since.min(watermark_since));
+    let mut sink = SignalSink::new(floor, count_only);
+    collect_signals(
+        &tasks,
+        &actor_events,
+        &watermark,
+        &qualification_flips,
+        &mut sink,
+    );
+    Ok(Scan {
+        watermark,
+        signals: sink.signals,
+        count: sink.count,
+    })
 }
 
 fn default_since(watermark: &Option<Watermark>) -> i64 {
@@ -778,6 +882,16 @@ fn count_since(signals: &[AnomalySignal], since: i64) -> usize {
         .count()
 }
 
+/// The count-only scan of an already-open connection, without starting a
+/// snapshot of its own (callers that already hold one — `learning inject` —
+/// must not nest transactions).
+pub(crate) fn unreviewed_total_in(
+    conn: &Connection,
+    now: DateTime<FixedOffset>,
+) -> Result<usize, LearningError> {
+    Ok(scan(conn, now, None, true)?.count)
+}
+
 /// The number of signals not yet covered by the watermark (the default
 /// `learning anomalies` report, environment signal included).
 ///
@@ -787,9 +901,9 @@ pub fn unreviewed_total(
     store: &LearningStore,
     now: DateTime<FixedOffset>,
 ) -> Result<usize, LearningError> {
-    let scan = scan(store.connection(), now)?;
-    let since = default_since(&scan.watermark);
-    Ok(count_since(&scan.signals, since))
+    store::read_snapshot(store.connection(), || {
+        unreviewed_total_in(store.connection(), now)
+    })
 }
 
 /// The text form: one line per signal, then one summary line. LF only, no
@@ -857,9 +971,11 @@ impl LearningStore {
         since_seq: Option<i64>,
         now: DateTime<FixedOffset>,
     ) -> Result<AnomaliesReport, LearningError> {
-        let scan = scan(self.connection(), now)?;
-        let since = since_seq.unwrap_or_else(|| default_since(&scan.watermark));
-        let reported: Vec<AnomalySignal> = scan
+        let result = store::read_snapshot(self.connection(), || {
+            scan(self.connection(), now, since_seq, false)
+        })?;
+        let since = since_seq.unwrap_or_else(|| default_since(&result.watermark));
+        let reported: Vec<AnomalySignal> = result
             .signals
             .iter()
             .filter(|signal| is_environmental(&signal.kind) || signal.signal_seq > since)
@@ -872,14 +988,116 @@ impl LearningStore {
         let mut report = AnomaliesReport {
             ok: true,
             root: self.root().to_string_lossy().into_owned(),
-            watermark: scan.watermark.clone(),
+            watermark: result.watermark.clone(),
             since_seq: since,
             signals: reported,
-            unreviewed_total: count_since(&scan.signals, default_since(&scan.watermark)),
+            unreviewed_total: count_since(&result.signals, default_since(&result.watermark)),
             by_kind,
             text: String::new(),
         };
         report.text = render_anomalies_text(&report);
         Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod differential_tests {
+    use super::*;
+
+    fn stamp(minutes_from_epoch: i64) -> DateTime<FixedOffset> {
+        DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").expect("fixture")
+            + ChronoDuration::minutes(minutes_from_epoch)
+    }
+
+    fn create_event(seq: i64, minute: i64, actor: &str) -> ActorEvent {
+        ActorEvent {
+            event_seq: seq,
+            recorded_at: stamp(minute),
+            actor: actor.to_string(),
+            source: ActorSource::Create,
+            candidate_id: format!("cand_{seq}"),
+        }
+    }
+
+    #[test]
+    fn create_burst_two_pointer_matches_the_quadratic_reference() {
+        let mut events: Vec<ActorEvent> = (0..10)
+            .map(|index| create_event(index + 1, index, "a"))
+            .collect();
+        events.push(create_event(11, 0, "b"));
+        events.push(create_event(12, 5, "b"));
+        // A second burst after a long gap, plus an exact duplicate timestamp.
+        events.push(create_event(13, 1000, "a"));
+        events.push(create_event(14, 1001, "a"));
+        events.push(create_event(15, 1002, "a"));
+        events.push(create_event(16, 1003, "a"));
+        events.push(create_event(17, 1004, "a"));
+        events.push(create_event(18, 1004, "a"));
+
+        let mut by_actor: HashMap<&str, Vec<&ActorEvent>> = HashMap::new();
+        for event in &events {
+            by_actor
+                .entry(event.actor.as_str())
+                .or_default()
+                .push(event);
+        }
+        let window = ChronoDuration::minutes(CREATE_BURST_WINDOW_MINUTES);
+        let mut saw_hit = false;
+        for list in by_actor.values() {
+            let fast = create_burst_hits(list, window);
+            let slow: Vec<(usize, usize)> = (0..list.len())
+                .filter_map(|index| {
+                    let anchor = list[index];
+                    let start = anchor.recorded_at - window;
+                    let count = list[..=index]
+                        .iter()
+                        .filter(|event| event.recorded_at > start)
+                        .count();
+                    (count >= CREATE_BURST_MIN_EVENTS && count % CREATE_BURST_MIN_EVENTS == 0)
+                        .then_some((index, count))
+                })
+                .collect();
+            assert_eq!(fast, slow, "actor {}", list[0].actor);
+            saw_hit |= !fast.is_empty();
+        }
+        assert!(
+            saw_hit,
+            "the fixture must exercise at least one burst anchor"
+        );
+    }
+
+    #[test]
+    fn multi_actor_two_pointer_matches_the_quadratic_reference() {
+        let specs: Vec<(i64, i64, &str)> = vec![
+            (0, 1, "x"),
+            (10, 2, "y"),
+            (20, 3, "x"),
+            (30, 4, "z"),
+            (40, 5, "w"),
+            (24 * 60 + 1, 6, "x"),
+            (24 * 60 + 2, 7, "y"),
+            (24 * 60 + 3, 8, "z"),
+        ];
+        let events: Vec<(DateTime<FixedOffset>, i64, &str)> = specs
+            .iter()
+            .map(|(minute, seq, actor)| (stamp(*minute), *seq, *actor))
+            .collect();
+        let window = ChronoDuration::hours(MULTI_ACTOR_WINDOW_HOURS);
+        let fast = multi_actor_anchor(&events, window);
+        let slow = (0..events.len()).find_map(|index| {
+            let start = events[index].0 - window;
+            let distinct: BTreeSet<&str> = events[..=index]
+                .iter()
+                .filter(|event| event.0 > start)
+                .map(|event| event.2)
+                .collect();
+            (distinct.len() >= MULTI_ACTOR_MIN_ACTORS).then_some((
+                events[index].1,
+                events[index].2,
+                distinct.len(),
+            ))
+        });
+        assert_eq!(fast, slow);
+        assert_eq!(fast, Some((4, "z", 3)));
     }
 }

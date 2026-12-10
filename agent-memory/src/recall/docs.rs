@@ -25,50 +25,80 @@ pub struct Chunk {
 
 /// POSIX-ish glob, case-insensitive so `**/*.md` also matches `手册.MD` on
 /// case-insensitive file systems. `**` crosses `/`, `*` and `?` do not.
+///
+/// Iterative dynamic programming over `(pattern position, path position)`:
+/// worst-case `O(pattern × path)` time and space. The recursive backtracking
+/// matcher this replaces went exponential on patterns such as
+/// `*a*a*a*a*…b` against a non-matching path, hanging the scan.
 pub fn glob_match(pattern: &str, path: &str) -> bool {
     let pattern = pattern.to_lowercase();
     let path = path.to_lowercase();
-    fn matches(p: &[u8], s: &[u8]) -> bool {
-        if p.is_empty() {
-            return s.is_empty();
+    let p = pattern.as_bytes();
+    let s = path.as_bytes();
+    let plen = p.len();
+    let slen = s.len();
+    // `table[i][j]`: `p[i..]` matches `s[j..]`. Row `plen` is the empty
+    // pattern, which matches only the empty suffix. Every transition from
+    // `(i, j)` targets a later row and a `j` that never decreases, so filling
+    // rows from the end (each row right to left) only reads entries already
+    // computed.
+    let mut table: Vec<Vec<bool>> = vec![vec![false; slen + 1]; plen + 1];
+    table[plen][slen] = true;
+    // Per-row helpers, folded once the row's cells are complete:
+    // `suff[i][j]`  — any `k in [j, slen]` with `table[i][k]` (bare `**`);
+    // `slash[i][j]` — any `k in [j, slen)` with `s[k] == b'/'` and
+    //                 `table[i][k + 1]` (`**/`: rest starts behind a boundary);
+    // `count[i][j]` — true cells in `table[i][j..]`, so any inclusive cell
+    //                 range is a subtraction (one-segment `*`).
+    let mut suff: Vec<Vec<bool>> = vec![vec![false; slen + 1]; plen + 1];
+    let mut slash: Vec<Vec<bool>> = vec![vec![false; slen + 1]; plen + 1];
+    let mut count: Vec<Vec<u32>> = vec![vec![0; slen + 2]; plen + 1];
+    let fill_helpers = |table: &[Vec<bool>],
+                        suff: &mut [Vec<bool>],
+                        slash: &mut [Vec<bool>],
+                        count: &mut [Vec<u32>],
+                        row: usize| {
+        for j in (0..=slen).rev() {
+            suff[row][j] = table[row][j] || (j < slen && suff[row][j + 1]);
+            // A boundary at or after `j`: this position, or a later one.
+            slash[row][j] =
+                (j < slen && s[j] == b'/' && table[row][j + 1]) || (j < slen && slash[row][j + 1]);
+            count[row][j] = count[row][j + 1] + u32::from(table[row][j]);
         }
-        if p[0] == b'*' {
-            if p.get(1) == Some(&b'*') {
-                let mut rest = &p[2..];
-                if rest.first() == Some(&b'/') {
-                    rest = &rest[1..];
-                    if matches(rest, s) {
-                        return true;
+    };
+    fill_helpers(&table, &mut suff, &mut slash, &mut count, plen);
+    for i in (0..plen).rev() {
+        for j in (0..=slen).rev() {
+            table[i][j] = match p[i] {
+                b'*' if p.get(i + 1) == Some(&b'*') => {
+                    let rest = i + 2;
+                    if rest == plen {
+                        // Trailing `**`: matches everything, including nothing.
+                        true
+                    } else if p[rest] == b'/' {
+                        // `**/`: the rest matches here, or at any later
+                        // position that sits just behind a `/`.
+                        table[rest + 1][j] || slash[rest + 1][j]
+                    } else {
+                        suff[rest][j]
                     }
-                    for (index, byte) in s.iter().enumerate() {
-                        if *byte == b'/' && matches(rest, &s[index + 1..]) {
-                            return true;
-                        }
-                    }
-                    return false;
                 }
-                if rest.is_empty() {
-                    return true;
+                b'*' => {
+                    // One segment: `s[j..k]` must not cross a `/`, so the
+                    // first slash at or after `j` caps `k`.
+                    let end = match s[j..].iter().position(|byte| *byte == b'/') {
+                        Some(offset) => j + offset,
+                        None => slen,
+                    };
+                    count[i + 1][j] > count[i + 1][end + 1]
                 }
-                return (0..=s.len()).any(|index| matches(rest, &s[index..]));
-            }
-            let rest = &p[1..];
-            for index in 0..=s.len() {
-                if index > 0 && s[index - 1] == b'/' {
-                    break;
-                }
-                if matches(rest, &s[index..]) {
-                    return true;
-                }
-            }
-            return false;
+                b'?' => j < slen && s[j] != b'/' && table[i + 1][j + 1],
+                byte => j < slen && s[j] == byte && table[i + 1][j + 1],
+            };
         }
-        if p[0] == b'?' {
-            return !s.is_empty() && s[0] != b'/' && matches(&p[1..], &s[1..]);
-        }
-        !s.is_empty() && s[0] == p[0] && matches(&p[1..], &s[1..])
+        fill_helpers(&table, &mut suff, &mut slash, &mut count, i);
     }
-    matches(pattern.as_bytes(), path.as_bytes())
+    table[0][0]
 }
 
 fn collect_files(root: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
@@ -77,7 +107,10 @@ fn collect_files(root: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     for entry in entries {
         let entry = entry?;
         let file_type = entry.file_type()?;
-        if file_type.is_symlink() {
+        // Never leave the root through a link: `file_type()` misses Windows
+        // junctions/mount points (reparse points that are not symlinks), so
+        // the raw attribute decides (INV-R2).
+        if crate::recall::port::reader::is_link_or_reparse(&entry.metadata()?) {
             continue;
         }
         paths.push((entry.path(), file_type.is_dir()));
@@ -328,5 +361,118 @@ mod tests {
         let body = "# T\n```\n## still code\n";
         let chunks = chunks(body, "T");
         assert_eq!(chunks.len(), 1, "{chunks:?}");
+    }
+
+    /// The pre-DP matcher, kept verbatim as the semantics oracle: the
+    /// iterative table must answer identically on every case below.
+    fn reference_glob_match(pattern: &str, path: &str) -> bool {
+        let pattern = pattern.to_lowercase();
+        let path = path.to_lowercase();
+        fn matches(p: &[u8], s: &[u8]) -> bool {
+            if p.is_empty() {
+                return s.is_empty();
+            }
+            if p[0] == b'*' {
+                if p.get(1) == Some(&b'*') {
+                    let mut rest = &p[2..];
+                    if rest.first() == Some(&b'/') {
+                        rest = &rest[1..];
+                        if matches(rest, s) {
+                            return true;
+                        }
+                        for (index, byte) in s.iter().enumerate() {
+                            if *byte == b'/' && matches(rest, &s[index + 1..]) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
+                    if rest.is_empty() {
+                        return true;
+                    }
+                    return (0..=s.len()).any(|index| matches(rest, &s[index..]));
+                }
+                let rest = &p[1..];
+                for index in 0..=s.len() {
+                    if index > 0 && s[index - 1] == b'/' {
+                        break;
+                    }
+                    if matches(rest, &s[index..]) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            if p[0] == b'?' {
+                return !s.is_empty() && s[0] != b'/' && matches(&p[1..], &s[1..]);
+            }
+            !s.is_empty() && s[0] == p[0] && matches(&p[1..], &s[1..])
+        }
+        matches(pattern.as_bytes(), path.as_bytes())
+    }
+
+    #[test]
+    fn dp_matches_the_reference_semantics_on_every_glob_shape() {
+        let patterns = [
+            "**/*.md",
+            "*.md",
+            "**/a/**/b.md",
+            "_archive/**",
+            "**",
+            "**/**",
+            "**/",
+            "a**b",
+            "a*b*c",
+            "*a*a*a*b",
+            "?a?.md",
+            "notes/202?.md",
+            "手册/**",
+            "**/手册/**",
+            "a",
+            "",
+            "**a",
+            "a/**",
+        ];
+        let paths = [
+            "a.md",
+            "x/y/a.md",
+            "x/手册.MD",
+            "_archive/a/b.md",
+            "archive/a.md",
+            "",
+            "a",
+            "a/",
+            "a/b/c.md",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab",
+            "notes/2024.md",
+            "notes/2024.txt",
+            "手册/正文.md",
+            "a/xb/yc",
+            "b",
+        ];
+        for pattern in patterns {
+            for path in paths {
+                assert_eq!(
+                    glob_match(pattern, path),
+                    reference_glob_match(pattern, path),
+                    "dp/reference mismatch: pattern {pattern:?} path {path:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_adversarial_star_chain_returns_instead_of_backtracking_forever() {
+        // 20 stars × non-matching tail: the recursive matcher tried 2^N
+        // alignments; the DP answers in O(pattern × path). The reference is
+        // deliberately not consulted here — it is the exponential oracle.
+        let pattern = "*a".repeat(20) + "b";
+        let path = "c".repeat(400);
+        assert!(!glob_match(&pattern, &path));
+        assert!(glob_match(
+            &pattern,
+            &format!("{}{}b", "c".repeat(200), "a".repeat(20))
+        ));
     }
 }

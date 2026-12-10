@@ -92,14 +92,16 @@ pub struct DshCaptureFacts {
 }
 
 /// One complete, non-blank logical line selected for this run's object range.
+/// The line bytes stay in the decoded logical stream and are addressed by
+/// `start..start+len`; copying every line out used to double the stream's
+/// memory before the plan was even decided.
 struct LineEntry {
     /// 0-based logical line index in the carrier.
     index: u64,
     /// Byte offset of the line inside the logical stream.
     start: u64,
-    bytes: Vec<u8>,
-    sha256: String,
-    malformed: bool,
+    /// Line bytes length (without the terminating `\n`).
+    len: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,10 +132,13 @@ fn fail_without_state(
     message: String,
     report: &mut CaptureReport,
 ) -> Result<(), ArchiveError> {
-    let entry = state.sources.entry(source_key.to_string()).or_insert_with(|| SourceState {
-        provider: provider.to_string(),
-        ..SourceState::default()
-    });
+    let entry = state
+        .sources
+        .entry(source_key.to_string())
+        .or_insert_with(|| SourceState {
+            provider: provider.to_string(),
+            ..SourceState::default()
+        });
     entry.provider = provider.to_string();
     entry.status = "failed".to_string();
     entry.change = "failed".to_string();
@@ -190,10 +195,13 @@ pub fn capture_dsh_source(
 
     if !source.exists() {
         // Source removal never deletes archived evidence; it is a source state.
-        let entry = state.sources.entry(source_key.clone()).or_insert_with(|| SourceState {
-            provider: provider.to_string(),
-            ..SourceState::default()
-        });
+        let entry = state
+            .sources
+            .entry(source_key.clone())
+            .or_insert_with(|| SourceState {
+                provider: provider.to_string(),
+                ..SourceState::default()
+            });
         entry.provider = provider.to_string();
         entry.observed_len = Some(0);
         entry.incomplete_tail_bytes = 0;
@@ -253,48 +261,59 @@ pub fn capture_dsh_source(
         .get(&source_key)
         .and_then(|entry| entry.watermark.clone());
 
+    let measuring = cost::is_recording();
     let mut line_count = 0u64;
     let mut logical_end = 0u64;
     let mut last_line_sha256 = hex_sha256(b"");
     let mut observed_checkpoint_line_sha256: Option<String> = None;
     let checkpoint_line = prefix_state.as_ref().map(|dsh| dsh.lines);
     let mut entries: Vec<LineEntry> = Vec::new();
-    let measuring = cost::is_recording();
     let mut hash_nanos = 0u64;
     let mut parse_nanos = 0u64;
+    // Plan input scan (CAP-07): only the checkpoint line's digest is needed
+    // here — the last line's digest is taken from the retained stream below,
+    // per-line digests were never consumed past the checkpoint probe, and the
+    // malformed-JSON verdict is deferred until the committed range
+    // (`start_line..`) is known, so lines below the watermark are neither
+    // hashed nor parsed at all.
     for line in log.lines() {
         line_count += 1;
         logical_end = line.end;
-        let digest = if measuring {
+        if checkpoint_line == Some(line.index + 1) {
             let started = std::time::Instant::now();
             let digest = hex_sha256(line.bytes);
             hash_nanos = hash_nanos.saturating_add(started.elapsed().as_nanos() as u64);
-            digest
-        } else {
-            hex_sha256(line.bytes)
-        };
-        last_line_sha256 = digest.clone();
-        if checkpoint_line == Some(line.index + 1) {
-            observed_checkpoint_line_sha256 = Some(digest.clone());
+            observed_checkpoint_line_sha256 = Some(digest);
         }
         if line.bytes.iter().all(|byte| byte.is_ascii_whitespace()) {
             continue;
         }
-        let malformed = if measuring {
-            let started = std::time::Instant::now();
-            let malformed = serde_json::from_slice::<serde_json::Value>(line.bytes).is_err();
-            parse_nanos = parse_nanos.saturating_add(started.elapsed().as_nanos() as u64);
-            malformed
-        } else {
-            serde_json::from_slice::<serde_json::Value>(line.bytes).is_err()
-        };
         entries.push(LineEntry {
             index: line.index,
             start: line.start,
-            bytes: line.bytes.to_vec(),
-            sha256: digest,
-            malformed,
+            len: line.bytes.len() as u64,
         });
+    }
+    if line_count > 0 {
+        // Digest of the final complete line, taken from the retained stream:
+        // the last `\n`-terminated segment with trailing `\r`s stripped — the
+        // exact bytes `log.lines()` yields for that line.
+        let logical = log.logical_bytes();
+        let last_end = logical
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .expect("at least one complete line was counted");
+        let last_start = logical[..last_end]
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |position| position + 1);
+        let mut last_line = &logical[last_start..last_end];
+        while last_line.last() == Some(&b'\r') {
+            last_line = &last_line[..last_line.len() - 1];
+        }
+        let started = std::time::Instant::now();
+        last_line_sha256 = hex_sha256(last_line);
+        hash_nanos = hash_nanos.saturating_add(started.elapsed().as_nanos() as u64);
     }
     cost::record_duration("hash", std::time::Duration::from_nanos(hash_nanos));
     cost::record_duration("parse", std::time::Duration::from_nanos(parse_nanos));
@@ -302,9 +321,7 @@ pub fn capture_dsh_source(
     let plan = match (&prefix_state, &previous) {
         (None, _) | (_, None) => Plan::Initial,
         (Some(checkpoint), Some(watermark))
-            if checkpoint.rel_path == rel_path
-                && watermark.line == 0
-                && watermark.offset == 0 =>
+            if checkpoint.rel_path == rel_path && watermark.line == 0 && watermark.offset == 0 =>
         {
             // A tracked source that has never committed a line: the prefix is
             // empty, so growth is an ordinary append.
@@ -363,8 +380,18 @@ pub fn capture_dsh_source(
     if matches!(plan, Plan::Unchanged) {
         let watermark = previous.clone().expect("Unchanged requires a watermark");
         report.ok = !log.truncated;
-        report.status = if log.truncated { "degraded" } else { "skipped_unchanged" }.to_string();
-        report.change = if log.truncated { "degraded" } else { "skipped_unchanged" }.to_string();
+        report.status = if log.truncated {
+            "degraded"
+        } else {
+            "skipped_unchanged"
+        }
+        .to_string();
+        report.change = if log.truncated {
+            "degraded"
+        } else {
+            "skipped_unchanged"
+        }
+        .to_string();
         report.sha256 = Some(watermark.sha256.clone());
         report.watermark_len = Some(watermark.offset);
         report.offset = watermark.offset;
@@ -410,7 +437,11 @@ pub fn capture_dsh_source(
         } else {
             report.objects_deduped += 1;
         }
-        let role = if chunk_start == 0 { "whole_file" } else { "append_range" };
+        let role = if chunk_start == 0 {
+            "whole_file"
+        } else {
+            "append_range"
+        };
         (
             sha.clone(),
             vec![ManifestObject {
@@ -442,21 +473,61 @@ pub fn capture_dsh_source(
         0
     };
     let prefix_records = if matches!(plan, Plan::Append) {
-        previous.as_ref().map(|watermark| watermark.records).unwrap_or(0)
+        previous
+            .as_ref()
+            .map(|watermark| watermark.records)
+            .unwrap_or(0)
     } else {
         0
     };
     let mut anomalies: Vec<String> = Vec::new();
-    for entry in &entries {
-        if entry.index < start_line {
-            continue;
-        }
-        if entry.malformed {
+    // Hash + RFC 8259 validation run only on the committed range (CAP-07):
+    // the line bytes are slices of the retained logical stream, addressed by
+    // `start..start+len` (the `\n` is not part of either).
+    let logical = log.logical_bytes();
+    let committed_entries: Vec<&LineEntry> = entries
+        .iter()
+        .filter(|entry| entry.index >= start_line)
+        .collect();
+    let mut shas: Vec<String> = Vec::with_capacity(committed_entries.len());
+    let mut malformed_flags: Vec<bool> = Vec::with_capacity(committed_entries.len());
+    for entry in &committed_entries {
+        let bytes = &logical[entry.start as usize..(entry.start + entry.len) as usize];
+        let digest = if measuring {
+            let started = std::time::Instant::now();
+            let digest = hex_sha256(bytes);
+            hash_nanos = hash_nanos.saturating_add(started.elapsed().as_nanos() as u64);
+            digest
+        } else {
+            hex_sha256(bytes)
+        };
+        let malformed = if measuring {
+            let started = std::time::Instant::now();
+            let malformed = !crate::capture_jsonl::is_valid_json_strict(bytes);
+            parse_nanos = parse_nanos.saturating_add(started.elapsed().as_nanos() as u64);
+            malformed
+        } else {
+            !crate::capture_jsonl::is_valid_json_strict(bytes)
+        };
+        shas.push(digest);
+        malformed_flags.push(malformed);
+    }
+    cost::record_duration("hash", std::time::Duration::from_nanos(hash_nanos));
+    cost::record_duration("parse", std::time::Duration::from_nanos(parse_nanos));
+    // One ledger lock for the whole unit (CAP-03): the ledger cannot change
+    // between this unit's records, so the batched answers are the ones the
+    // per-record lookups returned.
+    let committed = archive.records_contains_batch(&shas)?;
+    for ((entry, sha), (is_malformed, known_in_ledger)) in committed_entries
+        .iter()
+        .zip(&shas)
+        .zip(malformed_flags.iter().zip(&committed))
+    {
+        if *is_malformed {
             malformed += 1;
             anomalies.push(format!("malformed_json:line={}", entry.index + 1));
         }
-        let known = archive.records_contains(&entry.sha256)?
-            || !seen_in_run.insert(entry.sha256.clone());
+        let known = *known_in_ledger || !seen_in_run.insert(sha.clone());
         if known {
             dup_in_chunk += 1;
         } else {
@@ -465,8 +536,8 @@ pub fn capture_dsh_source(
         records.push(ManifestRecord {
             seq: prefix_records + records.len() as u64,
             offset: entry.start.saturating_sub(chunk_start),
-            len: entry.bytes.len() as u64,
-            sha256: entry.sha256.clone(),
+            len: entry.len,
+            sha256: sha.clone(),
             object: object_sha.clone(),
             access: vec![domain.to_string()],
             source_offset: Some(entry.start),
@@ -549,26 +620,38 @@ pub fn capture_dsh_source(
     }
 
     // ---- (3) record index + watermark (only after the commit point) -------
-    for record in &records {
-        archive.stage_record_ref(
-            &record.sha256,
-            RecordRef {
-                object: record.object.clone(),
-                offset: record.offset,
-                len: record.len,
-                capture_id: manifest.capture_id.clone(),
-            },
-        )?;
-    }
+    let staged_refs: Vec<(String, RecordRef)> = records
+        .iter()
+        .map(|record| {
+            (
+                record.sha256.clone(),
+                RecordRef {
+                    object: record.object.clone(),
+                    offset: record.offset,
+                    len: record.len,
+                    capture_id: manifest.capture_id.clone(),
+                },
+            )
+        })
+        .collect();
+    archive.stage_record_refs_batch(&staged_refs)?;
     archive.flush_records()?;
 
     let prefix_bytes = &logical[..new_end as usize];
-    let entry = state.sources.entry(source_key.clone()).or_insert_with(|| SourceState {
-        provider: provider.to_string(),
-        ..SourceState::default()
-    });
+    let entry = state
+        .sources
+        .entry(source_key.clone())
+        .or_insert_with(|| SourceState {
+            provider: provider.to_string(),
+            ..SourceState::default()
+        });
     entry.provider = provider.to_string();
-    entry.status = if log.truncated { "degraded" } else { "captured" }.to_string();
+    entry.status = if log.truncated {
+        "degraded"
+    } else {
+        "captured"
+    }
+    .to_string();
     entry.change = change.to_string();
     entry.generation = generation;
     entry.discovered = report.records_discovered;
@@ -610,7 +693,12 @@ pub fn capture_dsh_source(
     report.line = new_line;
     report.watermark_len = Some(new_end);
     report.ok = !log.truncated;
-    report.status = if log.truncated { "degraded" } else { "captured" }.to_string();
+    report.status = if log.truncated {
+        "degraded"
+    } else {
+        "captured"
+    }
+    .to_string();
     if log.truncated {
         report.error = Some(format!(
             "logical read ceiling reached; only the decoded prefix is archived ({rel_path})"
@@ -633,10 +721,13 @@ fn record_noop(
     report: &CaptureReport,
     facts: &DshCaptureFacts,
 ) -> Result<(), ArchiveError> {
-    let entry = state.sources.entry(source_key.to_string()).or_insert_with(|| SourceState {
-        provider: provider.to_string(),
-        ..SourceState::default()
-    });
+    let entry = state
+        .sources
+        .entry(source_key.to_string())
+        .or_insert_with(|| SourceState {
+            provider: provider.to_string(),
+            ..SourceState::default()
+        });
     entry.provider = provider.to_string();
     entry.status = report.status.clone();
     entry.change = report.change.clone();

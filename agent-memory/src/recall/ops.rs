@@ -71,6 +71,23 @@ pub fn execute(
     request: &Value,
     options: &ExecutionOptions,
 ) -> Executed {
+    execute_with_runtime(config, op, request, options, None)
+}
+
+/// Same execution engine as [`execute`], with an optional warm MCP runtime.
+///
+/// The CLI passes `None`; the MCP server passes its installed runtime. Both
+/// paths run the identical search/read/recent code, so `code`, pagination and
+/// `isError` cannot drift (`INV-C3`). The runtime only supplies process-wide
+/// derived caches (config, resident vectors, query embeddings, watchers); it
+/// never changes what is answered.
+pub fn execute_with_runtime(
+    config: &RecallConfig,
+    op: Op,
+    request: &Value,
+    options: &ExecutionOptions,
+    _runtime: Option<&crate::mcp_runtime::McpRuntime>,
+) -> Executed {
     match op {
         Op::Search => {
             let (response, is_error) = match SearchRequest::parse(request) {

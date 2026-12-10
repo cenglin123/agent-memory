@@ -268,6 +268,71 @@ file:
 None of them loses evidence on its own: the journal and the canonical stay
 readable in every case.
 
+## Live full-text cache: schema, publication and runtime
+
+The live cache is a schema-`6` SQLite database compiled from the bundled
+amalgamation (SQLite `3.54.1`; the release build sets `LIBSQLITE3_FLAGS` with
+`SQLITE_THREADSAFE=1`). Lexical queries run on narrow tables behind additive
+secondary indexes (`doc_keys(session_id, message_id)`, `doc_keys(rel_path)`,
+`doc_keys(ts|kind|origin|rowid…)`, `conversation_units(session_id|doc_key)`,
+plus the OpenCode `session`/`message`/`part` indexes), so a scan is a covering
+index range, never a table walk. A rebuild stages into a temporary file,
+runs `PRAGMA quick_check`, and publishes either over the legacy `fts.sqlite`
+(when no `current.json` pointer exists and no reader holds it) or as an
+immutable `fts-g<N>.sqlite` generation plus an atomic `current.json` pointer;
+readers open the published generation `query_only`, and `mmap_size` is set
+only on AM's own verified non-link `fts*.sqlite` — host databases are never
+memory-mapped.
+
+The `agent-memory mcp` server runs warm (`src/mcp_runtime.rs`): the
+configuration is cached behind a full file stamp and reloaded atomically when
+the stamp moves; `vectors.bin` is parsed once into a resident
+`Arc<VectorCache>` served until its stamp changes; query embeddings are
+memoized in a bounded LRU; one dedicated `SnapshotWatcher` thread per root
+makes an unchanged vault cost a single kernel wait; the `ollama` embed backend
+speaks native loopback HTTP/1.1 with keep-alive reuse across queries; and the
+KB backend keeps an opt-in warm `kb-ask-worker@1` stdio worker instead of
+paying a cold `ask.py` start per query.
+
+The heavy pipelines (`index_all`, `capture_all`, `compact`, `scrub`,
+`audit_scan`, `replay`) fan out through `src/parallel.rs`: at most
+`min(cores, cap)` workers and results merged in input index order — never
+completion order — so every report stays byte-identical to a serial run.
+zstd contexts are reused per thread, and the SQLite baseline capture streams
+rows in bounded whitelist chunks without materializing the whole document.
+
+The release profile (`[profile.release]` in `Cargo.toml`) is `lto = "fat"`,
+`codegen-units = 1`, `strip = "symbols"`, `panic = "unwind"` (`catch_unwind`
+in `recall/brief.rs` and `recall/recent_hook.rs` defers cleanup through
+unwinding). The CLI binary alone installs `mimalloc` as its global allocator
+(the library stays linkable by any host binary); the release gate proves the
+`/Brepro` dual-build SHA-256, static CRT and zero GUI DLL imports.
+
+### Live index cache writer lock (`index.lock`)
+
+`agent-memory index` serialises writes to every live-source full-text cache with
+`<cache_root>/index.lock`. Acquisition takes a non-blocking OS advisory lock over
+the whole file (`LockFileEx` with `LOCKFILE_EXCLUSIVE_LOCK |
+LOCKFILE_FAIL_IMMEDIATELY` on Windows, `flock(LOCK_EX | LOCK_NB)` elsewhere) and
+writes a structured holder record `{pid, creation_time_100ns}`. A second writer
+receives `INDEX_WRITER_BUSY` (`BuildReport.reason`) and touches no cache file.
+
+- A file that is not this structured record — including an operator sentinel such
+  as `b"other"` or non-UTF-8 bytes — is never reclaimed automatically; the writer
+  stays busy.
+- A structured record is reclaimed only after the OS lock is free *and* the
+  recorded process is provably gone (or, on Windows, the PID now names a process
+  whose creation time differs from the recorded one).
+- On normal release, the holder truncates the metadata under the OS lock and
+  unlocks without unlinking `index.lock` by path, eliminating inode-split and
+  delete-pending races.
+- The lock guards writes only. Queries keep their read-only handles and are
+  never blocked by an in-flight index run.
+- Rebuilds publish an immutable `fts-g<N>.sqlite` generation plus an atomic
+  `current.json` pointer when the previous `fts.sqlite` is held by a reader, so a
+  reader on one generation and an index writer on the next do not contend for the
+  same file name.
+
 
 ## Heavy-job gate (§E, `src/gate.rs`)
 

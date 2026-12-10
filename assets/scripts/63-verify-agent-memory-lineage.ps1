@@ -107,7 +107,7 @@ function Check-BothShells([string]$Name, [scriptblock]$Assert) {
 try {
     # --- 沙箱：套件子集 + 受控 git 仓库（对象由 plumbing 生成，不改动任何既有仓库/引用） ---
     New-Item -ItemType Directory -Force -Path $scripts, $dist | Out-Null
-    foreach ($name in @('61-install-agent-memory.ps1', '90-audit.ps1', 'agent-memory-common.ps1', 'opencode-desktop-common.ps1', 'recall_embedding.py')) {
+    foreach ($name in @('61-install-agent-memory.ps1', '90-audit.ps1', 'agent-memory-common.ps1', 'opencode-desktop-common.ps1', 'recall_embedding.py', 'test-suite-secrets.ps1')) {
         Copy-Item -LiteralPath (Join-Path $SuiteRoot "assets\scripts\$name") -Destination $scripts -Force
     }
     Copy-Item -Path (Join-Path $SuiteRoot 'assets\dist\agent-memory\*') -Destination $dist -Force

@@ -55,8 +55,8 @@ use super::model::{
 };
 use super::store::{self, LearningStore};
 use super::task::{
-    load_task_events, project_task_state, WorkspaceReport, DEFAULT_STALE_DAYS, TASK_STATE_ACTIVE,
-    TASK_STATE_STALE,
+    load_task_events_for, project_task_state, WorkspaceReport, DEFAULT_STALE_DAYS,
+    TASK_STATE_ACTIVE, TASK_STATE_STALE,
 };
 use super::LearningError;
 
@@ -541,7 +541,13 @@ pub fn render_inject(
     let mut sections: Vec<InjectSection> = Vec::new();
     let mut omitted = 0usize;
 
-    for entry in &ordered {
+    for (idx, entry) in ordered.iter().enumerate() {
+        // One short-circuit: every remaining entry is omitted whole, so the
+        // markers and block bytes of the rest never need building.
+        if sections.len() >= caps.max_tasks {
+            omitted += ordered.len() - idx;
+            break;
+        }
         let markers = marker_classes(&entry.claim);
         let block = render_entry_block(entry, &markers);
         let fits = used
@@ -551,7 +557,7 @@ pub fn render_inject(
             + footer_reserve.len()
             + anomaly_line.len()
             <= caps.max_bytes;
-        if sections.len() < caps.max_tasks && fits {
+        if fits {
             used += block.len();
             sections.push(InjectSection {
                 candidate_id: entry.candidate_id.clone(),
@@ -674,22 +680,32 @@ fn scan_tasks(
         .map_err(store::db_error)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(store::db_error)?;
+    drop(stmt);
 
-    let mut entries = Vec::new();
+    // Pass 1: cheap kind test first (a knowledge candidate never pays for the
+    // full record decode), then the full validated record for an actual task
+    // (exactly the pre-refactor fail-closed parse, minus the discarded `Value`
+    // tree).
+    let mut task_rows = Vec::new();
     let mut violations = Vec::new();
-    let mut checked = 0usize;
-
-    for (candidate_id, record_json) in rows {
-        let value: Value = serde_json::from_str(&record_json).map_err(|error| {
-            LearningError::schema_invalid(format!(
-                "stored candidate {candidate_id} is not readable: {error}"
-            ))
-        })?;
-        if value.get("target_kind").and_then(Value::as_str) != Some(TASK_TARGET_KIND) {
+    for (stored_id, record_json) in rows {
+        let header = store::parse_task_header(&stored_id, &record_json)?;
+        if header.target_kind.as_deref() != Some(TASK_TARGET_KIND) {
             continue;
         }
         let record = store::parse_record(&record_json)?;
-        let events = load_task_events(conn, &candidate_id)?;
+        task_rows.push((stored_id, record));
+    }
+
+    // Pass 2: one bulk event load for exactly those tasks (no N+1, and an
+    // unrelated damaged event row of another candidate is never touched).
+    let task_ids: Vec<String> = task_rows.iter().map(|(id, _)| id.clone()).collect();
+    let mut event_index = load_task_events_for(conn, &task_ids)?;
+
+    let mut entries = Vec::new();
+    let mut checked = 0usize;
+    for (stored_id, record) in task_rows {
+        let events = event_index.remove(&stored_id).unwrap_or_default();
         let projection = project_task_state(&events, now, stale_days);
         if projection.state != TASK_STATE_ACTIVE && projection.state != TASK_STATE_STALE {
             continue;
@@ -767,11 +783,20 @@ impl LearningStore {
         caps: InjectCaps,
         now: DateTime<FixedOffset>,
     ) -> Result<InjectReport, LearningError> {
-        let scan = scan_tasks(self.connection(), now, DEFAULT_STALE_DAYS)?;
         let root = self.root().to_string_lossy().into_owned();
-        // Stage 6 §A2: the same `now` and the same counter as `learning
-        // anomalies` and 90 `AM-REFLECT`. An error only drops the line.
-        let anomaly_count = anomaly_count_or_none(super::anomalies::unreviewed_total(self, now));
+        // One `BEGIN DEFERRED` snapshot around the task scan *and* the anomaly
+        // count: two separate reads could interleave with a concurrent writer
+        // and report torn task-vs-anomaly numbers. Stage 6 §A2 uses the same
+        // `now` and the same counter as `learning anomalies` and 90
+        // `AM-REFLECT`. An error only drops the line.
+        let (scan, anomaly_count) = store::read_snapshot(self.connection(), || {
+            let scan = scan_tasks(self.connection(), now, DEFAULT_STALE_DAYS)?;
+            let anomaly_count = anomaly_count_or_none(super::anomalies::unreviewed_total_in(
+                self.connection(),
+                now,
+            ));
+            Ok((scan, anomaly_count))
+        })?;
         let rendered = render_inject(&scan.entries, &root, caps, anomaly_count);
         let mut text = rendered.text;
         if !scan.violations.is_empty() {
@@ -811,7 +836,9 @@ impl LearningStore {
         &self,
         now: DateTime<FixedOffset>,
     ) -> Result<InjectCheckReport, LearningError> {
-        let scan = scan_tasks(self.connection(), now, DEFAULT_STALE_DAYS)?;
+        let scan = store::read_snapshot(self.connection(), || {
+            scan_tasks(self.connection(), now, DEFAULT_STALE_DAYS)
+        })?;
         let mut text = String::new();
         for violation in &scan.violations {
             text.push_str("legacy-invalid ");

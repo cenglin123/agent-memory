@@ -115,7 +115,11 @@ fn insert_text_message(root: &Path, id: &str, seq: i64, text: &str) {
     conn.execute(
         "INSERT INTO session_message(id, session_id, seq, type, time_created, time_updated, data) \
          VALUES (?1, 's-cred', ?2, 'user', ?2, ?2, ?3)",
-        rusqlite::params![id, seq, serde_json::to_string(&json!({"text": text})).unwrap()],
+        rusqlite::params![
+            id,
+            seq,
+            serde_json::to_string(&json!({"text": text})).unwrap()
+        ],
     )
     .unwrap();
 }
@@ -358,7 +362,11 @@ fn enabling_redaction_rebuilds_and_purges_the_plaintext() {
     assert_eq!(code, 8, "{health}");
     let stale = source_digest(&loaded, &loaded.sources[0]);
     assert_eq!(stale.status, "stale", "{stale:?}");
-    assert_eq!(stale.reason.as_deref(), Some("redaction_changed"), "{stale:?}");
+    assert_eq!(
+        stale.reason.as_deref(),
+        Some("redaction_changed"),
+        "{stale:?}"
+    );
 
     let reports = index_all(&loaded, None, false).unwrap();
     assert!(reports[0].rebuilt, "{:?}", reports[0]);
@@ -368,13 +376,20 @@ fn enabling_redaction_rebuilds_and_purges_the_plaintext() {
         "{:?}",
         reports[0]
     );
-    assert!(!index_contains(&index, SK), "the rebuild must purge the plaintext");
+    assert!(
+        !index_contains(&index, SK),
+        "the rebuild must purge the plaintext"
+    );
 
     let response = search(
         &config,
         json!({"query": SK, "mode": "exact", "sources": ["oc"], "limit": 10}),
     );
-    assert_eq!(response["results"].as_array().map(Vec::len), Some(0), "{response}");
+    assert_eq!(
+        response["results"].as_array().map(Vec::len),
+        Some(0),
+        "{response}"
+    );
     assert!(
         !serde_json::to_string(&response).unwrap().contains(SK),
         "no snippet may carry the purged credential"
@@ -400,7 +415,12 @@ fn a_jsonl_session_title_with_a_secret_is_masked() {
     ];
     std::fs::write(
         dir.join(format!("{session}.jsonl")),
-        lines.iter().map(|line| line.to_string()).collect::<Vec<_>>().join("\n") + "\n",
+        lines
+            .iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
     )
     .unwrap();
     let config = write_claude_config(&env, &root, &cache);
@@ -417,7 +437,11 @@ fn a_jsonl_session_title_with_a_secret_is_masked() {
         &config,
         json!({"query": "needleclaude", "mode": "exact", "sources": ["cc"], "limit": 10}),
     );
-    assert_eq!(response["results"].as_array().map(Vec::len), Some(1), "{response}");
+    assert_eq!(
+        response["results"].as_array().map(Vec::len),
+        Some(1),
+        "{response}"
+    );
 }
 
 #[test]
@@ -454,9 +478,7 @@ fn legacy_snippet_windows_never_leak_an_unbounded_private_key_body() {
         assert!(!results.is_empty(), "{query}: {response}");
         let snippet = results[0]["snippet"].as_str().unwrap_or_default();
         assert!(
-            !snippet.contains("BEGIN")
-                && !snippet.contains("END RSA")
-                && !snippet.contains("AAAA"),
+            !snippet.contains("BEGIN") && !snippet.contains("END RSA") && !snippet.contains("AAAA"),
             "{query}: key body leaked: {snippet}"
         );
         if visible {
@@ -476,11 +498,8 @@ fn every_search_path_masks_the_returned_snippet_and_title() {
     let loaded = load_config(&config).unwrap();
     index_all(&loaded, None, false).unwrap();
 
-    let contains = |response: &Value, needle: &str| {
-        serde_json::to_string(response)
-            .unwrap()
-            .contains(needle)
-    };
+    let contains =
+        |response: &Value, needle: &str| serde_json::to_string(response).unwrap().contains(needle);
     // Index path.
     for mode in ["exact", "auto"] {
         let response = search(
@@ -488,7 +507,9 @@ fn every_search_path_masks_the_returned_snippet_and_title() {
             json!({"query": "needlealpha", "mode": mode, "sources": ["oc"], "limit": 10}),
         );
         assert!(
-            response["results"].as_array().is_some_and(|r| !r.is_empty()),
+            response["results"]
+                .as_array()
+                .is_some_and(|r| !r.is_empty()),
             "mode {mode} must find the body: {response}"
         );
         for secret in [SK, TITLE_ONLY] {
@@ -550,7 +571,10 @@ fn every_search_path_masks_the_returned_snippet_and_title() {
         .iter()
         .map(|segment| segment.text.as_str())
         .collect::<String>();
-    assert!(text.contains(SK), "memory_read keeps the source text: {text}");
+    assert!(
+        text.contains(SK),
+        "memory_read keeps the source text: {text}"
+    );
 }
 
 #[test]

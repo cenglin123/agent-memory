@@ -19,7 +19,9 @@
 //! [`super::watermark`]. Two outcomes exist besides append / rescan:
 //!
 //! * **same bytes, new timestamp** — `index.mtime_only_refresh`; the round
-//!   reads two 8 KiB windows and nothing else;
+//!   reads two 8 KiB windows plus one full-carrier hash: the stored whole-file
+//!   digest must match before the round may read nothing else, because the
+//!   probes never see the middle of a carrier (`W1-F2`);
 //! * **a completed trailing fragment** — the previous round stopped at a
 //!   half-written final line, so `offset < size`; the round reads
 //!   `[offset, size)` (`index.tail_completion`) and never the file;
@@ -37,9 +39,9 @@ use super::watermark::{
     SqliteStamp, SqliteWatermark,
 };
 use super::{
-    claude_session_kind, codex_session_kind, configured_cache_root, file_stamp, index_path,
-    open_writable, opencode_session_kind, projector_version, IndexMeta, Unit, INDEX_SCHEMA_VERSION,
-    ORIGIN_LIVE, TOOL_OUTPUT_MAX_CHARS,
+    claude_session_kind, codex_session_kind, configured_cache_root, file_stamp, open_writable,
+    opencode_session_kind, projector_version, IndexMeta, Unit, INDEX_SCHEMA_VERSION, ORIGIN_LIVE,
+    TOOL_OUTPUT_MAX_CHARS,
 };
 use crate::cost::{self, Cost};
 use crate::providers::claude::{QueuedDedup, QueuedVerdict};
@@ -52,11 +54,10 @@ use crate::recall::contract::{
     UNIT_KIND_TOOL_OUTPUT,
 };
 use crate::recall::hash::{sha256_hex, TextRange};
-use crate::recall::port::model::PartData;
 use crate::recall::port::probe::open_readonly;
 use crate::recall::port::probe::probe;
 use crate::recall::port::probe::table_columns;
-use crate::recall::port::project::{classify_part, compact_json};
+use crate::recall::port::project::{classify_block, compact_json};
 use crate::recall::port::reader::{read_line_bounded, rel_from_root, BoundedLine};
 use crate::recall::port::sqlite_v2::session_parts;
 use crate::recall::port::PartOutcome;
@@ -193,38 +194,141 @@ pub fn index_all(
     // is never deleted here (only the eval guard removes it); an expired one
     // is ignored and disclosed by the CLI report.
     let pause = crate::eval_pause::inspect(&cache_root, crate::eval_pause::now_unix_ms());
-    let mut reports = Vec::new();
-    for source in &config.sources {
+    // Per-source skip reports are decided in configuration order; the
+    // buildable sources are then built concurrently (one `index.lock` for the
+    // whole round, `min(cores, 4)` workers, results merged by source index).
+    let mut slots: Vec<Option<BuildReport>> = (0..config.sources.len()).map(|_| None).collect();
+    let mut candidates: Vec<usize> = Vec::new();
+    for (index, source) in config.sources.iter().enumerate() {
         if let Some(id) = only {
             if source.source_id != id {
                 continue;
             }
         }
         if !source.enabled {
-            reports.push(BuildReport::skipped(source, "skipped_disabled", "disabled"));
+            slots[index] = Some(BuildReport::skipped(source, "skipped_disabled", "disabled"));
             continue;
         }
         if !source.kind.is_indexable() {
-            reports.push(BuildReport::skipped(
+            slots[index] = Some(BuildReport::skipped(
                 source,
                 "skipped_not_indexable",
                 "kb keeps ask.py; archive keeps its replay generations",
             ));
             continue;
         }
-        if source.index && pause.is_active() {
-            let mut report =
-                BuildReport::skipped(source, "skipped_eval_in_progress", "eval_in_progress");
+        if source.index && pause.blocks_index() {
+            // `Active` is a live evaluation; `Unreadable` is a fail-closed
+            // transient read failure. Both skip: a read error on the marker
+            // must never let `index` rebuild underneath an evaluation.
+            let reason = if pause.is_active() {
+                "eval_in_progress"
+            } else {
+                "eval_pause_unreadable"
+            };
+            let mut report = BuildReport::skipped(source, "skipped_eval_in_progress", reason);
             // The literal `skipped` marker names the reason in the same shape
             // as the capture driver's skip ledger (`skipped = locked`), so a
             // consumer can read it without knowing the status vocabulary.
-            report.detail = Some(serde_json::json!({ "skipped": "eval_in_progress" }));
-            reports.push(report);
+            report.detail = Some(serde_json::json!({ "skipped": reason }));
+            slots[index] = Some(report);
             continue;
         }
-        reports.push(index_source(config, source, &cache_root, rebuild));
+        if !source.index {
+            // Same decision `index_source` makes before it takes any lock.
+            slots[index] = Some(BuildReport::skipped(
+                source,
+                "skipped_index_opt_out",
+                "index_false",
+            ));
+            continue;
+        }
+        candidates.push(index);
     }
-    Ok(reports)
+    if !candidates.is_empty() {
+        // `index.lock` is acquired once for the round; workers must not each
+        // take it (a second acquisition is `INDEX_WRITER_BUSY`).
+        match crate::index_lock::acquire_index_lock(&cache_root) {
+            Ok(_lock) => {
+                let inputs: Vec<&SourceConfig> = candidates
+                    .iter()
+                    .map(|&index| &config.sources[index])
+                    .collect();
+                if inputs.len() == 1 {
+                    let report =
+                        index_source_inner(config, inputs[0], &cache_root, rebuild, None, None, 0);
+                    slots[candidates[0]] = Some(report);
+                } else {
+                    // Prepare shared `Redactor` and `FallbackContext` ONCE
+                    // serially under `index.lock` before fanning out, avoiding
+                    // concurrent `archive-inventory/` races and duplicate cold
+                    // manifest parses (`W2-2-P1-1`).
+                    let shared_redactor = match Redactor::from_config(config) {
+                        Ok(redactor) => redactor,
+                        Err(error) => {
+                            let reason =
+                                format!("invalid redaction configuration: {}", error.message);
+                            for index in candidates {
+                                let source = &config.sources[index];
+                                slots[index] =
+                                    Some(BuildReport::skipped(source, "failed", &reason));
+                            }
+                            return Ok(slots.into_iter().flatten().collect());
+                        }
+                    };
+                    let parses_before = crate::archive::thread_manifest_parse_count();
+                    let shared_fallback = match super::fallback::FallbackContext::prepare(config) {
+                        Ok(context) => Some(context),
+                        Err(error) => {
+                            if super::fallback::configured_archive_root(config).is_some() {
+                                Some(super::fallback::FallbackContext::unavailable(error))
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    let round_parses =
+                        crate::archive::thread_manifest_parse_count().saturating_sub(parses_before);
+                    let first_fallback_slot = inputs.iter().position(|source| {
+                        matches!(
+                            source.kind,
+                            SourceKind::Opencode
+                                | SourceKind::Codex
+                                | SourceKind::ClaudeCode
+                                | SourceKind::Workbuddy
+                                | SourceKind::Dsh
+                        )
+                    });
+                    let built = crate::parallel::map_ordered(&inputs, 4, |slot_idx, source| {
+                        let extra_parses = if first_fallback_slot == Some(slot_idx) {
+                            round_parses
+                        } else {
+                            0
+                        };
+                        index_source_inner(
+                            config,
+                            source,
+                            &cache_root,
+                            rebuild,
+                            Some(&shared_redactor),
+                            Some(shared_fallback.as_ref()),
+                            extra_parses,
+                        )
+                    });
+                    for (index, report) in candidates.iter().copied().zip(built) {
+                        slots[index] = Some(report);
+                    }
+                }
+            }
+            Err(reason) => {
+                for index in candidates {
+                    let source = &config.sources[index];
+                    slots[index] = Some(BuildReport::skipped(source, "failed", &reason));
+                }
+            }
+        }
+    }
+    Ok(slots.into_iter().flatten().collect())
 }
 
 /// Build or incrementally update one source's index, then its conversation
@@ -246,6 +350,22 @@ pub fn index_source(
         Ok(lock) => lock,
         Err(reason) => return BuildReport::skipped(source, "failed", &reason),
     };
+    index_source_inner(config, source, cache_root, rebuild, None, None, 0)
+}
+
+/// Body of one source build. The caller owns `index.lock`.
+fn index_source_inner(
+    config: &RecallConfig,
+    source: &SourceConfig,
+    cache_root: &Path,
+    rebuild: bool,
+    shared_redactor: Option<&Redactor>,
+    shared_fallback: Option<Option<&super::fallback::FallbackContext>>,
+    extra_manifest_parses: u64,
+) -> BuildReport {
+    if !source.index {
+        return BuildReport::skipped(source, "skipped_index_opt_out", "index_false");
+    }
     let cache_component = |id: &str| {
         let component = super::sanitize_source_id(id);
         if cfg!(windows) {
@@ -255,93 +375,318 @@ pub fn index_source(
         }
     };
     let component = cache_component(&source.source_id);
+    // Defensive cache-identity collision check (`FIN-F05`): two sources whose
+    // cache directory names collide case-insensitively (Windows) or after
+    // sanitization would corrupt each other's generations in a parallel
+    // `index_all`. Configuration validation rejects such configurations, and
+    // this check makes the collision unrunnable even when a caller bypasses
+    // `index_all`. Only concurrently buildable sources (`index: true`) can
+    // race, so an opt-out alias keeps its own, narrower diagnosis below.
+    if config.sources.iter().any(|other| {
+        !std::ptr::eq(other, source)
+            && other.kind.is_indexable()
+            && other.index
+            && cache_component(&other.source_id) == component
+    }) {
+        return BuildReport::skipped(source, "failed", "cache_path_collision");
+    }
     if config.sources.iter().any(|other| {
         !other.index && other.kind.is_indexable() && cache_component(&other.source_id) == component
     }) {
         return BuildReport::skipped(source, "failed", "cache_path_aliases_index_opt_out");
     }
+    let owned_redactor = match shared_redactor {
+        Some(_) => None,
+        None => match Redactor::from_config(config) {
+            Ok(redactor) => Some(redactor),
+            Err(error) => {
+                return BuildReport::skipped(
+                    source,
+                    "failed",
+                    &format!("invalid redaction configuration: {}", error.message),
+                )
+            }
+        },
+    };
+    let redactor: &Redactor = shared_redactor
+        .or(owned_redactor.as_ref())
+        .expect("redactor resolved above");
     let started = Instant::now();
-    cost::begin_recording();
-    let manifests_before = crate::archive::manifest_parse_count();
-    let path = index_path(cache_root, &source.source_id);
+    // RAII guard ensures `cost::Recorder` is never leaked on early returns or
+    // unwinds (`W2-2-P1-3`).
+    let recorder = cost::RecordingGuard::start();
+    let manifests_before = crate::archive::thread_manifest_parse_count();
+    // Never unlink a corrupt/dangling `current.json` before the replacement
+    // index passes `PRAGMA quick_check`: concurrent readers must stay
+    // fail-closed (`W2-1-P1-2`). Instead force a staged rebuild.
+    let active_resolved = super::resolve_active_index_typed(cache_root, &source.source_id);
+    // An ownership violation (a symlink/reparse point on the cache root,
+    // `live`, the source directory, the pointer or the target database) is
+    // NEVER repaired by rebuilding: the rebuild would stage and write into
+    // the aliased directory (`FIN-F03`). Fail closed without touching
+    // anything.
+    if let Err(super::IndexResolveError::OwnershipViolation(reason)) = &active_resolved {
+        return BuildReport::skipped(
+            source,
+            "failed",
+            &format!("index cache ownership violation: {reason}"),
+        );
+    }
+    let pointer_invalid = active_resolved.is_err();
+    let pointer_present = pointer_invalid
+        || super::current_index_pointer(cache_root, &source.source_id)
+            .ok()
+            .flatten()
+            .is_some();
+    let mut path =
+        active_resolved.unwrap_or_else(|_| super::index_path(cache_root, &source.source_id));
     // A cache file replaced by non-SQLite bytes cannot be opened, migrated or
-    // rebuilt in place. Move it aside so the hinted `index` command succeeds;
-    // the new file is derived again from the source below.
-    let quarantined = match super::quarantine_non_sqlite(&path) {
-        Ok(moved) => moved,
-        Err(error) => {
+    // rebuilt in place. Move it aside BEFORE deciding staged generation or
+    // reading previous meta so `index --rebuild` preserves the corrupt artifact
+    // under `*.corrupt-*` and derives a clean replacement.
+    let quarantined = if !pointer_invalid && path.is_file() {
+        match super::quarantine_non_sqlite(&path) {
+            Ok(moved) => moved,
+            Err(error) => {
+                return BuildReport::skipped(
+                    source,
+                    "failed",
+                    &format!(
+                        "cannot quarantine corrupt index {}: {error}",
+                        path.display()
+                    ),
+                )
+            }
+        }
+    } else {
+        None
+    };
+    let active_existed = !pointer_invalid && quarantined.is_none() && path.is_file();
+    // Read previous meta before staging so `redaction_changed` is known up
+    // front (preserving `reason: "redaction_changed"` and enforcing `INV-C7`
+    // purge verification on superseded plaintext files).
+    let prev_meta = if active_existed {
+        rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .ok()
+        .and_then(|conn| super::IndexMeta::load(&conn).ok().flatten())
+    } else {
+        None
+    };
+    let redaction_changed = prev_meta.as_ref().is_some_and(|meta| {
+        meta.redaction_enabled != redactor.enabled()
+            || meta.redaction_patterns_sha256 != redactor.patterns_sha256()
+    });
+    // A pending redaction purge from an earlier round (`FIN-F01`): the marker
+    // says a superseded plaintext generation may still be on disk behind a
+    // reader — `current.json` has already moved on, so `redaction_changed`
+    // alone can never re-derive this debt. An unreadable marker is treated as
+    // pending (fail closed).
+    let pending_purge = match super::has_pending_redaction_purge(cache_root, &source.source_id) {
+        Ok(pending) => pending,
+        Err(_) => true,
+    };
+    let must_purge = redaction_changed || pending_purge;
+    // Persist the pending-purge marker BEFORE mutating any index (staged OR
+    // in-place) so an interrupted policy rebuild can never lose purge debt on
+    // the next retry (`FIN-F01`).
+    if must_purge {
+        if let Err(error) = super::write_pending_redaction_purge(cache_root, &source.source_id) {
             return BuildReport::skipped(
                 source,
                 "failed",
-                &format!("cannot quarantine corrupt index {}: {error}", path.display()),
-            )
+                &format!("cannot record pending redaction purge: {error}"),
+            );
         }
+    }
+    let effective_rebuild = rebuild || pointer_invalid || quarantined.is_some();
+    // A requested rebuild over an existing database (or repairing an invalid
+    // pointer / a quarantined generation behind `current.json`) is staged into
+    // an immutable generation. The legacy file name is still tried first when
+    // no valid pointer exists; a persistent reader forces the generation
+    // publish instead of a sharing violation (`V-10`).
+    let staged = staged_generation(
+        cache_root,
+        source,
+        (effective_rebuild && active_existed)
+            || pointer_invalid
+            || (quarantined.is_some() && pointer_present),
+    );
+    let build_path = match &staged {
+        Some(staged) => staged.temporary.clone(),
+        None => path.clone(),
     };
     // `open_writable` drops the tables of a stale layout before the builder can
     // compare `meta`, so the report reads the generation first.
-    let stale_layout = super::stored_schema_version(&path)
-        .is_some_and(|version| version != INDEX_SCHEMA_VERSION);
-    // Archive fallback preparation happens once per source build. Failures are
-    // reported in the detail block, never fatal: the live index stays usable.
-    let fallback = {
-        // The inventory is a manifest-listing + manifest-parse pass; its own
-        // phase separates it from the carrier rebuild it may trigger.
-        let _manifest = cost::phase("archive_manifest_parse");
-        match super::fallback::FallbackContext::prepare(config) {
-            Ok(context) => Some(context),
-            Err(error) => {
-                if super::fallback::configured_archive_root(config).is_some() {
-                    Some(super::fallback::FallbackContext::unavailable(error))
-                } else {
-                    None
+    let stale_layout = !pointer_invalid
+        && quarantined.is_none()
+        && super::stored_schema_version(&path)
+            .is_some_and(|version| version != INDEX_SCHEMA_VERSION);
+    // Archive fallback preparation runs once per round (shared in parallel
+    // `index_all`, or prepared inline for single-source builds).
+    let owned_fallback = match shared_fallback {
+        Some(_) => None,
+        None => {
+            let _manifest = cost::phase("archive_manifest_parse");
+            match super::fallback::FallbackContext::prepare(config) {
+                Ok(context) => Some(context),
+                Err(error) => {
+                    if super::fallback::configured_archive_root(config).is_some() {
+                        Some(super::fallback::FallbackContext::unavailable(error))
+                    } else {
+                        None
+                    }
                 }
             }
         }
     };
-    let redactor = match Redactor::from_config(config) {
-        Ok(redactor) => redactor,
-        Err(error) => {
-            return BuildReport::skipped(
-                source,
-                "failed",
-                &format!("invalid redaction configuration: {}", error.message),
-            )
-        }
+    let fallback: Option<&super::fallback::FallbackContext> = match shared_fallback {
+        Some(pre) => pre,
+        None => owned_fallback.as_ref(),
     };
     let result = match source.kind {
-        SourceKind::Opencode => {
-            build_opencode(config, source, &path, rebuild, fallback.as_ref(), &redactor)
-        }
+        SourceKind::Opencode => build_opencode(
+            config,
+            source,
+            &build_path,
+            effective_rebuild,
+            fallback,
+            redactor,
+        ),
         SourceKind::Codex | SourceKind::ClaudeCode | SourceKind::Workbuddy => {
-            build_jsonl(source, &path, rebuild, fallback.as_ref(), &redactor)
+            build_jsonl(source, &build_path, effective_rebuild, fallback, redactor)
         }
-        SourceKind::Dsh => build_dsh(source, &path, rebuild, fallback.as_ref(), &redactor),
-        SourceKind::Hermes => build_hermes(source, &path, rebuild, &redactor),
-        SourceKind::Device => build_files(source, &path, rebuild, &redactor),
-        SourceKind::Docs => build_docs(source, &path, rebuild, &redactor),
-        SourceKind::Memfiles => build_memfiles(source, &path, rebuild, &redactor),
-        SourceKind::HostInstr => build_host_instr(source, &path, rebuild, &redactor),
+        SourceKind::Dsh => build_dsh(source, &build_path, effective_rebuild, fallback, redactor),
+        SourceKind::Hermes => build_hermes(source, &build_path, effective_rebuild, redactor),
+        SourceKind::Device => build_files(source, &build_path, effective_rebuild, redactor),
+        SourceKind::Docs => build_docs(source, &build_path, effective_rebuild, redactor),
+        SourceKind::Memfiles => build_memfiles(source, &build_path, effective_rebuild, redactor),
+        SourceKind::HostInstr => build_host_instr(source, &build_path, effective_rebuild, redactor),
         SourceKind::Kb | SourceKind::Archive => Err(BuildError::Unsupported(
             "source kind is not indexed".to_string(),
         )),
     };
-    let index_bytes = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
     match result {
         Ok(mut stats) => {
-            let vector_report = match EmbeddingPlan::from_config(config) {
-                Some(plan) => {
-                    let _vectors = cost::phase("vectors");
-                    super::vectors::build(config, source, &plan)
+            // Publish a staged generation before the vector stage: the vectors
+            // builder resolves the index through the pointer, so it must see the
+            // rebuilt file.
+            let published = match &staged {
+                Some(staged) => match publish_staged_generation(
+                    cache_root,
+                    source,
+                    staged,
+                    pointer_invalid,
+                    must_purge,
+                ) {
+                    Ok(path) => path,
+                    Err(error) => {
+                        let _ = std::fs::remove_file(&staged.temporary);
+                        if !pointer_invalid && path.is_file() {
+                            mark_index_build_failed(&path);
+                        }
+                        cost::counter(
+                            "manifest_parse_count",
+                            crate::archive::thread_manifest_parse_count()
+                                .saturating_sub(manifests_before)
+                                .saturating_add(extra_manifest_parses),
+                        );
+                        return BuildReport {
+                            source_id: source.source_id.clone(),
+                            source_kind: source.kind.as_str().to_string(),
+                            path: Some(path.to_string_lossy().to_string()),
+                            status: "failed".to_string(),
+                            rows: 0,
+                            added: 0,
+                            removed: 0,
+                            rebuilt: false,
+                            redacted_units: 0,
+                            redacted_fields: 0,
+                            duration_ms: started.elapsed().as_millis() as u64,
+                            index_bytes: 0,
+                            reason: None,
+                            detail: None,
+                            error: Some(error),
+                            cost: recorder.finish(),
+                        };
+                    }
+                },
+                None => {
+                    // Sweep any superseded generations that were previously
+                    // held by readers on every successful incremental run
+                    // too. When a redaction purge is owed, the debt is
+                    // recorded BEFORE the sweep (a crash must never forget
+                    // it) and the marker is cleared only after a complete
+                    // sweep (`FIN-F01`).
+                    let purge_outcome: Result<(), String> = (|| {
+                        if must_purge && !pending_purge {
+                            super::write_pending_redaction_purge(cache_root, &source.source_id)?;
+                        }
+                        if !must_purge {
+                            return Ok(());
+                        }
+                        if !super::sweep_superseded_generations(
+                            cache_root,
+                            &source.source_id,
+                            &path,
+                        ) {
+                            return Err("redaction_purge_blocked_by_reader".to_string());
+                        }
+                        super::clear_pending_redaction_purge(cache_root, &source.source_id)
+                    })();
+                    if let Err(error) = purge_outcome {
+                        cost::counter(
+                            "manifest_parse_count",
+                            crate::archive::thread_manifest_parse_count()
+                                .saturating_sub(manifests_before)
+                                .saturating_add(extra_manifest_parses),
+                        );
+                        return BuildReport {
+                            source_id: source.source_id.clone(),
+                            source_kind: source.kind.as_str().to_string(),
+                            path: Some(path.to_string_lossy().to_string()),
+                            status: "failed".to_string(),
+                            rows: 0,
+                            added: 0,
+                            removed: 0,
+                            rebuilt: false,
+                            redacted_units: 0,
+                            redacted_fields: 0,
+                            duration_ms: started.elapsed().as_millis() as u64,
+                            index_bytes: 0,
+                            reason: Some("redaction_changed".to_string()),
+                            detail: None,
+                            error: Some(error),
+                            cost: recorder.finish(),
+                        };
+                    }
+                    path.clone()
                 }
-                None => super::vectors::VectorReport::skipped("embedding_not_configured"),
             };
-            let vector_value = serde_json::to_value(&vector_report).unwrap_or(Value::Null);
+            path = published;
+            let index_bytes = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+            // Extracted before the vector stage: the vectors unchanged skip is
+            // allowed only when this round changed nothing in the index (no
+            // unit added, removed or rebuilt, no label rewritten) — a text-only
+            // edit still lands here with `added > 0` and takes the full path.
             let labels_changed = stats
                 .detail
                 .as_ref()
                 .and_then(|detail| detail.get("labels_changed"))
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
+            let full_text_unchanged =
+                stats.added == 0 && stats.removed == 0 && !stats.rebuilt && labels_changed == 0;
+            let vector_report = match EmbeddingPlan::from_config(config) {
+                Some(plan) => {
+                    let _vectors = cost::phase("vectors");
+                    super::vectors::build(config, source, &plan, full_text_unchanged)
+                }
+                None => super::vectors::VectorReport::skipped("embedding_not_configured"),
+            };
+            let vector_value = serde_json::to_value(&vector_report).unwrap_or(Value::Null);
             match stats.detail.as_mut() {
                 Some(Value::Object(map)) => {
                     map.insert("vectors".into(), vector_value);
@@ -360,6 +705,12 @@ pub fn index_source(
                     );
                 }
             }
+            cost::counter(
+                "manifest_parse_count",
+                crate::archive::thread_manifest_parse_count()
+                    .saturating_sub(manifests_before)
+                    .saturating_add(extra_manifest_parses),
+            );
             BuildReport {
                 source_id: source.source_id.clone(),
                 source_kind: source.kind.as_str().to_string(),
@@ -379,46 +730,194 @@ pub fn index_source(
                 redacted_fields: stats.redacted_fields,
                 duration_ms: started.elapsed().as_millis() as u64,
                 index_bytes,
-                reason: stats.reason.or(stale_layout.then_some("index_schema_changed")).map(str::to_string),
+                reason: stats
+                    .reason
+                    .or(redaction_changed.then_some("redaction_changed"))
+                    .or(stale_layout.then_some("index_schema_changed"))
+                    .map(str::to_string),
                 detail: stats.detail,
                 error: None,
-                cost: {
-                    cost::counter(
-                        "manifest_parse_count",
-                        crate::archive::manifest_parse_count().saturating_sub(manifests_before),
-                    );
-                    cost::finish_recording().unwrap_or_default()
-                },
+                cost: recorder.finish(),
             }
         }
         Err(error) => {
-            mark_index_build_failed(&path);
+            if let Some(staged) = &staged {
+                let _ = std::fs::remove_file(&staged.temporary);
+            }
+            if !pointer_invalid && staged.is_none() && path.is_file() {
+                mark_index_build_failed(&path);
+            }
+            let index_bytes = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+            cost::counter(
+                "manifest_parse_count",
+                crate::archive::thread_manifest_parse_count()
+                    .saturating_sub(manifests_before)
+                    .saturating_add(extra_manifest_parses),
+            );
             BuildReport {
-            source_id: source.source_id.clone(),
-            source_kind: source.kind.as_str().to_string(),
-            path: Some(path.to_string_lossy().to_string()),
-            status: error.status().to_string(),
-            rows: 0,
-            added: 0,
-            removed: 0,
-            rebuilt: false,
-            redacted_units: 0,
-            redacted_fields: 0,
-            duration_ms: started.elapsed().as_millis() as u64,
-            index_bytes,
-            reason: None,
-            detail: None,
-            error: Some(error.message()),
-            cost: {
-                cost::counter(
-                    "manifest_parse_count",
-                    crate::archive::manifest_parse_count().saturating_sub(manifests_before),
-                );
-                cost::finish_recording().unwrap_or_default()
-            },
-        }
+                source_id: source.source_id.clone(),
+                source_kind: source.kind.as_str().to_string(),
+                path: Some(path.to_string_lossy().to_string()),
+                status: error.status().to_string(),
+                rows: 0,
+                added: 0,
+                removed: 0,
+                rebuilt: false,
+                redacted_units: 0,
+                redacted_fields: 0,
+                duration_ms: started.elapsed().as_millis() as u64,
+                index_bytes,
+                reason: None,
+                detail: None,
+                error: Some(error.message()),
+                cost: recorder.finish(),
+            }
         }
     }
+}
+
+/// A rebuild staged into a fresh immutable generation file (`V-10`).
+struct StagedGeneration {
+    /// `fts-g<N>.sqlite.tmp.<pid>.<seq>` while the build runs.
+    temporary: PathBuf,
+    /// `fts-g<N>.sqlite`, published only after `PRAGMA quick_check`.
+    final_path: PathBuf,
+    generation: u64,
+}
+
+/// Choose a staged generation for a rebuild over an existing database.
+fn staged_generation(
+    cache_root: &Path,
+    source: &SourceConfig,
+    requested: bool,
+) -> Option<StagedGeneration> {
+    if !requested {
+        return None;
+    }
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let generation = super::next_index_generation(cache_root, &source.source_id);
+    let final_path = super::generation_index_path(cache_root, &source.source_id, generation);
+    let file_name = final_path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| format!("fts-g{generation}.sqlite"));
+    let sequence = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temporary =
+        final_path.with_file_name(format!("{file_name}.tmp.{}.{sequence}", std::process::id()));
+    Some(StagedGeneration {
+        temporary,
+        final_path,
+        generation,
+    })
+}
+
+/// `true` for the Windows errors a rename hits while a reader holds the target.
+fn is_share_violation(error: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        matches!(error.raw_os_error(), Some(5) | Some(32) | Some(33))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+/// Finalize and publish a staged rebuild, returning the path readers resolve.
+///
+/// The legacy `fts.sqlite` name is still preferred when no pointer exists and a
+/// rename can replace it. A persistent reader (or an existing/corrupt pointer)
+/// switches to an immutable generation plus an atomic `current.json`; superseded
+/// files are swept (and MUST all be unlinked when a redaction purge is owed so
+/// plaintext credentials never survive on disk, `INV-C7` / `FIN-F01`).
+///
+/// `must_purge` covers both a redaction policy change in this round and a
+/// pending purge debt left by an earlier round. The debt is persisted BEFORE
+/// the new generation becomes visible, so a crash between publish and sweep
+/// leaves the marker for the next build; only a complete sweep clears it.
+fn publish_staged_generation(
+    cache_root: &Path,
+    source: &SourceConfig,
+    staged: &StagedGeneration,
+    pointer_invalid: bool,
+    must_purge: bool,
+) -> Result<PathBuf, String> {
+    // Optimize the FTS5 b-trees after the bulk insert and prove the file is
+    // readable before it becomes visible.
+    {
+        let conn = rusqlite::Connection::open(&staged.temporary)
+            .map_err(|error| format!("staged index cannot be reopened: {error}"))?;
+        let _ = conn.busy_timeout(std::time::Duration::from_secs(10));
+        let _ = conn.execute_batch(
+            "INSERT INTO units(units) VALUES('optimize'); PRAGMA wal_checkpoint(TRUNCATE);",
+        );
+        let check: String = conn
+            .query_row("PRAGMA quick_check", [], |row| row.get(0))
+            .map_err(|error| format!("staged index quick_check failed: {error}"))?;
+        if check != "ok" {
+            return Err(format!("staged index failed quick_check: {check}"));
+        }
+    }
+    let legacy = super::index_path(cache_root, &source.source_id);
+    let pointer_present = pointer_invalid
+        || super::current_index_pointer(cache_root, &source.source_id)
+            .ok()
+            .flatten()
+            .is_some();
+    if must_purge {
+        // Persist the purge debt before anything on disk changes: the marker
+        // is the only memory of the plaintext generation a reader may still
+        // hold once `current.json` moves (`FIN-F01`).
+        super::write_pending_redaction_purge(cache_root, &source.source_id)?;
+    }
+    if !pointer_present {
+        match std::fs::rename(&staged.temporary, &legacy) {
+            Ok(()) => {
+                let all_swept =
+                    super::sweep_superseded_generations(cache_root, &source.source_id, &legacy);
+                if must_purge {
+                    if !all_swept {
+                        return Err("redaction_purge_blocked_by_reader".to_string());
+                    }
+                    super::clear_pending_redaction_purge(cache_root, &source.source_id)?;
+                }
+                return Ok(legacy);
+            }
+            Err(error) if is_share_violation(&error) => {}
+            Err(error) => {
+                return Err(format!(
+                    "staged index cannot replace {}: {error}",
+                    legacy.display()
+                ))
+            }
+        }
+    }
+    if let Some(parent) = staged.final_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    std::fs::rename(&staged.temporary, &staged.final_path).map_err(|error| {
+        format!(
+            "staged index cannot be published as {}: {error}",
+            staged.final_path.display()
+        )
+    })?;
+    let file_name = staged
+        .final_path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .ok_or_else(|| "staged index has no file name".to_string())?;
+    super::write_index_pointer(cache_root, &source.source_id, staged.generation, &file_name)?;
+    let all_swept =
+        super::sweep_superseded_generations(cache_root, &source.source_id, &staged.final_path);
+    if must_purge {
+        if !all_swept {
+            return Err("redaction_purge_blocked_by_reader".to_string());
+        }
+        super::clear_pending_redaction_purge(cache_root, &source.source_id)?;
+    }
+    Ok(staged.final_path.clone())
 }
 
 /// Record a failed build in the index meta without touching the units. A
@@ -465,6 +964,11 @@ pub(crate) struct Writer<'a> {
     /// each session label once instead of once per unit. `None` means the
     /// session has no row yet. Seeded lazily from the index.
     titles: BTreeMap<String, Option<String>>,
+    /// `doc_key`s inserted while `rebuilt` is true: the tables were just
+    /// cleared, so neither a stored-digest probe nor a delete of the previous
+    /// row can find anything, and both queries are skipped. Not a cache of the
+    /// database — it is dropped the moment the tables stop being empty.
+    inserted_rebuilt: std::collections::HashSet<String>,
 }
 
 impl<'a> Writer<'a> {
@@ -477,6 +981,7 @@ impl<'a> Writer<'a> {
             removed: 0,
             rebuilt: false,
             titles: BTreeMap::new(),
+            inserted_rebuilt: std::collections::HashSet::new(),
         }
     }
 
@@ -490,13 +995,15 @@ impl<'a> Writer<'a> {
         if rows.is_empty() {
             return Ok(());
         }
-        let mut delete_units = self.conn.prepare("DELETE FROM units WHERE rowid = ?1")?;
+        let mut delete_units = self
+            .conn
+            .prepare_cached("DELETE FROM units WHERE rowid = ?1")?;
         let mut delete_keys = self
             .conn
-            .prepare("DELETE FROM doc_keys WHERE doc_key = ?1")?;
+            .prepare_cached("DELETE FROM doc_keys WHERE doc_key = ?1")?;
         let mut delete_conversation = self
             .conn
-            .prepare("DELETE FROM conversation_units WHERE rowid = ?1")?;
+            .prepare_cached("DELETE FROM conversation_units WHERE rowid = ?1")?;
         for (rowid, key) in rows {
             delete_units.execute([rowid])?;
             delete_keys.execute([key])?;
@@ -673,8 +1180,54 @@ impl<'a> Writer<'a> {
         let (title, title_hits) = self.redactor.redact(&unit.title);
         let (text, text_hits) = self.redactor.redact(&unit.text);
         self.remember_session_label(&unit.session_id, &title, unit.session_kind)?;
-        let key = unit.doc_key(self.source_id);
-        let digest = unit.doc_digest_with(self.source_id, &text, &title);
+        // One locator render serves the key, the digest and the stored row.
+        let locator_json = unit.locator.compact_json();
+        let key = unit.doc_key_with(self.source_id, &locator_json);
+        let digest = unit.doc_digest_with_locator(self.source_id, &text, &title, &locator_json);
+        // After a rebuild the tables are empty: the stored-digest probe and the
+        // previous-row delete cannot find anything, so both are skipped and the
+        // in-memory `doc_key` set stands in for the database check. A key the
+        // set already holds (a duplicate inside one rebuilt round, whose digest
+        // may have changed) falls back to the exact stored-row comparison.
+        if self.rebuilt {
+            if !self.inserted_rebuilt.contains(&key) {
+                self.insert_masked(
+                    unit,
+                    &key,
+                    &digest,
+                    &locator_json,
+                    &text,
+                    &title,
+                    text_hits,
+                    title_hits,
+                )?;
+                self.inserted_rebuilt.insert(key);
+                return Ok(());
+            }
+            let stored: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT digest FROM doc_keys WHERE doc_key = ?1",
+                    [&key],
+                    |row| row.get(0),
+                )
+                .ok();
+            if stored.as_deref() == Some(digest.as_str()) {
+                return Ok(());
+            }
+            self.remove_doc_key(&key)?;
+            self.insert_masked(
+                unit,
+                &key,
+                &digest,
+                &locator_json,
+                &text,
+                &title,
+                text_hits,
+                title_hits,
+            )?;
+            return Ok(());
+        }
         let stored: Option<String> = self
             .conn
             .query_row(
@@ -686,90 +1239,123 @@ impl<'a> Writer<'a> {
         if stored.as_deref() == Some(digest.as_str()) {
             return Ok(());
         }
-        self.remove_doc_key(&key)?;
+        if stored.is_some() {
+            // Only a stored previous row can be deleted; a fresh key pays no
+            // probe-and-delete round trip.
+            self.remove_doc_key(&key)?;
+        }
+        self.insert_masked(
+            unit,
+            &key,
+            &digest,
+            &locator_json,
+            &text,
+            &title,
+            text_hits,
+            title_hits,
+        )?;
+        Ok(())
+    }
+
+    /// Write one already-masked unit's rows (`units`, `doc_keys`, and the
+    /// conversation mirror). Shared by the unchanged-digest skip logic in
+    /// [`Writer::insert`].
+    #[allow(clippy::too_many_arguments)]
+    fn insert_masked(
+        &mut self,
+        unit: &Unit,
+        key: &str,
+        digest: &str,
+        locator_json: &str,
+        text: &str,
+        title: &str,
+        text_hits: u64,
+        title_hits: u64,
+    ) -> rusqlite::Result<()> {
         let (text, tool_input, tool_output) = match unit.kind {
             UNIT_KIND_TOOL_INPUT => (String::new(), text.to_string(), String::new()),
             UNIT_KIND_TOOL_OUTPUT => (String::new(), String::new(), text.to_string()),
             _ => (text.to_string(), String::new(), String::new()),
         };
         let field_hits = u64::from(text_hits > 0) + u64::from(title_hits > 0);
-        self.conn.execute(
+        let text_sha256 = sha256_hex(text.as_bytes());
+        let mut insert_unit = self.conn.prepare_cached(
             "INSERT INTO units(text, tool_input, tool_output, session_id, message_id, \
              record_index, pointer, locator, rel_path, ts, role, kind, session_kind, title, range_len, \
              range_lines, range_sha256, row_sha256, origin) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
-            params![
-                text,
-                tool_input,
-                tool_output,
-                unit.session_id,
-                unit.locator_message_id(),
-                unit.locator.record_index.map(|value| value as i64),
-                unit.locator.pointer,
-                unit.locator.compact_json(),
-                unit.rel_path,
-                unit.timestamp_ms,
-                unit.role,
-                unit.kind,
-                unit.session_kind,
-                title.as_ref(),
-                unit.range_len as i64,
-                unit.range_lines as i64,
-                unit.range_sha256,
-                unit.row_sha256,
-                unit.origin,
-            ],
         )?;
+        insert_unit.execute(params![
+            text,
+            tool_input,
+            tool_output,
+            unit.session_id,
+            unit.locator_message_id(),
+            unit.locator.record_index.map(|value| value as i64),
+            unit.locator.pointer,
+            locator_json,
+            unit.rel_path,
+            unit.timestamp_ms,
+            unit.role,
+            unit.kind,
+            unit.session_kind,
+            title,
+            unit.range_len as i64,
+            unit.range_lines as i64,
+            unit.range_sha256,
+            unit.row_sha256,
+            unit.origin,
+        ])?;
         let rowid = self.conn.last_insert_rowid();
-        self.conn.execute(
+        let mut insert_key = self.conn.prepare_cached(
             "INSERT INTO doc_keys(doc_key, rowid, session_id, message_id, rel_path, digest, origin, ts, \
              kind, message_type, part_type, part_ordinal, message_seq, agent, model, tool_name, call_id, \
              index_sha256, redacted_fields, truncated) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
-            params![
-                key,
-                rowid,
-                unit.session_id,
-                unit.locator_message_id(),
-                unit.rel_path,
-                digest,
-                unit.origin,
-                unit.timestamp_ms,
-                unit.kind,
-                unit.message_type,
-                unit.part_type,
-                unit.part_ordinal,
-                unit.message_seq,
-                unit.agent.as_deref().unwrap_or(""),
-                unit.model.as_deref().unwrap_or(""),
-                unit.tool_name.as_deref().unwrap_or(""),
-                unit.call_id.as_deref().unwrap_or(""),
-                sha256_hex(text.as_bytes()),
-                field_hits as i64,
-                if unit.truncated { 1i64 } else { 0i64 },
-            ],
         )?;
+        insert_key.execute(params![
+            key,
+            rowid,
+            unit.session_id,
+            unit.locator_message_id(),
+            unit.rel_path,
+            digest,
+            unit.origin,
+            unit.timestamp_ms,
+            unit.kind,
+            unit.message_type,
+            unit.part_type,
+            unit.part_ordinal,
+            unit.message_seq,
+            unit.agent.as_deref().unwrap_or(""),
+            unit.model.as_deref().unwrap_or(""),
+            unit.tool_name.as_deref().unwrap_or(""),
+            unit.call_id.as_deref().unwrap_or(""),
+            text_sha256,
+            field_hits as i64,
+            if unit.truncated { 1i64 } else { 0i64 },
+        ])?;
         if is_conversation_unit(unit) {
             // The hybrid semantic branch scans only this owned subset: it avoids
             // touching the tool-text payloads that dominate an FTS5 full scan.
             // `title` is denormalised here so the vector stage can read its
             // metadata without joining into the FTS5 table.
-            self.conn.execute(
+            let mut insert_conversation = self.conn.prepare_cached(
                 "INSERT INTO conversation_units(rowid, doc_key, text_sha256, session_id, \
                  message_id, ts, role, session_kind, title) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    rowid,
-                    key,
-                    sha256_hex(text.as_bytes()),
-                    unit.session_id,
-                    unit.locator_message_id(),
-                    unit.timestamp_ms,
-                    unit.role,
-                    unit.session_kind,
-                    title.as_ref(),
-                ],
             )?;
+            insert_conversation.execute(params![
+                rowid,
+                key,
+                text_sha256,
+                unit.session_id,
+                unit.locator_message_id(),
+                unit.timestamp_ms,
+                unit.role,
+                unit.session_kind,
+                title,
+            ])?;
         }
         self.added += 1;
         Ok(())
@@ -784,6 +1370,7 @@ impl<'a> Writer<'a> {
         self.conn.execute("DELETE FROM archive_sessions", [])?;
         self.conn.execute("DELETE FROM meta", [])?;
         self.titles.clear();
+        self.inserted_rebuilt.clear();
         self.rebuilt = true;
         Ok(())
     }
@@ -947,6 +1534,94 @@ fn is_conversation_unit(unit: &Unit) -> bool {
     unit.kind == UNIT_KIND_TEXT && matches!(unit.role, ROLE_USER | ROLE_ASSISTANT)
 }
 
+/// True when a stored freshness snapshot may stand in for a fresh probe: every
+/// kind was decided and none of them was `stale` or `unknown`.
+fn kind_stats_clean(
+    stats: &std::collections::BTreeMap<String, super::freshness::KindStat>,
+) -> bool {
+    !stats.is_empty()
+        && stats.values().all(|stat| {
+            stat.state != super::freshness::STATE_STALE
+                && stat.state != super::freshness::STATE_UNKNOWN
+        })
+}
+
+/// The comparison [`finish_counts`]'s label sync performs, read-only: the
+/// unchanged probes decline (and let the regular round write the repair) when
+/// `session_titles` no longer mirrors `sessions`. A query failure counts as a
+/// drift.
+fn session_titles_in_sync(conn: &Connection) -> bool {
+    let wanted: std::collections::BTreeSet<(String, String)> = match (|| {
+        let mut statement = conn.prepare(
+            "SELECT session_id, title FROM sessions \
+              WHERE title IS NOT NULL AND title <> ''",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()
+    })() {
+        Ok(wanted) => wanted,
+        Err(_) => return false,
+    };
+    let current: std::collections::BTreeSet<(String, String)> = match (|| {
+        let mut statement = conn.prepare("SELECT session_id, title FROM session_titles")?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()
+    })() {
+        Ok(current) => current,
+        Err(_) => return false,
+    };
+    wanted == current
+}
+
+/// [`Writer::opencode_live_sessions`] against a read-only connection (the
+/// unchanged probe path never builds a `Writer`).
+fn opencode_probe_live_sessions(
+    conn: &Connection,
+) -> rusqlite::Result<std::collections::BTreeSet<String>> {
+    let mut live = std::collections::BTreeSet::new();
+    {
+        let mut statement =
+            conn.prepare("SELECT DISTINCT session_id FROM doc_keys WHERE origin = 'live'")?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            live.insert(row?);
+        }
+    }
+    let registered: std::collections::BTreeSet<String> = {
+        let mut statement = conn.prepare("SELECT session_id FROM archive_sessions")?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    {
+        let mut statement = conn.prepare("SELECT session_id FROM sessions")?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            let session = row?;
+            if !registered.contains(&session) {
+                live.insert(session);
+            }
+        }
+    }
+    Ok(live)
+}
+
+/// Distinct sessions of live doc rows (the unit-backed live set), read-only.
+fn opencode_probe_unit_backed(
+    conn: &Connection,
+) -> rusqlite::Result<std::collections::BTreeSet<String>> {
+    let mut statement =
+        conn.prepare("SELECT DISTINCT session_id FROM doc_keys WHERE origin = 'live'")?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+    rows.collect()
+}
+
 /// The finalize queries.
 ///
 /// Both read the **narrow** `doc_keys` table (the newest time through its `ts`
@@ -959,15 +1634,6 @@ fn is_conversation_unit(unit: &Unit) -> bool {
 /// file), and the reported number has to describe what is actually there.
 pub const COUNT_UNITS_SQL: &str = "SELECT COUNT(*) FROM doc_keys";
 pub const NEWEST_UNIT_TS_SQL: &str = "SELECT COALESCE(MAX(ts), 0) FROM doc_keys";
-
-fn newest_unit_ts(conn: &Connection) -> rusqlite::Result<i64> {
-    conn.query_row(NEWEST_UNIT_TS_SQL, [], |row| row.get::<_, i64>(0))
-}
-
-fn count_units(conn: &Connection) -> rusqlite::Result<u64> {
-    conn.query_row(COUNT_UNITS_SQL, [], |row| row.get::<_, i64>(0))
-        .map(|value| value.max(0) as u64)
-}
 
 /// Close one build: the values `meta` and `coverage` report, without reading
 /// a single FTS5 row.
@@ -997,20 +1663,32 @@ fn finish_counts(conn: &Connection, floor: i64) -> rusqlite::Result<FinalCounts>
     // row, makes a rename a single pass, leaves a round that changed nothing free
     // of writes, and can never drift from the state a rebuild would produce.
     sync_session_titles(conn)?;
-    let (redacted_units, redacted_fields) = conn.query_row(
-        "SELECT COALESCE(SUM(CASE WHEN redacted_fields > 0 THEN 1 ELSE 0 END), 0), \
-                COALESCE(SUM(redacted_fields), 0) FROM doc_keys",
+    // One pass over the narrow table answers all four finalize numbers
+    // (`COUNT(*)`, `MAX(ts)` and the two redaction sums were three separate
+    // scans before). The values keep their exact former definitions.
+    let (rows, newest_unit_ts, redacted_units, redacted_fields) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(MAX(ts), 0), \
+                COALESCE(SUM(CASE WHEN redacted_fields > 0 THEN 1 ELSE 0 END), 0), \
+                COALESCE(SUM(redacted_fields), 0) \
+         FROM doc_keys",
         [],
-        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?.max(0) as u64,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        },
     )?;
     Ok(FinalCounts {
-        rows: count_units(conn)?,
+        rows,
         // Monotonic guard: the reported newest time never goes backwards. A row
         // deleted since the last build can leave it above the current maximum;
         // that over-report is bounded by the newest row this index ever held and
         // is accepted (README). It also means a narrow `ts` that a downgraded
         // writer left at 0 can never make the number regress.
-        newest_unit_ts: newest_unit_ts(conn)?.max(floor),
+        newest_unit_ts: newest_unit_ts.max(floor),
         redacted_units: redacted_units.max(0) as u64,
         redacted_fields: redacted_fields.max(0) as u64,
     })
@@ -1046,15 +1724,13 @@ fn sync_session_titles(conn: &Connection) -> rusqlite::Result<bool> {
         return Ok(false);
     }
     conn.execute("DELETE FROM session_titles", [])?;
-    let mut insert = conn.prepare(
-        "INSERT INTO session_titles(title_text, session_id, title) VALUES (?1, ?2, ?3)",
-    )?;
+    let mut insert = conn
+        .prepare("INSERT INTO session_titles(title_text, session_id, title) VALUES (?1, ?2, ?3)")?;
     for (session_id, title) in &wanted {
         insert.execute(params![title, session_id, title])?;
     }
     Ok(true)
 }
-
 
 /// Why the stored index cannot be reused, or `None` when it can.
 ///
@@ -1401,22 +2077,6 @@ fn project_opencode_buffer(
     Ok(())
 }
 
-/// Drop every live unit one message still has — the projection a rebuild would
-/// produce for it is empty.
-fn drop_units(
-    writer: &mut Writer<'_>,
-    session_id: &str,
-    message_id: &str,
-) -> Result<(), BuildError> {
-    let removed = writer
-        .prune_message(session_id, message_id, &[])
-        .map_err(|error| BuildError::Failed(error.to_string()))?;
-    if removed > 0 {
-        cost::counter("index.opencode_unprojectable_units_removed", removed);
-    }
-    Ok(())
-}
-
 /// Apply [`drop_units`] to the rows a host read skipped before projection (NULL
 /// `data`, above the ceiling). They are counted as unprojectable here so the
 /// counter covers both halves of the same rule.
@@ -1426,6 +2086,249 @@ fn drop_unprojectable(writer: &mut Writer<'_>, rows: &[SkippedRow]) -> Result<()
         cost::counter("index.opencode_unprojectable_rows", 1);
     }
     Ok(())
+}
+
+/// Drop the units one message the host still holds no longer projects. A
+/// cleared table (`writer.rebuilt`) holds nothing to prune: the per-message
+/// key lookups are skipped entirely.
+fn drop_units(
+    writer: &mut Writer<'_>,
+    session_id: &str,
+    message_id: &str,
+) -> Result<(), BuildError> {
+    // A cleared table (`writer.rebuilt`) holds nothing to prune: the
+    // per-message key lookups are skipped entirely.
+    if !writer.rebuilt {
+        let removed = writer
+            .prune_message(session_id, message_id, &[])
+            .map_err(|error| BuildError::Failed(error.to_string()))?;
+        if removed > 0 {
+            cost::counter("index.opencode_unprojectable_units_removed", removed);
+        }
+    }
+    Ok(())
+}
+
+/// The read-only unchanged probe of the OpenCode round (§B "skip" fast path).
+///
+/// Every check the in-transaction `unchanged` mode performs is re-verified
+/// here against a read-only index connection, **before** `fts.sqlite` is opened
+/// writable; the probe fires only when the round it replaces would have written
+/// nothing:
+///
+/// * stored identity and redaction projector facts match (`rebuild_reason`
+///   answers `None`),
+/// * the watermark is current-generation with a tail pointer, no narrow relabel
+///   is pending, and `MAX(rowid)` did not regress,
+/// * the host stamp matches the watermark with the rotation closed
+///   (`quiet_rounds >= reconcile_window`) and the `session_part` tail pointer
+///   still names the host's rightmost part row,
+/// * the archive fallback recorded the inventory the run prepared
+///   (`fallback_unchanged`) and read-only synthesis reproduces its report,
+/// * and the freshness snapshot passes the `V-6` guard: the configuration is
+///   unchanged, no kind was `stale` or `unknown` when it was taken, and it is
+///   younger than [`FRESHNESS_MAX_AGE_MS`]. An older or previously dirty
+///   snapshot sends the round through the regular path, which re-runs
+///   [`super::freshness::compute_opencode`].
+///
+/// `Ok(None)` = take the regular round. The returned stats carry exactly the
+/// values the regular unchanged round reports (`rows`, redaction bookkeeping and
+/// the `detail` block read from the stored meta), so the report — and the index
+/// digest behind it — are identical, minus the writes.
+#[allow(clippy::too_many_arguments)]
+fn opencode_unchanged_probe(
+    config: &RecallConfig,
+    source: &SourceConfig,
+    index_path: &Path,
+    stamp: Option<&HostStamp>,
+    host_max_rowid: i64,
+    ts_column: &str,
+    host_part_rowid: Option<i64>,
+    fallback: Option<&super::fallback::FallbackContext>,
+    redactor: &Redactor,
+) -> Result<Option<Stats>, BuildError> {
+    let Some(stamp) = stamp else {
+        return Ok(None);
+    };
+    let Ok(conn) =
+        Connection::open_with_flags(index_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
+        // No readable index yet (first build, quarantine): regular round.
+        return Ok(None);
+    };
+    let Ok(Some(meta)) = IndexMeta::load(&conn) else {
+        return Ok(None);
+    };
+    // A failed build must run the regular round: it is what rewrites `meta`
+    // and clears the failure flag.
+    if meta.last_build_failed {
+        return Ok(None);
+    }
+    let identity = fallback.map(|context| context.identity());
+    if rebuild_reason(Some(&meta), source, identity.as_ref(), redactor).is_some() {
+        return Ok(None);
+    }
+    let watermark: SqliteWatermark =
+        match serde_json::from_value::<SqliteWatermark>(meta.watermark.clone()) {
+            Ok(watermark) => watermark,
+            Err(_) => return Ok(None),
+        };
+    // The in-transaction unchanged rule: current generation, matching clock
+    // column, a tail pointer (not the pre-004b upgrade state), a closed
+    // rotation, and a host stamp that still matches.
+    if watermark.generation != SCHEMA_SQLITE_V2
+        || watermark.ts_column != ts_column
+        || watermark.max_rowid.is_none()
+    {
+        return Ok(None);
+    }
+    if watermark.quiet_rounds < watermark.reconcile_window || !stamp.matches(&watermark) {
+        return Ok(None);
+    }
+    // The part tail pointer must still name the host's rightmost part row: the
+    // stamp covers `session_part` writes too (one file), so this is a
+    // belt-and-braces check; a mismatch only costs one regular round and
+    // self-heals there.
+    if watermark.part_max_rowid != host_part_rowid {
+        return Ok(None);
+    }
+    if Some(host_max_rowid) != watermark.max_rowid {
+        // Any tail append or rowid regression must go through the regular round.
+        return Ok(None);
+    }
+    // A pending narrow relabel means sessions must be re-projected.
+    match super::narrow_relabel_sessions(&conn) {
+        Ok(relabel) if relabel.is_empty() => {}
+        _ => return Ok(None),
+    }
+    // A pending narrow repair must land through a writable round.
+    if super::narrow_repair_pending(&conn) {
+        return Ok(None);
+    }
+    // The label sync the finalize performs must have nothing to do either.
+    if !session_titles_in_sync(&conn) {
+        return Ok(None);
+    }
+    // `V-6` freshness guard: only a young, clean snapshot taken under the same
+    // configuration may stand in for a fresh probe.
+    if !kind_stats_clean(&meta.kind_stats) {
+        return Ok(None);
+    }
+    let stored_freshness_sha: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            [super::freshness::FRESHNESS_CONFIG_KEY],
+            |row| row.get(0),
+        )
+        .ok();
+    if stored_freshness_sha.as_deref()
+        != Some(super::freshness::config_fingerprint(&config.freshness).as_str())
+    {
+        return Ok(None);
+    }
+    let now = super::now_ms();
+    if now < meta.built_at_ms
+        || now.saturating_sub(meta.built_at_ms) >= super::freshness::FRESHNESS_MAX_AGE_MS
+    {
+        return Ok(None);
+    }
+    // `fallback_unchanged`: the stored fallback meta must be exactly what this
+    // run's context would write again.
+    let archive_report = match fallback {
+        None => {
+            if meta.fallback.is_some() {
+                // A stale registry row the regular round clears.
+                return Ok(None);
+            }
+            None
+        }
+        Some(context) => {
+            let stored_ok = match &meta.fallback {
+                Some(stored) => {
+                    stored.inventory_fingerprint == context.identity().inventory_fingerprint
+                }
+                None => false,
+            };
+            if !stored_ok {
+                return Ok(None);
+            }
+            let live_sessions = match opencode_probe_live_sessions(&conn) {
+                Ok(live_sessions) => live_sessions,
+                Err(_) => return Ok(None),
+            };
+            let unit_backed = match opencode_probe_unit_backed(&conn) {
+                Ok(unit_backed) => unit_backed,
+                Err(_) => return Ok(None),
+            };
+            let report = match context.unchanged_report_opencode(
+                &conn,
+                source,
+                &live_sessions,
+                &unit_backed,
+            ) {
+                Ok(Some(report)) => report,
+                Ok(None) | Err(_) => return Ok(None),
+            };
+            let archive_count_matches = meta
+                .fallback
+                .as_ref()
+                .map(|stored| stored.archive_only_sessions == report.archive_only_sessions)
+                .unwrap_or(false);
+            if context.available() && !archive_count_matches {
+                return Ok(None);
+            }
+            Some((context, report))
+        }
+    };
+
+    // The report values, read from the stored meta.
+    let _finalize = cost::phase("finalize");
+    let session_count: u64 = conn
+        .query_row("SELECT COUNT(*) FROM sessions", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .map(|value| value.max(0) as u64)
+        .unwrap_or(0);
+    let mut detail = json!({
+        "ts_column": ts_column,
+        "max_rowid": host_max_rowid,
+        "max_ts": watermark.max_ts,
+        "sessions": session_count,
+        "opencode": {
+            "mode": "unchanged",
+            "tail_rows": 0,
+            "tail_sessions": 0,
+            "reconcile_sessions": 0,
+            "reconcile_rows": 0,
+            "slice_sessions": 0,
+            "stale_rows_removed": 0,
+            // The guarantee: a session is verified again at most this many rounds
+            // after its last verification (`ceil(sessions / slice)`).
+            "window_rounds": watermark.reconcile_window,
+            "round": watermark.reconcile_round,
+            "oldest_rounds": watermark.reconcile_window,
+            "rotation_open": watermark.quiet_rounds < watermark.reconcile_window,
+            "cursor": watermark.reconcile_cursor.clone(),
+        },
+    });
+    if meta.skipped_oversize > 0 {
+        detail["skipped_oversize"] = json!(meta.skipped_oversize);
+    }
+    // A clean snapshot has no confirmed-stale kind, so `stale_kinds` stays
+    // absent — exactly what a fresh compute on an unchanged source produces.
+    if let Some((context, report)) = &archive_report {
+        detail["archive"] = context.detail(report, None);
+    }
+    Ok(Some(Stats {
+        rows: meta.rows,
+        added: 0,
+        removed: 0,
+        rebuilt: false,
+        redacted_units: meta.redacted_units,
+        redacted_fields: meta.redacted_fields,
+        reason: None,
+        detail: Some(detail),
+    }))
 }
 
 /// One round of the OpenCode live index.
@@ -1480,7 +2383,8 @@ fn build_opencode(
     let rel_path = rel_from_root(&source.root, &db_path)
         .ok_or_else(|| BuildError::Failed("database is outside the configured root".into()))?;
 
-    let db = open_readonly(&db_path).map_err(|error| BuildError::Unavailable(error.message()))?;
+    let mut db =
+        open_readonly(&db_path).map_err(|error| BuildError::Unavailable(error.message()))?;
     let probed = probe(&db).map_err(|error| BuildError::Unsupported(error.message()))?;
     if probed.generation != SCHEMA_SQLITE_V2 {
         return Err(BuildError::Unsupported(format!(
@@ -1523,6 +2427,41 @@ fn build_opencode(
         )
         .map_err(|error| BuildError::Failed(error.to_string()))?;
     cost::counter("index.opencode_max_rowid_queries", 1);
+
+    // §B "skip" fast path: when nothing the watermark describes moved, the whole
+    // round answers from the stored `meta` through a read-only connection — no
+    // write transaction, no `meta` rewrite, no finalize scan, no fsync. Every
+    // condition the in-transaction `unchanged` mode checks is re-verified here
+    // first; anything it cannot verify read-only (including a bounded freshness
+    // guard, see `V-6`) falls through to the regular round.
+    let host_part_rowid_now = if has_parts {
+        let rowid: i64 = db
+            .query_row(
+                "SELECT COALESCE(MAX(rowid), 0) FROM session_part",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(|error| BuildError::Failed(error.to_string()))?;
+        Some(rowid)
+    } else {
+        None
+    };
+    if !rebuild {
+        if let Some(stats) = opencode_unchanged_probe(
+            config,
+            source,
+            index_path,
+            stamp.as_ref(),
+            host_max_rowid,
+            ts_column,
+            host_part_rowid_now,
+            fallback,
+            redactor,
+        )? {
+            cost::counter("index.opencode_unchanged", 1);
+            return Ok(stats);
+        }
+    }
 
     let mut conn = open_writable(index_path)
         .map_err(|error| BuildError::Failed(format!("index cannot be opened: {error}")))?;
@@ -1597,27 +2536,27 @@ fn build_opencode(
         && previous_watermark
             .as_ref()
             .map(|watermark| {
-                watermark.quiet_rounds >= watermark.reconcile_window && stamp_matches(watermark)
+                watermark.quiet_rounds >= watermark.reconcile_window
+                    && stamp_matches(watermark)
+                    && watermark.max_rowid == Some(host_max_rowid)
+                    && watermark.part_max_rowid == host_part_rowid_now
             })
             .unwrap_or(false);
     let stamp_changed = previous_watermark
         .as_ref()
-        .map(|watermark| !stamp_matches(watermark))
+        .map(|watermark| {
+            !stamp_matches(watermark)
+                || watermark.max_rowid != Some(host_max_rowid)
+                || watermark.part_max_rowid != host_part_rowid_now
+        })
         .unwrap_or(true);
 
-    // Part-side watermarks. The queries are O(log n) (rowid) / one small column
-    // scan (`time_updated`) and never read `data`; they run only when the round
-    // is actually doing work. An unchanged round must not touch the table.
+    // Part-side watermarks. `host_part_rowid_now` was already answered by one
+    // O(log n) rowid dive above; `time_updated` only runs when the round is
+    // doing work.
     let (host_part_rowid, host_part_updated) = if unchanged {
         (part_max_rowid, part_max_updated)
     } else if let Some(parts) = parts_db {
-        let rowid: i64 = db
-            .query_row(
-                "SELECT COALESCE(MAX(rowid), 0) FROM session_part",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|error| BuildError::Failed(error.to_string()))?;
         let updated: i64 = if parts.columns.time_updated {
             db.query_row(
                 "SELECT COALESCE(MAX(time_updated), 0) FROM session_part",
@@ -1628,7 +2567,7 @@ fn build_opencode(
         } else {
             0
         };
-        (Some(rowid), updated)
+        (host_part_rowid_now, updated)
     } else {
         (None, 0)
     };
@@ -2087,8 +3026,13 @@ fn build_opencode(
     meta.redacted_fields = counts.redacted_fields;
     // Freshness snapshot: index-side counts plus bounded source-side evidence.
     // A probe that exceeds its budget reports `unknown`, never a false stale.
-    meta.kind_stats =
-        super::freshness::compute_opencode(&tx, &db, &config.freshness, max_ts, super::now_ms());
+    meta.kind_stats = super::freshness::compute_opencode(
+        &tx,
+        &mut db,
+        &config.freshness,
+        max_ts,
+        super::now_ms(),
+    );
     let stale_kinds: Vec<String> = meta
         .kind_stats
         .iter()
@@ -2115,6 +3059,14 @@ fn build_opencode(
             .as_ref()
             .map(|current| current.salt.clone())
             .unwrap_or_default(),
+        db_header: stamp
+            .as_ref()
+            .map(|current| current.db_header.clone())
+            .unwrap_or_default(),
+        shm_header: stamp
+            .as_ref()
+            .map(|current| current.shm_header.clone())
+            .unwrap_or_default(),
         quiet_rounds,
         oversize_rows: oversize.into_iter().collect(),
         part_max_rowid: if unchanged {
@@ -2136,6 +3088,17 @@ fn build_opencode(
     }
     meta.store(&tx)
         .map_err(|error| BuildError::Failed(format!("index meta write failed: {error}")))?;
+    // The freshness configuration this snapshot was taken under (an additive
+    // `meta` row; the index digest never reads `meta`). The unchanged probe
+    // compares it instead of re-running the source probe on every skip.
+    tx.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+        params![
+            super::freshness::FRESHNESS_CONFIG_KEY,
+            super::freshness::config_fingerprint(&config.freshness)
+        ],
+    )
+    .map_err(|error| BuildError::Failed(format!("index meta write failed: {error}")))?;
     // After `meta` is rewritten (that write clears the table): the narrow-table
     // fingerprint the next open compares against.
     super::record_narrow_fingerprint(&tx)
@@ -2206,51 +3169,144 @@ fn build_opencode(
 // OpenCode round helpers
 // ---------------------------------------------------------------------------
 
-/// `opencode.db` + `opencode.db-wal` stamps and the WAL's generation marker.
+/// `opencode.db` + `opencode.db-wal` + `-shm` stamps and committed-frame signal.
 struct HostStamp {
     db: SqliteStamp,
     wal: Option<SqliteStamp>,
     salt: String,
+    db_header: String,
+    shm_header: String,
 }
 
 impl HostStamp {
-    /// `None` when the database file itself cannot be stamped: the round then
-    /// never takes the "unchanged" path.
+    /// `None` when the database file itself cannot be stamped, a hot rollback
+    /// journal is present, or a non-empty WAL lacks a verifiable committed-frame
+    /// signal: the round then never takes the "unchanged" path.
     fn read(db_path: &Path) -> Option<HostStamp> {
+        if sqlite_sidecar_path(db_path, "-journal").exists() {
+            return None;
+        }
         let db = sqlite_stamp(db_path)?;
+        let db_header = read_sqlite_db_header(db_path);
         let wal_path = sqlite_wal_path(db_path);
         let wal = sqlite_stamp(&wal_path);
-        let salt = if wal.is_some() {
-            read_wal_salt(&wal_path)
-        } else {
-            String::new()
+        let (salt, shm_header) = match &wal {
+            Some(wal_stamp) if wal_stamp.size > 32 => {
+                let wal_hdr = read_wal_header_32(&wal_path)?;
+                let salt: String = wal_hdr[12..24]
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect();
+                let shm_path = sqlite_sidecar_path(db_path, "-shm");
+                let shm_header = match read_valid_shm_header(&shm_path, &wal_hdr[16..24]) {
+                    Some(hdr) => hdr,
+                    None => {
+                        // WAL carries frames without a matching `-shm` header
+                        // (crash recovery or persisted WAL): hash small WALs or
+                        // decline unchanged (`W1-F2`).
+                        const MAX_FALLBACK_WAL_HASH_BYTES: u64 = 16 * 1024 * 1024;
+                        if wal_stamp.size > MAX_FALLBACK_WAL_HASH_BYTES {
+                            return None;
+                        }
+                        let digest = sha256_file(&wal_path)?;
+                        format!("wal-sha256:{digest}")
+                    }
+                };
+                (salt, shm_header)
+            }
+            Some(_) => (read_wal_salt(&wal_path), String::new()),
+            None => (String::new(), String::new()),
         };
-        Some(HostStamp { db, wal, salt })
+        Some(HostStamp {
+            db,
+            wal,
+            salt,
+            db_header,
+            shm_header,
+        })
     }
 
-    /// Both files, their identities and the WAL generation are what the
-    /// watermark recorded.
+    /// Both files, their identities, DB header counters, and the committed WAL
+    /// frame header are what the watermark recorded.
     fn matches(&self, watermark: &SqliteWatermark) -> bool {
         watermark.db_stamp.as_ref() == Some(&self.db)
             && watermark.wal_stamp == self.wal
             && watermark.wal_salt == self.salt
+            && watermark.db_header == self.db_header
+            && watermark.shm_header == self.shm_header
     }
 }
 
 fn sqlite_stamp(path: &Path) -> Option<SqliteStamp> {
-    let (size, mtime_ns) = file_stamp(path)?;
+    // One metadata-only handle answers size, mtime, change time and identity.
+    let meta = super::stamp::file_stamp_full(path)?;
     Some(SqliteStamp {
-        size,
-        mtime_ns,
-        identity: super::stamp::file_identity(path).unwrap_or_default(),
+        size: meta.size,
+        mtime_ns: meta.mtime_ns,
+        identity: meta.identity.unwrap_or_default(),
+        change_time_ns: meta.change_time_ns,
     })
+}
+
+fn sqlite_sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut name = db_path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
 }
 
 /// `<db>-wal`, the name SQLite gives its write-ahead log.
 fn sqlite_wal_path(db_path: &Path) -> PathBuf {
-    let mut name = db_path.as_os_str().to_os_string();
-    name.push("-wal");
-    PathBuf::from(name)
+    sqlite_sidecar_path(db_path, "-wal")
+}
+
+/// Bytes 24..44 of the main SQLite database header: file change counter,
+/// page count, freelist trunk/count, and schema cookie.
+fn read_sqlite_db_header(path: &Path) -> String {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(_) => return String::new(),
+    };
+    let mut header = [0u8; 44];
+    match std::io::Read::read_exact(&mut file, &mut header) {
+        Ok(()) => crate::recall::hash::hex_lookup(&header[24..44]),
+        Err(_) => String::new(),
+    }
+}
+
+fn read_wal_header_32(path: &Path) -> Option<[u8; 32]> {
+    let mut file = File::open(path).ok()?;
+    let mut header = [0u8; 32];
+    std::io::Read::read_exact(&mut file, &mut header).ok()?;
+    crate::cost::counter("index.opencode_wal_header_reads", 1);
+    Some(header)
+}
+
+/// Read the 48-byte `WalIndexHdr` (`iChange`, `mxFrame`, `nPage`,
+/// `aFrameCksum`, `aSalt`, `aCksum`) when both header copies in `-shm` match,
+/// `isInit == 1`, and `aSalt` matches `-wal` bytes `16..24`.
+fn read_valid_shm_header(path: &Path, wal_salts: &[u8]) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let mut buf = [0u8; 96];
+    std::io::Read::read_exact(&mut file, &mut buf).ok()?;
+    if buf[0..48] != buf[48..96] || buf[12] != 1 || &buf[32..40] != wal_salts {
+        return None;
+    }
+    Some(crate::recall::hash::hex_lookup(&buf[0..48]))
+}
+
+fn sha256_file(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let mut file = File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = std::io::Read::read(&mut file, &mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(crate::recall::hash::hex_lookup(&hasher.finalize()))
 }
 
 /// Bytes 12..24 of the WAL header: the checkpoint counter and the two salts. A
@@ -2308,7 +3364,11 @@ pub(crate) fn opencode_source_changed_at(
     db_path: &Path,
     watermark: &SqliteWatermark,
 ) -> Option<i64> {
-    let stamp = HostStamp::read(db_path)?;
+    let Some(stamp) = HostStamp::read(db_path) else {
+        // Hot rollback journal or unverifiable WAL: treat as changed if the DB
+        // file still exists so coverage never certifies it as fresh.
+        return file_stamp(db_path).map(|(_, ns)| (ns / 1_000_000).min(i64::MAX as u128) as i64);
+    };
     if stamp.matches(watermark) {
         return None;
     }
@@ -2775,7 +3835,9 @@ pub(crate) fn opencode_units(
         if let Some(Value::Array(items)) = value.get("content") {
             for (index, item) in items.iter().enumerate() {
                 let pointer = format!("/content/{index}");
-                let outcome = classify_part(&PartData::Block(item.clone()));
+                // Borrowed: the block is only read here, so the per-item clone
+                // the owned `PartData::Block` entry point needed is gone.
+                let outcome = classify_block(item);
                 if message_type == "user"
                     && !matches!(outcome, PartOutcome::Text { is_tool: false, .. })
                 {
@@ -2874,7 +3936,8 @@ pub(crate) fn opencode_part_units(
         "tool" => "/state/input",
         _ => return Vec::new(),
     };
-    let outcome = classify_part(&PartData::Block(value.clone()));
+    // Borrowed entry point: the row's `data` is only read here.
+    let outcome = classify_block(&value);
     let locator = Locator::v2_part(session_id, message_id, &part.id(), &part.part_type, pointer);
     opencode_block_units(
         session_id,
@@ -3095,10 +4158,16 @@ pub(crate) fn opencode_block_units(
 
 /// Truncate by characters (never splitting one) and report whether it cut.
 pub fn truncate_chars(text: &str, max_chars: usize) -> (String, bool) {
-    if text.chars().count() <= max_chars {
+    if text.len() <= max_chars {
+        // Byte length bounds the character count: the string already fits, so
+        // no scan (and no cut) is needed.
         return (text.to_string(), false);
     }
-    (text.chars().take(max_chars).collect(), true)
+    // One scan to the boundary instead of `chars().count()` + `take()`.
+    match text.char_indices().nth(max_chars) {
+        Some((offset, _)) => (text[..offset].to_string(), true),
+        None => (text.to_string(), false),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3171,6 +4240,13 @@ fn build_dsh(
 ) -> Result<Stats, BuildError> {
     let live_scan = cost::phase("live_scan");
     let inventory = dsh::inventory(Path::new(&source.root)).map_err(BuildError::Unavailable)?;
+    // Unchanged fast path: every carrier is byte-identical, no log is opened and
+    // the report answers read-only from the stored meta (see the probe).
+    if !rebuild {
+        if let Some(stats) = dsh_unchanged_probe(source, index_path, fallback, redactor)? {
+            return Ok(stats);
+        }
+    }
     let mut conn = open_writable(index_path)
         .map_err(|error| BuildError::Failed(format!("index cannot be opened: {error}")))?;
     let tx = conn
@@ -3196,7 +4272,8 @@ fn build_dsh(
             .map_err(|error| BuildError::Failed(format!("index clear failed: {error}")))?;
     }
 
-    let mut seen: Vec<String> = Vec::new();
+    // Membership set, not a list: the stale-file diff below is O(N), never O(N²).
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut partial_tail = 0u64;
     let mut corrupt_sessions = 0u64;
     let mut unsupported_sessions = inventory.unsupported.len() as u64;
@@ -3211,11 +4288,14 @@ fn build_dsh(
             .map_err(|error| BuildError::Failed(format!("relabel list unreadable: {error}")))?
     };
     for session in &inventory.sessions {
-        seen.push(session.rel_dir.clone());
-        let Some((size, mtime_ns)) = file_stamp(&session.path) else {
+        seen.insert(session.rel_dir.clone());
+        let Some(meta_stamp) = super::stamp::file_stamp_full(&session.path) else {
             continue;
         };
-        let identity = super::stamp::file_identity(&session.path);
+        let size = meta_stamp.size;
+        let mtime_ns = meta_stamp.mtime_ns;
+        let change_time_ns = meta_stamp.change_time_ns;
+        let identity = meta_stamp.identity;
         let recorded = watermark.files.get(&session.rel_dir).cloned();
         // The title is content and an older writer changed it in `units` only,
         // so every digest of this carrier still describes the old label while no
@@ -3230,6 +4310,7 @@ fn build_dsh(
                 &session.rel_path,
                 size,
                 mtime_ns,
+                change_time_ns,
                 identity.as_deref(),
                 &session.path,
             )
@@ -3245,6 +4326,7 @@ fn build_dsh(
                             head_probe,
                             anchor_probe,
                             file_identity: keep_identity(identity.as_deref(), &entry.file_identity),
+                            change_time_ns: keep_change_time(change_time_ns, entry.change_time_ns),
                             ..entry
                         },
                     );
@@ -3259,6 +4341,7 @@ fn build_dsh(
                     DshFile {
                         mtime_ns,
                         file_identity: keep_identity(identity.as_deref(), &entry.file_identity),
+                        change_time_ns: keep_change_time(change_time_ns, entry.change_time_ns),
                         ..entry
                     },
                 );
@@ -3371,6 +4454,17 @@ fn build_dsh(
                             .map(|entry| entry.file_identity.as_str())
                             .unwrap_or(""),
                     ),
+                    change_time_ns: keep_change_time(
+                        change_time_ns,
+                        recorded
+                            .as_ref()
+                            .map(|entry| entry.change_time_ns)
+                            .unwrap_or(0),
+                    ),
+                    // The whole-carrier digest the next mtime-only round
+                    // verifies (`W1-F2`). An unreadable carrier stores the
+                    // empty digest: the next same-length round rescans.
+                    full_sha256: full_file_sha256(&session.path).unwrap_or_default(),
                 },
             );
         }
@@ -3378,7 +4472,7 @@ fn build_dsh(
     let stale: Vec<String> = watermark
         .files
         .keys()
-        .filter(|rel| !seen.contains(rel))
+        .filter(|rel| !seen.contains(*rel))
         .cloned()
         .collect();
     for rel in stale {
@@ -3534,21 +4628,53 @@ fn keep_identity(current: Option<&str>, recorded: &str) -> String {
     }
 }
 
+/// NTFS change time moved since the watermark was recorded. A same-size
+/// in-place rewrite with preserved `mtime` advances NTFS `ChangeTime`, so
+/// checking it routes the carrier to content probes instead of trusting
+/// equal `size + mtime`.
+fn change_time_moved(stored: u128, current: u128) -> bool {
+    stored != 0 && current != 0 && current != stored
+}
+
+fn keep_change_time(current: u128, recorded: u128) -> u128 {
+    if current != 0 {
+        current
+    } else {
+        recorded
+    }
+}
+
 /// Does the stored entry lack a field this build writes?
 fn entry_needs_fill(
     head: &str,
     anchor: &str,
     identity: &str,
     current_identity: Option<&str>,
+    stored_change_time: u128,
+    current_change_time: u128,
 ) -> bool {
-    head.is_empty() || anchor.is_empty() || (identity.is_empty() && current_identity.is_some())
+    head.is_empty()
+        || anchor.is_empty()
+        || (identity.is_empty() && current_identity.is_some())
+        || (stored_change_time == 0 && current_change_time != 0)
+}
+
+fn file_stamp_unchanged(stored: &FileStamp, current: &super::stamp::FileMetaStamp) -> bool {
+    stored.size == current.size
+        && stored.mtime_ns == current.mtime_ns
+        && !identity_changed(&stored.file_identity, current.identity.as_deref())
+        && !(stored.file_identity.is_empty() && current.identity.is_some())
+        && !change_time_moved(stored.change_time_ns, current.change_time_ns)
+        && !(stored.change_time_ns == 0 && current.change_time_ns != 0)
 }
 
 /// One JSONL carrier's plan for this round.
+#[allow(clippy::too_many_arguments)]
 fn decide_jsonl(
     recorded: Option<&JsonlFile>,
     size: u64,
     mtime_ns: u128,
+    change_time_ns: u128,
     identity: Option<&str>,
     path: &Path,
     compressed: bool,
@@ -3564,18 +4690,23 @@ fn decide_jsonl(
         return CarrierPlan::Rescan("file_identity_changed");
     }
     if size == entry.size {
-        if mtime_ns == entry.mtime_ns {
+        if mtime_ns == entry.mtime_ns && !change_time_moved(entry.change_time_ns, change_time_ns) {
             return CarrierPlan::Unchanged {
                 fill: entry_needs_fill(
                     &entry.head_probe,
                     &entry.anchor_probe,
                     &entry.file_identity,
                     identity,
+                    entry.change_time_ns,
+                    change_time_ns,
                 ),
             };
         }
-        // Same size, new timestamp: only the probes separate "touched" from
-        // "rewritten in place".
+        // Same size, new timestamp or NTFS change time: only the probes
+        // separate "touched" from "rewritten in place". The probes never see
+        // the middle of the file (`W1-F2`), so a same-length verdict also
+        // needs the stored full-file digest to match — a missing or differing
+        // digest is a rescan, and the rescan stores a fresh digest.
         return match compare_probes(
             path,
             &entry.head_probe,
@@ -3584,14 +4715,24 @@ fn decide_jsonl(
             opened.as_mut().map(|file| &mut **file),
         ) {
             // A round that stopped at a half-written final line left
-            // `offset < size`. Those bytes are outside every probe window, so a
-            // later round that finds them completed has to read them back: from
-            // the committed offset, i.e. the tail only.
-            Probes::Match if entry.offset < size => CarrierPlan::CompleteTail {
-                offset: entry.offset,
-                lines: entry.lines,
+            // `offset < size`: verify the committed prefix `0..entry.offset`
+            // digest before taking `CompleteTail` so a middle-file edit can
+            // never survive (`W1-F2`).
+            Probes::Match if entry.offset < size => {
+                match prefix_digest_matches(&entry.full_sha256, path, entry.offset) {
+                    FullDigestState::Verified => CarrierPlan::CompleteTail {
+                        offset: entry.offset,
+                        lines: entry.lines,
+                    },
+                    FullDigestState::Mismatch => CarrierPlan::Rescan("full_digest_mismatch"),
+                    FullDigestState::Missing => CarrierPlan::Rescan("same_size_mtime_changed"),
+                }
+            }
+            Probes::Match => match full_digest_matches(&entry.full_sha256, path) {
+                FullDigestState::Verified => CarrierPlan::MtimeOnly,
+                FullDigestState::Mismatch => CarrierPlan::Rescan("full_digest_mismatch"),
+                FullDigestState::Missing => CarrierPlan::Rescan("same_size_mtime_changed"),
             },
-            Probes::Match => CarrierPlan::MtimeOnly,
             Probes::Mismatch => CarrierPlan::Rescan("probe_mismatch"),
             Probes::Absent => CarrierPlan::Rescan("same_size_mtime_changed"),
         };
@@ -3617,6 +4758,16 @@ fn decide_jsonl(
     ) {
         Probes::Mismatch => CarrierPlan::Rescan("probe_mismatch"),
         // `Match` resumes after a verified prefix; `Absent` is the pre-004a rule.
+        //
+        // Declared blind spot (`W1-F2`): the probes cover the head and the window
+        // ending at the committed offset, never the middle, so an in-place rewrite
+        // of the committed middle that keeps its length and does not move the
+        // timestamp backwards is indistinguishable from a plain append here.
+        // Closing it would cost a streamed SHA-256 of the whole committed prefix
+        // on every growing round — exactly the incremental fast path this index
+        // is built around — so the recovery stays `agent-memory index --rebuild`
+        // (see the `stamp` module doc, which declares the same bound for the
+        // equal-length case).
         Probes::Match | Probes::Absent => CarrierPlan::Append {
             offset: entry.offset,
             lines: entry.lines,
@@ -3632,6 +4783,7 @@ fn decide_dsh(
     rel_path: &str,
     size: u64,
     mtime_ns: u128,
+    change_time_ns: u128,
     identity: Option<&str>,
     path: &Path,
 ) -> CarrierPlan {
@@ -3648,18 +4800,23 @@ fn decide_dsh(
         return CarrierPlan::Rescan("file_identity_changed");
     }
     if size == entry.size {
-        if mtime_ns == entry.mtime_ns {
+        if mtime_ns == entry.mtime_ns && !change_time_moved(entry.change_time_ns, change_time_ns) {
             return CarrierPlan::Unchanged {
                 fill: entry_needs_fill(
                     &entry.head_probe,
                     &entry.anchor_probe,
                     &entry.file_identity,
                     identity,
+                    entry.change_time_ns,
+                    change_time_ns,
                 ),
             };
         }
         // A backwards timestamp at an unchanged length is the same case: the
-        // probes decide, and equal bytes mean nothing was appended.
+        // probes decide, and equal bytes mean nothing was appended. The probes
+        // never see the middle of the carrier (`W1-F2`), so `MtimeOnly` also
+        // needs the stored full-file digest to match — a missing or differing
+        // digest is a rescan, and the rescan stores a fresh digest.
         return match compare_probes(
             path,
             &entry.head_probe,
@@ -3667,7 +4824,11 @@ fn decide_dsh(
             entry.size,
             None,
         ) {
-            Probes::Match => CarrierPlan::MtimeOnly,
+            Probes::Match => match full_digest_matches(&entry.full_sha256, path) {
+                FullDigestState::Verified => CarrierPlan::MtimeOnly,
+                FullDigestState::Mismatch => CarrierPlan::Rescan("full_digest_mismatch"),
+                FullDigestState::Missing => CarrierPlan::Rescan("same_size_mtime_changed"),
+            },
             Probes::Mismatch => CarrierPlan::Rescan("probe_mismatch"),
             Probes::Absent => CarrierPlan::Rescan("same_size_mtime_changed"),
         };
@@ -3683,6 +4844,10 @@ fn decide_dsh(
         None,
     ) {
         Probes::Mismatch => CarrierPlan::Rescan("probe_mismatch"),
+        // Same declared blind spot as `decide_jsonl`'s growing branch (`W1-F2`):
+        // the probes never see the committed middle, so an equal-length in-place
+        // rewrite there followed by appended bytes is served as an append. The
+        // recovery stays `agent-memory index --rebuild`.
         Probes::Match | Probes::Absent => CarrierPlan::Append {
             offset: entry.size,
             lines: entry.lines,
@@ -3697,6 +4862,73 @@ fn fresh_probes(path: &Path, offset: u64, opened: Option<&mut File>) -> (String,
     match opened {
         Some(file) => super::stamp::probes_from_file(file, offset).unwrap_or_default(),
         None => super::stamp::probes(path, offset).unwrap_or_default(),
+    }
+}
+
+/// Whether the stored full-file digest of a watermark entry still matches the
+/// bytes on disk (`W1-F2`). `Missing` covers both a watermark written before
+/// the field existed and an unreadable file: neither ever clears a same-length
+/// carrier as `MtimeOnly`.
+/// Stream-hash the whole carrier without materializing it (`W1-F2`).
+/// `None` when the file cannot be read: an undecidable carrier is never
+/// cleared as `MtimeOnly`.
+fn full_file_sha256(path: &Path) -> Option<String> {
+    use sha2::Digest;
+    let mut file = File::open(path).ok()?;
+    let mut hasher = sha2::Sha256::new();
+    std::io::copy(&mut file, &mut hasher).ok()?;
+    Some(crate::recall::hash::hex_lookup(&hasher.finalize()))
+}
+
+/// Whether the stored full-file digest of a watermark entry still matches the
+/// bytes on disk (`W1-F2`). `Missing` covers a watermark written before the
+/// field existed; `Mismatch` covers a differing digest and an unreadable
+/// file. Neither ever clears a same-length carrier as `MtimeOnly`.
+enum FullDigestState {
+    Verified,
+    Mismatch,
+    Missing,
+}
+
+fn prefix_file_sha256(path: &Path, limit: u64) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let mut limited = file.take(limit);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let read = limited.read(&mut buf).ok()?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+        total = total.saturating_add(read as u64);
+    }
+    if total != limit {
+        return None;
+    }
+    Some(crate::recall::hash::hex_lookup(&hasher.finalize()))
+}
+
+fn prefix_digest_matches(stored: &str, path: &Path, offset: u64) -> FullDigestState {
+    if stored.is_empty() {
+        return FullDigestState::Missing;
+    }
+    match prefix_file_sha256(path, offset) {
+        Some(digest) if digest == stored => FullDigestState::Verified,
+        _ => FullDigestState::Mismatch,
+    }
+}
+
+fn full_digest_matches(stored: &str, path: &Path) -> FullDigestState {
+    if stored.is_empty() {
+        return FullDigestState::Missing;
+    }
+    match full_file_sha256(path) {
+        Some(digest) if digest == stored => FullDigestState::Verified,
+        _ => FullDigestState::Mismatch,
     }
 }
 
@@ -3751,8 +4983,9 @@ fn note_rescan_reason(reason: &'static str) {
 /// Labels the index already holds, keyed by session. A JSONL append round only
 /// sees the new tail; the label was written by an earlier round.
 fn load_session_titles(conn: &Connection) -> rusqlite::Result<BTreeMap<String, String>> {
-    let mut statement =
-        conn.prepare("SELECT session_id, title FROM sessions WHERE title IS NOT NULL AND title <> ''")?;
+    let mut statement = conn.prepare(
+        "SELECT session_id, title FROM sessions WHERE title IS NOT NULL AND title <> ''",
+    )?;
     let rows = statement.query_map([], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
     })?;
@@ -3817,6 +5050,17 @@ fn build_jsonl(
         }
         _ => return Err(BuildError::Unsupported("not a JSONL source".to_string())),
     };
+    // Unchanged fast path: every carrier is byte-identical to what the last
+    // round indexed (stamp-verified, no probe reads), the archive registry has
+    // nothing to do and the external Codex labels did not move. The round then
+    // answers from the stored `meta` through a read-only connection — no write
+    // transaction, no `meta` rewrite, no finalize pass, no fsync.
+    if !rebuild {
+        if let Some(stats) = jsonl_unchanged_probe(source, index_path, &files, fallback, redactor)?
+        {
+            return Ok(stats);
+        }
+    }
     let mut conn = open_writable(index_path)
         .map_err(|error| BuildError::Failed(format!("index cannot be opened: {error}")))?;
     let tx = conn
@@ -3858,13 +5102,14 @@ fn build_jsonl(
         }
     }
 
-    let mut seen: Vec<String> = Vec::new();
+    // Membership set, not a list: the stale-file diff below is O(N), never O(N²).
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut skipped_oversize = 0u64;
     let mut compressed_carriers = 0u64;
     let mut compressed_rows = 0u64;
     let mut compressed_errors = 0u64;
     for (rel_path, path) in &files {
-        seen.push(rel_path.clone());
+        seen.insert(rel_path.clone());
         let compressed = crate::codex_rollout_file::is_compressed(path);
         if compressed {
             compressed_carriers += 1;
@@ -3877,23 +5122,31 @@ fn build_jsonl(
         } else {
             None
         };
-        let Some((size, mtime_ns)) = (if let Some(file) = opened.as_ref() {
-            file_stamp_from_file(file)
+        let stamped = if let Some(file) = opened.as_ref() {
+            // WorkBuddy already holds a validated handle: all facts come from
+            // it, with no second open.
+            file_stamp_from_file(file).map(|(size, mtime_ns)| super::stamp::FileMetaStamp {
+                size,
+                mtime_ns,
+                change_time_ns: super::stamp::file_change_time_from_file(file),
+                identity: super::stamp::file_identity_from_file(file),
+            })
         } else {
-            file_stamp(path)
-        }) else {
+            super::stamp::file_stamp_full(path)
+        };
+        let Some(meta_stamp) = stamped else {
             continue;
         };
-        let identity = if let Some(file) = opened.as_ref() {
-            super::stamp::file_identity_from_file(file)
-        } else {
-            super::stamp::file_identity(path)
-        };
+        let size = meta_stamp.size;
+        let mtime_ns = meta_stamp.mtime_ns;
+        let change_time_ns = meta_stamp.change_time_ns;
+        let identity = meta_stamp.identity;
         let recorded = watermark.files.get(rel_path).cloned();
         let (start_offset, start_line, must_rebuild) = match decide_jsonl(
             recorded.as_ref(),
             size,
             mtime_ns,
+            change_time_ns,
             identity.as_deref(),
             path,
             compressed,
@@ -3912,6 +5165,7 @@ fn build_jsonl(
                             head_probe,
                             anchor_probe,
                             file_identity: keep_identity(identity.as_deref(), &entry.file_identity),
+                            change_time_ns: keep_change_time(change_time_ns, entry.change_time_ns),
                             ..entry
                         },
                     );
@@ -3926,6 +5180,7 @@ fn build_jsonl(
                     JsonlFile {
                         mtime_ns,
                         file_identity: keep_identity(identity.as_deref(), &entry.file_identity),
+                        change_time_ns: keep_change_time(change_time_ns, entry.change_time_ns),
                         ..entry
                     },
                 );
@@ -3999,13 +5254,24 @@ fn build_jsonl(
                         .map(|entry| entry.file_identity.as_str())
                         .unwrap_or(""),
                 ),
+                change_time_ns: keep_change_time(
+                    change_time_ns,
+                    recorded
+                        .as_ref()
+                        .map(|entry| entry.change_time_ns)
+                        .unwrap_or(0),
+                ),
+                // The whole-carrier digest the next mtime-only round verifies
+                // (`W1-F2`). An unreadable carrier stores the empty digest:
+                // the next same-length round rescans.
+                full_sha256: prefix_file_sha256(path, offset).unwrap_or_default(),
             },
         );
     }
     let stale: Vec<String> = watermark
         .files
         .keys()
-        .filter(|rel| !seen.contains(rel))
+        .filter(|rel| !seen.contains(*rel))
         .cloned()
         .collect();
     for rel in stale {
@@ -4288,7 +5554,11 @@ pub(crate) fn scan_jsonl_reader<R: std::io::BufRead>(
             line_index += 1;
             continue;
         };
-        let row_sha256 = sha256_hex(&buffer);
+        // The row digest is computed only for lines that project at least one
+        // unit: on a mixed corpus most lines are status/meta records no unit
+        // ever references. The value is the same hash as before, computed on
+        // demand; the archive locator below reuses it.
+        let mut row_sha256: Option<String> = None;
         // A label record is metadata: it updates the session's label and yields
         // no unit. Claude Code writes `ai-title`, WorkBuddy carries the label
         // on its session records.
@@ -4324,17 +5594,32 @@ pub(crate) fn scan_jsonl_reader<R: std::io::BufRead>(
             }
         }
         let units = match source.kind {
-            SourceKind::Codex => {
-                codex_record_units(rel_path, line_index, &value, &row_sha256, marker)
-            }
+            SourceKind::Codex => codex_record_units(
+                rel_path,
+                line_index,
+                &value,
+                row_sha256
+                    .get_or_insert_with(|| sha256_hex(&buffer))
+                    .as_str(),
+                marker,
+            ),
             SourceKind::Workbuddy => workbuddy_record_units(
                 rel_path,
                 line_index,
                 &value,
-                &row_sha256,
+                row_sha256
+                    .get_or_insert_with(|| sha256_hex(&buffer))
+                    .as_str(),
                 Some((line_start, consumed)),
             ),
-            _ => claude_record_units(rel_path, line_index, &value, &row_sha256),
+            _ => claude_record_units(
+                rel_path,
+                line_index,
+                &value,
+                row_sha256
+                    .get_or_insert_with(|| sha256_hex(&buffer))
+                    .as_str(),
+            ),
         };
         for mut unit in units {
             if let Some(title) = titles.get(&unit.session_id) {
@@ -4349,8 +5634,11 @@ pub(crate) fn scan_jsonl_reader<R: std::io::BufRead>(
                     }
                 }
                 unit.origin = origin;
-                unit.locator.archive_fallback =
-                    Some(crate::recall::refs::ArchiveLocator::record(&row_sha256));
+                unit.locator.archive_fallback = Some(crate::recall::refs::ArchiveLocator::record(
+                    row_sha256
+                        .get_or_insert_with(|| sha256_hex(&buffer))
+                        .as_str(),
+                ));
             }
             let verdict = match dedup.as_mut() {
                 Some(dedup) => {
@@ -4467,15 +5755,19 @@ fn files_stale_since(files: &[(String, PathBuf)], meta: &IndexMeta) -> Option<i6
         None
     };
     for (rel, path) in files {
-        let Some((size, mtime_ns)) = file_stamp(path) else {
+        let Some(current) = super::stamp::file_stamp_full(path) else {
             continue;
         };
         let changed = match watermark.files.get(rel) {
             None => true,
-            Some(stamp) => stamp.size != size || stamp.mtime_ns != mtime_ns,
+            Some(stamp) => !file_stamp_unchanged(stamp, &current),
         };
         if changed {
-            newest = Some(newest.unwrap_or(0).max((mtime_ns / 1_000_000) as i64));
+            newest = Some(
+                newest
+                    .unwrap_or(0)
+                    .max((current.mtime_ns / 1_000_000) as i64),
+            );
         }
     }
     newest
@@ -4590,6 +5882,21 @@ fn build_file_set(
     prune_stale: bool,
     redactor: &Redactor,
 ) -> Result<Stats, BuildError> {
+    // Unchanged fast path: every file matches its stored stamp, so the regular
+    // round would read nothing and only rewrite meta; the probe answers
+    // read-only instead.
+    if !rebuild {
+        if let Some(stats) = file_set_unchanged_probe(
+            source,
+            index_path,
+            &files,
+            expansion.as_ref(),
+            prune_stale,
+            redactor,
+        )? {
+            return Ok(stats);
+        }
+    }
     let mut conn = open_writable(index_path)
         .map_err(|error| BuildError::Failed(format!("index cannot be opened: {error}")))?;
     let tx = conn
@@ -4614,13 +5921,14 @@ fn build_file_set(
             .map_err(|error| BuildError::Failed(format!("index clear failed: {error}")))?;
     }
 
-    let mut seen: Vec<String> = Vec::new();
+    // Membership set, not a list: the stale-file diff below is O(N), never O(N²).
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut skipped_unreadable = 0u64;
     let mut skipped_binary = 0u64;
     let mut truncated_files = 0u64;
     for (rel, path) in &files {
-        seen.push(rel.clone());
-        let Some((size, mtime_ns)) = file_stamp(path) else {
+        seen.insert(rel.clone());
+        let Some(current) = super::stamp::file_stamp_full(path) else {
             // The file vanished or cannot be stat'ed: its old rows must not
             // survive as a readable hit.
             skipped_unreadable += 1;
@@ -4630,12 +5938,14 @@ fn build_file_set(
             watermark.files.remove(rel);
             continue;
         };
+        let size = current.size;
+        let mtime_ns = current.mtime_ns;
+        let recorded = watermark.files.get(rel).cloned();
         let unchanged = !rebuild
             && !identity_changed
-            && watermark
-                .files
-                .get(rel)
-                .map(|stamp| stamp.size == size && stamp.mtime_ns == mtime_ns)
+            && recorded
+                .as_ref()
+                .map(|stamp| file_stamp_unchanged(stamp, &current))
                 .unwrap_or(false);
         if unchanged {
             continue;
@@ -4658,6 +5968,24 @@ fn build_file_set(
         if truncated {
             truncated_files += 1;
         }
+        let next_stamp = FileStamp {
+            size,
+            mtime_ns,
+            file_identity: keep_identity(
+                current.identity.as_deref(),
+                recorded
+                    .as_ref()
+                    .map(|stamp| stamp.file_identity.as_str())
+                    .unwrap_or(""),
+            ),
+            change_time_ns: keep_change_time(
+                current.change_time_ns,
+                recorded
+                    .as_ref()
+                    .map(|stamp| stamp.change_time_ns)
+                    .unwrap_or(0),
+            ),
+        };
         let Ok(body) = std::str::from_utf8(&bytes) else {
             // A binary carrier is not an error, but its previous text rows are
             // stale: drop them, then record the stamp so a steady state does
@@ -4666,9 +5994,7 @@ fn build_file_set(
             writer
                 .remove_rel_path(rel)
                 .map_err(|error| BuildError::Failed(error.to_string()))?;
-            watermark
-                .files
-                .insert(rel.clone(), FileStamp { size, mtime_ns });
+            watermark.files.insert(rel.clone(), next_stamp);
             continue;
         };
         writer
@@ -4707,16 +6033,14 @@ fn build_file_set(
                 .insert(&unit)
                 .map_err(|error| BuildError::Failed(format!("{rel}: {error}")))?;
         }
-        watermark
-            .files
-            .insert(rel.clone(), FileStamp { size, mtime_ns });
+        watermark.files.insert(rel.clone(), next_stamp);
     }
 
     if prune_stale {
         let stale: Vec<String> = watermark
             .files
             .keys()
-            .filter(|rel| !seen.contains(rel))
+            .filter(|rel| !seen.contains(*rel))
             .cloned()
             .collect();
         for rel in stale {
@@ -5018,6 +6342,12 @@ fn build_files(
     rebuild: bool,
     redactor: &Redactor,
 ) -> Result<Stats, BuildError> {
+    // Unchanged fast path (same shape as the file-set one).
+    if !rebuild {
+        if let Some(stats) = files_unchanged_probe(source, index_path, redactor)? {
+            return Ok(stats);
+        }
+    }
     let root = Path::new(&source.root);
     let entries = std::fs::read_dir(root)
         .map_err(|error| BuildError::Unavailable(format!("device root cannot be read: {error}")))?;
@@ -5045,7 +6375,8 @@ fn build_files(
             .map_err(|error| BuildError::Failed(format!("index clear failed: {error}")))?;
     }
 
-    let mut seen: Vec<String> = Vec::new();
+    // Membership set, not a list: the stale-file diff below is O(N), never O(N²).
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for entry in entries.flatten() {
         let Ok(file_type) = entry.file_type() else {
             continue;
@@ -5060,16 +6391,18 @@ fn build_files(
             continue;
         }
         let path = entry.path();
-        let Some((size, mtime_ns)) = file_stamp(&path) else {
+        let Some(current) = super::stamp::file_stamp_full(&path) else {
             continue;
         };
-        seen.push(name.clone());
+        let size = current.size;
+        let mtime_ns = current.mtime_ns;
+        seen.insert(name.clone());
+        let recorded = watermark.files.get(&name).cloned();
         let unchanged = !rebuild
             && !identity_changed
-            && watermark
-                .files
-                .get(&name)
-                .map(|stamp| stamp.size == size && stamp.mtime_ns == mtime_ns)
+            && recorded
+                .as_ref()
+                .map(|stamp| file_stamp_unchanged(stamp, &current))
                 .unwrap_or(false);
         if unchanged {
             continue;
@@ -5123,12 +6456,32 @@ fn build_files(
         writer
             .insert(&unit)
             .map_err(|error| BuildError::Failed(error.to_string()))?;
-        watermark.files.insert(name, FileStamp { size, mtime_ns });
+        watermark.files.insert(
+            name,
+            FileStamp {
+                size,
+                mtime_ns,
+                file_identity: keep_identity(
+                    current.identity.as_deref(),
+                    recorded
+                        .as_ref()
+                        .map(|stamp| stamp.file_identity.as_str())
+                        .unwrap_or(""),
+                ),
+                change_time_ns: keep_change_time(
+                    current.change_time_ns,
+                    recorded
+                        .as_ref()
+                        .map(|stamp| stamp.change_time_ns)
+                        .unwrap_or(0),
+                ),
+            },
+        );
     }
     let stale: Vec<String> = watermark
         .files
         .keys()
-        .filter(|name| !seen.contains(name))
+        .filter(|name| !seen.contains(*name))
         .cloned()
         .collect();
     for name in stale {
@@ -5210,6 +6563,17 @@ fn build_hermes(
     let stamp = HostStamp::read(db_file).ok_or_else(|| {
         BuildError::Unavailable(format!("hermes db cannot be stamped: {db_path}"))
     })?;
+    // Unchanged fast path: the host db is byte-identical to what the last round
+    // indexed, so the report is answered without opening the index writable —
+    // one narrow aggregate pass instead of finalize, and zero write
+    // transactions.
+    if !rebuild {
+        if let Some(stats) =
+            hermes_unchanged_probe(source, index_path, db_path.as_str(), &stamp, redactor)?
+        {
+            return Ok(stats);
+        }
+    }
     let mut conn = open_writable(index_path)
         .map_err(|error| BuildError::Failed(format!("index cannot be opened: {error}")))?;
     let tx = conn
@@ -5232,73 +6596,292 @@ fn build_hermes(
         .map(|watermark| stamp.matches(watermark))
         .unwrap_or(false);
     if !rebuild && !identity_changed && stamp_unchanged {
+        // Reached only when `hermes_unchanged_probe` declined (e.g., pending
+        // narrow repair, out-of-sync `session_titles`, or `last_build_failed`).
+        // Commit finalize + refreshed meta so the repair persists and
+        // `last_build_failed` clears (`W1-F4`).
+        let finalize = cost::phase("finalize");
         let counts = finish_counts(&tx, newest_floor(previous.as_ref()))
             .map_err(|error| BuildError::Failed(format!("index finalize failed: {error}")))?;
         let rows = counts.rows;
-        drop(tx);
+        let mut meta = IndexMeta::new(source, Value::Null, redactor);
+        meta.rows = rows;
+        meta.built_at_ms = super::now_ms();
+        meta.newest_unit_ts = counts.newest_unit_ts;
+        meta.redacted_units = counts.redacted_units;
+        meta.redacted_fields = counts.redacted_fields;
+        meta.watermark = serde_json::to_value(SqliteWatermark {
+            kind: "hermes".to_string(),
+            ts_column: "last_activity_at".to_string(),
+            rows: previous_watermark
+                .as_ref()
+                .map(|watermark| watermark.rows)
+                .unwrap_or(0),
+            max_ts: 0,
+            generation: SCHEMA_HERMES_SQLITE_V1.to_string(),
+            max_rowid: None,
+            reconcile_cursor: None,
+            reconcile_round: 0,
+            reconcile_window: 0,
+            db_stamp: Some(stamp.db),
+            wal_stamp: stamp.wal,
+            wal_salt: stamp.salt,
+            db_header: stamp.db_header,
+            shm_header: stamp.shm_header,
+            quiet_rounds: 0,
+            oversize_rows: Vec::new(),
+            part_max_rowid: None,
+            part_max_updated: 0,
+        })
+        .unwrap_or(Value::Null);
+        meta.watermark["db_path_sha256"] = json!(sha256_hex(db_path.replace('\\', "/").as_bytes()));
+        meta.store(&tx)
+            .map_err(|error| BuildError::Failed(format!("index meta write failed: {error}")))?;
+        super::record_narrow_fingerprint(&tx).map_err(|error| {
+            BuildError::Failed(format!("index fingerprint write failed: {error}"))
+        })?;
+        drop(finalize);
+        tx.commit()
+            .map_err(|error| BuildError::Failed(format!("index commit failed: {error}")))?;
         return Ok(Stats {
             rows,
             added: 0,
             removed: 0,
             rebuilt: false,
-            redacted_units: 0,
-            redacted_fields: 0,
+            redacted_units: counts.redacted_units,
+            redacted_fields: counts.redacted_fields,
             reason: None,
             detail: Some(json!({ "unchanged": true, "db": db_path })),
         });
     }
     let mut writer = Writer::new(&tx, &source.source_id, redactor);
-    writer
-        .reset()
-        .map_err(|error| BuildError::Failed(format!("index clear failed: {error}")))?;
-
+    let mut full_rebuild = rebuild || identity_changed;
     let readonly = hermes::open_db_legacy(source, Path::new(&source.root))
         .map_err(|error| BuildError::Unavailable(format!("hermes db cannot be opened: {error}")))?;
     let sessions = hermes::load_sessions(&readonly)
         .map_err(|error| BuildError::Failed(format!("hermes sessions query failed: {error}")))?;
-    let mut added = 0u64;
     let mut sessions_scanned = 0u64;
     let mut messages_scanned = 0u64;
-    for session in &sessions {
-        sessions_scanned += 1;
-        let session_id = &session.id;
-        let display_title = session.title.clone();
-        let messages = hermes::load_messages(&readonly, session_id).map_err(|error| {
+
+    // For incremental Hermes (`W1-F4`): verify that changes are strictly
+    // append-only with respect to existing rows (no modified earlier message
+    // digest, no out-of-order message ID below an existing message in the same
+    // session, and no cleared/renamed title on an existing session). Whenever
+    // any of those occur, fall back cleanly to `writer.reset()` + full rebuild
+    // so `sessions`, `session_titles`, and every equal-timestamp tie are 100%
+    // identical to a fresh rebuild. Query-time ties are broken by
+    // source-derived columns (never `rowid`), so insertion order cannot
+    // change page membership between an append round and a rebuild.
+    let active_messages = if !full_rebuild {
+        let messages = hermes::load_active_messages(&readonly).map_err(|error| {
             BuildError::Failed(format!("hermes messages query failed: {error}"))
         })?;
+        let existing_keys: std::collections::HashMap<String, (i64, String, String)> = {
+            let mut statement = tx
+                .prepare(
+                    "SELECT doc_key, rowid, digest, session_id FROM doc_keys WHERE origin = 'live'",
+                )
+                .map_err(|error| BuildError::Failed(error.to_string()))?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        (
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                        ),
+                    ))
+                })
+                .map_err(|error| BuildError::Failed(error.to_string()))?;
+            rows.collect::<Result<_, _>>()
+                .map_err(|error| BuildError::Failed(error.to_string()))?
+        };
+        let mut max_existing_id: std::collections::HashMap<String, i64> =
+            std::collections::HashMap::new();
+        for (doc_key, (_, _, session_id)) in &existing_keys {
+            // `doc_key` embeds `Locator::codex(..., id as u64, ...)` (`"line":<id>`).
+            if let Some(locator) = doc_key.split('\u{1f}').nth(2) {
+                if let Ok(value) = serde_json::from_str::<Value>(locator) {
+                    if let Some(id) = value.get("line").and_then(Value::as_i64) {
+                        max_existing_id
+                            .entry(session_id.clone())
+                            .and_modify(|max| *max = (*max).max(id))
+                            .or_insert(id);
+                    }
+                }
+            }
+        }
+        let rel = session_rel_path(&db_path);
+        let mut can_incremental = true;
+        for message in &messages {
+            let unit = hermes_unit(
+                &message.session_id,
+                &message.title,
+                &rel,
+                message.id,
+                message.role,
+                message.content.clone(),
+                if message.timestamp_ms == 0 {
+                    message.last_activity_ms.unwrap_or(0)
+                } else {
+                    message.timestamp_ms
+                },
+            );
+            let locator_json = unit.locator.compact_json();
+            let key = unit.doc_key_with(&source.source_id, &locator_json);
+            if let Some((_, stored_digest, _)) = existing_keys.get(&key) {
+                let (masked_title, _) = redactor.redact(&unit.title);
+                let (masked_text, _) = redactor.redact(&unit.text);
+                let digest = unit.doc_digest_with_locator(
+                    &source.source_id,
+                    &masked_text,
+                    &masked_title,
+                    &locator_json,
+                );
+                if stored_digest != &digest {
+                    can_incremental = false;
+                    break;
+                }
+            } else if let Some(&max_id) = max_existing_id.get(&message.session_id) {
+                if message.id <= max_id {
+                    can_incremental = false;
+                    break;
+                }
+            }
+        }
+        if !can_incremental {
+            full_rebuild = true;
+            None
+        } else {
+            Some(messages)
+        }
+    } else {
+        None
+    };
+
+    if full_rebuild {
+        writer
+            .reset()
+            .map_err(|error| BuildError::Failed(format!("index clear failed: {error}")))?;
+        // Full rebuild: the cleared tables are re-projected message by message
+        // (the pre-existing walk, session by session in the sessions order).
+        for session in &sessions {
+            sessions_scanned += 1;
+            let session_id = &session.id;
+            let display_title = session.title.clone();
+            let last_activity_ms = session.last_activity_ms.unwrap_or(0);
+            let messages = hermes::load_messages(&readonly, session_id).map_err(|error| {
+                BuildError::Failed(format!("hermes messages query failed: {error}"))
+            })?;
+            for message in messages {
+                messages_scanned += 1;
+                let unit = hermes_unit(
+                    session_id,
+                    &display_title,
+                    &session_rel_path(&db_path),
+                    message.id,
+                    message.role,
+                    message.content,
+                    if message.timestamp_ms == 0 {
+                        last_activity_ms
+                    } else {
+                        message.timestamp_ms
+                    },
+                );
+                writer
+                    .insert(&unit)
+                    .map_err(|error| BuildError::Failed(error.to_string()))?;
+            }
+        }
+    } else {
+        // Incremental round (IDX-06): append-only inserts + stale removal.
+        // The traversal order matches the full rebuild's session walk
+        // (`hermes.rs`: newest activity first, session id, message id), and
+        // query-time equal-timestamp ties are broken by source-derived
+        // columns — so an append round and a rebuild produce the exact same
+        // order and page membership (`W1-F4`).
+        cost::counter("index.hermes_incremental_rounds", 1);
+        let mut seen_doc_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut last_session: Option<String> = None;
+        let messages = active_messages.unwrap_or_default();
         for message in messages {
+            if last_session.as_deref() != Some(message.session_id.as_str()) {
+                sessions_scanned += 1;
+                last_session = Some(message.session_id.clone());
+            }
             messages_scanned += 1;
-            let id = message.id;
-            let content = message.content;
-            let timestamp_ms = if message.timestamp_ms == 0 {
-                session.last_activity_ms.unwrap_or(0)
-            } else {
-                message.timestamp_ms
-            };
-            let unit = Unit {
-                session_id: session_id.clone(),
-                session_kind: SESSION_KIND_INTERACTIVE,
-                title: display_title.clone().unwrap_or_else(|| session_id.clone()),
-                rel_path: db_path.replace('\\', "/"),
-                locator: Locator::codex(session_id, Some(&id.to_string()), id as u64, "/content"),
-                timestamp_ms,
-                role: message.role,
-                kind: UNIT_KIND_TEXT,
-                text: content.clone(),
-                range_len: content.len() as u64,
-                range_lines: super::projection_line_end(&content),
-                range_sha256: sha256_hex(content.as_bytes()),
-                row_sha256: Some(sha256_hex(format!("{}:{}", id, content).as_bytes())),
-                truncated: false,
-                origin: ORIGIN_LIVE,
-                ..Unit::default()
-            };
+            let display_title = message.title.clone();
+            let unit = hermes_unit(
+                &message.session_id,
+                &display_title,
+                &session_rel_path(&db_path),
+                message.id,
+                message.role,
+                message.content,
+                if message.timestamp_ms == 0 {
+                    message.last_activity_ms.unwrap_or(0)
+                } else {
+                    message.timestamp_ms
+                },
+            );
+            seen_doc_keys.insert(unit.doc_key(&source.source_id));
             writer
                 .insert(&unit)
                 .map_err(|error| BuildError::Failed(error.to_string()))?;
-            added += 1;
+        }
+        // Live rows the host no longer holds (deactivated, emptied or deleted
+        // messages, and whole vanished sessions) go, exactly as a rebuild
+        // would leave them.
+        let stale = {
+            let mut statement = tx
+                .prepare("SELECT rowid, doc_key FROM doc_keys WHERE origin = 'live'")
+                .map_err(|error| BuildError::Failed(error.to_string()))?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|error| BuildError::Failed(error.to_string()))?;
+            let mut stale = Vec::new();
+            for row in rows {
+                let (rowid, key) = row.map_err(|error| BuildError::Failed(error.to_string()))?;
+                if !seen_doc_keys.contains(&key) {
+                    stale.push((rowid, key));
+                }
+            }
+            stale
+        };
+        writer
+            .remove_rows(stale)
+            .map_err(|error| BuildError::Failed(error.to_string()))?;
+        // Sessions whose live rows are all gone keep no label row, and any
+        // session whose live title was cleared loses its label row too.
+        tx.execute(
+            "DELETE FROM sessions WHERE session_id NOT IN \
+             (SELECT DISTINCT session_id FROM doc_keys)",
+            [],
+        )
+        .map_err(|error| BuildError::Failed(error.to_string()))?;
+        for session in &sessions {
+            let has_label = session
+                .title
+                .as_deref()
+                .map(|raw| {
+                    let (redacted, _) = redactor.redact(raw);
+                    let trimmed = redacted.trim();
+                    !trimmed.is_empty() && trimmed != session.id
+                })
+                .unwrap_or(false);
+            if !has_label {
+                tx.execute(
+                    "DELETE FROM sessions WHERE session_id = ?1",
+                    params![session.id],
+                )
+                .map_err(|error| BuildError::Failed(error.to_string()))?;
+            }
         }
     }
+    let added = writer.added;
 
     let finalize = cost::phase("finalize");
     let counts = finish_counts(&tx, newest_floor(previous.as_ref()))
@@ -5326,6 +6909,8 @@ fn build_hermes(
         db_stamp: Some(stamp.db),
         wal_stamp: stamp.wal,
         wal_salt: stamp.salt,
+        db_header: stamp.db_header,
+        shm_header: stamp.shm_header,
         quiet_rounds: 0,
         oversize_rows: Vec::new(),
         part_max_rowid: None,
@@ -5358,4 +6943,676 @@ fn build_hermes(
             "messages": messages_scanned,
         })),
     })
+}
+
+/// The DSH unchanged fast path: every carrier is `decide_dsh`-unchanged, the
+/// relabel list is empty, the archive registry has nothing to do and no log was
+/// opened (so no partial-tail or corruption counter applies). The report answers
+/// from the stored `meta` and the freshly listed inventory, read-only.
+fn dsh_unchanged_probe(
+    source: &SourceConfig,
+    index_path: &Path,
+    fallback: Option<&super::fallback::FallbackContext>,
+    redactor: &Redactor,
+) -> Result<Option<Stats>, BuildError> {
+    let inventory = match dsh::inventory(Path::new(&source.root)) {
+        Ok(inventory) => inventory,
+        // The regular round owns the Unavailable report for a bad root.
+        Err(_) => return Ok(None),
+    };
+    let Ok(conn) =
+        Connection::open_with_flags(index_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
+        return Ok(None);
+    };
+    let Ok(Some(meta)) = IndexMeta::load(&conn) else {
+        return Ok(None);
+    };
+    if meta.last_build_failed {
+        return Ok(None);
+    }
+    let identity = fallback.map(|context| context.identity());
+    if rebuild_reason(Some(&meta), source, identity.as_ref(), redactor).is_some() {
+        return Ok(None);
+    }
+    let watermark: super::watermark::DshWatermark =
+        match serde_json::from_value(meta.watermark.clone()) {
+            Ok(watermark) => watermark,
+            Err(_) => return Ok(None),
+        };
+    if super::narrow_repair_pending(&conn) {
+        return Ok(None);
+    }
+    match super::narrow_relabel_paths(&conn) {
+        Ok(relabelled) if relabelled.is_empty() => {}
+        _ => return Ok(None),
+    }
+    if !session_titles_in_sync(&conn) {
+        return Ok(None);
+    }
+    // Per carrier: the exact `decide_dsh` unchanged verdict (size and mtime
+    // equal, identity unchanged, no missing field to fill), with no log opened.
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for session in &inventory.sessions {
+        let Some(entry) = watermark.files.get(&session.rel_dir) else {
+            return Ok(None);
+        };
+        let Some(meta_stamp) = super::stamp::file_stamp_full(&session.path) else {
+            return Ok(None);
+        };
+        let size = meta_stamp.size;
+        let mtime_ns = meta_stamp.mtime_ns;
+        let change_time_ns = meta_stamp.change_time_ns;
+        let identity = meta_stamp.identity;
+        let matches = entry.file == session.rel_path
+            && size >= entry.size
+            && size == entry.size
+            && mtime_ns == entry.mtime_ns
+            && !identity_changed(&entry.file_identity, identity.as_deref())
+            && !change_time_moved(entry.change_time_ns, change_time_ns)
+            && !entry_needs_fill(
+                &entry.head_probe,
+                &entry.anchor_probe,
+                &entry.file_identity,
+                identity.as_deref(),
+                entry.change_time_ns,
+                change_time_ns,
+            );
+        if !matches {
+            return Ok(None);
+        }
+        seen.insert(session.rel_dir.as_str());
+    }
+    // A watermark entry whose carrier is gone means rows must be dropped.
+    if watermark.files.len() != seen.len() {
+        return Ok(None);
+    }
+    // Archive: registry synthesis, read-only.
+    let archive_report = match fallback {
+        None => {
+            if meta.fallback.is_some() {
+                return Ok(None);
+            }
+            None
+        }
+        Some(context) => {
+            let stored_ok = match &meta.fallback {
+                Some(stored) => {
+                    stored.inventory_fingerprint == context.identity().inventory_fingerprint
+                }
+                None => false,
+            };
+            if !stored_ok {
+                return Ok(None);
+            }
+            let live_sessions = match opencode_probe_unit_backed(&conn) {
+                Ok(live_sessions) => live_sessions,
+                Err(_) => return Ok(None),
+            };
+            let report = match context.unchanged_report_dsh(&conn, &live_sessions) {
+                Ok(Some(report)) => report,
+                Ok(None) | Err(_) => return Ok(None),
+            };
+            let archive_count_matches = meta
+                .fallback
+                .as_ref()
+                .map(|stored| stored.archive_only_sessions == report.archive_only_sessions)
+                .unwrap_or(false);
+            if context.available() && !archive_count_matches {
+                return Ok(None);
+            }
+            Some((context, report))
+        }
+    };
+    let _finalize = cost::phase("finalize");
+    let (rows, redacted_units, redacted_fields) = conn
+        .query_row(
+            "SELECT COUNT(*), \
+                    COALESCE(SUM(CASE WHEN redacted_fields > 0 THEN 1 ELSE 0 END), 0), \
+                    COALESCE(SUM(redacted_fields), 0) \
+             FROM doc_keys",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?.max(0) as u64,
+                    row.get::<_, i64>(1)?.max(0) as u64,
+                    row.get::<_, i64>(2)?.max(0) as u64,
+                ))
+            },
+        )
+        .unwrap_or((meta.rows, meta.redacted_units, meta.redacted_fields));
+    // The detail block of a regular all-unchanged round: no log was opened, so
+    // `partial_tail`/`corrupt_sessions` stay zero; `unsupported_sessions` is the
+    // inventory's own count, listed fresh.
+    let mut detail = json!({ "files": watermark.files.len() });
+    if !inventory.unsupported.is_empty() {
+        detail["unsupported_sessions"] = json!(inventory.unsupported.len() as u64);
+    }
+    if let Some((context, report)) = &archive_report {
+        detail["archive"] = context.detail(report, None);
+    }
+    Ok(Some(Stats {
+        rows,
+        added: 0,
+        removed: 0,
+        rebuilt: false,
+        redacted_units,
+        redacted_fields,
+        reason: None,
+        detail: Some(detail),
+    }))
+}
+
+/// The file-set unchanged fast path (docs / memfiles / host_instr): every file
+/// matches its `FileStamp` and the watermark holds no extra carrier, so the
+/// regular round would read nothing (unchanged files skip their read, and an
+/// unreadable or vanished file fails the stamp check here first). The report
+/// answers read-only; the expansion keys are the caller's own configuration
+/// detail, passed through unchanged.
+fn file_set_unchanged_probe(
+    source: &SourceConfig,
+    index_path: &Path,
+    files: &[(String, PathBuf)],
+    expansion: Option<&Value>,
+    prune_stale: bool,
+    redactor: &Redactor,
+) -> Result<Option<Stats>, BuildError> {
+    let Ok(conn) =
+        Connection::open_with_flags(index_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
+        return Ok(None);
+    };
+    let Ok(Some(meta)) = IndexMeta::load(&conn) else {
+        return Ok(None);
+    };
+    if meta.last_build_failed {
+        return Ok(None);
+    }
+    if rebuild_reason(Some(&meta), source, None, redactor).is_some() {
+        return Ok(None);
+    }
+    let watermark: super::watermark::FilesWatermark =
+        match serde_json::from_value(meta.watermark.clone()) {
+            Ok(watermark) => watermark,
+            Err(_) => return Ok(None),
+        };
+    if super::narrow_repair_pending(&conn) {
+        return Ok(None);
+    }
+    if !session_titles_in_sync(&conn) {
+        return Ok(None);
+    }
+    for (rel, path) in files {
+        let Some(entry) = watermark.files.get(rel) else {
+            return Ok(None);
+        };
+        let Some(current) = super::stamp::file_stamp_full(path) else {
+            // A vanished or unreadable file drops rows in the regular round.
+            return Ok(None);
+        };
+        if !file_stamp_unchanged(entry, &current) {
+            return Ok(None);
+        }
+    }
+    // A watermark entry whose file is gone means rows must be dropped (only
+    // when the walk is authoritative; a truncated walk keeps existing rows).
+    if prune_stale && watermark.files.len() != files.len() {
+        return Ok(None);
+    }
+    let _finalize = cost::phase("finalize");
+    let (rows, redacted_units, redacted_fields) = conn
+        .query_row(
+            "SELECT COUNT(*), \
+                    COALESCE(SUM(CASE WHEN redacted_fields > 0 THEN 1 ELSE 0 END), 0), \
+                    COALESCE(SUM(redacted_fields), 0) \
+             FROM doc_keys",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?.max(0) as u64,
+                    row.get::<_, i64>(1)?.max(0) as u64,
+                    row.get::<_, i64>(2)?.max(0) as u64,
+                ))
+            },
+        )
+        .unwrap_or((meta.rows, meta.redacted_units, meta.redacted_fields));
+    let mut detail =
+        json!({ "files": if prune_stale { files.len() } else { watermark.files.len() } });
+    if let Some(Value::Object(expansion)) = expansion {
+        for (key, value) in expansion {
+            if key != "files" {
+                detail[&key.clone()] = value.clone();
+            }
+        }
+    }
+    Ok(Some(Stats {
+        rows,
+        added: 0,
+        removed: 0,
+        rebuilt: false,
+        redacted_units,
+        redacted_fields,
+        reason: None,
+        detail: Some(detail),
+    }))
+}
+
+/// The rel path every hermes unit carries (the same slash-normalized string the
+/// watermark's `db_path_sha256` fingerprints).
+fn session_rel_path(db_path: &str) -> String {
+    db_path.replace('\\', "/")
+}
+
+/// The device-file unchanged fast path: every listed file matches its
+/// `FileStamp`, no watermark entry lost its file. A file that fails to stat or
+/// read this round is not unchanged (the regular round treats it the same way).
+fn files_unchanged_probe(
+    source: &SourceConfig,
+    index_path: &Path,
+    redactor: &Redactor,
+) -> Result<Option<Stats>, BuildError> {
+    let entries = match std::fs::read_dir(Path::new(&source.root)) {
+        Ok(entries) => entries,
+        Err(_) => return Ok(None),
+    };
+    let Ok(conn) =
+        Connection::open_with_flags(index_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
+        return Ok(None);
+    };
+    let Ok(Some(meta)) = IndexMeta::load(&conn) else {
+        return Ok(None);
+    };
+    if meta.last_build_failed {
+        return Ok(None);
+    }
+    if rebuild_reason(Some(&meta), source, None, redactor).is_some() {
+        return Ok(None);
+    }
+    let watermark: super::watermark::FilesWatermark =
+        match serde_json::from_value(meta.watermark.clone()) {
+            Ok(watermark) => watermark,
+            Err(_) => return Ok(None),
+        };
+    if super::narrow_repair_pending(&conn) {
+        return Ok(None);
+    }
+    if !session_titles_in_sync(&conn) {
+        return Ok(None);
+    }
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            return Ok(None);
+        };
+        if file_type.is_dir() || file_type.is_symlink() {
+            continue;
+        }
+        let Ok(name) = entry.file_name().into_string() else {
+            return Ok(None);
+        };
+        if name.starts_with('.') || !pattern().is_match(&name) {
+            continue;
+        }
+        let path = entry.path();
+        let Some(current) = super::stamp::file_stamp_full(&path) else {
+            return Ok(None);
+        };
+        let Some(stamp) = watermark.files.get(&name) else {
+            return Ok(None);
+        };
+        if !file_stamp_unchanged(stamp, &current) {
+            return Ok(None);
+        }
+        seen.insert(name);
+    }
+    if watermark.files.len() != seen.len() {
+        return Ok(None);
+    }
+    let _finalize = cost::phase("finalize");
+    let (rows, redacted_units, redacted_fields) = conn
+        .query_row(
+            "SELECT COUNT(*), \
+                    COALESCE(SUM(CASE WHEN redacted_fields > 0 THEN 1 ELSE 0 END), 0), \
+                    COALESCE(SUM(redacted_fields), 0) \
+             FROM doc_keys",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?.max(0) as u64,
+                    row.get::<_, i64>(1)?.max(0) as u64,
+                    row.get::<_, i64>(2)?.max(0) as u64,
+                ))
+            },
+        )
+        .unwrap_or((meta.rows, meta.redacted_units, meta.redacted_fields));
+    Ok(Some(Stats {
+        rows,
+        added: 0,
+        removed: 0,
+        rebuilt: false,
+        redacted_units,
+        redacted_fields,
+        reason: None,
+        detail: Some(json!({ "files": watermark.files.len() })),
+    }))
+}
+
+/// The JSONL unchanged fast path (see [`opencode_unchanged_probe`] for the
+/// shared shape). Every carrier is re-verified against its stored watermark
+/// entry with the exact `decide_jsonl` "unchanged" criteria (`size`/`mtime`
+/// equal, identity unchanged, no missing field to fill), the watermark holds no
+/// carrier the file list lost, and — for Codex — the external thread titles
+/// still match the stored labels, since they live outside the carriers.
+#[allow(clippy::too_many_arguments)]
+fn jsonl_unchanged_probe(
+    source: &SourceConfig,
+    index_path: &Path,
+    files: &[(String, PathBuf)],
+    fallback: Option<&super::fallback::FallbackContext>,
+    redactor: &Redactor,
+) -> Result<Option<Stats>, BuildError> {
+    let Ok(conn) =
+        Connection::open_with_flags(index_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
+        return Ok(None);
+    };
+    let Ok(Some(meta)) = IndexMeta::load(&conn) else {
+        return Ok(None);
+    };
+    if meta.last_build_failed {
+        return Ok(None);
+    }
+    if rebuild_reason(
+        Some(&meta),
+        source,
+        fallback.map(|c| c.identity()).as_ref(),
+        redactor,
+    )
+    .is_some()
+    {
+        return Ok(None);
+    }
+    let watermark: super::watermark::JsonlWatermark =
+        match serde_json::from_value(meta.watermark.clone()) {
+            Ok(watermark) => watermark,
+            Err(_) => return Ok(None),
+        };
+    if super::narrow_repair_pending(&conn) {
+        return Ok(None);
+    }
+    if !session_titles_in_sync(&conn) {
+        return Ok(None);
+    }
+    // Per carrier: the exact `decide_jsonl` unchanged verdict.
+    let mut compressed_carriers = 0u64;
+    let mut compressed_rows = 0u64;
+    for (rel_path, path) in files {
+        let Some(entry) = watermark.files.get(rel_path) else {
+            return Ok(None);
+        };
+        let compressed = crate::codex_rollout_file::is_compressed(path);
+        let opened = if source.kind == SourceKind::Workbuddy {
+            match workbuddy::open_carrier(Path::new(&source.root), rel_path) {
+                Ok((file, _)) => Some(file),
+                Err(_) => return Ok(None),
+            }
+        } else {
+            None
+        };
+        let stamped = if let Some(file) = opened.as_ref() {
+            file_stamp_from_file(file).map(|(size, mtime_ns)| super::stamp::FileMetaStamp {
+                size,
+                mtime_ns,
+                change_time_ns: super::stamp::file_change_time_from_file(file),
+                identity: super::stamp::file_identity_from_file(file),
+            })
+        } else {
+            super::stamp::file_stamp_full(path)
+        };
+        let Some(meta_stamp) = stamped else {
+            return Ok(None);
+        };
+        let size = meta_stamp.size;
+        let mtime_ns = meta_stamp.mtime_ns;
+        let change_time_ns = meta_stamp.change_time_ns;
+        let identity = meta_stamp.identity;
+        if size < entry.size || size < entry.offset {
+            return Ok(None);
+        }
+        if identity_changed(&entry.file_identity, identity.as_deref()) {
+            return Ok(None);
+        }
+        if size != entry.size
+            || mtime_ns != entry.mtime_ns
+            || change_time_moved(entry.change_time_ns, change_time_ns)
+        {
+            return Ok(None);
+        }
+        if entry_needs_fill(
+            &entry.head_probe,
+            &entry.anchor_probe,
+            &entry.file_identity,
+            identity.as_deref(),
+            entry.change_time_ns,
+            change_time_ns,
+        ) {
+            return Ok(None);
+        }
+        if compressed {
+            compressed_carriers += 1;
+            compressed_rows += entry.lines;
+        }
+    }
+    // A watermark entry whose carrier is gone means rows must be dropped.
+    if watermark.files.len() != files.len() {
+        return Ok(None);
+    }
+    // Codex thread titles live outside the carriers; a change would make the
+    // regular round's label refresh write. Compare exactly what it would write.
+    if source.kind == SourceKind::Codex {
+        let existing = match load_session_titles(&conn) {
+            Ok(existing) => existing,
+            Err(_) => return Ok(None),
+        };
+        let loaded = codex::load_titles(Path::new(&source.root), source);
+        for (session_id, raw) in loaded {
+            let truncated = crate::providers::utils::truncate_summary(
+                &raw,
+                crate::providers::utils::TITLE_MAX_CHARS,
+            );
+            let (redacted, _) = redactor.redact(&truncated);
+            let title = redacted.trim();
+            if title.is_empty() || title == session_id {
+                continue;
+            }
+            if existing.get(&session_id).map(String::as_str) != Some(title) {
+                return Ok(None);
+            }
+        }
+    }
+    // Archive: registry synthesis, read-only.
+    let archive_report = match fallback {
+        None => {
+            if meta.fallback.is_some() {
+                return Ok(None);
+            }
+            None
+        }
+        Some(context) => {
+            let stored_ok = match &meta.fallback {
+                Some(stored) => {
+                    stored.inventory_fingerprint == context.identity().inventory_fingerprint
+                }
+                None => false,
+            };
+            if !stored_ok {
+                return Ok(None);
+            }
+            let live_sessions = match opencode_probe_unit_backed(&conn) {
+                Ok(live_sessions) => live_sessions,
+                Err(_) => return Ok(None),
+            };
+            let report = match context.unchanged_report_jsonl(&conn, source, &live_sessions) {
+                Ok(Some(report)) => report,
+                Ok(None) | Err(_) => return Ok(None),
+            };
+            let archive_count_matches = meta
+                .fallback
+                .as_ref()
+                .map(|stored| stored.archive_only_sessions == report.archive_only_sessions)
+                .unwrap_or(false);
+            if context.available() && !archive_count_matches {
+                return Ok(None);
+            }
+            Some((context, report))
+        }
+    };
+    // One narrow pass answers rows and the redaction bookkeeping (the same
+    // formulas `finish_counts` applies).
+    let _finalize = cost::phase("finalize");
+    let (rows, redacted_units, redacted_fields) = conn
+        .query_row(
+            "SELECT COUNT(*), \
+                    COALESCE(SUM(CASE WHEN redacted_fields > 0 THEN 1 ELSE 0 END), 0), \
+                    COALESCE(SUM(redacted_fields), 0) \
+             FROM doc_keys",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?.max(0) as u64,
+                    row.get::<_, i64>(1)?.max(0) as u64,
+                    row.get::<_, i64>(2)?.max(0) as u64,
+                ))
+            },
+        )
+        .unwrap_or((meta.rows, meta.redacted_units, meta.redacted_fields));
+    // The detail block of a regular all-unchanged round: nothing was scanned,
+    // so no skip counters appear (their per-round counters are all zero).
+    let mut detail = json!({ "files": watermark.files.len() });
+    if source.kind == SourceKind::Codex && compressed_carriers > 0 {
+        detail["compressed_carriers"] = json!(compressed_carriers);
+        detail["compressed_rows"] = json!(compressed_rows);
+    }
+    if let Some((context, report)) = &archive_report {
+        detail["archive"] = context.detail(report, None);
+    }
+    Ok(Some(Stats {
+        rows,
+        added: 0,
+        removed: 0,
+        rebuilt: false,
+        redacted_units,
+        redacted_fields,
+        reason: None,
+        detail: Some(detail),
+    }))
+}
+
+/// One hermes message's unit (the projection both the rebuild walk and the
+/// bulk incremental pass share — identical fields, identical digests).
+fn hermes_unit(
+    session_id: &str,
+    display_title: &Option<String>,
+    rel_path: &str,
+    id: i64,
+    role: &'static str,
+    content: String,
+    timestamp_ms: i64,
+) -> Unit {
+    Unit {
+        session_id: session_id.to_string(),
+        session_kind: SESSION_KIND_INTERACTIVE,
+        title: display_title
+            .clone()
+            .unwrap_or_else(|| session_id.to_string()),
+        rel_path: rel_path.to_string(),
+        locator: Locator::codex(session_id, Some(&id.to_string()), id as u64, "/content"),
+        timestamp_ms,
+        role,
+        kind: UNIT_KIND_TEXT,
+        text: content.clone(),
+        range_len: content.len() as u64,
+        range_lines: super::projection_line_end(&content),
+        range_sha256: sha256_hex(content.as_bytes()),
+        row_sha256: Some(sha256_hex(format!("{}:{}", id, content).as_bytes())),
+        truncated: false,
+        origin: ORIGIN_LIVE,
+        ..Unit::default()
+    }
+}
+
+/// The hermes unchanged fast path: the host db is byte-identical (stamp), the
+/// identity facts match and no narrow repair is pending. The report values come
+/// from one narrow aggregate pass over `doc_keys`, read-only — the same numbers
+/// the in-transaction unchanged path recomputed (and the redaction bookkeeping
+/// it used to under-report as zero). `Ok(None)` = regular round.
+fn hermes_unchanged_probe(
+    source: &SourceConfig,
+    index_path: &Path,
+    db_path: &str,
+    stamp: &HostStamp,
+    redactor: &Redactor,
+) -> Result<Option<Stats>, BuildError> {
+    let Ok(conn) =
+        Connection::open_with_flags(index_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
+        return Ok(None);
+    };
+    let Ok(Some(meta)) = IndexMeta::load(&conn) else {
+        return Ok(None);
+    };
+    if meta.last_build_failed {
+        return Ok(None);
+    }
+    if rebuild_reason(Some(&meta), source, None, redactor).is_some() {
+        return Ok(None);
+    }
+    if !super::hermes_index_matches_db(&conn, source, &meta) {
+        return Ok(None);
+    }
+    let watermark: SqliteWatermark = match serde_json::from_value(meta.watermark.clone()) {
+        Ok(watermark) => watermark,
+        Err(_) => return Ok(None),
+    };
+    if !stamp.matches(&watermark) {
+        return Ok(None);
+    }
+    // A pending narrow repair must land through a writable round.
+    if super::narrow_repair_pending(&conn) {
+        return Ok(None);
+    }
+    // The label sync the finalize performs must have nothing to do either.
+    if !session_titles_in_sync(&conn) {
+        return Ok(None);
+    }
+    // One narrow pass answers rows and the redaction bookkeeping (the same
+    // formulas `finish_counts` applies, without its label sync).
+    let _finalize = cost::phase("finalize");
+    let (rows, redacted_units, redacted_fields) = conn
+        .query_row(
+            "SELECT COUNT(*), \
+                    COALESCE(SUM(CASE WHEN redacted_fields > 0 THEN 1 ELSE 0 END), 0), \
+                    COALESCE(SUM(redacted_fields), 0) \
+             FROM doc_keys",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?.max(0) as u64,
+                    row.get::<_, i64>(1)?.max(0) as u64,
+                    row.get::<_, i64>(2)?.max(0) as u64,
+                ))
+            },
+        )
+        .unwrap_or((meta.rows, meta.redacted_units, meta.redacted_fields));
+    Ok(Some(Stats {
+        rows,
+        added: 0,
+        removed: 0,
+        rebuilt: false,
+        redacted_units,
+        redacted_fields,
+        reason: None,
+        detail: Some(json!({ "unchanged": true, "db": db_path })),
+    }))
 }

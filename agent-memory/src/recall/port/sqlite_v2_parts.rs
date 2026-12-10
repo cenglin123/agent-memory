@@ -176,7 +176,7 @@ pub(crate) fn visit_message(
     );
     let mut statement = conn.prepare_cached(&sql)?;
     let rows = statement.query_map(
-        params![message_id, session_id, MAX_DATA_BYTES],
+        params![message_id, session_id, MAX_DATA_BYTES as i64],
         PartRow::from_row,
     )?;
     for row in rows {

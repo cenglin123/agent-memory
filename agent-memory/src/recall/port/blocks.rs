@@ -136,10 +136,7 @@ pub fn prefixes_equal(a: &[u8], b: &[u8]) -> bool {
 
 /// Read a bounded object in blocks, aborting before reading anything larger
 /// than `limit` (so a single object can never exhaust memory or the budget).
-pub fn read_bounded_file(
-    path: &Path,
-    limit: usize,
-) -> Result<(Vec<u8>, PrefixDigest), PortError> {
+pub fn read_bounded_file(path: &Path, limit: usize) -> Result<(Vec<u8>, PrefixDigest), PortError> {
     let metadata = std::fs::metadata(path).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             PortError::NotFound(path.display().to_string())

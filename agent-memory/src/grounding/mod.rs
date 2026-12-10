@@ -48,13 +48,15 @@ pub mod tcf;
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::time::{Instant, SystemTime};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, FixedOffset, SecondsFormat, Utc};
 use serde::Serialize;
 
-use crate::archive::{hex_sha256, Archive};
+use crate::archive::Archive;
 use crate::learning::{gate, store, CandidateRecord, LearningStore, TASK_TARGET_KIND};
 
 use extract::{extract_items, is_grounded, unit_was_dropped, KeyItem};
@@ -141,10 +143,7 @@ impl GroundingError {
     }
 
     fn io(path: &Path, error: std::io::Error) -> Self {
-        Self::new(
-            "GROUNDING_IO",
-            format!("{}: {error}", path.display()),
-        )
+        Self::new("GROUNDING_IO", format!("{}: {error}", path.display()))
     }
 }
 
@@ -519,7 +518,9 @@ fn collect_kb_pairs(
             *skipped.entry(SKIP_SUMMARY_INVALID.to_string()).or_insert(0) += 1;
             continue;
         };
-        let Some(source) = frontmatter.get("source").filter(|value| !value.trim().is_empty())
+        let Some(source) = frontmatter
+            .get("source")
+            .filter(|value| !value.trim().is_empty())
         else {
             *skipped.entry(SKIP_SUMMARY_INVALID.to_string()).or_insert(0) += 1;
             continue;
@@ -546,7 +547,9 @@ fn collect_kb_pairs(
             Ok(bytes) => match String::from_utf8(bytes) {
                 Ok(text) => text,
                 Err(_) => {
-                    *skipped.entry(SKIP_UNREADABLE_SOURCE.to_string()).or_insert(0) += 1;
+                    *skipped
+                        .entry(SKIP_UNREADABLE_SOURCE.to_string())
+                        .or_insert(0) += 1;
                     continue;
                 }
             },
@@ -554,7 +557,9 @@ fn collect_kb_pairs(
                 if error.kind() == std::io::ErrorKind::NotFound {
                     *skipped.entry(SKIP_SOURCE_MISSING.to_string()).or_insert(0) += 1;
                 } else {
-                    *skipped.entry(SKIP_UNREADABLE_SOURCE.to_string()).or_insert(0) += 1;
+                    *skipped
+                        .entry(SKIP_UNREADABLE_SOURCE.to_string())
+                        .or_insert(0) += 1;
                 }
                 continue;
             }
@@ -609,7 +614,11 @@ fn split_summary(text: &str) -> Option<(BTreeMap<String, String>, String)> {
             break;
         }
         if let Some((key, value)) = line.split_once(':') {
-            let value = value.trim().trim_matches('"').trim_matches('\'').to_string();
+            let value = value
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .to_string();
             fields.insert(key.trim().to_ascii_lowercase(), value);
         }
     }
@@ -684,13 +693,14 @@ fn collect_learning_pairs(
 
     let Some(archive_root) = options.archive.as_deref() else {
         // The whole class is undisclosed-by-skip, not a failure.
-        *skipped.entry(SKIP_ARCHIVE_NOT_SUPPLIED.to_string()).or_insert(0) += candidates.len();
+        *skipped
+            .entry(SKIP_ARCHIVE_NOT_SUPPLIED.to_string())
+            .or_insert(0) += candidates.len();
         return Ok(());
     };
     let domain = options.domain.as_deref().unwrap_or_default();
-    let archive = gate::open_archive(archive_root).map_err(|error| {
-        GroundingError::new("ARCHIVE_UNREADABLE", format!("{error}"))
-    })?;
+    let archive = gate::open_archive(archive_root)
+        .map_err(|error| GroundingError::new("ARCHIVE_UNREADABLE", format!("{error}")))?;
     let index = archive.load_records().map_err(|error| {
         GroundingError::new(
             "ARCHIVE_UNREADABLE",
@@ -744,10 +754,9 @@ fn read_reference_text(
     if !records.contains_key(&sha) {
         return None;
     }
+    // `read_record` already verifies the decoded slice against `sha`, so no
+    // second SHA-256 pass is needed here.
     let bytes = archive.reader(domain).read_record(&sha).ok()?;
-    if hex_sha256(&bytes) != sha {
-        return None;
-    }
     String::from_utf8(bytes).ok()
 }
 
@@ -784,7 +793,7 @@ fn check_pairs(raw_pairs: &[RawPair]) -> Checked {
 
     for raw in raw_pairs {
         let normalized_source = extract::normalize(&raw.source);
-        let mut source_items: Option<Vec<KeyItem>> = None;
+        let mut source_index: Option<extract::SourceCorrectionIndex> = None;
         let items = extract_items(&raw.derived);
         let mut ungrounded = Vec::new();
         let mut count_items = Vec::new();
@@ -818,8 +827,11 @@ fn check_pairs(raw_pairs: &[RawPair]) -> Checked {
                 continue;
             }
             items_ungrounded += 1;
-            let candidates = source_items.get_or_insert_with(|| extract_items(&raw.source));
-            let nearest = extract::corrections(item, candidates, extract::CORRECTION_CANDIDATES);
+            let candidates = source_index.get_or_insert_with(|| {
+                extract::SourceCorrectionIndex::new(&extract_items(&raw.source))
+            });
+            let nearest =
+                extract::corrections_indexed(item, candidates, extract::CORRECTION_CANDIDATES);
             corrections.push(Correction {
                 kind: raw.kind,
                 id: raw.id.clone(),
@@ -857,10 +869,14 @@ fn check_pairs(raw_pairs: &[RawPair]) -> Checked {
                     }
                     report.items_ungrounded += 1;
                     applicability_ungrounded += 1;
-                    let candidates =
-                        source_items.get_or_insert_with(|| extract_items(&raw.source));
-                    let nearest =
-                        extract::corrections(&item, candidates, extract::CORRECTION_CANDIDATES);
+                    let candidates = source_index.get_or_insert_with(|| {
+                        extract::SourceCorrectionIndex::new(&extract_items(&raw.source))
+                    });
+                    let nearest = extract::corrections_indexed(
+                        &item,
+                        candidates,
+                        extract::CORRECTION_CANDIDATES,
+                    );
                     corrections.push(Correction {
                         kind: raw.kind,
                         id: raw.id.clone(),
@@ -903,7 +919,10 @@ fn check_pairs(raw_pairs: &[RawPair]) -> Checked {
             source: raw.source_label.clone(),
             derived_bytes: raw.derived_bytes,
             source_bytes: raw.source_bytes,
-            items_checked: items.iter().filter(|item| item.kind != extract::KIND_COUNT).count(),
+            items_checked: items
+                .iter()
+                .filter(|item| item.kind != extract::KIND_COUNT)
+                .count(),
             items_ungrounded: ungrounded.len(),
             count_checked: pair_count_checked,
             count_ungrounded: count_items.len(),
@@ -986,7 +1005,28 @@ fn sample_pairs(pairs: Vec<RawPair>, size: usize, seed: u64) -> Vec<RawPair> {
 // Atomic output
 // ---------------------------------------------------------------------------
 
+/// Unique temporary-file suffix part: a process-lifetime counter so two
+/// writers in the same millisecond (or the same nanosecond stamp) can never
+/// share a sibling temp name.
+static WRITE_ATOMIC_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// Win32 errors where the rename target (or its directory) is transiently
+/// held by another handle: `ERROR_ACCESS_DENIED (5)`,
+/// `ERROR_SHARING_VIOLATION (32)`, `ERROR_LOCK_VIOLATION (33)`. A bounded
+/// retry waits out short holders (an antivirus or indexer briefly holding the
+/// report file) instead of failing the whole audit run.
+fn is_transient_windows_contention(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(5) | Some(32) | Some(33))
+}
+
+const WRITE_ATOMIC_RETRIES: usize = 10;
+const WRITE_ATOMIC_RETRY_BACKOFF_MS: u64 = 25;
+
 /// Write `bytes` to `path` through a sibling temporary file and one rename.
+/// The temporary file is flushed to disk (`sync_all`) before the rename, the
+/// temp name is unique per writer (PID + nanoseconds + counter), and a
+/// transient Windows sharing violation on the final rename is retried a
+/// bounded number of times before giving up.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), GroundingError> {
     let parent = path.parent().ok_or_else(|| {
         GroundingError::usage(format!(
@@ -1008,12 +1048,58 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), GroundingError> {
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
-    let temporary = parent.join(format!(".{file_name}.tmp-{}-{stamp}", std::process::id()));
-    if let Err(error) = fs::write(&temporary, bytes) {
+    let sequence = WRITE_ATOMIC_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let temporary = parent.join(format!(
+        ".{file_name}.tmp-{}-{stamp}-{sequence}",
+        std::process::id()
+    ));
+    let write = || -> std::io::Result<()> {
+        let mut file = fs::File::create(&temporary)?;
+        file.write_all(bytes)?;
+        // The rename is the atomicity boundary; without this flush a crash
+        // right after the rename can publish an empty or partial file.
+        file.sync_all()?;
+        Ok(())
+    };
+    let mut error = match write() {
+        Ok(()) => None,
+        Err(error) => Some(error),
+    };
+    for _ in 0..WRITE_ATOMIC_RETRIES {
+        let Some(current) = &error else {
+            break;
+        };
+        if !is_transient_windows_contention(current) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(WRITE_ATOMIC_RETRY_BACKOFF_MS));
+        error = match write() {
+            Ok(()) => None,
+            Err(retry) => Some(retry),
+        };
+    }
+    if let Some(error) = error {
         let _ = fs::remove_file(&temporary);
         return Err(GroundingError::io(&temporary, error));
     }
-    if let Err(error) = fs::rename(&temporary, path) {
+    let mut error = match fs::rename(&temporary, path) {
+        Ok(()) => None,
+        Err(rename_error) => Some(rename_error),
+    };
+    for _ in 0..WRITE_ATOMIC_RETRIES {
+        let Some(current) = &error else {
+            break;
+        };
+        if !is_transient_windows_contention(current) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(WRITE_ATOMIC_RETRY_BACKOFF_MS));
+        error = match fs::rename(&temporary, path) {
+            Ok(()) => None,
+            Err(retry) => Some(retry),
+        };
+    }
+    if let Some(error) = error {
         let _ = fs::remove_file(&temporary);
         return Err(GroundingError::io(path, error));
     }
@@ -1023,6 +1109,45 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), GroundingError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_atomic_replaces_and_leaves_no_temporary_files() {
+        let base = std::env::temp_dir().join(format!(
+            "am-grounding-atomic-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&base).expect("mkdir");
+        let target = base.join("report.json");
+        write_atomic(&target, b"first").expect("first write");
+        assert_eq!(std::fs::read(&target).unwrap(), b"first");
+        write_atomic(&target, b"second-payload").expect("replace");
+        assert_eq!(std::fs::read(&target).unwrap(), b"second-payload");
+        let leftovers: Vec<_> = std::fs::read_dir(&base)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(leftovers, vec!["report.json".to_string()], "{leftovers:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn write_atomic_refuses_a_missing_directory_without_touching_the_target() {
+        let base = std::env::temp_dir().join(format!(
+            "am-grounding-atomic-missing-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        ));
+        let error = write_atomic(&base.join("nested/report.json"), b"x").unwrap_err();
+        assert_eq!(error.code, "INVALID_USAGE", "{error:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     fn pair(id: &str, derived: &str, source: &str, applicability: Vec<String>) -> RawPair {
         RawPair {
@@ -1045,7 +1170,10 @@ mod tests {
             Some(PathBuf::from("notes").join("2026.md"))
         );
         for source in ["../x.md", "a/../../x.md", "C:/x.md", "/etc/passwd", ""] {
-            assert!(safe_relative(source).is_none(), "{source:?} must be refused");
+            assert!(
+                safe_relative(source).is_none(),
+                "{source:?} must be refused"
+            );
         }
     }
 
@@ -1061,8 +1189,18 @@ mod tests {
     #[test]
     fn checking_counts_pairs_items_and_applicability_separately() {
         let checked = check_pairs(&[
-            pair("grounded", "2026-11-07 共 1129 篇", "2026年11月7日 1,129 篇", vec![]),
-            pair("ungrounded", "2026-11-08 共 1130 篇，另附一份很长的说明文字用于超过原文", "2026年11月7日 1,129 篇", vec![]),
+            pair(
+                "grounded",
+                "2026-11-07 共 1129 篇",
+                "2026年11月7日 1,129 篇",
+                vec![],
+            ),
+            pair(
+                "ungrounded",
+                "2026-11-08 共 1130 篇，另附一份很长的说明文字用于超过原文",
+                "2026年11月7日 1,129 篇",
+                vec![],
+            ),
             pair(
                 "applicability",
                 "2026-11-07",

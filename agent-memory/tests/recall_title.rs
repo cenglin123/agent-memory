@@ -179,15 +179,18 @@ fn opencode_title_only_hit_reads_back_and_short_name_is_found() {
     // the scan still answers the body.
     let short = exact(&config, SHORT_NAME, "oc", 20);
     let short_hits = hits_for(&short, "s-short");
-    assert_eq!(short_hits.len(), 1, "short title-only name must be found: {short}");
+    assert_eq!(
+        short_hits.len(),
+        1,
+        "short title-only name must be found: {short}"
+    );
     assert_eq!(
         short["source_status"][0]["status"], "ok",
         "a title hit must not leave the source `empty`: {short}"
     );
     assert_ref_reads_back(&config, &short_hits[0]);
     assert_eq!(
-        short["source_status"][0]["detail"]["exact"]["reason"],
-        "short_terms_fallback",
+        short["source_status"][0]["detail"]["exact"]["reason"], "short_terms_fallback",
         "the body is still answered by the scan: {short}"
     );
     assert_eq!(
@@ -209,10 +212,7 @@ fn codex_thread_title_is_searchable() {
     support::build_codex_rollout(
         &home,
         session,
-        &[
-            support::codex_meta(session),
-            support::codex_user(BODY),
-        ],
+        &[support::codex_meta(session), support::codex_user(BODY)],
     );
     support::build_session_index(
         &home.join("session_index.jsonl"),
@@ -298,9 +298,7 @@ fn dsh_session_title_event_is_searchable() {
     let mut bytes = Vec::new();
     for line in &lines {
         let text = format!("{line}\n");
-        bytes.extend_from_slice(
-            &zstd::stream::encode_all(text.as_bytes(), 3).expect("zstd frame"),
-        );
+        bytes.extend_from_slice(&zstd::stream::encode_all(text.as_bytes(), 3).expect("zstd frame"));
     }
     std::fs::write(dir.join("session.v4.jsonl.zstd"), bytes).unwrap();
     let cache = env.root("cache");
@@ -348,11 +346,7 @@ fn workbuddy_ai_title_record_is_searchable() {
     let cache = env.root("cache");
     let config = env.write_json(
         "workbuddy-title.json",
-        &config_value(
-            vec![source("wb", "workbuddy", &root)],
-            vec!["wb"],
-            &cache,
-        ),
+        &config_value(vec![source("wb", "workbuddy", &root)], vec!["wb"], &cache),
     );
     index_all(&load_config(&config).unwrap(), None, false).unwrap();
 
@@ -404,7 +398,11 @@ fn hermes_session_title_is_searchable() {
 
     let response = exact(&config, LONG_NAME, "hs", 10);
     let hits = hits_for(&response, "sess-title");
-    assert_eq!(hits.len(), 1, "hermes session title must answer: {response}");
+    assert_eq!(
+        hits.len(),
+        1,
+        "hermes session title must answer: {response}"
+    );
     assert_ref_reads_back(&config, &hits[0]);
 }
 
@@ -476,7 +474,10 @@ fn codex_thread_title_change_reaches_an_unchanged_rollout() {
         &config_value(vec![source("cx", "codex", &home)], vec!["cx"], &cache),
     );
     let parsed = load_config(&config).unwrap();
-    assert_eq!(first_report_status(&index_all(&parsed, None, false).unwrap()), "built");
+    assert_eq!(
+        first_report_status(&index_all(&parsed, None, false).unwrap()),
+        "built"
+    );
 
     // The rollout did not change: only the external thread title did.
     support::build_session_index(
@@ -501,7 +502,11 @@ fn codex_thread_title_change_reaches_an_unchanged_rollout() {
 
     // A round that really changed nothing still writes nothing.
     let unchanged = index_all(&parsed, None, false).unwrap();
-    assert_eq!(first_report_status(&unchanged), "unchanged", "{unchanged:?}");
+    assert_eq!(
+        first_report_status(&unchanged),
+        "unchanged",
+        "{unchanged:?}"
+    );
 }
 
 #[test]
@@ -544,7 +549,10 @@ fn claude_title_only_append_reaches_the_label_index() {
     lines.push(json!({
         "type": "ai-title", "aiTitle": format!("{LONG_NAME} 新 claude 标题"), "sessionId": session
     }));
-    let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
     writeln!(file, "{}", lines.last().unwrap()).unwrap();
     drop(file);
     let reports = index_all(&parsed, None, false).unwrap();
@@ -608,7 +616,10 @@ fn workbuddy_title_only_append_reaches_the_label_index() {
         "type": "ai-title", "aiTitle": format!("{LONG_NAME} 新 wb 标题"),
         "sessionId": session, "cwd": "C:/work"
     }));
-    let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
     writeln!(file, "{}", lines.last().unwrap()).unwrap();
     drop(file);
     let reports = index_all(&parsed, None, false).unwrap();
@@ -659,7 +670,11 @@ fn a_late_valid_label_is_not_lost_to_a_raw_scan_limit() {
             rusqlite::params![session_id, title, index as i64, index as i64],
         )
         .unwrap();
-        let ts = if index == 2000 { 2_000_000i64 } else { 1_000i64 };
+        let ts = if index == 2000 {
+            2_000_000i64
+        } else {
+            1_000i64
+        };
         conn.execute(
             "INSERT INTO session_message(id, session_id, seq, type, time_created, data) \
              VALUES (?1, ?2, 1, 'user', ?3, ?4)",
@@ -690,7 +705,11 @@ fn a_late_valid_label_is_not_lost_to_a_raw_scan_limit() {
         }),
     );
     let hits = results(&response);
-    assert_eq!(hits.len(), 1, "the one in-range label must be found: {response}");
+    assert_eq!(
+        hits.len(),
+        1,
+        "the one in-range label must be found: {response}"
+    );
     assert_eq!(session_of(&hits[0]), valid, "{response}");
     assert!(
         response["source_status"][0]["detail"]["exact"]["title_sessions_scanned"]
@@ -741,7 +760,11 @@ fn short_label_channel_returns_every_qualified_session() {
     let exact_response = exact(&config, SHORT_NAME, "oc", 100);
     let exact_detail = &exact_response["source_status"][0]["detail"]["exact"];
     assert_eq!(results(&exact_response).len(), 51, "{exact_response}");
-    assert_eq!(exact_detail["title_sessions"], json!(51), "{exact_response}");
+    assert_eq!(
+        exact_detail["title_sessions"],
+        json!(51),
+        "{exact_response}"
+    );
     assert!(
         exact_detail.get("title_sessions_clipped").is_none(),
         "there is no fixed session cap to clip: {exact_response}"
@@ -759,7 +782,8 @@ fn short_label_channel_returns_every_qualified_session() {
     );
     let hybrid_detail = &hybrid_response["source_status"][0]["detail"]["hybrid"];
     assert_eq!(
-        hybrid_detail["title_sessions"], json!(51),
+        hybrid_detail["title_sessions"],
+        json!(51),
         "hybrid must see every qualified short-label session: {hybrid_response}"
     );
     assert!(
@@ -944,7 +968,12 @@ fn title_channel_has_no_fixed_fifty_session_ceiling() {
         conn.execute(
             "INSERT INTO session_message(id, session_id, seq, type, time_created, data) \
              VALUES (?1, 's-59', ?2, 'user', ?3, ?4)",
-            rusqlite::params![format!("span-{ts}"), ts, ts, json!({"text": BODY}).to_string()],
+            rusqlite::params![
+                format!("span-{ts}"),
+                ts,
+                ts,
+                json!({"text": BODY}).to_string()
+            ],
         )
         .unwrap();
     }
@@ -984,9 +1013,15 @@ fn title_channel_has_no_fixed_fifty_session_ceiling() {
         10,
         "offset=50 must reach sessions 51..60: {second_page}"
     );
-    let sessions: std::collections::BTreeSet<&str> =
-        results(&second_page).iter().map(|hit| session_of(hit)).collect();
-    assert_eq!(sessions.len(), 10, "the page must not repeat a session: {second_page}");
+    let sessions: std::collections::BTreeSet<&str> = results(&second_page)
+        .iter()
+        .map(|hit| session_of(hit))
+        .collect();
+    assert_eq!(
+        sessions.len(),
+        10,
+        "the page must not repeat a session: {second_page}"
+    );
 }
 
 #[test]
@@ -1129,21 +1164,38 @@ fn scan_metadata_reads_real_message_role() {
             &config_value(vec![source("oc", "opencode", &root)], vec!["oc"], &cache),
         );
         let parsed = load_config(&config).unwrap();
-        index_all(&parsed, None, false).unwrap();
+        let reports = index_all(&parsed, None, false).unwrap();
+        assert_ne!(reports[0].status, "built", "{label}: {reports:?}");
         let user_index = search(
             &config,
             json!({"query": "auditneedle", "mode": "exact", "sources": ["oc"],
                    "roles": ["user"], "limit": 10}),
         );
-        assert!(results(&user_index).is_empty(), "{label} index user: {user_index}");
+        assert!(
+            results(&user_index).is_empty(),
+            "{label} index user: {user_index}"
+        );
         let assistant_index = search(
             &config,
             json!({"query": "auditneedle", "mode": "exact", "sources": ["oc"],
                    "roles": ["assistant"], "limit": 10}),
         );
-        assert_eq!(results(&assistant_index).len(), 1, "{label} index assistant");
+        assert_eq!(
+            results(&assistant_index).len(),
+            1,
+            "{label} index assistant"
+        );
 
-        std::fs::remove_file(index_path(&cache, "oc")).unwrap();
+        // These fixtures are outside the live index's SQLite-V2 coverage (the
+        // legacy root has no `opencode.db` at all), so no index is published
+        // and the exact path answers from the fallback scan on both sides of
+        // the removal. A staged generation also means a failed build leaves no
+        // `fts.sqlite` behind, so removing it is only meaningful when the file
+        // exists.
+        let index_file = index_path(&cache, "oc");
+        if index_file.exists() {
+            std::fs::remove_file(&index_file).unwrap();
+        }
         let user = search(
             &config,
             json!({"query": "auditneedle", "mode": "exact", "sources": ["oc"],
@@ -1383,7 +1435,11 @@ fn scan_metadata_marks_tool_channels_and_titleless_session_kind() {
             json!({"query": "auditneedle", "mode": "exact", "sources": ["oc"],
                    "roles": ["tool"], "limit": 10}),
         );
-        assert_eq!(results(&tool_role).len(), 1, "{suffix} tool role: {tool_role}");
+        assert_eq!(
+            results(&tool_role).len(),
+            1,
+            "{suffix} tool role: {tool_role}"
+        );
         let assistant_role = search(
             &config,
             json!({"query": "auditneedle", "mode": "exact", "sources": ["oc"],
@@ -1414,7 +1470,6 @@ fn scan_metadata_marks_tool_channels_and_titleless_session_kind() {
     std::fs::remove_file(index_path(&cache, "oc")).unwrap();
     check("fallback");
 }
-
 
 fn fallback_filter_config(env: &support::TestEnv) -> (PathBuf, PathBuf) {
     let root = env.root("oc-fallback-verify");
@@ -1499,10 +1554,7 @@ fn fallback_filters_keep_compliant_source_records() {
                     if state == "intact" && word == "auditneedle" {
                         assert_eq!(path, "index", "{state}/{word} actual path: {probe}");
                     } else {
-                        assert_eq!(
-                            path, "scan_fallback",
-                            "{state}/{word} actual path: {probe}"
-                        );
+                        assert_eq!(path, "scan_fallback", "{state}/{word} actual path: {probe}");
                     }
                 }
                 let assistant =
@@ -1541,9 +1593,15 @@ fn fallback_filters_keep_compliant_source_records() {
                     json!({"session_kinds": ["interactive"]}),
                 );
                 if mode == "exact" {
-                    assert_eq!(interactive, 65, "{state}/{mode}/{word} compliant session kind");
+                    assert_eq!(
+                        interactive, 65,
+                        "{state}/{mode}/{word} compliant session kind"
+                    );
                 } else {
-                    assert!(interactive >= 1, "{state}/{mode}/{word} compliant session kind");
+                    assert!(
+                        interactive >= 1,
+                        "{state}/{mode}/{word} compliant session kind"
+                    );
                 }
                 assert_eq!(
                     fallback_filter_count(
@@ -1570,7 +1628,6 @@ fn fallback_filters_keep_compliant_source_records() {
         }
     }
 }
-
 
 fn long_term_fixture(env: &support::TestEnv) -> (PathBuf, PathBuf, PathBuf) {
     let root = env.root("oc-long-filter");
@@ -1629,7 +1686,11 @@ fn long_term_fallback_honours_filters_when_the_index_is_missing() {
             "since": "1960-01-01T00:00:00Z", "limit": 10
         }),
     );
-    assert_eq!(results(&past).len(), 1, "a compliant hit must still return: {past}");
+    assert_eq!(
+        results(&past).len(),
+        1,
+        "a compliant hit must still return: {past}"
+    );
     assert_eq!(past["source_status"][0]["status"], "degraded", "{past}");
 
     for (key, value) in [
@@ -1735,7 +1796,6 @@ fn long_term_filter_does_not_downgrade_a_partial_scan() {
     );
 }
 
-
 fn one_session_source(
     env: &support::TestEnv,
     name: &str,
@@ -1787,8 +1847,7 @@ fn empty_kb_root(env: &support::TestEnv) -> PathBuf {
     let root = env.root("empty-kb");
     let scripts = root.join(".meta").join("scripts");
     std::fs::create_dir_all(&scripts).unwrap();
-    let stub = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/recall/kb_stub/ask.py");
+    let stub = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/recall/kb_stub/ask.py");
     std::fs::copy(stub, scripts.join("ask.py")).unwrap();
     root
 }
@@ -1810,7 +1869,11 @@ fn empty_kb_config(
 
 #[test]
 fn healthy_empty_sources_do_not_defeat_auto_time_order() {
-    for order in [&["a", "b", "empty"][..], &["b", "a", "empty"][..], &["empty", "a", "b"][..]] {
+    for order in [
+        &["a", "b", "empty"][..],
+        &["b", "a", "empty"][..],
+        &["empty", "a", "b"][..],
+    ] {
         let env = support::TestEnv::new();
         let a = one_session_source(&env, "oc-a", "a-01", 1_000, LONG_NAME, BODY);
         let b = one_session_source(&env, "oc-b", "b-01", 2_000, LONG_NAME, BODY);
@@ -1935,7 +1998,11 @@ fn title_role_filter_reaches_a_representative_past_sixty_four() {
                 "roles": ["user"], "limit": 10
             }),
         );
-        assert_eq!(hits_for(&user, "s-role-tail").len(), 1, "{mode} user: {user}");
+        assert_eq!(
+            hits_for(&user, "s-role-tail").len(),
+            1,
+            "{mode} user: {user}"
+        );
         assert_eq!(results(&user)[0]["role"], json!("user"), "{mode}: {user}");
     }
     let assistant = search(
@@ -1946,7 +2013,11 @@ fn title_role_filter_reaches_a_representative_past_sixty_four() {
         }),
     );
     assert_eq!(results(&assistant).len(), 1, "{assistant}");
-    assert_eq!(results(&assistant)[0]["role"], json!("assistant"), "{assistant}");
+    assert_eq!(
+        results(&assistant)[0]["role"],
+        json!("assistant"),
+        "{assistant}"
+    );
 }
 
 #[test]
@@ -2055,13 +2126,7 @@ fn two_character_title_role_filter_reaches_a_representative_past_sixty_four() {
     assert_eq!(results(&user)[0]["role"], json!("user"), "{user}");
 }
 
-
-fn many_title_sessions(
-    env: &support::TestEnv,
-    name: &str,
-    prefix: &str,
-    base_ts: i64,
-) -> PathBuf {
+fn many_title_sessions(env: &support::TestEnv, name: &str, prefix: &str, base_ts: i64) -> PathBuf {
     let root = env.root(name);
     let db = root.join("opencode.db");
     let conn = rusqlite::Connection::open(&db).unwrap();
@@ -2208,7 +2273,6 @@ fn auto_time_order_uses_each_source_effective_mode() {
     }
 }
 
-
 fn double_hit_fixture(env: &support::TestEnv) -> (PathBuf, PathBuf) {
     let root = env.root("oc-double");
     let db = root.join("opencode.db");
@@ -2285,7 +2349,10 @@ fn short_filters_apply_when_the_index_is_missing_or_corrupt() {
             "since": "2099-01-01T00:00:00Z"
         }),
     );
-    assert!(results(&missing).is_empty(), "missing index must not leak: {missing}");
+    assert!(
+        results(&missing).is_empty(),
+        "missing index must not leak: {missing}"
+    );
     assert_ne!(
         missing["source_status"][0]["detail"]["reason"],
         json!("short_terms_unfiltered"),
@@ -2307,7 +2374,10 @@ fn short_filters_apply_when_the_index_is_missing_or_corrupt() {
             "since": "2099-01-01T00:00:00Z"
         }),
     );
-    assert!(results(&corrupt).is_empty(), "corrupt label index must not leak: {corrupt}");
+    assert!(
+        results(&corrupt).is_empty(),
+        "corrupt label index must not leak: {corrupt}"
+    );
     assert_eq!(
         corrupt["source_status"][0]["detail"]["exact"]["cause"]
             .as_str()
@@ -2359,7 +2429,6 @@ fn short_filter_does_not_downgrade_a_partial_scan() {
     );
 }
 
-
 #[test]
 fn short_fallback_respects_since_and_explains_the_empty_page() {
     let env = support::TestEnv::new();
@@ -2383,7 +2452,10 @@ fn short_fallback_respects_since_and_explains_the_empty_page() {
             "since": "2099-01-01T00:00:00Z"
         }),
     );
-    assert!(results(&future).is_empty(), "future since must exclude the hit: {future}");
+    assert!(
+        results(&future).is_empty(),
+        "future since must exclude the hit: {future}"
+    );
     assert_ne!(
         future["source_status"][0]["status"], "ok",
         "a filtered-empty page must not claim ok: {future}"
@@ -2405,7 +2477,11 @@ fn short_fallback_respects_since_and_explains_the_empty_page() {
             "since": "2000-01-01T00:00:00Z"
         }),
     );
-    assert_eq!(results(&past).len(), 1, "past since must keep the hit: {past}");
+    assert_eq!(
+        results(&past).len(),
+        1,
+        "past since must keep the hit: {past}"
+    );
     assert_eq!(past["source_status"][0]["status"], "ok", "{past}");
 
     // The long-term index path already obeyed the filter; keep it as contrast.
@@ -2459,7 +2535,11 @@ fn short_fallback_refuses_role_filters_it_cannot_prove() {
             "roles": ["user"]
         }),
     );
-    assert_eq!(results(&role).len(), 1, "compliant role must survive: {role}");
+    assert_eq!(
+        results(&role).len(),
+        1,
+        "compliant role must survive: {role}"
+    );
     assert_eq!(role["source_status"][0]["status"], "ok", "{role}");
     assert_ne!(
         role["source_status"][0]["detail"]["reason"],
@@ -2482,7 +2562,11 @@ fn short_fallback_refuses_role_filters_it_cannot_prove() {
             "kinds": ["text"]
         }),
     );
-    assert_eq!(results(&kinds).len(), 1, "compliant kind must survive: {kinds}");
+    assert_eq!(
+        results(&kinds).len(),
+        1,
+        "compliant kind must survive: {kinds}"
+    );
     let wrong_kind = search(
         &config,
         json!({
@@ -2538,4 +2622,3 @@ fn a_half_migrated_index_is_reported_and_recovers() {
         1
     );
 }
-

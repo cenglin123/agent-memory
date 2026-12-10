@@ -113,11 +113,9 @@ pub fn rewrite_keep_len(path: &Path, bytes: &[u8]) {
 pub fn meta_counts(config: &RecallConfig, source_id: &str) -> Option<(u64, i64)> {
     let root = config.cache_root.as_deref()?;
     let path = agent_memory::recall::fulltext::index_path(Path::new(root), source_id);
-    let conn = rusqlite::Connection::open_with_flags(
-        &path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .ok()?;
+    let conn =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()?;
     let meta = agent_memory::recall::fulltext::IndexMeta::load(&conn)
         .ok()
         .flatten()?;
@@ -182,7 +180,11 @@ pub fn assert_equivalent(left: &RecallConfig, right: &RecallConfig, what: &str) 
     // `newest_unit_ts` is **monotone per index** (it never goes backwards, see
     // `finish_counts`), so the increment must be at least a rebuild's value —
     // a deleted newest row legitimately leaves the increment higher.
-    for source in left.sources.iter().filter(|source| source.kind.is_indexable()) {
+    for source in left
+        .sources
+        .iter()
+        .filter(|source| source.kind.is_indexable())
+    {
         let a = meta_counts(left, &source.source_id);
         let b = meta_counts(right, &source.source_id);
         if a.is_none() && b.is_none() {

@@ -254,10 +254,7 @@ fn snippet_bounds(text: &str, first_byte: usize, hit_len: usize, limit: usize) -
     // Prefer a line boundary for the window end when one exists inside the
     // window (long single lines keep the byte cut instead).
     if end < bytes.len() && end > hit_end {
-        if let Some(index) = bytes[hit_end..end]
-            .iter()
-            .rposition(|byte| *byte == b'\n')
-        {
+        if let Some(index) = bytes[hit_end..end].iter().rposition(|byte| *byte == b'\n') {
             end = hit_end + index + 1;
         }
     }
@@ -333,12 +330,18 @@ mod tests {
             ("beforeword", at("beforeword"), true),
             ("midword", at("midword"), false),
             ("afterword", at("afterword"), true),
-            ("-----END RSA PRIVATE KEY-----", at("-----END RSA PRIVATE KEY-----"), false),
+            (
+                "-----END RSA PRIVATE KEY-----",
+                at("-----END RSA PRIVATE KEY-----"),
+                false,
+            ),
         ];
         for (needle, first_byte, visible) in cases {
             let (display, _) = snippet(&text, first_byte, needle.len().min(limit), limit);
             assert!(
-                !display.contains("BEGIN") && !display.contains("END RSA") && !display.contains("AAAA"),
+                !display.contains("BEGIN")
+                    && !display.contains("END RSA")
+                    && !display.contains("AAAA"),
                 "the key body must not survive the window: {display:?}"
             );
             if visible {
@@ -381,7 +384,11 @@ mod tests {
         ];
         let limit = 40;
         for (secret, mask) in secret_cases {
-            let text = format!("beforeword{} {secret} {}afterword", "x".repeat(100), "y".repeat(100));
+            let text = format!(
+                "beforeword{} {secret} {}afterword",
+                "x".repeat(100),
+                "y".repeat(100)
+            );
             let start = text.find(secret).unwrap();
             let end = start + secret.len();
             // Window well before, well after, inside, and sitting on the tail.
@@ -408,7 +415,10 @@ mod tests {
     fn snippet_is_centered_on_the_hit_and_always_visible() {
         let text = "one\ntwo\nthree\nfour\n";
         let (short, truncated) = snippet(text, 4, 3, 8); // hit "two"
-        assert!(short.contains("two"), "snippet must contain the hit: {short:?}");
+        assert!(
+            short.contains("two"),
+            "snippet must contain the hit: {short:?}"
+        );
         assert!(
             short.starts_with("one"),
             "a short line window keeps the preceding context: {short:?}"

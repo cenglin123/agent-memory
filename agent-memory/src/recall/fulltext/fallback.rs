@@ -56,11 +56,10 @@ use crate::recall::providers::dsh;
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::cell::OnceCell;
-use std::sync::Arc;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Cache schema of the composed inventory (`current.json`).
 pub const INVENTORY_SCHEMA: &str = "agent-memory/archive-inventory@1";
@@ -126,33 +125,95 @@ struct InventoryFile {
     groups: Vec<CarrierGroup>,
 }
 
-/// Manifest-set fingerprint: manifests are append-only and uniquely identified
-/// by their `capture_id`, so the sorted id set identifies the evidence set
-/// without parsing object bytes.
-fn manifest_set_fingerprint_from_names(names: &[String]) -> String {
-    let mut names: Vec<&str> = names.iter().map(String::as_str).collect();
-    names.sort();
-    names.dedup();
-    sha256_hex(names.join("\n").as_bytes())
+/// Manifest-set fingerprint: hashes the effective access domain together with
+/// every committed manifest file's name and exact bytes (no JSON parsing), so
+/// revising a manifest under its existing name or changing the access domain
+/// always invalidates cached inventory and zero-write probes (`W1-F3`).
+fn manifest_set_fingerprint(domain: &str, entries: &[(String, PathBuf)]) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"fallback-inventory-v2\0");
+    hasher.update(domain.as_bytes());
+    hasher.update(b"\0");
+    for (name, path) in entries {
+        hasher.update(name.as_bytes());
+        hasher.update(b"\0");
+        let bytes = std::fs::read(path)
+            .map_err(|error| format!("manifest {} unreadable: {error}", path.display()))?;
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
+        hasher.update(b"\0");
+    }
+    Ok(crate::recall::hash::hex_lookup(&hasher.finalize()))
 }
 
-/// Content fingerprint of one carrier group's selected evidence (which
-/// manifests carry it, which objects they reference).
-fn group_fingerprint(selected: &[&Manifest]) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    for manifest in selected {
-        let objects: Vec<&str> = manifest.objects.iter().map(|o| o.sha256.as_str()).collect();
-        parts.push(format!(
-            "{}|{}|{}|{}|{}|{}",
-            manifest.capture_id,
-            manifest.source.generation,
-            manifest.source.range_start,
-            manifest.source.carrier.as_deref().unwrap_or(""),
-            manifest.records.len(),
-            objects.join(",")
-        ));
+/// Content and effective-access fingerprint of one carrier group's evidence.
+///
+/// Includes the effective access domain, every manifest's records/objects and
+/// access labels, and each referenced object's global domain visibility under
+/// strictest-intersection (`batch.access`), so narrowing access on any manifest
+/// invalidates cached groups, mirrors, and `archive_sessions` registrations.
+fn group_fingerprint(
+    selected: &[&Manifest],
+    all_group: &[&Manifest],
+    batch: &EvidenceBatch<'_>,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"fallback-group-v2\0");
+    hasher.update(batch.domain.as_bytes());
+    hasher.update(b"\0");
+    let kind = selected
+        .last()
+        .map(|manifest| manifest.source.kind.as_str())
+        .unwrap_or("");
+    let covered: &[&Manifest] = if kind == "sqlite" {
+        all_group
+    } else {
+        selected
+    };
+    for manifest in covered {
+        hasher.update(manifest.capture_id.as_bytes());
+        hasher.update(b"\x1f");
+        hasher.update(manifest.source.generation.to_le_bytes());
+        hasher.update(manifest.source.range_start.to_le_bytes());
+        hasher.update(manifest.source.carrier.as_deref().unwrap_or("").as_bytes());
+        hasher.update(b"\x1f");
+        hasher.update((manifest.records.len() as u64).to_le_bytes());
+        for record in &manifest.records {
+            hasher.update(record.sha256.as_bytes());
+            hasher.update(b":");
+            let mut access: Vec<&str> = record.access.iter().map(String::as_str).collect();
+            access.sort_unstable();
+            access.dedup();
+            for label in access {
+                hasher.update(label.as_bytes());
+                hasher.update(b",");
+            }
+            hasher.update(b"\x1e");
+        }
+        hasher.update(b"\x1f");
+        for object in &manifest.objects {
+            hasher.update(object.sha256.as_bytes());
+            hasher.update(b":");
+            let mut access: Vec<&str> = object.access.iter().map(String::as_str).collect();
+            access.sort_unstable();
+            access.dedup();
+            for label in access {
+                hasher.update(label.as_bytes());
+                hasher.update(b",");
+            }
+            let globally_visible = batch
+                .access
+                .get(&object.sha256)
+                .map(|allowed| allowed.contains(batch.domain))
+                .unwrap_or(false);
+            hasher.update(if globally_visible { b"1" } else { b"0" });
+            hasher.update(b"\x1e");
+        }
+        hasher.update(b"\n");
     }
-    sha256_hex(parts.join("\n").as_bytes())
+    crate::recall::hash::hex_lookup(&hasher.finalize())
 }
 
 /// The evidence selection of the Archive provider, mirrored here: a whole-file
@@ -200,6 +261,9 @@ pub(crate) struct EvidenceSnapshot {
     /// The archive's shared manifest snapshot (parsed once per change, never
     /// per object read).
     manifests: Arc<crate::archive::ManifestSnapshot>,
+    /// Strictest per-object intersection of that snapshot: a **pre-filter** and
+    /// a fingerprint input, never the authorization for a byte (`W1-F27`; see
+    /// [`EvidenceBatch::read_object`]).
     access: BTreeMap<String, BTreeSet<String>>,
 }
 
@@ -213,8 +277,8 @@ impl EvidenceSnapshot {
 
 /// A reader over one [`EvidenceSnapshot`] and the archive that produced it.
 pub(crate) struct EvidenceBatch<'a> {
-    pub archive: &'a Archive,
-    pub manifests: &'a [Manifest],
+    pub(crate) archive: &'a Archive,
+    pub(crate) manifests: &'a [Manifest],
     access: &'a BTreeMap<String, BTreeSet<String>>,
     domain: &'a str,
 }
@@ -236,6 +300,14 @@ impl<'a> EvidenceBatch<'a> {
     /// The same fail-closed predicate as `ReadHandle::read_object` (strictest
     /// intersection over every committed reference; empty or unreferenced
     /// deny), evaluated against the snapshot.
+    ///
+    /// The snapshot's access map is a **pre-filter only** (`W1-F27`): it comes
+    /// from a stamp-keyed parse, and every stamp field — size, mtime, creation
+    /// time, NTFS change time, file index — can be restored by anyone who can
+    /// write a manifest. A denial from the map is therefore final (fail-closed,
+    /// no I/O), but an allow is not: the bytes are authorized by the archive's
+    /// content-verified decision, which re-reads and re-hashes the manifests
+    /// that decide it before a single byte is returned.
     pub fn read_object(&self, sha256: &str) -> Result<Vec<u8>, crate::archive::ArchiveError> {
         let Some(allowed) = self.access.get(sha256) else {
             return Err(crate::archive::ArchiveError::AccessDenied(format!(
@@ -248,7 +320,9 @@ impl<'a> EvidenceBatch<'a> {
                 self.domain
             )));
         }
-        self.archive.read_object_bytes(sha256)
+        // Verified readback: `object_accessible` re-reads and re-hashes the
+        // deciding manifests, then the object is read and hash-checked.
+        self.archive.reader(self.domain).read_object(sha256)
     }
 
     pub fn read_objects(
@@ -282,7 +356,7 @@ pub struct FallbackContext {
     /// The manifest snapshot of this run, loaded on first need and reused by
     /// the inventory derivation and every carrier rebuild (one manifest parse
     /// per source build, never one per carrier).
-    snapshot: OnceCell<Result<EvidenceSnapshot, String>>,
+    snapshot: OnceLock<Result<EvidenceSnapshot, String>>,
     /// Preparation failure (reported as `detail.archive.status = "failed"`).
     error: Option<String>,
 }
@@ -319,7 +393,7 @@ impl FallbackContext {
             fingerprint: String::new(),
             inventory: None,
             archive: None,
-            snapshot: OnceCell::new(),
+            snapshot: OnceLock::new(),
             error: None,
         };
         context.load();
@@ -338,17 +412,23 @@ impl FallbackContext {
                 return;
             }
         };
-        // Change detection is a directory listing: manifest file names embed
-        // the unique capture id and are append-only, so no manifest body is
-        // parsed unless the evidence set actually changed (rework 3).
-        let names = match archive.manifest_names() {
-            Ok(names) => names,
+        // Change detection hashes the effective access domain plus every
+        // committed manifest's name and exact bytes (no JSON parsing), so
+        // revised manifests or domain changes always invalidate cached state.
+        let entries = match archive.manifest_entries() {
+            Ok(entries) => entries,
             Err(error) => {
                 self.error = Some(error.to_string());
                 return;
             }
         };
-        self.fingerprint = manifest_set_fingerprint_from_names(&names);
+        self.fingerprint = match manifest_set_fingerprint(&self.domain, &entries) {
+            Ok(fingerprint) => fingerprint,
+            Err(error) => {
+                self.error = Some(error);
+                return;
+            }
+        };
         self.archive = Some(archive);
         let derived = self.derive_inventory();
         match derived {
@@ -463,7 +543,7 @@ impl FallbackContext {
         let mut groups: Vec<CarrierGroup> = Vec::new();
         for (path, group) in &by_source {
             let selected = select_group_manifests(group);
-            let group_fp = group_fingerprint(&selected);
+            let group_fp = group_fingerprint(&selected, group, &batch);
             let provider = selected
                 .last()
                 .map(|manifest| manifest.provider.clone())
@@ -482,10 +562,11 @@ impl FallbackContext {
                 continue;
             }
             let extracted = match kind.as_str() {
-                "sqlite" => extract_sqlite_group(&batch, path)
-                    .map(|(sessions, baseline_digest, capture_seq)| {
+                "sqlite" => extract_sqlite_group(&batch, path).map(
+                    |(sessions, baseline_digest, capture_seq)| {
                         (sessions, false, baseline_digest, capture_seq)
-                    }),
+                    },
+                ),
                 "jsonl_file" | "whole_file" | "compressed_jsonl_file" => {
                     extract_jsonl_group(&batch, &selected)
                         .map(|(sessions, needs_infer)| (sessions, needs_infer, String::new(), 0u64))
@@ -557,11 +638,8 @@ impl FallbackContext {
 /// The composed inventory file, when it describes this exact evidence set.
 fn load_cached_inventory(cache_root: Option<&Path>, fingerprint: &str) -> Option<InventoryFile> {
     let cache_root = cache_root?;
-    let path = crate::cache_store::join_checked(
-        cache_root,
-        &["archive-inventory", "current.json"],
-    )
-    .ok()?;
+    let path = crate::cache_store::join_checked(cache_root, &["archive-inventory", "current.json"])
+        .ok()?;
     let state: InventoryFile = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
     if state.fingerprint == fingerprint
         && state.rule_version == super::FALLBACK_RULE_VERSION
@@ -918,10 +996,7 @@ fn empty_carrier_reason(units: u64) -> Option<&'static str> {
 /// rows, captured **before** cleanup. Live-first keeps this at 0; a non-zero
 /// value is a dual-origin session the pass then cleans up (reported, never
 /// silently ignored).
-fn duplicate_origin_sessions(
-    live: &BTreeSet<String>,
-    registered_before: &BTreeSet<String>,
-) -> u64 {
+fn duplicate_origin_sessions(live: &BTreeSet<String>, registered_before: &BTreeSet<String>) -> u64 {
     registered_before.intersection(live).count() as u64
 }
 
@@ -1072,6 +1147,333 @@ fn rebuild_group_bytes(batch: &EvidenceBatch<'_>, group: &CarrierGroup) -> Resul
     rebuild_jsonl_bytes(batch, &selected)
 }
 
+// ---------------------------------------------------------------------------
+// Unchanged-round reports (read-only probe path)
+// ---------------------------------------------------------------------------
+
+/// One wanted session's work, decided from raw registry rows. The exact
+/// [`archive_work`] rule without a `Writer`: the unchanged probe opens the index
+/// read-only and never builds one.
+enum RawWork {
+    Pending,
+    SkippedEmpty,
+    Present,
+}
+
+/// The registry row of one session, read from an arbitrary (read-only ok)
+/// connection. Same columns [`Writer::archive_session_state`] answers.
+fn raw_registration(
+    conn: &rusqlite::Connection,
+    session: &str,
+) -> Result<Option<(Option<String>, Option<i64>, Option<String>)>, String> {
+    use rusqlite::OptionalExtension;
+    conn.query_row(
+        "SELECT rule_version, projected_units, carrier_fingerprint \
+         FROM archive_sessions WHERE session_id = ?1",
+        [session],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .optional()
+    .map_err(|error| error.to_string())
+}
+
+/// The [`archive_work`] decision for one session, read from raw rows.
+fn raw_archive_work(
+    conn: &rusqlite::Connection,
+    session: &str,
+    current_fingerprint: &str,
+) -> Result<RawWork, String> {
+    let Some((rule_version, units, carrier_fingerprint)) = raw_registration(conn, session)? else {
+        return Ok(RawWork::Pending);
+    };
+    if rule_version.as_deref() != Some(super::FALLBACK_RULE_VERSION) {
+        return Ok(RawWork::Pending);
+    }
+    // A registration without, or with a different, carrier fingerprint was
+    // written against other evidence: re-read it.
+    match carrier_fingerprint.as_deref() {
+        Some(recorded) if !recorded.is_empty() && recorded == current_fingerprint => {}
+        _ => return Ok(RawWork::Pending),
+    }
+    // Same normalization `ArchiveRegistration::projected_units` applies.
+    match units.map(|value| value.max(0)) {
+        Some(0) => Ok(RawWork::SkippedEmpty),
+        Some(_) => {
+            let present: i64 = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM doc_keys WHERE session_id = ?1 AND origin = 'archive')",
+                    [session],
+                    |row| row.get(0),
+                )
+                .map_err(|error| error.to_string())?;
+            if present != 0 {
+                Ok(RawWork::Present)
+            } else {
+                Ok(RawWork::Pending)
+            }
+        }
+        // A registration written before the columns existed.
+        None => Ok(RawWork::Pending),
+    }
+}
+
+/// Sessions the registry holds (`Writer::archive_sessions` against a raw
+/// connection).
+fn raw_archive_sessions(conn: &rusqlite::Connection) -> Result<BTreeSet<String>, String> {
+    let mut statement = conn
+        .prepare("SELECT session_id FROM archive_sessions")
+        .map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|error| error.to_string())?;
+    let mut out = BTreeSet::new();
+    for row in rows {
+        out.insert(row.map_err(|error| error.to_string())?);
+    }
+    Ok(out)
+}
+
+/// The zero-row registration tally (`Writer::archive_unretrievable_counts`
+/// against a raw connection).
+fn raw_unretrievable_counts(conn: &rusqlite::Connection) -> Result<BTreeMap<String, u64>, String> {
+    let mut statement = conn
+        .prepare(
+            "SELECT COALESCE(unretrievable_reason, 'unknown'), COUNT(*) \
+             FROM archive_sessions WHERE COALESCE(projected_units, 0) = 0 \
+             GROUP BY 1",
+        )
+        .map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
+        })
+        .map_err(|error| error.to_string())?;
+    let mut out = BTreeMap::new();
+    for row in rows {
+        let (reason, count) = row.map_err(|error| error.to_string())?;
+        out.insert(reason, count);
+    }
+    Ok(out)
+}
+
+/// Decide a whole wanted set read-only. `Err(())` means the pass would have had
+/// work to do (`Pending`) and the caller must run the normal, writable round.
+fn raw_partition(
+    conn: &rusqlite::Connection,
+    sessions: &BTreeSet<String>,
+    fingerprints: &BTreeMap<String, BTreeSet<String>>,
+    skipped: &mut BTreeSet<String>,
+) -> Result<(), ()> {
+    for session in sessions {
+        let current = carrier_fingerprint_for(fingerprints, session);
+        match raw_archive_work(conn, session, &current).map_err(|_| ())? {
+            RawWork::Pending => return Err(()),
+            RawWork::SkippedEmpty => {
+                skipped.insert(session.clone());
+            }
+            RawWork::Present => {}
+        }
+    }
+    Ok(())
+}
+
+impl FallbackContext {
+    /// The archive report an **unchanged** round produces, computed without a
+    /// write transaction.
+    ///
+    /// `Ok(None)` means the pass would have had work to do (a registration to
+    /// drop, a session to project) and the caller must run the normal round.
+    /// Every other outcome is byte-for-byte what [`apply_opencode`] reports on
+    /// an index it has nothing to change.
+    pub fn unchanged_report_opencode(
+        &self,
+        conn: &rusqlite::Connection,
+        source: &SourceConfig,
+        live_sessions: &BTreeSet<String>,
+        unit_backed: &BTreeSet<String>,
+    ) -> Result<Option<Report>, String> {
+        if !self.available() {
+            let mut report = Report::new();
+            report.reason = self.error.clone();
+            return Ok(Some(report));
+        }
+        let groups = self.groups_for("opencode");
+        let db_path = match source.db.as_deref() {
+            Some(value) => PathBuf::from(value),
+            None => Path::new(&source.root).join("opencode.db"),
+        };
+        let Some(group) = select_sqlite_group(&groups, &db_path) else {
+            let mut report = Report::new();
+            report.carriers_skipped = groups.len() as u64;
+            report.reason = Some("no matching archived sqlite source".to_string());
+            return Ok(Some(report));
+        };
+        let wanted: BTreeSet<String> = group
+            .sessions
+            .iter()
+            .filter(|session| !live_sessions.contains(*session))
+            .cloned()
+            .collect();
+        let registered = raw_archive_sessions(conn)?;
+        if registered.difference(&wanted).next().is_some() {
+            // Registrations to drop: writes, so not an unchanged round.
+            return Ok(None);
+        }
+        let fingerprints = session_fingerprints(std::iter::once((&group, &group.sessions)));
+        let mut skipped = BTreeSet::new();
+        if raw_partition(conn, &wanted, &fingerprints, &mut skipped).is_err() {
+            // A session the registry does not fully cover: the writable round
+            // would project it.
+            return Ok(None);
+        }
+        let mut report = Report::new();
+        report.skipped_registered_empty = skipped.len() as u64;
+        report.live_metadata_only = live_sessions.difference(unit_backed).count() as u64;
+        report.duplicate_sessions = registered.intersection(unit_backed).count() as u64;
+        report.unretrievable = raw_unretrievable_counts(conn)?;
+        report.archive_only_sessions = registered.len() as u64;
+        Ok(Some(report))
+    }
+
+    /// [`FallbackContext::unchanged_report_opencode`] for the DSH carriers (see
+    /// [`apply_dsh`] for the mapping it mirrors).
+    pub fn unchanged_report_dsh(
+        &self,
+        conn: &rusqlite::Connection,
+        live_sessions: &BTreeSet<String>,
+    ) -> Result<Option<Report>, String> {
+        if !self.available() {
+            let mut report = Report::new();
+            report.reason = self.error.clone();
+            return Ok(Some(report));
+        }
+        let mut report = Report::new();
+        let mut carriers: Vec<(String, CarrierGroup, BTreeSet<String>)> = Vec::new();
+        let mut wanted: BTreeSet<String> = BTreeSet::new();
+        for group in self.groups_for("dsh") {
+            // The generation carrier is a capture fact (`source.carrier`); a
+            // group without one is not readable evidence.
+            let Some(rel) = group.carrier.clone() else {
+                report.carriers_skipped += 1;
+                continue;
+            };
+            if group.sessions.is_empty() {
+                report.carriers_skipped += 1;
+                continue;
+            }
+            let missing: BTreeSet<String> = group
+                .sessions
+                .iter()
+                .filter(|session| !live_sessions.contains(*session))
+                .cloned()
+                .collect();
+            for session in &missing {
+                wanted.insert(session.clone());
+            }
+            carriers.push((rel, group, missing));
+        }
+        let registered = raw_archive_sessions(conn)?;
+        if registered.difference(&wanted).next().is_some() {
+            return Ok(None);
+        }
+        let fingerprints = session_fingerprints(
+            carriers
+                .iter()
+                .map(|(_, group, _)| (group, &group.sessions)),
+        );
+        let mut skipped = BTreeSet::new();
+        for (_, _, missing) in &carriers {
+            if raw_partition(conn, missing, &fingerprints, &mut skipped).is_err() {
+                return Ok(None);
+            }
+        }
+        report.skipped_registered_empty = skipped.len() as u64;
+        report.duplicate_sessions = registered.intersection(live_sessions).count() as u64;
+        report.unretrievable = raw_unretrievable_counts(conn)?;
+        report.archive_only_sessions = registered.len() as u64;
+        Ok(Some(report))
+    }
+
+    /// [`FallbackContext::unchanged_report_opencode`] for the Claude Code /
+    /// Codex JSONL carriers: the same carrier mapping, fingerprinting and
+    /// registry decisions [`apply_jsonl`] performs, read-only.
+    pub fn unchanged_report_jsonl(
+        &self,
+        conn: &rusqlite::Connection,
+        source: &SourceConfig,
+        live_sessions: &BTreeSet<String>,
+    ) -> Result<Option<Report>, String> {
+        if !self.available() {
+            let mut report = Report::new();
+            report.reason = self.error.clone();
+            return Ok(Some(report));
+        }
+        let provider = match source.kind {
+            SourceKind::ClaudeCode => "claude",
+            SourceKind::Codex => "codex",
+            _ => return Ok(Some(Report::new())),
+        };
+        let mut report = Report::new();
+        let mut carriers: Vec<(String, CarrierGroup, BTreeSet<String>, BTreeSet<String>)> =
+            Vec::new();
+        let mut wanted: BTreeSet<String> = BTreeSet::new();
+        for group in self.groups_for(provider) {
+            let Some(rel) = carrier_rel(&source.root, &group.path, &group.kind) else {
+                report.carriers_skipped += 1;
+                continue;
+            };
+            if provider == "claude" && rel.split(['/', '\\']).last() == Some("journal.jsonl") {
+                report.carriers_skipped += 1;
+                continue;
+            }
+            let mut sessions = group.sessions.clone();
+            if group.needs_infer {
+                if let Some(inferred) =
+                    crate::recall::providers::claude_code::infer_session_id(&rel)
+                {
+                    sessions.insert(inferred);
+                }
+            }
+            if provider == "codex" && sessions.is_empty() {
+                if let Some(inferred) =
+                    crate::providers::codex::infer_session_id_from_filename(Path::new(&rel))
+                {
+                    sessions.insert(inferred);
+                }
+            }
+            let missing: BTreeSet<String> = sessions
+                .iter()
+                .filter(|session| !live_sessions.contains(*session))
+                .cloned()
+                .collect();
+            for session in &missing {
+                wanted.insert(session.clone());
+            }
+            carriers.push((rel, group, missing, sessions));
+        }
+        let registered = raw_archive_sessions(conn)?;
+        if registered.difference(&wanted).next().is_some() {
+            return Ok(None);
+        }
+        let fingerprints = session_fingerprints(
+            carriers
+                .iter()
+                .map(|(_, group, _, sessions)| (group, sessions)),
+        );
+        let mut skipped = BTreeSet::new();
+        for (_, _, missing, _) in &carriers {
+            if raw_partition(conn, missing, &fingerprints, &mut skipped).is_err() {
+                return Ok(None);
+            }
+        }
+        report.skipped_registered_empty = skipped.len() as u64;
+        report.duplicate_sessions = registered.intersection(live_sessions).count() as u64;
+        report.unretrievable = raw_unretrievable_counts(conn)?;
+        report.archive_only_sessions = registered.len() as u64;
+        Ok(Some(report))
+    }
+}
+
 /// Apply the fallback for a Claude Code / Codex source after its live scan.
 pub(super) fn apply_jsonl(
     context: &FallbackContext,
@@ -1089,9 +1491,7 @@ pub(super) fn apply_jsonl(
         SourceKind::Codex => "codex",
         _ => return Ok(report),
     };
-    let live_sessions = writer
-        .live_sessions()
-        .map_err(|error| error.to_string())?;
+    let live_sessions = writer.live_sessions().map_err(|error| error.to_string())?;
     let registered = writer
         .archive_sessions()
         .map_err(|error| error.to_string())?;
@@ -1173,6 +1573,20 @@ pub(super) fn apply_jsonl(
         )?);
     }
     report.skipped_registered_empty += skipped.len() as u64;
+
+    // Clear previously projected archive rows for sessions whose evidence or
+    // access fingerprint changed so stale rows from superseded manifests never
+    // survive beside the refreshed projection (`W1-F3`).
+    let mut cleared_pending: BTreeSet<String> = BTreeSet::new();
+    for pending in &pending_by_carrier {
+        for session in pending {
+            if cleared_pending.insert(session.clone()) {
+                writer
+                    .remove_archive_session(session)
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+    }
 
     // Rebuild carriers that still have wanted sessions without rows. A
     // wanted session's evidence is frozen, so known-present rows are reused
@@ -1260,7 +1674,6 @@ pub(super) fn apply_opencode(
     let registered = writer
         .archive_sessions()
         .map_err(|error| error.to_string())?;
-
     // The archived SQLite evidence this live database was captured from: the
     // group whose recorded path is this database, or the only one there is.
     let db_path = match source.db.as_deref() {
@@ -1269,6 +1682,15 @@ pub(super) fn apply_opencode(
     };
     let groups = context.groups_for("opencode");
     let Some(group) = select_sqlite_group(&groups, &db_path) else {
+        for session in &registered {
+            writer
+                .remove_archive_session(session)
+                .map_err(|error| error.to_string())?;
+            writer
+                .forget_archive_session(session)
+                .map_err(|error| error.to_string())?;
+            report.removed += 1;
+        }
         report.carriers_skipped += groups.len() as u64;
         report.reason = Some("no matching archived sqlite source".to_string());
         return Ok(report);
@@ -1305,6 +1727,9 @@ pub(super) fn apply_opencode(
         };
         let index = MirrorReader::open(&mirror).map_err(|error| error.to_string())?;
         for session in &pending {
+            writer
+                .remove_archive_session(session)
+                .map_err(|error| error.to_string())?;
             if !index.has_session(session) {
                 // Unknown to the evidence (stale inventory): forget the entry
                 // so the next inventory refresh decides again.
@@ -1340,9 +1765,11 @@ pub(super) fn apply_opencode(
     // archive gaps and are never projected. Count them against the unit-backed
     // live set (`live_sessions` above is the richer live set, which already
     // includes them).
-    let live_named = writer
-        .opencode_live_sessions()
-        .map_err(|error| error.to_string())?;
+    //
+    // Both sets are the ones computed at the top of the pass: none of the work
+    // above adds or removes a `live` row or a `sessions` row (archive rows and
+    // registry entries only), so recomputing them was two identical scans.
+    let live_named = live_sessions.clone();
     let unit_backed = writer.live_sessions().map_err(|error| error.to_string())?;
     report.live_metadata_only = live_named.difference(&unit_backed).count() as u64;
 
@@ -1371,9 +1798,7 @@ pub(super) fn apply_dsh(
         report.reason = context.error.clone();
         return Ok(report);
     }
-    let live_sessions = writer
-        .live_sessions()
-        .map_err(|error| error.to_string())?;
+    let live_sessions = writer.live_sessions().map_err(|error| error.to_string())?;
     let registered = writer
         .archive_sessions()
         .map_err(|error| error.to_string())?;
@@ -1426,6 +1851,11 @@ pub(super) fn apply_dsh(
         let pending = partition_archive_work(writer, missing, &fingerprints, &mut skipped)?;
         if pending.is_empty() {
             continue;
+        }
+        for session in &pending {
+            writer
+                .remove_archive_session(session)
+                .map_err(|error| error.to_string())?;
         }
         if batch.is_none() {
             batch = Some(context.batch()?);
@@ -1503,7 +1933,10 @@ fn select_sqlite_group(groups: &[CarrierGroup], db_path: &Path) -> Option<Carrie
         let key = group.path.replace('/', "\\").to_ascii_lowercase();
         normalized.insert(key, group);
     }
-    let candidates = [db_path.to_string_lossy().replace('/', "\\").to_ascii_lowercase()];
+    let candidates = [db_path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase()];
     for candidate in candidates {
         if let Some(group) = normalized.get(&candidate) {
             return Some((*group).clone());
@@ -1519,7 +1952,6 @@ fn select_sqlite_group(groups: &[CarrierGroup], db_path: &Path) -> Option<Carrie
 // OpenCode row mirror (baseline-digest keyed materialization)
 // ---------------------------------------------------------------------------
 
-
 /// Read-only accessor over the row mirror of one baseline generation.
 pub struct MirrorReader {
     conn: rusqlite::Connection,
@@ -1527,11 +1959,10 @@ pub struct MirrorReader {
 
 impl MirrorReader {
     pub fn open(path: &Path) -> Result<MirrorReader, String> {
-        let conn = rusqlite::Connection::open_with_flags(
-            path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .map_err(|error| error.to_string())?;
+        let conn =
+            rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(|error| error.to_string())?;
+        let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
         Ok(MirrorReader { conn })
     }
 
@@ -1542,9 +1973,7 @@ impl MirrorReader {
             let present: i64 = self
                 .conn
                 .query_row(
-                    &format!(
-                        "SELECT EXISTS(SELECT 1 FROM {table} WHERE id = ?1)"
-                    ),
+                    &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE id = ?1)"),
                     [session_id],
                     |row| row.get(0),
                 )
@@ -1571,8 +2000,18 @@ impl MirrorReader {
 
     /// One V1 session row: `None` when the V1 evidence has no such session.
     pub fn v1_session(&self, session_id: &str) -> Result<Option<MirrorSessionInfo>, String> {
-        let info: Option<MirrorSessionInfo> = self
-            .conn
+        Self::v1_session_info(&self.conn, session_id)
+    }
+
+    /// [`MirrorReader::v1_session`] over a caller-owned connection: the shared
+    /// single-connection path of `index_v1_session_rows` (`FIN-F06`) reads the
+    /// session info, the message roles and the part rows through one
+    /// connection and one read transaction.
+    pub fn v1_session_info(
+        conn: &rusqlite::Connection,
+        session_id: &str,
+    ) -> Result<Option<MirrorSessionInfo>, String> {
+        let info: Option<MirrorSessionInfo> = conn
             .query_row(
                 "SELECT title, parent_id, deleted_at_ms FROM session WHERE id = ?1",
                 [session_id],
@@ -1672,15 +2111,32 @@ pub struct MirrorRow {
 }
 
 /// Clean stale `.building.<pid>` staging files of the same baseline digest
-/// (crash leftovers from earlier runs; verifier NB-5).
+/// (crash leftovers from earlier runs; verifier NB-5). Files owned by the
+/// current process are left alone so sibling threads never delete each other's
+/// active staging file.
 fn clean_stale_staging(dir: &Path, digest: &str) {
     let prefix = format!("{digest}.building.");
+    let own_prefix = format!("{digest}.building.{}.", std::process::id());
+    let own_exact = format!("{digest}.building.{}", std::process::id());
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with(&prefix) {
+        if name.starts_with(&prefix) && !name.starts_with(&own_prefix) && name != own_exact {
             let _ = std::fs::remove_file(entry.path());
         }
     }
+}
+
+/// Process-wide per-digest lock serializing concurrent `ensure_row_mirror`
+/// builds/updates when parallel `index_all` workers share a SQLite baseline.
+fn mirror_digest_lock(digest: &str) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<std::collections::HashMap<String, Arc<Mutex<()>>>>> =
+        OnceLock::new();
+    let table = LOCKS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let mut guard = table.lock().unwrap_or_else(|poison| poison.into_inner());
+    guard
+        .entry(digest.to_string())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
 }
 
 /// Ensure the row mirror covers exactly the **wanted sessions** (rework 3:
@@ -1716,9 +2172,21 @@ fn ensure_row_mirror(
         .or_else(|| baselines.last())
         .ok_or_else(|| "mirror baseline is no longer committed".to_string())?;
     let digest = baseline.baseline_digest.clone();
+    // `FIN-F06`: two builds with different `wanted_sessions` sets must never
+    // share one mirror file — a smaller set would shrink or replace the
+    // other's rows while it is still being read. The mirror (and the
+    // per-key mutex) is keyed by the baseline digest AND a deterministic
+    // digest of the wanted set: identical intent shares one immutable file,
+    // different intents build fully independent ones.
+    let wanted_hash = wanted_sessions_digest(wanted);
+    let mirror_key = format!("{digest}-{wanted_hash}");
+    let digest_lock = mirror_digest_lock(&mirror_key);
+    let _mirror_guard = digest_lock
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
     std::fs::create_dir_all(&dir).map_err(|error| format!("mirror dir: {error}"))?;
-    clean_stale_staging(&dir, &digest);
-    let mirror = dir.join(format!("{digest}.sqlite"));
+    clean_stale_staging(&dir, &mirror_key);
+    let mirror = dir.join(format!("{mirror_key}.sqlite"));
     let max_seq = crate::evidence::sqlite_delta_batch_metas_in(batch.manifests, &group.path)
         .iter()
         .filter(|meta| meta.baseline_generation == baseline.baseline_generation)
@@ -1730,6 +2198,7 @@ fn ensure_row_mirror(
         stored.schema == MIRROR_SCHEMA_VERSION
             && stored.source_path == group.path
             && stored.baseline_digest == digest
+            && stored.group_fingerprint == group.fingerprint
     });
     let known: BTreeSet<String> = state
         .as_ref()
@@ -1751,8 +2220,8 @@ fn ensure_row_mirror(
     }
 
     let run = |mirror: &Path, fresh: bool| -> Result<(), String> {
-        let mut conn = rusqlite::Connection::open(mirror)
-            .map_err(|error| format!("mirror open: {error}"))?;
+        let mut conn =
+            rusqlite::Connection::open(mirror).map_err(|error| format!("mirror open: {error}"))?;
         if fresh {
             // Best effort: pragma failures only slow the rebuild down.
             let _ = tune_rebuildable_cache(&conn);
@@ -1806,6 +2275,7 @@ fn ensure_row_mirror(
             schema: MIRROR_SCHEMA_VERSION.to_string(),
             source_path: group.path.clone(),
             baseline_digest: digest.clone(),
+            group_fingerprint: group.fingerprint.clone(),
             last_capture_seq: capture_seq.max(max_seq),
             sessions,
         }
@@ -1813,16 +2283,59 @@ fn ensure_row_mirror(
         tx.commit().map_err(|error| error.to_string())
     };
 
+    // Never mutate an already-published mirror file in place while concurrent
+    // readers may be projecting from it (`FIN-F06`): stage a copy into a unique
+    // per-thread temporary file, apply the delta update there, and publish via
+    // atomic rename (or return the staged immutable path if a Windows reader
+    // temporarily holds the destination).
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static MIRROR_STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = MIRROR_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let staging = dir.join(format!(
+        "{}.building.{}.{seq}",
+        mirror_key,
+        std::process::id()
+    ));
     if state.is_some() && mirror.exists() {
-        run(&mirror, false)?;
-        return Ok(mirror);
+        std::fs::copy(&mirror, &staging).map_err(|error| error.to_string())?;
+        if let Err(error) = run(&staging, false) {
+            let _ = std::fs::remove_file(&staging);
+            return Err(error);
+        }
+        if std::fs::rename(&staging, &mirror).is_ok() {
+            return Ok(mirror);
+        }
+        // A concurrent reader on Windows holds `mirror` open: leave `mirror`
+        // intact for that reader and publish a unique generation file name.
+        let gen_mirror = dir.join(format!(
+            "{}.g{}.{seq}.sqlite",
+            mirror_key,
+            std::process::id()
+        ));
+        std::fs::rename(&staging, &gen_mirror).map_err(|error| {
+            let _ = std::fs::remove_file(&staging);
+            error.to_string()
+        })?;
+        return Ok(gen_mirror);
     }
-    // Fresh mirror: staging file, then an atomic rename into place.
-    let staging = dir.join(format!("{}.building.{}", digest, std::process::id()));
     let _ = std::fs::remove_file(&staging);
     run(&staging, true)?;
     std::fs::rename(&staging, &mirror).map_err(|error| format!("mirror rename: {error}"))?;
     Ok(mirror)
+}
+
+/// Deterministic digest of the wanted-session set (`FIN-F06`). The set is a
+/// sorted `BTreeSet`; ids are length-prefixed so a join cannot alias two
+/// different set boundaries onto the same hash.
+fn wanted_sessions_digest(wanted: &BTreeSet<String>) -> String {
+    let mut canonical = String::with_capacity(wanted.iter().map(|id| id.len() + 24).sum());
+    for session in wanted {
+        canonical.push_str(&session.len().to_string());
+        canonical.push('\u{1f}');
+        canonical.push_str(session);
+        canonical.push('\u{1e}');
+    }
+    sha256_hex(canonical.as_bytes())
 }
 
 /// Mirror layout version. A stored mirror with a different version is rebuilt
@@ -1895,6 +2408,7 @@ struct MirrorState {
     schema: String,
     source_path: String,
     baseline_digest: String,
+    group_fingerprint: String,
     last_capture_seq: u64,
     /// Sessions the mirror currently holds rows for.
     sessions: Vec<String>,
@@ -1902,11 +2416,10 @@ struct MirrorState {
 
 impl MirrorState {
     fn load(path: &Path) -> Option<MirrorState> {
-        let conn = rusqlite::Connection::open_with_flags(
-            path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .ok()?;
+        let conn =
+            rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .ok()?;
+        let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
         let get = |key: &str| -> Option<String> {
             conn.query_row(
                 "SELECT value FROM mirror_meta WHERE key = ?1",
@@ -1919,6 +2432,7 @@ impl MirrorState {
             schema: get("schema")?,
             source_path: get("source_path")?,
             baseline_digest: get("baseline_digest")?,
+            group_fingerprint: get("group_fingerprint").unwrap_or_default(),
             last_capture_seq: get("last_capture_seq")?.parse().ok()?,
             sessions: get("sessions")
                 .and_then(|raw| serde_json::from_str(&raw).ok())
@@ -1962,6 +2476,7 @@ impl MirrorState {
             ("schema", self.schema.clone()),
             ("source_path", self.source_path.clone()),
             ("baseline_digest", self.baseline_digest.clone()),
+            ("group_fingerprint", self.group_fingerprint.clone()),
             ("last_capture_seq", self.last_capture_seq.to_string()),
             ("sessions", sessions),
         ] {
@@ -2001,7 +2516,9 @@ fn insert_mirror_row(
         .map(|column| mirror_column(row, column))
         .collect();
     values.push(rusqlite::types::Value::Integer(deleted_at_ms));
-    let placeholders: Vec<String> = (1..=values.len()).map(|index| format!("?{index}")).collect();
+    let placeholders: Vec<String> = (1..=values.len())
+        .map(|index| format!("?{index}"))
+        .collect();
     let column_list = columns
         .iter()
         .map(|column| format!("\"{column}\""))
@@ -2012,7 +2529,13 @@ fn insert_mirror_row(
         "INSERT OR REPLACE INTO {table} ({column_list}) VALUES ({})",
         placeholders.join(", ")
     );
-    conn.execute(&sql, rusqlite::params_from_iter(values.iter()))
+    // The SQL is per-(table, columns) stable, so the cached statement survives
+    // every row of one mirror build instead of being re-parsed per row.
+    let mut statement = conn
+        .prepare_cached(&sql)
+        .map_err(|error| format!("insert {table}: {error}"))?;
+    statement
+        .execute(rusqlite::params_from_iter(values.iter()))
         .map_err(|error| format!("insert {table}: {error}"))?;
     Ok(())
 }
@@ -2025,28 +2548,10 @@ const SESSION_V2_COLUMNS: [&str; 6] = [
     "time_updated",
     "parent_id",
 ];
-const SESSION_MESSAGE_COLUMNS: [&str; 6] = [
-    "id",
-    "session_id",
-    "seq",
-    "type",
-    "time_created",
-    "data",
-];
-const V1_SESSION_COLUMNS: [&str; 5] = [
-    "id",
-    "parent_id",
-    "title",
-    "time_created",
-    "time_updated",
-];
-const V1_MESSAGE_COLUMNS: [&str; 5] = [
-    "id",
-    "session_id",
-    "time_created",
-    "time_updated",
-    "data",
-];
+const SESSION_MESSAGE_COLUMNS: [&str; 6] =
+    ["id", "session_id", "seq", "type", "time_created", "data"];
+const V1_SESSION_COLUMNS: [&str; 5] = ["id", "parent_id", "title", "time_created", "time_updated"];
+const V1_MESSAGE_COLUMNS: [&str; 5] = ["id", "session_id", "time_created", "time_updated", "data"];
 const V1_PART_COLUMNS: [&str; 6] = [
     "id",
     "message_id",
@@ -2205,10 +2710,7 @@ fn row_matches_wanted(row: &Value, by_id: bool, wanted: &BTreeSet<String>) -> bo
 
 /// Same filter for one committed delta line (delete lines carry their session
 /// link in `before`; insert/update in `after`).
-fn delta_line_matches_wanted(
-    line: &crate::evidence::DeltaLine,
-    wanted: &BTreeSet<String>,
-) -> bool {
+fn delta_line_matches_wanted(line: &crate::evidence::DeltaLine, wanted: &BTreeSet<String>) -> bool {
     if !mirror_table_columns(&line.table).is_some() {
         return false;
     }
@@ -2237,9 +2739,7 @@ fn row_id_from_key(key: &str) -> String {
         .strip_prefix('"')
         .and_then(|rest| rest.strip_suffix('"'))
         .unwrap_or(trimmed);
-    unquoted
-        .replace("\\\"", "\"")
-        .replace("\\\\", "\\")
+    unquoted.replace("\\\"", "\"").replace("\\\\", "\\")
 }
 
 fn opencode_rel_path(source: &SourceConfig) -> String {
@@ -2356,12 +2856,46 @@ fn index_v1_session_rows(
     tx: &rusqlite::Transaction<'_>,
     writer: &mut Writer<'_>,
 ) -> Result<u64, String> {
+    // One mirror connection and one read transaction for the whole session
+    // projection (`FIN-F06`): the session info, the message roles and the part
+    // rows are three separate reads that must not straddle a mirror
+    // replacement — a metadata pin cannot see an A→B→A swap between two
+    // checks, and the missing-session early exit used to skip the re-check
+    // entirely. A single `BEGIN DEFERRED` snapshot makes every read below see
+    // one mirror generation by construction, so no generation re-check is
+    // needed.
+    let conn = crate::recall::port::probe::open_readonly(mirror_path)
+        .map_err(|error| error.to_string())?;
+    conn.execute_batch("BEGIN DEFERRED")
+        .map_err(|error| format!("mirror read transaction failed: {error}"))?;
+    // Every path below must end the read transaction before returning; the
+    // connection drop is the fail-safe rollback.
+    let outcome = build_v1_session_units(source, &conn, session_id, tx, writer);
+    if let Err(error) = conn.execute_batch("ROLLBACK") {
+        if outcome.is_ok() {
+            return Err(format!("mirror read transaction rollback failed: {error}"));
+        }
+    }
+    outcome
+}
+
+/// Read one V1 session's projection through the caller's (transaction-pinned)
+/// mirror connection and insert its units into the index writer. All mirror
+/// reads — session info, message roles, part rows — happen inside the caller's
+/// read transaction (`FIN-F06`).
+fn build_v1_session_units(
+    source: &SourceConfig,
+    conn: &rusqlite::Connection,
+    session_id: &str,
+    tx: &rusqlite::Transaction<'_>,
+    writer: &mut Writer<'_>,
+) -> Result<u64, String> {
     let mut added = 0u64;
-    let Some(info) = MirrorReader::open(mirror_path)?.v1_session(session_id)? else {
+    let Some(info) = MirrorReader::v1_session_info(conn, session_id)? else {
         return Ok(0);
     };
-    let session_kind =
-        super::opencode_session_kind(info.parent_id.as_deref(), Some(&info.title));
+    crate::recall::port::probe::require_v1(conn).map_err(|error| error.to_string())?;
+    let session_kind = super::opencode_session_kind(info.parent_id.as_deref(), Some(&info.title));
     let title = if info.title.is_empty() {
         session_id.to_string()
     } else {
@@ -2373,21 +2907,16 @@ fn index_v1_session_rows(
     let marker = archive_locator(info.deleted_at_ms);
 
     // The provider's role rule (`message.data.role`, missing -> unknown).
-    let roles = {
-        let conn = rusqlite::Connection::open_with_flags(
-            mirror_path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .map_err(|error| error.to_string())?;
-        crate::providers::opencode::sqlite_v1_message_roles(&conn, session_id)?
-    };
-    let reader = crate::recall::port::sqlite_v1::V1Reader::open(mirror_path, &rel_path)
-        .map_err(|error| error.to_string())?;
-    let mut health = crate::recall::port::Health::default();
-    let parts =
-        reader.parts_for_session(session_id, crate::recall::port::sqlite_v2::MAX_ROW_BYTES, &mut health)
-            .map_err(|error| error.to_string())?;
-    for part in parts {
+    let roles = crate::providers::opencode::sqlite_v1_message_roles(conn, session_id)?;
+    let reader = crate::recall::port::sqlite_v1::V1Reader::parts_for_session_on(
+        conn,
+        &rel_path,
+        session_id,
+        crate::recall::port::sqlite_v2::MAX_ROW_BYTES,
+        &mut crate::recall::port::Health::default(),
+    )
+    .map_err(|error| error.to_string())?;
+    for part in reader {
         let PartData::Block(block) = &part.data else {
             continue;
         };
@@ -2515,9 +3044,12 @@ impl ReadEvidence {
             }
             let selected = select_group_manifests(group);
             if let Some(record_sha) = record_sha256 {
-                let present = selected
-                    .iter()
-                    .any(|manifest| manifest.records.iter().any(|record| record.sha256 == record_sha));
+                let present = selected.iter().any(|manifest| {
+                    manifest
+                        .records
+                        .iter()
+                        .any(|record| record.sha256 == record_sha)
+                });
                 if !present {
                     return Err(RecallError::new(
                         codes::REF_LOCATOR_MISSING,
@@ -2581,7 +3113,9 @@ impl ReadEvidence {
         let mut sqlite_sources: Vec<String> = Vec::new();
         for manifest in manifests.iter() {
             if manifest.source.kind == "sqlite"
-                && !sqlite_sources.iter().any(|path| path == &manifest.source.path)
+                && !sqlite_sources
+                    .iter()
+                    .any(|path| path == &manifest.source.path)
             {
                 sqlite_sources.push(manifest.source.path.clone());
             }
@@ -2600,8 +3134,7 @@ impl ReadEvidence {
                         // Per-session extraction (rework 3): decompress the
                         // generation's chunks/batches once, keep only this
                         // session's rows - never the whole whitelist payload.
-                        let batch =
-                            EvidenceBatch::new(&self.archive, &snapshot, &self.domain);
+                        let batch = EvidenceBatch::new(&self.archive, &snapshot, &self.domain);
                         let baselines =
                             crate::evidence::sqlite_baselines_in(batch.manifests, source_path);
                         let baseline = baselines
@@ -2705,16 +3238,14 @@ impl ReadEvidence {
             let (db, _owned) = self.evidence_db(session_id, &temp)?;
             let outcome = match reference.schema_gen.as_str() {
                 crate::recall::contract::SCHEMA_SQLITE_V1 => {
-                    let reader = crate::recall::port::sqlite_v1::V1Reader::open(
-                        &db,
-                        &reference.rel_path,
-                    )
-                    .map_err(|error| {
-                        RecallError::new(
-                            crate::recall::providers::port_code(&error),
-                            error.message(),
-                        )
-                    })?;
+                    let reader =
+                        crate::recall::port::sqlite_v1::V1Reader::open(&db, &reference.rel_path)
+                            .map_err(|error| {
+                                RecallError::new(
+                                    crate::recall::providers::port_code(&error),
+                                    error.message(),
+                                )
+                            })?;
                     let mut wrapped = crate::recall::port::reader::Reader::V1(reader);
                     crate::recall::read::read_parts_after_resolve(&mut wrapped, request)
                 }
@@ -2839,15 +3370,15 @@ fn fallback_temp_file(prefix: &str, suffix: &str) -> Result<(PathBuf, PathBuf), 
 fn cleanup_readback_temp(file: &Path, dir: &Path) {
     if let Err(error) = std::fs::remove_file(file) {
         if error.kind() != std::io::ErrorKind::NotFound {
-            eprintln!("agent-memory: readback temp file {}: {error}", file.display());
+            eprintln!(
+                "agent-memory: readback temp file {}: {error}",
+                file.display()
+            );
         }
     }
     if let Err(error) = std::fs::remove_dir_all(dir) {
         if error.kind() != std::io::ErrorKind::NotFound {
-            eprintln!(
-                "agent-memory: readback temp dir {}: {error}",
-                dir.display()
-            );
+            eprintln!("agent-memory: readback temp dir {}: {error}", dir.display());
         }
     }
 }

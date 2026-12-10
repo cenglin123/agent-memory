@@ -588,8 +588,7 @@ fn create_knowledge_candidate(env: &support::TestEnv, root: &Path) -> String {
         "guard knowledge ingest failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let value: Value =
-        serde_json::from_slice(&output.stdout).expect("guard ingest returns JSON");
+    let value: Value = serde_json::from_slice(&output.stdout).expect("guard ingest returns JSON");
     value["candidate_id"]
         .as_str()
         .expect("guard candidate id")
@@ -665,10 +664,7 @@ fn every_marked_example_runs() {
                             value
                                 .replace("$ROOT", &root.to_string_lossy())
                                 .replace("$CANDIDATE_ID", candidate_id.as_deref().unwrap_or(""))
-                                .replace(
-                                    "$KNOWLEDGE_ID",
-                                    knowledge_id.as_deref().unwrap_or(""),
-                                )
+                                .replace("$KNOWLEDGE_ID", knowledge_id.as_deref().unwrap_or(""))
                         })
                         .collect();
                     assert!(

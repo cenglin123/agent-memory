@@ -230,80 +230,111 @@ function Assert-AgentMemoryDistIntact {
 
 # PE 导入表解析（读 IMAGE_IMPORT_DESCRIPTOR 的 DLL 名），取代按字节 ASCII 猜测：
 # 只有真正链接的 DLL 才算依赖，文档/字符串常量里的同名文本不会误报。
+# 只按需读取 PE 头部区块与导入表窗口（几 KB 的 seek+read），不再 ReadAllBytes 把
+# 整个分发物 exe（约 18 MB）读进内存。
 function Get-AgentMemoryPeMetadata {
     param([Parameter(Mandatory)][string]$Path)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "文件缺失：$Path" }
-    $bytes = [System.IO.File]::ReadAllBytes($Path)
-    if ($bytes.Length -lt 0x40 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) { throw "不是 PE 文件（文件头非 MZ）：$Path" }
-    $u16 = { param([int]$offset) [System.BitConverter]::ToUInt16($bytes, $offset) }
-    $u32 = { param([int]$offset) [System.BitConverter]::ToUInt32($bytes, $offset) }
-    $ascii = {
-        param([int]$offset)
-        $end = $offset
-        while ($end -lt $bytes.Length -and $bytes[$end] -ne 0) { $end++ }
-        [System.Text.Encoding]::ASCII.GetString($bytes, $offset, $end - $offset)
-    }
-    $peOffset = [int](& $u32 0x3C)
-    if ($peOffset -le 0 -or $peOffset + 24 -ge $bytes.Length) { throw "PE 头偏移非法：$peOffset" }
-    if ((& $ascii $peOffset) -ne 'PE') { throw "PE 签名缺失：$Path" }
-    $coff = $peOffset + 4
-    $machine = & $u16 $coff
-    $sectionCount = [int](& $u16 ($coff + 2))
-    $optionalSize = [int](& $u16 ($coff + 16))
-    $optional = $coff + 20
-    $magic = & $u16 $optional
-    if ($magic -eq 0x20B) { $dataDirectory = $optional + 112 }
-    elseif ($magic -eq 0x10B) { $dataDirectory = $optional + 96 }
-    else { throw ("未知可选头 Magic 0x{0:X4}：$Path" -f $magic) }
-    $subsystem = & $u16 ($optional + 68)
-    $importRva = [int](& $u32 ($dataDirectory + 8))
-    $sections = @()
-    $sectionStart = $optional + $optionalSize
-    for ($i = 0; $i -lt $sectionCount; $i++) {
-        $base = $sectionStart + 40 * $i
-        $virtualSize = [int](& $u32 ($base + 8))
-        $virtualAddress = [int](& $u32 ($base + 12))
-        $rawSize = [int](& $u32 ($base + 16))
-        $rawPointer = [int](& $u32 ($base + 20))
-        $sections += [pscustomobject]@{
-            VirtualAddress = $virtualAddress
-            Span = [Math]::Max($virtualSize, $rawSize)
-            RawPointer = $rawPointer
+    $stream = [System.IO.File]::OpenRead($Path)
+    try {
+        $fileLength = $stream.Length
+        if ($fileLength -lt 0x40) { throw "不是 PE 文件（文件头非 MZ）：$Path" }
+        $readChunk = {
+            param([int]$Offset, [int]$Length)
+            if ($Offset -lt 0 -or ($Offset + $Length) -gt $fileLength) { throw ("PE 偏移越界：0x{0:X}（{1}）" -f $Offset, $Path) }
+            [void]$stream.Seek($Offset, [System.IO.SeekOrigin]::Begin)
+            $buffer = New-Object byte[] $Length
+            $filled = 0
+            while ($filled -lt $Length) {
+                $read = $stream.Read($buffer, $filled, $Length - $filled)
+                if ($read -le 0) { throw ("PE 读取中断：0x{0:X}（{1}）" -f $Offset, $Path) }
+                $filled += $read
+            }
+            return $buffer
         }
-    }
-    $rvaToOffset = {
-        param([int]$rva)
-        foreach ($section in $sections) {
-            if ($rva -ge $section.VirtualAddress -and $rva -lt ($section.VirtualAddress + $section.Span)) {
-                return $rva - $section.VirtualAddress + $section.RawPointer
+        $u16 = { param([byte[]]$bytes, [int]$offset) [System.BitConverter]::ToUInt16($bytes, $offset) }
+        $u32 = { param([byte[]]$bytes, [int]$offset) [System.BitConverter]::ToUInt32($bytes, $offset) }
+        $asciiIn = {
+            param([byte[]]$bytes, [int]$offset)
+            $end = $offset
+            while ($end -lt $bytes.Length -and $bytes[$end] -ne 0) { $end++ }
+            [System.Text.Encoding]::ASCII.GetString($bytes, $offset, $end - $offset)
+        }
+        $probe = & $readChunk 0 0x40
+        if ($probe[0] -ne 0x4D -or $probe[1] -ne 0x5A) { throw "不是 PE 文件（文件头非 MZ）：$Path" }
+        $peOffset = [int](& $u32 $probe 0x3C)
+        if ($peOffset -le 0 -or $peOffset + 24 -ge $fileLength) { throw "PE 头偏移非法：$peOffset" }
+        # 头部区块：DOS 头 + PE 签名 + COFF + 可选头 + 节表，一次读入（典型 < 2 KB）
+        $headSize = $peOffset + 4 + 20 + 240 + (40 * 96)
+        if ($headSize -gt $fileLength) { $headSize = [int]$fileLength }
+        $head = & $readChunk 0 $headSize
+        if ((& $asciiIn $head $peOffset) -ne 'PE') { throw "PE 签名缺失：$Path" }
+        $coff = $peOffset + 4
+        $machine = & $u16 $head $coff
+        $sectionCount = [int](& $u16 $head ($coff + 2))
+        $optionalSize = [int](& $u16 $head ($coff + 16))
+        $optional = $coff + 20
+        if (($optional + $optionalSize + 40 * $sectionCount) -gt $head.Length) { throw ("PE 头部区块越界（节表异常）：$Path") }
+        $magic = & $u16 $head $optional
+        if ($magic -eq 0x20B) { $dataDirectory = $optional + 112 }
+        elseif ($magic -eq 0x10B) { $dataDirectory = $optional + 96 }
+        else { throw ("未知可选头 Magic 0x{0:X4}：$Path" -f $magic) }
+        $subsystem = & $u16 $head ($optional + 68)
+        $importRva = [int](& $u32 $head ($dataDirectory + 8))
+        $sections = @()
+        $sectionStart = $optional + $optionalSize
+        for ($i = 0; $i -lt $sectionCount; $i++) {
+            $base = $sectionStart + 40 * $i
+            $virtualSize = [int](& $u32 $head ($base + 8))
+            $virtualAddress = [int](& $u32 $head ($base + 12))
+            $rawSize = [int](& $u32 $head ($base + 16))
+            $rawPointer = [int](& $u32 $head ($base + 20))
+            $sections += [pscustomobject]@{
+                VirtualAddress = $virtualAddress
+                Span = [Math]::Max($virtualSize, $rawSize)
+                RawPointer = $rawPointer
             }
         }
-        return -1
-    }
-    $imports = @()
-    if ($importRva -ne 0) {
-        $cursor = & $rvaToOffset $importRva
-        if ($cursor -lt 0) { throw ("导入表 RVA 无对应节：0x{0:X}（{1}）" -f $importRva, $Path) }
-        while ($cursor + 20 -le $bytes.Length) {
-            $originalThunk = & $u32 $cursor
-            $nameRva = [int](& $u32 ($cursor + 12))
-            $firstThunk = & $u32 ($cursor + 16)
-            if ($originalThunk -eq 0 -and $nameRva -eq 0 -and $firstThunk -eq 0) { break }
-            if ($nameRva -eq 0) { break }
-            $nameOffset = & $rvaToOffset $nameRva
-            if ($nameOffset -lt 0) { throw ("导入 DLL 名 RVA 无对应节：0x{0:X}（{1}）" -f $nameRva, $Path) }
-            $imports += (& $ascii $nameOffset)
-            $cursor += 20
+        $rvaToOffset = {
+            param([int]$rva)
+            foreach ($section in $sections) {
+                if ($rva -ge $section.VirtualAddress -and $rva -lt ($section.VirtualAddress + $section.Span)) {
+                    return $rva - $section.VirtualAddress + $section.RawPointer
+                }
+            }
+            return -1
         }
-    }
-    if ($imports.Count -eq 0) { throw "未解析到任何导入 DLL（PE 结构异常或解析失败）：$Path" }
-    return [pscustomobject]@{
-        Path = $Path
-        Machine = $machine
-        Magic = $magic
-        Subsystem = $subsystem
-        ImportRva = $importRva
-        Imports = @($imports | Sort-Object -Unique)
+        $imports = @()
+        if ($importRva -ne 0) {
+            $cursor = & $rvaToOffset $importRva
+            if ($cursor -lt 0) { throw ("导入表 RVA 无对应节：0x{0:X}（{1}）" -f $importRva, $Path) }
+            # 描述符逐条（20 B）读，DLL 名按名 RVA 读一段短窗口；异常节表最多扫 4096 条。
+            for ($descriptor = 0; $descriptor -lt 4096; $descriptor++) {
+                if ($cursor + 20 -gt $fileLength) { break }
+                $entry = & $readChunk $cursor 20
+                $originalThunk = & $u32 $entry 0
+                $nameRva = [int](& $u32 $entry 12)
+                $firstThunk = & $u32 $entry 16
+                if ($originalThunk -eq 0 -and $nameRva -eq 0 -and $firstThunk -eq 0) { break }
+                if ($nameRva -eq 0) { break }
+                $nameOffset = & $rvaToOffset $nameRva
+                if ($nameOffset -lt 0) { throw ("导入 DLL 名 RVA 无对应节：0x{0:X}（{1}）" -f $nameRva, $Path) }
+                $nameWindow = & $readChunk $nameOffset 256
+                $imports += (& $asciiIn $nameWindow 0)
+                $cursor += 20
+            }
+        }
+        if ($imports.Count -eq 0) { throw "未解析到任何导入 DLL（PE 结构异常或解析失败）：$Path" }
+        return [pscustomobject]@{
+            Path = $Path
+            Machine = $machine
+            Magic = $magic
+            Subsystem = $subsystem
+            ImportRva = $importRva
+            Imports = @($imports | Sort-Object -Unique)
+        }
+    } finally {
+        $stream.Dispose()
     }
 }
 
@@ -346,6 +377,24 @@ function Get-AgentMemoryGitLineage {
 
 # 提交是否存在且是 HEAD 的祖先：'ancestor' | 'not-ancestor' | 'missing'。
 # 判据不用"commit == HEAD"：写入清单的提交必须再提交一次，HEAD 必然变化，字符串相等对已提交清单不可满足。
+function Get-AgentMemoryLineageMode {
+    # source-tracked: the suite repo itself tracks agent-memory/Cargo.toml, so
+    # the manifest commit can be verified in this repository.
+    # source-untracked: a local source tree exists, but the suite repo has no AM
+    # history for it (typical source-only checkout plus a local build tree).
+    # source-free: no agent-memory/Cargo.toml at all (bootstrap/runtime tree).
+    param([Parameter(Mandatory)][string]$SuiteRoot)
+    if (-not (Test-Path -LiteralPath (Join-Path $SuiteRoot 'agent-memory\Cargo.toml') -PathType Leaf)) {
+        return 'source-free'
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $SuiteRoot '.git'))) {
+        return 'source-untracked'
+    }
+    & cmd /c "git -C `"$SuiteRoot`" ls-files --error-unmatch `"agent-memory/Cargo.toml`" 2>&1" | Out-Null
+    if ($LASTEXITCODE -eq 0) { return 'source-tracked' }
+    return 'source-untracked'
+}
+
 function Test-AgentMemoryCommitAncestry {
     param(
         [Parameter(Mandatory)][string]$SuiteRoot,
@@ -408,6 +457,51 @@ function Assert-AgentMemoryLineage {
 
 # P6 交付物（入库/入分发物）固定清单：凭据扫描的覆盖范围，存在即扫。
 # 完整套件含 agent-memory README 时，P6 报告必须全部存在；精简验收沙箱不复制这些文档。
+function Get-AgentMemoryLineageAudit {
+    # Returns Level=SKIP|PASS|FAIL without throwing, so 90 can report SKIP for
+    # source-free or source-untracked trees while a real source checkout still
+    # fails closed on a missing/manipulated manifest commit.
+    param(
+        [Parameter(Mandatory)]$Manifest,
+        [Parameter(Mandatory)][string]$SuiteRoot,
+        [string]$SourceRepository = 'cenglin123/agent-memory'
+    )
+    $mode = Get-AgentMemoryLineageMode -SuiteRoot $SuiteRoot
+    $commit = [string]$Manifest.source.commit
+    $binary = [string]$Manifest.binarySha256
+    if ($mode -ne 'source-tracked') {
+        $reason = if ($mode -eq 'source-free') {
+            'source-free bootstrap'
+        } else {
+            'AM source tree present locally but not tracked in this repository'
+        }
+        return [pscustomobject]@{
+            Level = 'SKIP'
+            Detail = "$reason；来源仓 $SourceRepository；提交 $commit；二进制 SHA256 $binary；仅对分发物/安装哈希做校验"
+        }
+    }
+    try {
+        $pinned = Get-AgentMemoryPinnedToolchain -SuiteRoot $SuiteRoot
+        if ($Manifest.toolchain.pinnedChannel -ne $pinned.Channel) {
+            throw "分发物工具链 $($Manifest.toolchain.pinnedChannel) 与 rust-toolchain.toml 钉定 $($pinned.Channel) 不一致"
+        }
+        if ($pinned.Targets -notcontains $Manifest.target) {
+            throw "rust-toolchain.toml 未钉定分发物 target $($Manifest.target)"
+        }
+        $tree = Get-AgentMemorySourceTreeHash -SuiteRoot $SuiteRoot
+        if ($tree -ne $Manifest.source.treeSha256) {
+            throw "构建输入已变化：当前树 $($tree.Substring(0, 12))…，分发物记录 $($Manifest.source.treeSha256.Substring(0, 12))…；在维护机按 conventions 快照重建清单重发分发物"
+        }
+        $lineageText = Assert-AgentMemoryLineage -Manifest $Manifest -SuiteRoot $SuiteRoot
+        return [pscustomobject]@{
+            Level = 'PASS'
+            Detail = "$lineageText；树 $($tree.Substring(0, 12))…；$($Manifest.toolchain.rustcVersion)；crt-static"
+        }
+    } catch {
+        return [pscustomobject]@{ Level = 'FAIL'; Detail = $_.Exception.Message }
+    }
+}
+
 function Get-AgentMemoryTrackedDeliverables {
     param([Parameter(Mandatory)][string]$SuiteRoot)
     $paths = @(
@@ -471,6 +565,117 @@ function Get-AgentMemoryCredentialRules {
 }
 
 # 凭据模式扫描：返回命中项（路径/行号/模式名，不复制密钥原文）。
+function Get-AgentMemoryCredentialScanTargets {
+    param(
+        [Parameter(Mandatory)][string]$SuiteRoot,
+        [Parameter(Mandatory)][string]$UserRoot,
+        [switch]$ScanSource
+    )
+    $targets = New-Object System.Collections.Generic.List[string]
+    $binaryExt = @('.exe', '.dll', '.sys', '.so', '.dylib', '.pyc', '.pyd', '.zip', '.7z', '.gz', '.zst', '.whl',
+                   '.png', '.jpg', '.jpeg', '.gif', '.ico', '.pdf', '.woff', '.woff2', '.ttf', '.otf',
+                   '.mp3', '.mp4', '.wav', '.sqlite', '.db', '.pak', '.bin', '.onnx', '.safetensors')
+    $addTree = {
+        param([string]$Rel)
+        $dir = Join-Path $SuiteRoot $Rel
+        if (-not (Test-Path -LiteralPath $dir -PathType Container)) { return }
+        foreach ($file in @(Get-ChildItem -LiteralPath $dir -Recurse -File -Force -ErrorAction SilentlyContinue)) {
+            if ($binaryExt -contains $file.Extension.ToLowerInvariant()) { continue }
+            $targets.Add($file.FullName)
+        }
+    }
+    foreach ($rel in @('assets/dist', 'assets/templates', 'assets/prompts/blocks', 'assets/skills')) {
+        & $addTree $rel
+    }
+    $releaseRoot = Join-Path $SuiteRoot 'release'
+    if (Test-Path -LiteralPath $releaseRoot -PathType Container) {
+        foreach ($file in @(Get-ChildItem -LiteralPath $releaseRoot -Recurse -File -Filter 'manifest.json' -Force -ErrorAction SilentlyContinue)) {
+            $targets.Add($file.FullName)
+        }
+    }
+    foreach ($rel in @('.agent-memory/install.json', '.agent-memory/recall.json', '.session-evidence/state/config.local.json')) {
+        $path = Join-Path $UserRoot $rel
+        if (Test-Path -LiteralPath $path -PathType Leaf) { $targets.Add($path) }
+    }
+    if ($ScanSource) {
+        foreach ($rel in @('agent-memory/src', 'agent-memory/tests')) {
+            $dir = Join-Path $SuiteRoot $rel
+            if (-not (Test-Path -LiteralPath $dir -PathType Container)) { continue }
+            foreach ($file in @(Get-ChildItem -LiteralPath $dir -Recurse -File -Filter '*.rs' -Force -ErrorAction SilentlyContinue)) {
+                $targets.Add($file.FullName)
+            }
+        }
+    }
+    return @($targets | Sort-Object -Unique)
+}
+
+function Test-AgentMemoryCredentialSyntheticSourceHit {
+    param([Parameter(Mandatory)]$Hit, [Parameter(Mandatory)][string]$SuiteRoot)
+    $rel = ([string]$Hit.Path -replace '/', '\')
+    if ($rel -match '^agent-memory\\tests\\') { return $true }
+    if ($rel -match '^agent-memory\\src\\.*\.rs$') {
+        $full = Join-Path $SuiteRoot $rel
+        if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { return $false }
+        $lines = @(Get-Content -LiteralPath $full -Encoding UTF8)
+        $cfgLine = 0
+        $limit = [Math]::Min([int]$Hit.Line - 1, $lines.Count)
+        for ($i = 0; $i -lt $limit; $i++) {
+            if ($lines[$i] -match '#\[cfg\(test\)\]') { $cfgLine = $i + 1 }
+        }
+        return ($cfgLine -gt 0 -and [int]$Hit.Line -gt $cfgLine)
+    }
+    return $false
+}
+
+function Get-AgentMemoryCredentialScopeAudit {
+    param(
+        [Parameter(Mandatory)][string]$SuiteRoot,
+        [Parameter(Mandatory)][string]$UserRoot,
+        [switch]$ScanSource
+    )
+    $targets = @(Get-AgentMemoryCredentialScanTargets -SuiteRoot $SuiteRoot -UserRoot $UserRoot -ScanSource:$ScanSource)
+    $hits = @(Get-AgentMemoryCredentialHits -Path $targets -SuiteRoot $SuiteRoot)
+    $failHits = New-Object System.Collections.Generic.List[object]
+    $infoHits = New-Object System.Collections.Generic.List[object]
+    foreach ($hit in $hits) {
+        if ($ScanSource -and (Test-AgentMemoryCredentialSyntheticSourceHit -Hit $hit -SuiteRoot $SuiteRoot)) {
+            $infoHits.Add($hit)
+        } else {
+            $failHits.Add($hit)
+        }
+    }
+    $hitText = {
+        param($items)
+        return (@($items | ForEach-Object { "$($_.Path):$($_.Line) [$($_.Rule)]" }) -join '；')
+    }
+    if ($failHits.Count -gt 0) {
+        return [pscustomobject]@{
+            Level = 'FAIL'
+            Targets = $targets
+            FailHits = $failHits.ToArray()
+            InfoHits = $infoHits.ToArray()
+            Detail = "凭据模式命中 $($failHits.Count) 处：$(& $hitText $failHits)（移除明文凭据；运行时不存凭据）"
+        }
+    }
+    if ($infoHits.Count -gt 0) {
+        return [pscustomobject]@{
+            Level = 'INFO'
+            Targets = $targets
+            FailHits = @()
+            InfoHits = $infoHits.ToArray()
+            Detail = "源码/测试合成夹具命中 $($infoHits.Count) 处（INFO，不 FAIL）：$(& $hitText $infoHits)"
+        }
+    }
+    return [pscustomobject]@{
+        Level = 'PASS'
+        Targets = $targets
+        FailHits = @()
+        InfoHits = @()
+        Detail = "$($targets.Count) 个交付/配置/清单文件无凭据模式"
+    }
+}
+
+# 凭据模式扫描：只报路径/行号/模式，不打印匹配到的值或片段。
 function Get-AgentMemoryCredentialHits {
     param(
         [Parameter(Mandatory)][string[]]$Path,
@@ -624,20 +829,59 @@ function Test-AgentMemoryRuntimeRootEmpty {
     if (Test-Path -LiteralPath (Join-Path $RuntimeRoot 'config.local.json') -PathType Leaf) {
         $problems.Add('运行时根存在 config.local.json（安装期不得自动生成本机数据源配置）')
     }
+    # 内容探测只回答「有没有」，不需要精确计数：枚举器命中第一个文件即停，
+    # 不再对 6000+ 文件的 .session-evidence 树做两遍全量递归遍历。
     foreach ($dir in @('archive\objects', 'archive\manifests')) {
         $path = Join-Path $RuntimeRoot $dir
         if (Test-Path -LiteralPath $path -PathType Container) {
-            $count = @(Get-ChildItem -LiteralPath $path -Recurse -File -Force -ErrorAction Stop).Count
-            if ($count -gt 0) { $problems.Add("$dir 下有 $count 个已归档文件") }
+            $hasFile = $false
+            try {
+                $enumerator = [System.IO.Directory]::EnumerateFiles($path, '*', [System.IO.SearchOption]::AllDirectories).GetEnumerator()
+                if ($enumerator.MoveNext()) { $hasFile = $true }
+            } catch [System.IO.DirectoryNotFoundException] {
+            } catch {
+                $hasFile = (@(Get-ChildItem -LiteralPath $path -Recurse -File -Force -ErrorAction SilentlyContinue | Select-Object -First 1)).Count -gt 0
+            }
+            if ($hasFile) { $problems.Add("$dir 下存在已归档文件") }
         }
     }
-    $sessionFiles = @(Get-ChildItem -LiteralPath $RuntimeRoot -Recurse -File -Force -Filter '*.jsonl' -ErrorAction SilentlyContinue)
-    if ($sessionFiles.Count -gt 0) { $problems.Add("运行时根下出现 $($sessionFiles.Count) 个 JSONL 会话文件") }
+    $hasJsonl = $false
+    try {
+        $enumerator = [System.IO.Directory]::EnumerateFiles($RuntimeRoot, '*.jsonl', [System.IO.SearchOption]::AllDirectories).GetEnumerator()
+        if ($enumerator.MoveNext()) { $hasJsonl = $true }
+    } catch [System.IO.DirectoryNotFoundException] {
+    } catch {
+        $hasJsonl = (@(Get-ChildItem -LiteralPath $RuntimeRoot -Recurse -File -Force -Filter '*.jsonl' -ErrorAction SilentlyContinue | Select-Object -First 1)).Count -gt 0
+    }
+    if ($hasJsonl) { $problems.Add('运行时根下出现 JSONL 会话文件') }
     return [pscustomobject]@{
         Ok = ($problems.Count -eq 0)
         Problems = $problems.ToArray()
         Records = $records
     }
+}
+
+function Get-AgentMemoryRuntimeRootPolicy {
+    # P6 only applies to the empty skeleton delivered by bootstrap. A live
+    # runtime root may legitimately carry registered sources/records; that is
+    # not a bootstrap defect and must not fail routine audits.
+    param($Emptiness, [bool]$BootstrapScenario)
+    if ($BootstrapScenario) {
+        if (-not $Emptiness.Ok) {
+            return [pscustomobject]@{
+                Level = 'FAIL'
+                Detail = 'bootstrap 空骨架预置数据：' + ($Emptiness.Problems -join '；')
+            }
+        }
+        return [pscustomobject]@{ Level = 'PASS'; Detail = 'bootstrap 空骨架（0 预置源/记录）' }
+    }
+    if (-not $Emptiness.Ok) {
+        return [pscustomobject]@{
+            Level = 'SKIP'
+            Detail = '常规运行根已投入运行（' + ($Emptiness.Problems -join '；') + '）；P6 空骨架检查仅对 bootstrap 生效'
+        }
+    }
+    return [pscustomobject]@{ Level = 'PASS'; Detail = '常规运行根当前为空骨架' }
 }
 
 # Running agent-memory processes started before the installed binary was last
@@ -660,10 +904,19 @@ function Get-AgentMemoryStaleProcesses {
     if ($item.CreationTime -gt $installedAt) { $installedAt = $item.CreationTime }
     $target = [System.IO.Path]::GetFullPath($ExePath)
     if ($null -eq $Processes) {
-        $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+        # 只拉 agent-memory.exe 自己的行，再按需查它们的父进程：
+        # 无过滤的 Win32_Process 全表查询会拖上整个系统进程表（300+ 对象，0.3–1.2 s）。
+        $all = @(Get-CimInstance Win32_Process -Filter "Name = 'agent-memory.exe'" -ErrorAction SilentlyContinue)
+        if ($all.Count -eq 0) { return @() }
+        $parentIds = @($all | ForEach-Object { [int]$_.ParentProcessId } | Sort-Object -Unique)
         $byId = @{}
-        foreach ($p in $all) { $byId[[int]$p.ProcessId] = $p }
-        $Processes = @($all | Where-Object { $_.Name -eq 'agent-memory.exe' } | ForEach-Object {
+        if ($parentIds.Count -gt 0) {
+            $parentFilter = ($parentIds | ForEach-Object { "ProcessId = $_" }) -join ' OR '
+            foreach ($parent in @(Get-CimInstance Win32_Process -Filter $parentFilter -ErrorAction SilentlyContinue)) {
+                $byId[[int]$parent.ProcessId] = $parent
+            }
+        }
+        $Processes = @($all | ForEach-Object {
             $parent = $byId[[int]$_.ParentProcessId]
             [pscustomobject]@{
                 ProcessId      = [int]$_.ProcessId
@@ -682,4 +935,101 @@ function Get-AgentMemoryStaleProcesses {
         if ($AnyStartTime -or [datetime]$p.StartTime -lt $installedAt) { $stale += $p }
     }
     return $stale
+}
+
+function Get-AgentMemoryPointerVerdict {
+    param(
+        [int64]$WarmupMs,
+        [int64]$PointerMs,
+        [bool]$PrewarmFailed = $false,
+        [bool]$IndexBuilding = $false
+    )
+    $timing = "warmup_ms=$WarmupMs; pointer_ms=$PointerMs"
+    if ($PrewarmFailed) { $timing += '; prewarm_failed' }
+    if ($IndexBuilding) {
+        return [pscustomobject]@{
+            Level = 'SKIP'
+            Detail = "index_building：检测到索引重建；等待索引完成后重跑 90；$timing"
+        }
+    }
+    if ($PointerMs -gt 60000) {
+        return [pscustomobject]@{ Level = 'FAIL'; Detail = "pointer_ms=$PointerMs > 60000；$timing" }
+    }
+    if ($PointerMs -gt 5000) {
+        return [pscustomobject]@{ Level = 'WARN'; Detail = "pointer_ms=$PointerMs > 5000（慢盘/争用可接受）；$timing" }
+    }
+    return [pscustomobject]@{ Level = 'PASS'; Detail = $timing }
+}
+
+function Test-AgentMemoryIndexBuilding {
+    param([Parameter(Mandatory)][string]$UserRoot)
+    $program = Join-Path $UserRoot '.agent-memory'
+    $config = Join-Path $program 'recall.json'
+    $cacheRoot = Join-Path $program 'cache'
+    if (Test-Path -LiteralPath $config -PathType Leaf) {
+        try {
+            $recall = [System.IO.File]::ReadAllText($config, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+            if ($recall.cache_root) { $cacheRoot = [string]$recall.cache_root }
+        } catch { }
+    }
+    if (Test-Path -LiteralPath $cacheRoot -PathType Container) {
+        # 只回答「重建是否在跑」：枚举器命中第一个锁文件即停，不做全树遍历。
+        foreach ($pattern in @('index.lock', '*.building.*')) {
+            $hit = $false
+            try {
+                $enumerator = [System.IO.Directory]::EnumerateFiles($cacheRoot, $pattern, [System.IO.SearchOption]::AllDirectories).GetEnumerator()
+                if ($enumerator.MoveNext()) { $hit = $true }
+            } catch [System.IO.DirectoryNotFoundException] {
+            } catch {
+                $hit = (@(Get-ChildItem -LiteralPath $cacheRoot -Recurse -File -Force -Filter $pattern -ErrorAction SilentlyContinue | Select-Object -First 1)).Count -gt 0
+            }
+            if ($hit) { return $true }
+        }
+    }
+    # 不再调用 `index-health` 匹配 "building":true：freshness.rs 从不输出该字段，
+    # 这条子进程探针只会白跑一次全量 SQLite 新鲜度查询（每次 90 白付 0.5–5 s）。
+    return $false
+}
+
+function Invoke-AgentMemoryPointerProbe {
+    param(
+        [Parameter(Mandatory)][string]$Exe,
+        [Parameter(Mandatory)][string]$Arguments,
+        [int]$TimeoutMs = 60000
+    )
+    if ($TimeoutMs -le 0) { throw 'TimeoutMs must be positive' }
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = $Exe
+    $info.Arguments = $Arguments
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    # CLI 输出一律 UTF-8：不显式设置时 .NET 按 OEM 代码页解码，中文标题/摘要在
+    # CP936 Windows 上会先乱码再进 JSON 解析。
+    $info.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $info.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    $process = [System.Diagnostics.Process]::Start($info)
+    # Drain the pipes while the process runs: a large JSON response would
+    # otherwise fill the pipe and block the child until after WaitForExit.
+    $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+    $stderrTask = $process.StandardError.ReadToEndAsync()
+    $timedOut = -not $process.WaitForExit($TimeoutMs)
+    $elapsed = $watch.ElapsedMilliseconds
+    if ($timedOut) {
+        try { $process.Kill() } catch { }
+    }
+    $stdout = $stdoutTask.Result
+    $stderr = $stderrTask.Result
+    $exit = if ($timedOut) { $null } else { $process.ExitCode }
+    $process.Dispose()
+    return [pscustomobject]@{
+        TimedOut = $timedOut
+        ElapsedMs = [int64]$elapsed
+        TimeoutMs = [int]$TimeoutMs
+        ExitCode = $exit
+        Stdout = $stdout
+        Stderr = $stderr
+    }
 }

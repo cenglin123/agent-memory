@@ -1578,7 +1578,15 @@ fn mcp_lists_six_tools_with_a_recent_and_qualified_tool_and_unchanged_neighbours
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(&names[..4], &["memory_search", "memory_read", "memory_recent", "memory_qualified"]);
+    assert_eq!(
+        &names[..4],
+        &[
+            "memory_search",
+            "memory_read",
+            "memory_recent",
+            "memory_qualified"
+        ]
+    );
     assert_eq!(names[4], "tasks_list");
     assert_eq!(names[5], "tasks_show");
     for tool in tools {
@@ -2339,8 +2347,14 @@ fn codex_backup_rollouts_are_not_resurrected() {
 fn codex_missing_row_supplement_survives_a_full_sql_window() {
     let env = support::TestEnv::new();
     let root = env.root("codex-antijoin-window");
-    let config =
-        load_config(&one_source_config(&env, "antijoin-window", "cx", "codex", &root)).unwrap();
+    let config = load_config(&one_source_config(
+        &env,
+        "antijoin-window",
+        "cx",
+        "codex",
+        &root,
+    ))
+    .unwrap();
     let conn = create_codex_threads(&root);
     for index in 1..=37 {
         let id = format!("{index:08x}-1111-4111-8111-111111111111");
@@ -2401,8 +2415,14 @@ fn codex_missing_row_supplement_survives_a_full_sql_window() {
 fn codex_text_clocks_keep_the_newest_row_outside_the_default_window() {
     let env = support::TestEnv::new();
     let root = env.root("codex-text-window");
-    let config =
-        load_config(&one_source_config(&env, "text-window", "cx", "codex", &root)).unwrap();
+    let config = load_config(&one_source_config(
+        &env,
+        "text-window",
+        "cx",
+        "codex",
+        &root,
+    ))
+    .unwrap();
     let conn = create_codex_threads(&root);
     let mut newest = String::new();
     for index in 1..=19 {

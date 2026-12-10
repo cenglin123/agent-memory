@@ -5,8 +5,8 @@
   "target": "x86_64-pc-windows-msvc",
   "profile": "release",
   "binary": "agent-memory.exe",
-  "binarySha256": "fad671747e1772474e9bfd4911255157e5bd4849e81cfc619e49afd7ef36d561",
-  "binaryBytes": 17835008,
+  "binarySha256": "2375b0daba7b069bff1b629d43a1f96f0b67c41bf2b0f18193ae6b3d0dcb0542",
+  "binaryBytes": 18637824,
   "peHeader": "MZ",
   "toolchain": {
     "pinnedChannel": "1.99.0",
@@ -18,17 +18,18 @@
   },
   "build": {
     "script": "agent-memory/build/build-release.ps1",
-    "builtAtUtc": "2026-12-08T03:13:21Z",
+    "builtAtUtc": "2026-12-10T13:30:54Z",
     "rustflags": "-C target-feature=+crt-static -C link-arg=/Brepro --remap-path-prefix=<cargo-home>=/cargo --remap-path-prefix=<rustup-home>=/rustup --remap-path-prefix=<user-home>=/user --remap-path-prefix=<repo-root>=/src",
+    "libsqlite3Flags": "-DSQLITE_THREADSAFE=1 -DSQLITE_DEFAULT_MEMSTATUS=0 -DSQLITE_LIKE_DOESNT_MATCH_BLOBS -DSQLITE_OMIT_DEPRECATED -DSQLITE_USE_URI=1 -DSQLITE_ENABLE_FTS5",
     "reproducibleDoubleBuild": true
   },
   "source": {
-    "commit": "5f860416b2405df19af44d58493d551de6977117",
-    "baseCommit": "5f860416b2405df19af44d58493d551de6977117",
-    "treeDirty": false,
-    "treeDirtyFiles": 0,
-    "treeSha256": "242031e028237b0381aab80162cd8009ebdc7d22a2aaf8596d87203f85dac497",
-    "treeFiles": 131,
+    "commit": null,
+    "baseCommit": "5c2a7386d8a7c005d7cda9863e5d55fa47197f0a",
+    "treeDirty": true,
+    "treeDirtyFiles": 109,
+    "treeSha256": "ef78f4d81d7f4582a6f20eed53c7eff6891d3fdb36de3d76d4c0390d46621b48",
+    "treeFiles": 134,
     "scope": [
       "agent-memory/Cargo.toml",
       "agent-memory/Cargo.lock",

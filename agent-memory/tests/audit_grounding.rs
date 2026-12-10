@@ -184,7 +184,12 @@ fn binary_missing_escaping_and_invalid_sources_are_skipped() {
         "notes/does-not-exist.md",
         "2026-11-07 摘要。",
     );
-    write_summary(vault, "notes/escape.md", "../outside.md", "2026-11-07 摘要。");
+    write_summary(
+        vault,
+        "notes/escape.md",
+        "../outside.md",
+        "2026-11-07 摘要。",
+    );
     write_file(
         &vault.join(".meta/summaries/notes/invalid.md"),
         "---\ncontent_hash: 0123456789abcdef\n---\nno source\n",
@@ -211,16 +216,25 @@ fn body_ratio_is_reported_per_class() {
         "2026-11-07 的摘要比原文长得多，反复补充了背景、上下文、限制条件与后续动作，\
          用来触发单篇派生文本超过原文的计数。",
     );
-    write_file(&vault.join("notes/short.md"), "2026-11-07 一段较长的原文，包含若干 \
-        背景说明与细节，足以让摘要体量小于原文。");
-    write_summary(vault, "notes/short.md", "notes/short.md", "2026-11-07 摘要。");
+    write_file(
+        &vault.join("notes/short.md"),
+        "2026-11-07 一段较长的原文，包含若干 \
+        背景说明与细节，足以让摘要体量小于原文。",
+    );
+    write_summary(
+        vault,
+        "notes/short.md",
+        "notes/short.md",
+        "2026-11-07 摘要。",
+    );
 
     let (_, report) = run_grounding(&["--kb-summaries", &vault.to_string_lossy()]);
     let ratio = &report["body_ratio"][0];
     assert_eq!(ratio["kind"], "kb_summary");
     assert_eq!(ratio["pairs"], 2);
     assert_eq!(ratio["single_over_source"], 1, "report: {report}");
-    let computed = ratio["derived_bytes"].as_f64().unwrap() / ratio["source_bytes"].as_f64().unwrap();
+    let computed =
+        ratio["derived_bytes"].as_f64().unwrap() / ratio["source_bytes"].as_f64().unwrap();
     assert!((ratio["ratio"].as_f64().unwrap() - computed).abs() < 1e-9);
 }
 
@@ -326,8 +340,7 @@ impl LearningFixture {
             body.push('\n');
         }
         write_file(&path, &body);
-        let report =
-            capture_source(&self.archive, &path, "claude", DOMAIN, None).expect("capture");
+        let report = capture_source(&self.archive, &path, "claude", DOMAIN, None).expect("capture");
         assert!(report.ok, "capture failed: {:?}", report.error);
         hex_sha256(last.as_bytes())
     }
@@ -397,12 +410,15 @@ fn learning_claim_grounds_against_a_record_that_only_lives_in_the_journal() {
     // ledger view (implementation-006): a record appended after the last
     // compaction resolves without one.
     let fixture = LearningFixture::new();
-    let (_, second) = fixture.capture_appended(
-        "2026-11-07 收录 1129 篇。",
-        "2026-11-08 收录 1130 篇。",
-    );
+    let (_, second) =
+        fixture.capture_appended("2026-11-07 收录 1129 篇。", "2026-11-08 收录 1130 篇。");
     let canonical = fs::read_to_string(
-        fixture.temp.path().join("archive").join("state").join("records.json"),
+        fixture
+            .temp
+            .path()
+            .join("archive")
+            .join("state")
+            .join("records.json"),
     )
     .expect("canonical ledger");
     assert!(
@@ -442,10 +458,8 @@ fn learning_claim_grounds_against_archive_evidence_and_applicability_is_separate
     fixture.ingest("second claim", vec![], &[&missing]);
 
     // Without an archive the whole learning class is skipped, not failed.
-    let (code, report) = run_grounding(&[
-        "--learning-root",
-        &fixture.learning_root.to_string_lossy(),
-    ]);
+    let (code, report) =
+        run_grounding(&["--learning-root", &fixture.learning_root.to_string_lossy()]);
     assert_eq!(code, 0, "report: {report}");
     assert_eq!(report["pairs_checked"], 0);
     assert_eq!(report["skipped"]["archive_not_supplied"], 2);
@@ -458,7 +472,10 @@ fn learning_claim_grounds_against_archive_evidence_and_applicability_is_separate
         "--domain",
         DOMAIN,
     ]);
-    assert_eq!(code, 0, "applicability never affects the exit code: {report}");
+    assert_eq!(
+        code, 0,
+        "applicability never affects the exit code: {report}"
+    );
     assert_eq!(report["pairs_checked"], 1);
     assert_eq!(report["items_checked"], 2, "report: {report}");
     assert_eq!(report["items_ungrounded"], 0);
@@ -468,10 +485,7 @@ fn learning_claim_grounds_against_archive_evidence_and_applicability_is_separate
     let pair = &report["pairs"][0];
     assert_eq!(pair["kind"], "learning_candidate");
     assert_eq!(pair["applicability"]["items_ungrounded"], 1);
-    assert_eq!(
-        pair["applicability"]["ungrounded"][0]["text"],
-        "2026-11-08"
-    );
+    assert_eq!(pair["applicability"]["ungrounded"][0]["text"], "2026-11-08");
 }
 
 #[test]
@@ -484,7 +498,12 @@ fn learning_input_is_byte_identical_after_the_run() {
     fs::create_dir_all(vault.join(".meta/summaries/notes")).expect("summaries");
     fs::create_dir_all(vault.join("notes")).expect("notes");
     write_file(&vault.join("notes/a.md"), "2026-11-07 收录 1129 篇。");
-    write_summary(&vault, "notes/a.md", "notes/a.md", "2026-11-07 收录 1129 篇。");
+    write_summary(
+        &vault,
+        "notes/a.md",
+        "notes/a.md",
+        "2026-11-07 收录 1129 篇。",
+    );
 
     let before = tree_digest(fixture.temp.path());
     let options = GroundingOptions {
@@ -657,16 +676,70 @@ fn conflict_fixture() -> ConflictFixture {
             "不要用 qwen3.5:9b 了",
         ),
         // Every exclusion class, all with the same identifier.
-        claude_line(SESSION_B, "b2", "2026-11-01T10:01:00Z", "user", "要不要用 qwen3.5:9b？"),
-        claude_line(SESSION_B, "b3", "2026-11-01T10:02:00Z", "user", "用 qwen3.5:9b 吗"),
-        claude_line(SESSION_B, "b4", "2026-11-01T10:03:00Z", "user", "如果要用 qwen3.5:9b 就先测"),
-        claude_line(SESSION_B, "b5", "2026-11-01T10:04:00Z", "user", "比如用 qwen3.5:9b"),
-        claude_line(SESSION_B, "b6", "2026-11-01T10:05:00Z", "user", "他说不要用 qwen3.5:9b"),
-        claude_line(SESSION_B, "b7", "2026-11-01T10:06:00Z", "user", "「不要用 qwen3.5:9b」"),
+        claude_line(
+            SESSION_B,
+            "b2",
+            "2026-11-01T10:01:00Z",
+            "user",
+            "要不要用 qwen3.5:9b？",
+        ),
+        claude_line(
+            SESSION_B,
+            "b3",
+            "2026-11-01T10:02:00Z",
+            "user",
+            "用 qwen3.5:9b 吗",
+        ),
+        claude_line(
+            SESSION_B,
+            "b4",
+            "2026-11-01T10:03:00Z",
+            "user",
+            "如果要用 qwen3.5:9b 就先测",
+        ),
+        claude_line(
+            SESSION_B,
+            "b5",
+            "2026-11-01T10:04:00Z",
+            "user",
+            "比如用 qwen3.5:9b",
+        ),
+        claude_line(
+            SESSION_B,
+            "b6",
+            "2026-11-01T10:05:00Z",
+            "user",
+            "他说不要用 qwen3.5:9b",
+        ),
+        claude_line(
+            SESSION_B,
+            "b7",
+            "2026-11-01T10:06:00Z",
+            "user",
+            "「不要用 qwen3.5:9b」",
+        ),
         // Non-usage verbs and non-anchor words never pair.
-        claude_line(SESSION_B, "b8", "2026-11-01T10:07:00Z", "user", "不要改 sync_agents.py 的实现"),
-        claude_line(SESSION_B, "b9", "2026-11-01T10:08:00Z", "user", "不要动 qwen3.5:9b 的配置"),
-        claude_line(SESSION_B, "b10", "2026-11-01T10:09:00Z", "user", "用 Glob 搜一下"),
+        claude_line(
+            SESSION_B,
+            "b8",
+            "2026-11-01T10:07:00Z",
+            "user",
+            "不要改 sync_agents.py 的实现",
+        ),
+        claude_line(
+            SESSION_B,
+            "b9",
+            "2026-11-01T10:08:00Z",
+            "user",
+            "不要动 qwen3.5:9b 的配置",
+        ),
+        claude_line(
+            SESSION_B,
+            "b10",
+            "2026-11-01T10:09:00Z",
+            "user",
+            "用 Glob 搜一下",
+        ),
         // Assistant text is never a conflict side.
         claude_line(
             SESSION_B,
@@ -696,18 +769,9 @@ fn conflict_fixture() -> ConflictFixture {
         ),
     ];
     build_conflict_fixture(&[
-        (
-            format!("proj/{SESSION_A}.jsonl"),
-            a,
-        ),
-        (
-            format!("proj/{SESSION_B}.jsonl"),
-            b,
-        ),
-        (
-            format!("proj/subagents/{worker_session}.jsonl"),
-            worker,
-        ),
+        (format!("proj/{SESSION_A}.jsonl"), a),
+        (format!("proj/{SESSION_B}.jsonl"), b),
+        (format!("proj/subagents/{worker_session}.jsonl"), worker),
     ])
 }
 
@@ -755,12 +819,12 @@ fn build_conflict_fixture(files: &[(String, Vec<String>)]) -> ConflictFixture {
 #[test]
 fn conflicts_pair_opposite_user_statements_and_ignore_every_exclusion() {
     let fixture = conflict_fixture();
-    let (code, report) = run_grounding(&[
-        "--conflicts",
-        "--config",
-        &fixture.config.to_string_lossy(),
-    ]);
-    assert_eq!(code, 0, "conflicts are needs_review, never a failure: {report}");
+    let (code, report) =
+        run_grounding(&["--conflicts", "--config", &fixture.config.to_string_lossy()]);
+    assert_eq!(
+        code, 0,
+        "conflicts are needs_review, never a failure: {report}"
+    );
     let conflicts = report["conflicts"].as_array().expect("conflicts");
     assert_eq!(conflicts.len(), 1, "report: {report}");
     let pair = &conflicts[0];
@@ -818,7 +882,10 @@ fn conflicts_pair_opposite_user_statements_and_ignore_every_exclusion() {
         let read: Value = serde_json::from_slice(&output.stdout).expect("read JSON");
         assert_eq!(read["ok"], true, "readback failed: {read}");
         let text = read["segments"][0]["text"].as_str().unwrap_or_default();
-        assert!(text.contains("qwen3.5:9b"), "unexpected readback text: {text}");
+        assert!(
+            text.contains("qwen3.5:9b"),
+            "unexpected readback text: {text}"
+        );
     }
 
     // `--since` after the affirmative leaves nothing to pair.
@@ -857,17 +924,11 @@ fn conflicts_converge_to_one_group_per_identifier_with_counts() {
         ));
     }
     let fixture = build_conflict_fixture(&[
-        (
-            format!("proj/{affirmative_session}.jsonl"),
-            affirmatives,
-        ),
+        (format!("proj/{affirmative_session}.jsonl"), affirmatives),
         (format!("proj/{negative_session}.jsonl"), negatives),
     ]);
-    let (code, report) = run_grounding(&[
-        "--conflicts",
-        "--config",
-        &fixture.config.to_string_lossy(),
-    ]);
+    let (code, report) =
+        run_grounding(&["--conflicts", "--config", &fixture.config.to_string_lossy()]);
     assert_eq!(code, 0, "{report}");
     let conflicts = report["conflicts"].as_array().expect("conflicts");
     assert_eq!(conflicts.len(), 1, "one group per identifier: {report}");
@@ -983,11 +1044,8 @@ fn conflicts_read_midturn_prompts_but_never_peer_messages() {
         ),
     ]);
 
-    let (code, report) = run_grounding(&[
-        "--conflicts",
-        "--config",
-        &fixture.config.to_string_lossy(),
-    ]);
+    let (code, report) =
+        run_grounding(&["--conflicts", "--config", &fixture.config.to_string_lossy()]);
     assert_eq!(code, 0, "{report}");
     let conflicts = report["conflicts"].as_array().expect("conflicts");
     assert_eq!(conflicts.len(), 1, "one group: {report}");
@@ -1022,11 +1080,71 @@ fn conflicts_read_midturn_prompts_but_never_peer_messages() {
     let read: Value = serde_json::from_slice(&output.stdout).expect("read JSON");
     assert_eq!(read["ok"], true, "{read}");
     assert_eq!(
-        read["segments"][0]["text"].as_str().unwrap_or_default().trim(),
+        read["segments"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .trim(),
         "不要用 qwen3.5:9b 了"
     );
     assert_eq!(
         pair["negative"]["ref"]["locator"]["pointer"],
         json!("/attachment/prompt")
     );
+}
+
+#[test]
+fn conflicts_with_since_binds_parameter_and_keeps_distinct_row_refs() {
+    let fixture = build_conflict_fixture(&[
+        (
+            format!("proj/{SESSION_A}.jsonl"),
+            vec![claude_line(
+                SESSION_A,
+                "a1",
+                "2026-11-02T10:00:00Z",
+                "user",
+                "默认用 qwen3.5:9b",
+            )],
+        ),
+        (
+            format!("proj/{SESSION_B}.jsonl"),
+            vec![claude_line(
+                SESSION_B,
+                "b1",
+                "2026-11-05T10:00:00Z",
+                "user",
+                "不要用 qwen3.5:9b 了",
+            )],
+        ),
+    ]);
+
+    let (code, report) = run_grounding(&[
+        "--conflicts",
+        "--config",
+        &fixture.config.to_string_lossy(),
+        "--since",
+        "2026-11-01T00:00:00Z",
+    ]);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(
+        report["conflict_sources"][0]["status"], "scanned",
+        "--since must bind cleanly on the conversation_units branch: {report}"
+    );
+    let conflicts = report["conflicts"].as_array().expect("conflicts");
+    assert_eq!(conflicts.len(), 1, "both sides survive --since: {report}");
+    let pair = &conflicts[0];
+    assert_eq!(pair["affirmative"]["session_id"], SESSION_A);
+    assert_eq!(pair["negative"]["session_id"], SESSION_B);
+    assert_ne!(
+        pair["affirmative"]["hit_id"], pair["negative"]["hit_id"],
+        "distinct rows must not inherit the first row's cached hit_id: {pair}"
+    );
+    assert_ne!(
+        pair["affirmative"]["ref"], pair["negative"]["ref"],
+        "distinct rows must not inherit the first row's cached HitRef: {pair}"
+    );
+    assert_eq!(
+        pair["affirmative"]["ref"]["locator"]["session_id"],
+        SESSION_A
+    );
+    assert_eq!(pair["negative"]["ref"]["locator"]["session_id"], SESSION_B);
 }

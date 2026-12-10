@@ -47,7 +47,10 @@ fn read(
     memory_read(config, &ReadRequest::parse(&request).expect("read request"))
 }
 
-fn status_of<'a>(response: &'a SearchResponse, source_id: &str) -> &'a agent_memory::recall::contract::SourceStatus {
+fn status_of<'a>(
+    response: &'a SearchResponse,
+    source_id: &str,
+) -> &'a agent_memory::recall::contract::SourceStatus {
     response
         .source_status
         .iter()
@@ -198,7 +201,12 @@ fn user_assistant_and_tool_records_are_projected() {
         .results
         .iter()
         .map(|result| {
-            result.reference.locator.pointer.as_deref().expect("pointer")
+            result
+                .reference
+                .locator
+                .pointer
+                .as_deref()
+                .expect("pointer")
         })
         .collect();
     for expected in [
@@ -210,7 +218,10 @@ fn user_assistant_and_tool_records_are_projected() {
         "/payload/item/aggregated_output",
         "/payload/item/result/content/0/text",
     ] {
-        assert!(pointers.contains(&expected), "missing {expected}: {pointers:?}");
+        assert!(
+            pointers.contains(&expected),
+            "missing {expected}: {pointers:?}"
+        );
     }
     for result in &response.results {
         assert_eq!(result.source_kind, SOURCE_KIND_CODEX);
@@ -266,8 +277,15 @@ fn injected_context_developer_roles_and_subagents_are_excluded() {
     let config = single_source(&env, "codex-injected", &home);
     let response = search(&config, json!({"query": "codexneedle", "limit": 50}));
     assert_eq!(status_of(&response, "cx").status, status::OK);
-    assert_eq!(response.results.len(), 1, "only the assistant body is indexable");
-    assert_eq!(detail(&response, "cx", "coverage").unwrap()["total_sessions"], json!(1));
+    assert_eq!(
+        response.results.len(),
+        1,
+        "only the assistant body is indexable"
+    );
+    assert_eq!(
+        detail(&response, "cx", "coverage").unwrap()["total_sessions"],
+        json!(1)
+    );
     assert!(response.results[0].snippet.contains("codexneedle answer"));
 
     // The IDE wrapper contributes only the real prompt.
@@ -310,7 +328,10 @@ fn unknown_record_types_are_counted_not_fatal() {
         "reasoning",
         "event_msg:token_count",
     ] {
-        assert!(ignored.get(literal).is_some(), "missing {literal}: {ignored}");
+        assert!(
+            ignored.get(literal).is_some(),
+            "missing {literal}: {ignored}"
+        );
     }
     assert!(detail(&response, "cx", "CONTENT_UNRESOLVED").is_none());
 }
@@ -340,7 +361,11 @@ fn plain_and_compressed_corpora_share_identity() {
     assert_eq!(status_of(&zst, "cx").status, status::OK);
 
     let ids = |response: &SearchResponse| {
-        let mut ids: Vec<String> = response.results.iter().map(|hit| hit.hit_id.clone()).collect();
+        let mut ids: Vec<String> = response
+            .results
+            .iter()
+            .map(|hit| hit.hit_id.clone())
+            .collect();
         ids.sort();
         ids
     };
@@ -363,7 +388,13 @@ fn plain_and_compressed_corpora_share_identity() {
     }
     for (config, response) in [(&plain_config, &plain), (&zst_config, &zst)] {
         for result in &response.results {
-            let readback = read(config, serde_json::to_value(&result.reference).unwrap(), 0, 0, None);
+            let readback = read(
+                config,
+                serde_json::to_value(&result.reference).unwrap(),
+                0,
+                0,
+                None,
+            );
             assert!(readback.ok, "{:?}", readback.code);
             assert!(readback.text.unwrap().contains("codexneedle"));
         }
@@ -418,7 +449,11 @@ fn every_search_hit_reads_back() {
             0,
             None,
         );
-        assert!(readback.ok, "{:?} for {:?}", readback.code, result.reference.locator);
+        assert!(
+            readback.ok,
+            "{:?} for {:?}",
+            readback.code, result.reference.locator
+        );
         let text = readback.text.expect("single segment");
         assert!(text.contains("codexneedle"), "readback text: {text}");
         assert_eq!(
@@ -448,15 +483,25 @@ fn context_windows_span_adjacent_records() {
 
     let windowed = read(&config, reference.clone(), 1, 1, None);
     assert!(windowed.ok, "{:?}", windowed.code);
-    let texts: Vec<&str> = windowed.segments.iter().map(|segment| segment.text.as_str()).collect();
-    assert_eq!(texts, vec!["alpha first", "codexneedle middle", "omega last"]);
+    let texts: Vec<&str> = windowed
+        .segments
+        .iter()
+        .map(|segment| segment.text.as_str())
+        .collect();
+    assert_eq!(
+        texts,
+        vec!["alpha first", "codexneedle middle", "omega last"]
+    );
     let indices: Vec<Option<u64>> = windowed
         .segments
         .iter()
         .map(|segment| segment.locator.record_index)
         .collect();
     assert_eq!(indices, vec![Some(1), Some(2), Some(3)]);
-    assert!(windowed.text.is_none(), "multi-segment omits convenience keys");
+    assert!(
+        windowed.text.is_none(),
+        "multi-segment omits convenience keys"
+    );
     assert!(windowed.text_range.is_none());
     assert!(windowed.range_sha256.is_none());
     assert!(!windowed.truncated);
@@ -504,8 +549,7 @@ fn wrong_pointer_wrong_line_and_changed_bytes_fail_closed() {
     empty_range["text_range"] = json!({
         "line_start": 0, "line_end": 0, "byte_start": 0, "byte_end": 0
     });
-    empty_range["fingerprint"]["range_sha256"] =
-        json!(agent_memory::recall::hash::sha256_hex(b""));
+    empty_range["fingerprint"]["range_sha256"] = json!(agent_memory::recall::hash::sha256_hex(b""));
     let error = read(&config, empty_range, 0, 0, None);
     assert_eq!(error.code, Some(codes::REF_OUT_OF_RANGE));
 
@@ -536,7 +580,10 @@ fn wrong_pointer_wrong_line_and_changed_bytes_fail_closed() {
         .remove("record_index");
     let parse_error = ReadRequest::parse(&json!({"ref": missing_index})).unwrap_err();
     assert_eq!(parse_error.code, codes::INVALID_REQUEST);
-    assert_eq!(parse_error.detail.unwrap()["path"], "ref.locator.record_index");
+    assert_eq!(
+        parse_error.detail.unwrap()["path"],
+        "ref.locator.record_index"
+    );
 
     let mut bad_pointer = reference.clone();
     bad_pointer["locator"]["pointer"] = json!("payload/content");
@@ -744,7 +791,10 @@ fn session_filter_does_not_exempt_the_budget() {
     assert_eq!(status_of(&truncated, "cx").code, Some(codes::BUDGET_BYTES));
     let budget = detail(&truncated, "cx", "budget").expect("budget detail");
     assert_eq!(budget["reason"], json!(codes::BUDGET_BYTES));
-    assert_eq!(detail(&truncated, "cx", "coverage").unwrap()["total_sessions"], json!(1));
+    assert_eq!(
+        detail(&truncated, "cx", "coverage").unwrap()["total_sessions"],
+        json!(1)
+    );
 }
 
 #[test]
@@ -757,7 +807,11 @@ fn session_filter_never_changes_hit_ids() {
         json!({"query": "codexneedle", "limit": 50, "session_id": SESSION_A}),
     );
     let ids = |response: &SearchResponse| {
-        let mut ids: Vec<String> = response.results.iter().map(|hit| hit.hit_id.clone()).collect();
+        let mut ids: Vec<String> = response
+            .results
+            .iter()
+            .map(|hit| hit.hit_id.clone())
+            .collect();
         ids.sort();
         ids
     };
@@ -787,13 +841,14 @@ fn titles_come_from_the_explicit_db_then_index() {
     );
 
     // An explicit `db` path is honored (not only the default filename).
-    let explicit_source = support::codex_source(
-        "cx",
-        &home,
-        Some(&home.join("custom_state.sqlite")),
-        None,
+    let explicit_source =
+        support::codex_source("cx", &home, Some(&home.join("custom_state.sqlite")), None);
+    let explicit = load(
+        &env,
+        "codex-titles-explicit",
+        vec![explicit_source],
+        vec!["cx"],
     );
-    let explicit = load(&env, "codex-titles-explicit", vec![explicit_source], vec!["cx"]);
     let response = search(&explicit, json!({"query": "codexneedle"}));
     assert_eq!(response.results[0].title, "custom db title");
 
@@ -898,7 +953,11 @@ fn strict_snapshot_is_refused_without_copying_the_home() {
         Some(&json!("strict_snapshot_unsupported_for_codex_home"))
     );
     assert!(response.results.is_empty());
-    assert_eq!(support::tree_state(env.path()), before, "nothing may be copied");
+    assert_eq!(
+        support::tree_state(env.path()),
+        before,
+        "nothing may be copied"
+    );
 
     let normal = search(&config, json!({"query": "codexneedle"}));
     let reference = serde_json::to_value(&normal.results[0].reference).unwrap();
@@ -928,7 +987,10 @@ fn live_append_search_reports_no_side_effects() {
 fn device_and_kb_report_session_filter_not_applicable() {
     let env = support::TestEnv::new();
     let device_root = env.root("filter-device");
-    env.write("filter-device/2026-01-01_note.md", b"codexneedle device body");
+    env.write(
+        "filter-device/2026-01-01_note.md",
+        b"codexneedle device body",
+    );
     let kb_root = env.root("filter-kb");
     let source_device = env.md_source("dev", "device", &device_root);
     let source_kb = env.md_source("kb", "kb", &kb_root);
@@ -1363,7 +1425,12 @@ fn records_beyond_the_shared_read_ceiling_are_not_emitted() {
         )
         .unwrap();
     }
-    writeln!(file, "{}", support::codex_user("codexneedle beyond ceiling")).unwrap();
+    writeln!(
+        file,
+        "{}",
+        support::codex_user("codexneedle beyond ceiling")
+    )
+    .unwrap();
     drop(file);
 
     let config = single_source(&env, "codex-ceiling-search", &home);
@@ -1376,8 +1443,14 @@ fn records_beyond_the_shared_read_ceiling_are_not_emitted() {
     );
     assert_eq!(status_of(&response, "cx").status, status::PARTIAL);
     assert_eq!(status_of(&response, "cx").code, Some(codes::RECORD_SKIPPED));
-    assert_eq!(detail(&response, "cx", "reason"), Some(&json!("read_limit")));
-    assert!(response.results.is_empty(), "a hit past 64 MiB is unreadable");
+    assert_eq!(
+        detail(&response, "cx", "reason"),
+        Some(&json!("read_limit"))
+    );
+    assert!(
+        response.results.is_empty(),
+        "a hit past 64 MiB is unreadable"
+    );
     assert!(detail(&response, "cx", "budget").is_none());
 }
 
@@ -1431,7 +1504,12 @@ fn readback_is_confined_to_the_configured_storage_tree() {
         None,
         Some(&home.join("archived_sessions")),
     );
-    let archived_config = load(&env, "codex-storage-boundary-arch", vec![source], vec!["cx-archived"]);
+    let archived_config = load(
+        &env,
+        "codex-storage-boundary-arch",
+        vec![source],
+        vec!["cx-archived"],
+    );
     let archived_search = search(&archived_config, json!({"query": "codexneedle"}));
     assert_eq!(archived_search.results.len(), 1);
     let archived_read = read(

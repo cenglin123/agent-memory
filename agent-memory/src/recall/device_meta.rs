@@ -58,7 +58,11 @@ fn scalar(value: &str) -> Option<String> {
         return None;
     }
     let value = unquote(value);
-    if value.is_empty() { None } else { Some(value) }
+    if value.is_empty() {
+        None
+    } else {
+        Some(value)
+    }
 }
 
 fn list(value: &str) -> Vec<String> {
@@ -161,9 +165,7 @@ pub fn links(meta: &DeviceMeta, body: &str) -> Vec<String> {
         push_unique_path(&mut out, link);
     }
     static LINK_RE: OnceLock<Regex> = OnceLock::new();
-    let re = LINK_RE.get_or_init(|| {
-        Regex::new(r"\[\[([^\]\|#]+)").expect("device wikilink regex")
-    });
+    let re = LINK_RE.get_or_init(|| Regex::new(r"\[\[([^\]\|#]+)").expect("device wikilink regex"));
     for cap in re.captures_iter(body) {
         push_unique_path(&mut out, &cap[1]);
     }

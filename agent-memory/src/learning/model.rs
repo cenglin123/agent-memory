@@ -187,6 +187,11 @@ pub const FORBIDDEN_CODEPOINT_RANGES: &[ForbiddenRange] = &[
 /// single predicate shared by claim validation and actor validation.
 pub fn forbidden_codepoint_class(ch: char) -> Option<&'static str> {
     let code = ch as u32;
+    // Printable ASCII (space through `~`) is never in a forbidden range; the
+    // claim/actor scans are dominated by ASCII text, so skip the table walk.
+    if (0x20..0x7F).contains(&code) {
+        return None;
+    }
     FORBIDDEN_CODEPOINT_RANGES
         .iter()
         .find(|range| range.start <= code && code <= range.end)
@@ -273,12 +278,10 @@ pub fn validate_task_claim(raw: &str) -> Result<(), LearningError> {
         ));
     }
 
-    if let Some((ch, class)) = first_forbidden(trimmed) {
-        return Err(claim_invalid(format!(
-            "claim contains the forbidden Unicode class {class} (U+{:04X})",
-            ch as u32
-        )));
-    }
+    // The raw scan above already rejected every forbidden code point, and
+    // `trim` only removes whitespace (a subset of those ranges when it is a
+    // control/separator), so re-scanning the trimmed value cannot find
+    // anything new.
 
     Ok(())
 }
@@ -732,7 +735,7 @@ fn validate_promotion(promotion: &Promotion) -> Result<(), LearningError> {
 /// Parse and strictly validate one v1 candidate, then derive its stable
 /// identities and payload hash.
 pub fn validate_candidate(value: &Value) -> Result<ValidatedCandidate, LearningError> {
-    let raw: RawCandidate = serde_json::from_value(value.clone()).map_err(|error| {
+    let raw: RawCandidate = RawCandidate::deserialize(value).map_err(|error| {
         LearningError::invalid_candidate(format!("candidate does not match the v1 schema: {error}"))
     })?;
 

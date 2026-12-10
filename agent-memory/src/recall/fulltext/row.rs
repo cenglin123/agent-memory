@@ -125,9 +125,7 @@ impl Row {
     pub(crate) fn build_ref(&self, source: &SourceConfig) -> HitRef {
         let locator = self.locator_for(&source.kind);
         let schema_gen = match &source.kind {
-            SourceKind::Opencode
-                if self.origin == ORIGIN_ARCHIVE && locator.part_id.is_some() =>
-            {
+            SourceKind::Opencode if self.origin == ORIGIN_ARCHIVE && locator.part_id.is_some() => {
                 crate::recall::contract::SCHEMA_SQLITE_V1
             }
             _ => super::query::schema_gen_for(source),
@@ -218,10 +216,7 @@ impl Row {
     }
 
     /// Load rows by rowid in one statement (hybrid's semantic-only candidates).
-    pub(crate) fn load_by_rowids(
-        conn: &Connection,
-        rowids: &[i64],
-    ) -> rusqlite::Result<Vec<Row>> {
+    pub(crate) fn load_by_rowids(conn: &Connection, rowids: &[i64]) -> rusqlite::Result<Vec<Row>> {
         if rowids.is_empty() {
             return Ok(Vec::new());
         }

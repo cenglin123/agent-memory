@@ -25,8 +25,7 @@
 //! over the `type` rows, and a meta tool-result record is judged by the meta
 //! row. Every row only rejects; it never promotes anything.
 
-use serde::Serialize;
-use serde_json::Value;
+use serde::{Deserialize, Deserializer, Serialize};
 
 use super::gate::E_PROVENANCE_MISMATCH;
 use super::model::EvidenceItem;
@@ -84,13 +83,378 @@ impl RecordFacts {
     }
 }
 
-/// Read the optional boolean flag: absent is `false`, a non-boolean value makes
-/// the record shape unusable.
-fn flag(value: Option<&Value>) -> Option<bool> {
-    match value {
-        None => Some(false),
-        Some(Value::Bool(flag)) => Some(*flag),
-        Some(_) => None,
+/// One optional boolean flag of a Claude record. Absent → `false` (how Claude
+/// Code writes the flags); present but not a JSON boolean → a shape failure,
+/// exactly like the former `Value`-based read.
+#[derive(Debug, Clone, Copy, Default)]
+struct ClaudeFlag(Option<bool>);
+
+impl<'de> Deserialize<'de> for ClaudeFlag {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match bool::deserialize(deserializer) {
+            Ok(value) => Ok(Self(Some(value))),
+            Err(_) => Err(serde::de::Error::custom(
+                "isMeta/isSidechain must be a boolean",
+            )),
+        }
+    }
+}
+
+impl ClaudeFlag {
+    /// `false` when the field was absent, the boolean otherwise.
+    fn value(self) -> bool {
+        self.0.unwrap_or(false)
+    }
+}
+
+/// Zero-DOM content classifier for `message.content`:
+/// - `ToolResultArray(bool)`: JSON array (recording whether any object item has
+///   `"type" == "tool_result"` without allocating a `Vec<Value>`).
+/// - `Text`: JSON string (not a tool result; payload text is not retained).
+/// - `Other`: any other valid JSON value (null, bool, number, object) —
+///   accepted on non-`user` records and rejected fail-closed on `user` records
+///   (`W1-F25`).
+#[derive(Debug)]
+enum ClaudeContent {
+    ToolResultArray(bool),
+    Text,
+    Other,
+}
+
+impl<'de> Deserialize<'de> for ClaudeContent {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ItemIsToolResult(bool);
+        impl<'de> Deserialize<'de> for ItemIsToolResult {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct ItemVisitor;
+                impl<'de> serde::de::Visitor<'de> for ItemVisitor {
+                    type Value = ItemIsToolResult;
+
+                    fn expecting(
+                        &self,
+                        formatter: &mut std::fmt::Formatter<'_>,
+                    ) -> std::fmt::Result {
+                        formatter.write_str("a JSON content array element")
+                    }
+
+                    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+                    where
+                        A: serde::de::MapAccess<'de>,
+                    {
+                        let mut found = false;
+                        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                            if key == "type" {
+                                // Match `serde_json::Value` last-key-wins semantics on
+                                // duplicate `"type"` keys (`W1-F25`).
+                                found = map.next_value::<StringOrOther>()?.0.as_deref()
+                                    == Some("tool_result");
+                            } else {
+                                let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                            }
+                        }
+                        Ok(ItemIsToolResult(found))
+                    }
+
+                    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                        Ok(ItemIsToolResult(false))
+                    }
+                    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                        Ok(ItemIsToolResult(false))
+                    }
+                    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                        Ok(ItemIsToolResult(false))
+                    }
+                    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                        Ok(ItemIsToolResult(false))
+                    }
+                    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                        Ok(ItemIsToolResult(false))
+                    }
+                    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                        Ok(ItemIsToolResult(false))
+                    }
+                    fn visit_none<E>(self) -> Result<Self::Value, E> {
+                        Ok(ItemIsToolResult(false))
+                    }
+                    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+                    where
+                        A: serde::de::SeqAccess<'de>,
+                    {
+                        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                        Ok(ItemIsToolResult(false))
+                    }
+                }
+                deserializer.deserialize_any(ItemVisitor)
+            }
+        }
+
+        struct ContentVisitor;
+        impl<'de> serde::de::Visitor<'de> for ContentVisitor {
+            type Value = ClaudeContent;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON value for message.content")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut has_tool_result = false;
+                while let Some(item) = seq.next_element::<ItemIsToolResult>()? {
+                    if item.0 {
+                        has_tool_result = true;
+                    }
+                }
+                Ok(ClaudeContent::ToolResultArray(has_tool_result))
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(ClaudeContent::Text)
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ClaudeContent::Other)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ClaudeContent::Other)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ClaudeContent::Other)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ClaudeContent::Other)
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(ClaudeContent::Other)
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(ClaudeContent::Other)
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(ClaudeContent::Other)
+            }
+        }
+        deserializer.deserialize_any(ContentVisitor)
+    }
+}
+
+/// Captures a JSON string value or discards any other valid JSON value without
+/// swallowing syntax errors (`W1-F25`).
+struct StringOrOther(Option<String>);
+
+impl<'de> Deserialize<'de> for StringOrOther {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = StringOrOther;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(StringOrOther(Some(value.to_string())))
+            }
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+                Ok(StringOrOther(Some(value)))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(StringOrOther(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(StringOrOther(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(StringOrOther(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(StringOrOther(None))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(StringOrOther(None))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(StringOrOther(None))
+            }
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(StringOrOther(None))
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(StringOrOther(None))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+#[derive(Debug)]
+struct ClaudeMessage {
+    content: Option<ClaudeContent>,
+}
+
+/// Deserializes `message` without allocating a DOM: JSON objects decode into
+/// `Object(ClaudeMessage)`, while any non-object JSON value (array, string,
+/// number, bool, null) is discarded as `NonObject` so non-user records keep
+/// accepting arbitrary irrelevant `message` fields while `user` records reject
+/// non-object shapes like `message: ["hi"]` (`W1-F25`).
+#[derive(Debug)]
+enum ClaudeMessageField {
+    Object(ClaudeMessage),
+    NonObject,
+}
+
+impl<'de> Deserialize<'de> for ClaudeMessageField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct MessageVisitor;
+        impl<'de> serde::de::Visitor<'de> for MessageVisitor {
+            type Value = ClaudeMessageField;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON value for message")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut content: Option<ClaudeContent> = None;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if key == "content" {
+                        content = Some(map.next_value::<ClaudeContent>()?);
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(ClaudeMessageField::Object(ClaudeMessage { content }))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ClaudeMessageField::NonObject)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ClaudeMessageField::NonObject)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ClaudeMessageField::NonObject)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ClaudeMessageField::NonObject)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(ClaudeMessageField::NonObject)
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(ClaudeMessageField::NonObject)
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(ClaudeMessageField::NonObject)
+            }
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(ClaudeMessageField::NonObject)
+            }
+        }
+        deserializer.deserialize_any(MessageVisitor)
+    }
+}
+
+/// The documented Claude Code JSONL shape, requiring a top-level JSON object
+/// (never a positional JSON array; `W1-F25`) without materializing a DOM.
+#[derive(Debug)]
+struct ClaudeRecord {
+    record_type: Option<String>,
+    is_meta: ClaudeFlag,
+    is_sidechain: ClaudeFlag,
+    message: Option<ClaudeMessageField>,
+}
+
+impl<'de> Deserialize<'de> for ClaudeRecord {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct RecordVisitor;
+        impl<'de> serde::de::Visitor<'de> for RecordVisitor {
+            type Value = ClaudeRecord;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a Claude JSONL record object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut record_type: Option<String> = None;
+                let mut is_meta = ClaudeFlag::default();
+                let mut is_sidechain = ClaudeFlag::default();
+                let mut message: Option<ClaudeMessageField> = None;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "type" => {
+                            // Non-string `type` leaves `record_type` as `None`
+                            // (matching `Value::as_str`), failing closed below.
+                            record_type = map.next_value::<StringOrOther>()?.0;
+                        }
+                        "isMeta" => {
+                            is_meta = map.next_value::<ClaudeFlag>()?;
+                        }
+                        "isSidechain" => {
+                            is_sidechain = map.next_value::<ClaudeFlag>()?;
+                        }
+                        "message" => {
+                            message = Some(map.next_value::<ClaudeMessageField>()?);
+                        }
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(ClaudeRecord {
+                    record_type,
+                    is_meta,
+                    is_sidechain,
+                    message,
+                })
+            }
+        }
+        // `deserialize_map` rejects positional JSON arrays (unlike derived struct
+        // `Deserialize` which accepts `visit_seq`).
+        deserializer.deserialize_map(RecordVisitor)
     }
 }
 
@@ -103,43 +467,40 @@ pub fn facts_for(provider: &str, bytes: &[u8]) -> RecordFacts {
         return RecordFacts::unstructured(provider);
     }
     let unparsed = || RecordFacts::unstructured(provider);
+    // Validate strict RFC 8259 JSON (including full string escapes and paired
+    // UTF-16 surrogates even inside ignored fields) before zero-DOM extraction
+    // (`W1-F25`).
+    if !crate::capture_jsonl::is_valid_json_strict(bytes) {
+        return unparsed();
+    }
     let Ok(text) = std::str::from_utf8(bytes) else {
         return unparsed();
     };
-    let Ok(value) = serde_json::from_str::<Value>(text) else {
+    let Ok(body) = serde_json::from_str::<ClaudeRecord>(text) else {
         return unparsed();
     };
-    let Some(body) = value.as_object() else {
+    let Some(record_type) = body.record_type else {
         return unparsed();
     };
-    let Some(record_type) = body.get("type").and_then(Value::as_str) else {
-        return unparsed();
-    };
-    let Some(is_meta) = flag(body.get("isMeta")) else {
-        return unparsed();
-    };
-    let Some(is_sidechain) = flag(body.get("isSidechain")) else {
-        return unparsed();
-    };
+    let is_meta = body.is_meta.value();
+    let is_sidechain = body.is_sidechain.value();
     let tool_result = if record_type == "user" {
-        let Some(message) = body.get("message").and_then(Value::as_object) else {
+        let Some(ClaudeMessageField::Object(message)) = body.message else {
             return unparsed();
         };
-        match message.get("content") {
-            Some(Value::Array(items)) => Some(
-                items
-                    .iter()
-                    .any(|item| item.get("type").and_then(Value::as_str) == Some("tool_result")),
-            ),
-            Some(Value::String(_)) => Some(false),
-            _ => return unparsed(),
+        match message.content {
+            Some(ClaudeContent::ToolResultArray(has_tool_result)) => Some(has_tool_result),
+            Some(ClaudeContent::Text) => Some(false),
+            // A user record without a usable `message.content` (missing, null,
+            // number, bool, or object) is a shape failure.
+            Some(ClaudeContent::Other) | None => return unparsed(),
         }
     } else {
         None
     };
     RecordFacts {
         provider: Some(provider.to_string()),
-        record_type: Some(record_type.to_string()),
+        record_type: Some(record_type),
         is_meta: Some(is_meta),
         is_sidechain: Some(is_sidechain),
         tool_result,
@@ -339,5 +700,22 @@ mod tests {
         assert!(adjudicate(&facts, &item("interactive", "unknown", "unknown")).is_err());
         assert!(adjudicate(&facts, &item("unknown", "owner", "unknown")).is_err());
         assert!(adjudicate(&facts, &item("unknown", "unknown", "user_statement")).is_err());
+    }
+
+    #[test]
+    fn non_object_top_level_and_user_message_arrays_fail_closed() {
+        // Top-level JSON array must be treated as unstructured (`W1-F25`).
+        let top_array = facts_for(CLAUDE_PROVIDER, br#"["not","an","object"]"#);
+        assert!(!top_array.structured());
+
+        // User record whose `message` is an array instead of a JSON object
+        // must fail closed to unstructured (`W1-F25`).
+        let array_msg = facts_for(CLAUDE_PROVIDER, br#"{"type":"user","message":["hi"]}"#);
+        assert!(!array_msg.structured());
+
+        // Non-user record with a non-object `message` stays structured.
+        let system_array_msg =
+            facts_for(CLAUDE_PROVIDER, br#"{"type":"system","message":["boot"]}"#);
+        assert!(system_array_msg.structured());
     }
 }

@@ -13,15 +13,15 @@ use crate::providers::codex::{
     infer_session_id_from_filename, load_thread_titles_from_paths, recall_user_text,
     scan_session_file,
 };
-use crate::providers::utils::{extract_text, parse_timestamp_to_ms, truncate_summary, TITLE_MAX_CHARS};
+use crate::providers::utils::{
+    extract_text, parse_timestamp_to_ms, truncate_summary, TITLE_MAX_CHARS,
+};
 use crate::recall::budget::Budget;
 use crate::recall::config::SourceConfig;
-use crate::recall::contract::{
-    codes, status, RANK_BASIS_LEXICAL_WINDOW, SCORE_KIND_NONE,
-};
+use crate::recall::contract::{codes, status, RANK_BASIS_LEXICAL_WINDOW, SCORE_KIND_NONE};
 use crate::recall::hash::{root_sha256, sha256_hex, TextRange};
-use crate::recall::port::{read_line_bounded, BoundedLine, Health};
 use crate::recall::port::compact_json;
+use crate::recall::port::{read_line_bounded, BoundedLine, Health};
 use crate::recall::providers::{rank_hits, SourceHit, SourceOutcome};
 use crate::recall::refs::{Fingerprint, HitRef, Locator};
 use crate::recall::text::{fold_ascii, lexical_match, snippet};
@@ -57,9 +57,13 @@ pub(crate) enum RecordOutcome {
     /// Client-injected context (AGENTS.md, environment, developer/system role).
     Injected,
     /// A type recall does not index; counted by literal.
-    Ignored { type_literal: String },
+    Ignored {
+        type_literal: String,
+    },
     /// Structural damage in a known unit.
-    Unresolved { reason: &'static str },
+    Unresolved {
+        reason: &'static str,
+    },
 }
 
 fn payload(value: &Value) -> Option<&Value> {
@@ -95,7 +99,9 @@ fn item_text(item: &Value) -> Option<String> {
             return Some(text.to_string());
         }
     }
-    item.get("content").map(extract_text).filter(|text| !text.is_empty())
+    item.get("content")
+        .map(extract_text)
+        .filter(|text| !text.is_empty())
 }
 
 /// Text plus pointer for a tool output value (string, content array or object).
@@ -213,24 +219,22 @@ pub(crate) fn project_record(value: &Value) -> RecordOutcome {
                         text: format!("local_shell\n{}", compact_json(&action)),
                     })
                 }
-                "function_call_output" | "custom_tool_call_output" => {
-                    match payload.get("output") {
-                        None => RecordOutcome::Empty,
-                        Some(output) => match output_text(output, "/payload/output") {
-                            Some((text, pointer)) if !text.trim().is_empty() => {
-                                RecordOutcome::Text(RecordText {
-                                    message_id: item_id(payload),
-                                    pointer,
-                                    text,
-                                })
-                            }
-                            Some(_) => RecordOutcome::Empty,
-                            None => RecordOutcome::Unresolved {
-                                reason: "tool_output_unresolved",
-                            },
+                "function_call_output" | "custom_tool_call_output" => match payload.get("output") {
+                    None => RecordOutcome::Empty,
+                    Some(output) => match output_text(output, "/payload/output") {
+                        Some((text, pointer)) if !text.trim().is_empty() => {
+                            RecordOutcome::Text(RecordText {
+                                message_id: item_id(payload),
+                                pointer,
+                                text,
+                            })
+                        }
+                        Some(_) => RecordOutcome::Empty,
+                        None => RecordOutcome::Unresolved {
+                            reason: "tool_output_unresolved",
                         },
-                    }
-                }
+                    },
+                },
                 other => RecordOutcome::Ignored {
                     type_literal: other.to_string(),
                 },
@@ -266,24 +270,26 @@ pub(crate) fn project_record(value: &Value) -> RecordOutcome {
                         reason: "aggregated_output_not_string",
                     },
                 },
-                "McpToolCall" => match item.get("result").and_then(|result| result.get("content")) {
-                    None => RecordOutcome::Empty,
-                    Some(content) => {
-                        match output_text(content, "/payload/item/result/content") {
-                            Some((text, pointer)) if !text.trim().is_empty() => {
-                                RecordOutcome::Text(RecordText {
-                                    message_id: item_id(item),
-                                    pointer,
-                                    text,
-                                })
+                "McpToolCall" => {
+                    match item.get("result").and_then(|result| result.get("content")) {
+                        None => RecordOutcome::Empty,
+                        Some(content) => {
+                            match output_text(content, "/payload/item/result/content") {
+                                Some((text, pointer)) if !text.trim().is_empty() => {
+                                    RecordOutcome::Text(RecordText {
+                                        message_id: item_id(item),
+                                        pointer,
+                                        text,
+                                    })
+                                }
+                                Some(_) => RecordOutcome::Empty,
+                                None => RecordOutcome::Unresolved {
+                                    reason: "mcp_tool_result_unresolved",
+                                },
                             }
-                            Some(_) => RecordOutcome::Empty,
-                            None => RecordOutcome::Unresolved {
-                                reason: "mcp_tool_result_unresolved",
-                            },
                         }
                     }
-                },
+                }
                 other => RecordOutcome::Ignored {
                     type_literal: format!("event_msg:item_completed:{other}"),
                 },
@@ -511,14 +517,14 @@ pub fn search_at(
             let ceiling_limited = remaining <= budget.max_bytes_per_source;
             let line_limit = budget.max_bytes_per_source.min(remaining);
             buffer.clear();
-            let line = match read_line_bounded(&mut reader, &mut buffer, line_limit, !ceiling_limited)
-            {
-                Ok(line) => line,
-                Err(_) => {
-                    health.error();
-                    break;
-                }
-            };
+            let line =
+                match read_line_bounded(&mut reader, &mut buffer, line_limit, !ceiling_limited) {
+                    Ok(line) => line,
+                    Err(_) => {
+                        health.error();
+                        break;
+                    }
+                };
             let (consumed, terminated, too_long) = match line {
                 BoundedLine::Eof => break,
                 BoundedLine::Line {
@@ -626,8 +632,8 @@ pub fn search_at(
                             },
                             sort_id: format!("{}:{:020}", session.session_id, index),
                             related: Vec::new(),
-                        exact: None,
-                        scan_meta: None,
+                            exact: None,
+                            scan_meta: None,
                         });
                     }
                 }

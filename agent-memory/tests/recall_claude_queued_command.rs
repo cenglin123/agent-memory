@@ -203,11 +203,7 @@ fn build_claude(env: &support::TestEnv) -> PathBuf {
         true,
     );
     worker["isSidechain"] = json!(true);
-    std::fs::write(
-        subagents.join("agent-abc.jsonl"),
-        worker.to_string() + "\n",
-    )
-    .unwrap();
+    std::fs::write(subagents.join("agent-abc.jsonl"), worker.to_string() + "\n").unwrap();
     root
 }
 
@@ -285,7 +281,9 @@ fn units_digest(index: &Path) -> String {
             Ok(parts.join("\u{1f}"))
         })
         .unwrap();
-    rows.map(|row| row.unwrap()).collect::<Vec<_>>().join("\u{1e}")
+    rows.map(|row| row.unwrap())
+        .collect::<Vec<_>>()
+        .join("\u{1e}")
 }
 
 #[test]
@@ -303,14 +301,22 @@ fn exact_search_hits_the_midturn_prompt_and_the_ref_reads_back() {
     let hit = &results[0];
     assert_eq!(hit["role"], json!("user"));
     assert_eq!(hit["kind"], json!("text"));
-    assert_eq!(hit["ref"]["locator"]["pointer"], json!("/attachment/prompt"));
+    assert_eq!(
+        hit["ref"]["locator"]["pointer"],
+        json!("/attachment/prompt")
+    );
     // The record carries no `timestamp`: the attachment clock is the time.
     assert_eq!(hit["timestamp"], json!("2026-10-31T10:00:20Z"));
     assert!(hit["snippet"].as_str().unwrap().contains("model-x"));
 
-    let read_back = read(&config, json!({"ref": hit["ref"].clone(), "max_bytes": 4096}));
+    let read_back = read(
+        &config,
+        json!({"ref": hit["ref"].clone(), "max_bytes": 4096}),
+    );
     assert_eq!(read_back["ok"], json!(true), "{read_back}");
-    let text = read_back["segments"][0]["text"].as_str().unwrap_or_default();
+    let text = read_back["segments"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
     assert_eq!(text.trim(), "不要使用 model-x 模型");
 
     // The peer message, the task notification and the bookkeeping copies are
@@ -513,7 +519,10 @@ fn only_the_claude_index_rebuilds_when_the_projection_generation_changes() {
     assert_eq!(claude_report.source_id, "cc");
     assert_eq!(claude_report.status, "built", "{claude_report:?}");
     assert!(claude_report.rebuilt);
-    assert_eq!(claude_report.reason.as_deref(), Some("projector_version_changed"));
+    assert_eq!(
+        claude_report.reason.as_deref(),
+        Some("projector_version_changed")
+    );
     // Every conversation row was reusable: the projection fix adds a channel,
     // it does not change existing embeddings.
     let vectors = &claude_report.detail.as_ref().unwrap()["vectors"];
@@ -548,7 +557,10 @@ fn only_the_claude_index_rebuilds_when_the_projection_generation_changes() {
     drop(conn);
     let third = index_all(&parsed, None, false).unwrap();
     assert_eq!(third[0].status, "built");
-    assert_eq!(third[0].reason.as_deref(), Some("projector_version_changed"));
+    assert_eq!(
+        third[0].reason.as_deref(),
+        Some("projector_version_changed")
+    );
     assert_eq!(third[1].status, "unchanged");
     assert_eq!(third[2].status, "unchanged");
 }

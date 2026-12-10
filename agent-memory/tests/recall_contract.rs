@@ -6,14 +6,14 @@ mod support;
 use agent_memory::recall::config::RecallConfig;
 // Through the module re-export: `recall::load_config` is part of the documented
 // API surface used by the README example.
-use agent_memory::recall::load_config;
 use agent_memory::recall::contract::{
-    codes, is_incomplete, search_exit_code, status, status_priority, RecallError,
-    ALL_ERROR_CODES, DEGRADED_STATUSES, DETAIL_KEYS, INCOMPLETE_STATUSES, READ_CONTEXT_TURN,
-    READ_REQUEST_KEY_CONTEXT, READ_RESPONSE_KEYS, READ_WARNING_CODES, REF_KEYS,
-    SEARCH_REQUEST_KEY_RELATED_HOPS, SEARCH_WARNING_CODES, STATUS_PRIORITY,
-    RECENT_WARNING_CODES, WARN_CONFIG_KEY_UNSUPPORTED,
+    codes, is_incomplete, search_exit_code, status, status_priority, RecallError, ALL_ERROR_CODES,
+    DEGRADED_STATUSES, DETAIL_KEYS, INCOMPLETE_STATUSES, READ_CONTEXT_TURN,
+    READ_REQUEST_KEY_CONTEXT, READ_RESPONSE_KEYS, READ_WARNING_CODES, RECENT_WARNING_CODES,
+    REF_KEYS, SEARCH_REQUEST_KEY_RELATED_HOPS, SEARCH_WARNING_CODES, STATUS_PRIORITY,
+    WARN_CONFIG_KEY_UNSUPPORTED,
 };
+use agent_memory::recall::load_config;
 use agent_memory::recall::read::ReadRequest;
 use agent_memory::recall::search::SearchRequest;
 use serde_json::{json, Value};
@@ -118,7 +118,10 @@ fn frozen_tables_have_no_duplicates_and_consistent_sets() {
     assert!(RECENT_WARNING_CODES.contains(&WARN_CONFIG_KEY_UNSUPPORTED));
     assert!(!READ_WARNING_CODES.contains(&WARN_CONFIG_KEY_UNSUPPORTED));
     for code in SEARCH_WARNING_CODES {
-        assert!(!READ_WARNING_CODES.contains(&code), "warning sets must not cross");
+        assert!(
+            !READ_WARNING_CODES.contains(&code),
+            "warning sets must not cross"
+        );
     }
     assert!(READ_WARNING_CODES.contains(&"WARN_FILE_STALE"));
     assert!(!SEARCH_WARNING_CODES.contains(&"WARN_FILE_STALE"));
@@ -154,10 +157,19 @@ fn p4_request_keys_are_frozen() {
 fn exit_codes_follow_the_frozen_table() {
     assert_eq!(search_exit_code(true, &[status::OK]), 0);
     assert_eq!(search_exit_code(true, &[status::OK, status::EMPTY]), 0);
-    assert_eq!(search_exit_code(true, &[status::UNCONFIGURED, status::OK]), 0);
+    assert_eq!(
+        search_exit_code(true, &[status::UNCONFIGURED, status::OK]),
+        0
+    );
     assert_eq!(search_exit_code(true, &[status::PARTIAL]), 10);
-    assert_eq!(search_exit_code(true, &[status::UNAVAILABLE, status::OK]), 10);
-    assert_eq!(search_exit_code(true, &[status::TRUNCATED, status::EMPTY]), 10);
+    assert_eq!(
+        search_exit_code(true, &[status::UNAVAILABLE, status::OK]),
+        10
+    );
+    assert_eq!(
+        search_exit_code(true, &[status::TRUNCATED, status::EMPTY]),
+        10
+    );
 
     assert_eq!(search_exit_code(false, &[status::UNCONFIGURED]), 3);
     assert_eq!(
@@ -180,7 +192,12 @@ fn config_accepts_the_contract_example() {
     assert_eq!(config.source_order, vec!["oc".to_string()]);
     assert_eq!(config.interpreter.kb.args, vec!["-B".to_string()]);
     assert_eq!(
-        config.interpreter.kb.env.get("PYTHONUTF8").map(String::as_str),
+        config
+            .interpreter
+            .kb
+            .env
+            .get("PYTHONUTF8")
+            .map(String::as_str),
         Some("1")
     );
 }
@@ -188,7 +205,11 @@ fn config_accepts_the_contract_example() {
 #[test]
 fn config_rejects_unknown_and_missing_keys_with_paths() {
     for (mutate, path, reason) in [
-        case(|value: &mut Value| value["extra"] = json!(1), "extra", "unknown_key"),
+        case(
+            |value: &mut Value| value["extra"] = json!(1),
+            "extra",
+            "unknown_key",
+        ),
         case(
             |value: &mut Value| {
                 value.as_object_mut().unwrap().remove("version");
@@ -290,7 +311,12 @@ fn config_rejects_versions_order_roots_and_source_shapes() {
     let error = RecallConfig::from_value(&value).unwrap_err();
     assert_eq!(detail_path(&error), "source_order[1]");
 
-    for root in [r"\\server\share", "//server/share", "relative/x", r"\\?\C:\x"] {
+    for root in [
+        r"\\server\share",
+        "//server/share",
+        "relative/x",
+        r"\\?\C:\x",
+    ] {
         let mut value = base_config();
         value["sources"][0]["root"] = json!(root);
         let error = RecallConfig::from_value(&value).unwrap_err();
@@ -380,8 +406,16 @@ fn search_request_defaults_and_validation() {
             "query",
             "missing_key",
         ),
-        case(|value: &mut Value| value["query"] = json!(""), "query", "empty_query"),
-        case(|value: &mut Value| value["query"] = json!(7), "query", "invalid_type"),
+        case(
+            |value: &mut Value| value["query"] = json!(""),
+            "query",
+            "empty_query",
+        ),
+        case(
+            |value: &mut Value| value["query"] = json!(7),
+            "query",
+            "invalid_type",
+        ),
         case(
             |value: &mut Value| value["sources"] = json!([]),
             "sources",
@@ -471,7 +505,13 @@ fn search_request_defaults_and_validation() {
         assert_eq!(error.exit_code(), 2);
     }
 
-    for offset in [json!(-1), json!(10_001), json!(1.5), json!(true), json!("0")] {
+    for offset in [
+        json!(-1),
+        json!(10_001),
+        json!(1.5),
+        json!(true),
+        json!("0"),
+    ] {
         let error = SearchRequest::parse(&json!({"query": "needle", "offset": offset}))
             .expect_err("invalid offset");
         assert_eq!(error.code, codes::INVALID_OFFSET);
@@ -489,10 +529,7 @@ fn read_request_freezes_ref_locator_fingerprint_and_range() {
 
     let cases: Vec<(Value, &str)> = vec![
         (json!({}), "ref"),
-        (
-            json!({"ref": sample_ref(), "extra": 1}),
-            "extra",
-        ),
+        (json!({"ref": sample_ref(), "extra": 1}), "extra"),
         (json!({"ref": {}}), "ref.source_id"),
         (
             {
@@ -619,11 +656,8 @@ fn schema_generation_table_includes_codex_rollout() {
     );
     assert!(locator_schema("opencode", SCHEMA_CODEX_ROLLOUT_V1).is_none());
 
-    let keys = locator_schema(
-        agent_memory::recall::contract::SOURCE_KIND_DSH,
-        "dsh-jsonl",
-    )
-    .expect("dsh locator");
+    let keys = locator_schema(agent_memory::recall::contract::SOURCE_KIND_DSH, "dsh-jsonl")
+        .expect("dsh locator");
     assert_eq!(keys, &["session_id", "carrier", "record_index", "pointer"]);
 
     let keys = locator_schema("hermes", "hermes-sqlite-v1").expect("hermes locator");
@@ -660,9 +694,18 @@ fn config_accepts_codex_and_checks_its_path_boundaries() {
         "interpreter": {"kb": {"command": "C:/python/python.exe"}}
     });
     let config = RecallConfig::from_value(&value).expect("codex source");
-    assert_eq!(config.sources[0].kind, agent_memory::recall::SourceKind::Codex);
-    assert_eq!(config.sources[0].db.as_deref(), Some("C:/codex/state_5.sqlite"));
-    assert_eq!(config.sources[0].storage.as_deref(), Some("C:/codex/sessions"));
+    assert_eq!(
+        config.sources[0].kind,
+        agent_memory::recall::SourceKind::Codex
+    );
+    assert_eq!(
+        config.sources[0].db.as_deref(),
+        Some("C:/codex/state_5.sqlite")
+    );
+    assert_eq!(
+        config.sources[0].storage.as_deref(),
+        Some("C:/codex/sessions")
+    );
 
     // Unknown keys stay rejected for codex too.
     value["sources"][0]["extra"] = json!(1);
@@ -733,7 +776,9 @@ fn search_request_validates_and_preserves_session_id() {
     assert_eq!(detail_reason(&error), "too_long");
 
     assert_eq!(
-        SearchRequest::parse(&json!({"query": "needle"})).unwrap().session_id,
+        SearchRequest::parse(&json!({"query": "needle"}))
+            .unwrap()
+            .session_id,
         None
     );
 

@@ -1,9 +1,8 @@
-diff --git a/agent-memory/src/recall/fulltext/build.rs b/agent-memory/src/recall/fulltext/build.rs
 --- a/agent-memory/src/recall/fulltext/build.rs
 +++ b/agent-memory/src/recall/fulltext/build.rs
-@@ -967,16 +967,12 @@
- /// Drop every live unit one message still has — the projection a rebuild would
- /// produce for it is empty.
+@@ -1819,20 +1819,12 @@ fn drop_unprojectable(writer: &mut Writer<'_>, rows: &[SkippedRow]) -> Result<()
+ /// cleared table (`writer.rebuilt`) holds nothing to prune: the per-message
+ /// key lookups are skipped entirely.
  fn drop_units(
 -    writer: &mut Writer<'_>,
 -    session_id: &str,
@@ -12,14 +11,18 @@ diff --git a/agent-memory/src/recall/fulltext/build.rs b/agent-memory/src/recall
 +    _session_id: &str,
 +    _message_id: &str,
  ) -> Result<(), BuildError> {
--    let removed = writer
--        .prune_message(session_id, message_id, &[])
--        .map_err(|error| BuildError::Failed(error.to_string()))?;
--    if removed > 0 {
--        cost::counter("index.opencode_unprojectable_units_removed", removed);
+-    // A cleared table (`writer.rebuilt`) holds nothing to prune: the
+-    // per-message key lookups are skipped entirely.
+-    if !writer.rebuilt {
+-        let removed = writer
+-            .prune_message(session_id, message_id, &[])
+-            .map_err(|error| BuildError::Failed(error.to_string()))?;
+-        if removed > 0 {
+-            cost::counter("index.opencode_unprojectable_units_removed", removed);
+-        }
 -    }
 +    // Mutation (i): restore the pre-rework defect - an unprojectable row is
 +    // skipped, never pruned, so its old units stay forever.
      Ok(())
  }
-
+ 

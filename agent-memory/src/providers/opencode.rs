@@ -131,7 +131,10 @@ pub fn scan_sessions_sqlite(db_path: &Path) -> Vec<SessionMeta> {
         &db_path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     ) {
-        Ok(c) => c,
+        Ok(c) => {
+            let _ = c.busy_timeout(std::time::Duration::from_secs(5));
+            c
+        }
         Err(_) => return Vec::new(),
     };
 
@@ -324,6 +327,7 @@ pub fn load_messages_sqlite(source: &str) -> Result<Vec<SessionMessage>, String>
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|e| format!("Failed to open OpenCode database: {e}"))?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
 
     let schema = detect_schema(&conn);
 

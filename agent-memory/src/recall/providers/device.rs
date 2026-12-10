@@ -14,7 +14,7 @@ use crate::recall::contract::{
 };
 use crate::recall::device_meta;
 use crate::recall::graph::RelatedItem;
-use crate::recall::hash::{file_sha256_streaming, root_sha256, sha256_hex, TextRange};
+use crate::recall::hash::{root_sha256, sha256_hex, TextRange};
 use crate::recall::providers::{rank_hits, ScanMeta, SourceHit, SourceOutcome};
 use crate::recall::refs::{hit_id, Fingerprint, HitRef, Locator};
 use crate::recall::snapshot::Window;
@@ -162,7 +162,10 @@ fn scan(request: &DeviceRequest<'_>) -> SourceOutcome {
         // remain searchable as metadata; a metadata-only hit projects the first
         // body block, never the `---` delimiter.
         let prefix_len = body.len() - note_body.len();
-        let prefix_lines = body[..prefix_len].bytes().filter(|byte| *byte == b'\n').count() as u64;
+        let prefix_lines = body[..prefix_len]
+            .bytes()
+            .filter(|byte| *byte == b'\n')
+            .count() as u64;
         let meta_terms = distinct_terms(
             &format!(
                 "{name}\n{}\n{}",
@@ -212,7 +215,7 @@ fn scan(request: &DeviceRequest<'_>) -> SourceOutcome {
                 range_sha256: sha256_hex(
                     &body.as_bytes()[range.byte_start as usize..range.byte_end as usize],
                 ),
-                file_sha256: file_sha256_streaming(&path).ok(),
+                file_sha256: Some(sha256_hex(&bytes)),
                 row_sha256: None,
             },
             text_range: range,
@@ -230,12 +233,12 @@ fn scan(request: &DeviceRequest<'_>) -> SourceOutcome {
             sort_time,
             sort_id: name,
             related: Vec::new(),
-                        exact: None,
-                        scan_meta: Some(ScanMeta {
-                            role: ROLE_USER,
-                            kind: UNIT_KIND_TEXT,
-                            session_kind: SESSION_KIND_UNKNOWN,
-                        }),
+            exact: None,
+            scan_meta: Some(ScanMeta {
+                role: ROLE_USER,
+                kind: UNIT_KIND_TEXT,
+                session_kind: SESSION_KIND_UNKNOWN,
+            }),
         });
     }
 
@@ -256,11 +259,17 @@ fn scan(request: &DeviceRequest<'_>) -> SourceOutcome {
         let mut budget = Map::new();
         match reason {
             StopReason::Bytes => {
-                budget.insert("reason".into(), Value::String(codes::BUDGET_BYTES.to_string()));
+                budget.insert(
+                    "reason".into(),
+                    Value::String(codes::BUDGET_BYTES.to_string()),
+                );
                 budget.insert("consumed_bytes".into(), Value::from(consumed));
             }
             StopReason::Time => {
-                budget.insert("reason".into(), Value::String(codes::BUDGET_TIME.to_string()));
+                budget.insert(
+                    "reason".into(),
+                    Value::String(codes::BUDGET_TIME.to_string()),
+                );
                 budget.insert(
                     "elapsed_ms".into(),
                     Value::from(started.elapsed().as_millis() as u64),
@@ -628,20 +637,20 @@ pub fn enrich(source: &SourceConfig, outcome: &mut SourceOutcome) {
                 hit.score = Some(score + boost);
             }
         }
-        outcome
-            .hits
-            .sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+        outcome.hits.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
     } else {
         outcome.hits.sort_by(|a, b| {
-            b.distinct_terms
-                .cmp(&a.distinct_terms)
-                .then_with(|| {
-                    reuse
-                        .get(&b.hit.rel_path)
-                        .copied()
-                        .unwrap_or(0)
-                        .cmp(&reuse.get(&a.hit.rel_path).copied().unwrap_or(0))
-                })
+            b.distinct_terms.cmp(&a.distinct_terms).then_with(|| {
+                reuse
+                    .get(&b.hit.rel_path)
+                    .copied()
+                    .unwrap_or(0)
+                    .cmp(&reuse.get(&a.hit.rel_path).copied().unwrap_or(0))
+            })
         });
     }
 }

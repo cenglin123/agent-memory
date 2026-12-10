@@ -20,11 +20,11 @@
 //! semantic branch the gate is skipped and the lexical branch answers alone
 //! (`detail.hybrid.semantic = "degraded"`).
 
-use super::query::{title_channel, FallbackReason, TitleHit};
+use super::query::{source_tie_cmp, FallbackReason, TitleHit};
 use super::row::{Row, ROW_COLUMNS};
 use super::vectors::{Similarity, VectorCache};
-use super::{open_for_query, parse_terms, IndexMeta, IndexState, Order, Term};
-use crate::recall::config::{RecallConfig, SourceConfig, SourceKind};
+use super::{parse_terms, IndexState, Order, Term};
+use crate::recall::config::{SourceConfig, SourceKind};
 use crate::recall::contract::{
     status, INDEX_REASON_CORRUPT, RANK_BASIS_RRF, SCORE_KIND_RRF, UNIT_KIND_TEXT,
 };
@@ -222,6 +222,17 @@ fn or_expression(parts: &[String]) -> Option<String> {
     Some(quoted.join(" OR "))
 }
 
+/// The deterministic lexical window statement (`W1-F4`), exposed verbatim so
+/// the plan pin (`bm25` evaluated exactly once) and the release latency
+/// measurement (`W1-F30`) compile the same string the production branch runs.
+pub fn lexical_window_sql(filter: &str) -> String {
+    format!(
+        "SELECT {ROW_COLUMNS}, bm25(units) AS score FROM units WHERE units MATCH ?1{filter} \
+         ORDER BY score ASC, ts DESC, session_id ASC, rel_path ASC, locator ASC, kind ASC \
+         LIMIT {HYBRID_BRANCH_WINDOW}"
+    )
+}
+
 fn lexical_branch(
     conn: &Connection,
     parts: &[String],
@@ -233,17 +244,37 @@ fn lexical_branch(
     let body_expression = expression.clone();
     let mut values: Vec<Box<dyn ToSql>> = vec![Box::new(body_expression)];
     let filter = filter_sql(&mut values, filters, "", true);
-    // `ORDER BY rank` is the one ordering FTS5 answers from its own accumulator;
-    // adding `ts`/`rowid` as SQL tie-breakers instead makes SQLite build a temp
-    // B-tree over every match (a natural question matches hundreds of thousands
-    // of units). The tie-break is applied to the fetched window below, which is
-    // the same rule over the same rows. Restricting the match to the body
+    // Deterministic window *membership* wins over the FTS5 rank fast path:
+    // `ORDER BY rank` alone decides which `HYBRID_BRANCH_WINDOW` rows come back,
+    // and for equal bm25 scores FTS5 falls back to `rowid` — which an incremental
+    // append assigns at the end while a full rebuild traverses sessions in
+    // activity order, so the same corpus could select a different window
+    // (`W1-F4`).
+    //
+    // This order and the exact channel's `Order::Relevance` order in `query.rs`
+    // (`bm25(units) ASC, ts DESC, session_id DESC, rel_path DESC, locator DESC,
+    // kind DESC`) are *both* deterministic total orders over the same
+    // source-derived columns, but they are not the same order: the exact channel
+    // sorts the trailing four columns `DESC`, this branch sorts them `ASC`.
+    // "Unifying" the two would silently change the hybrid page order, so the two
+    // directions stay deliberately separate.
+    //
+    // The cost is one sort over the matched rows, which `ORDER BY rank` answered
+    // from the FTS5 accumulator instead. Restricting the match to the body
     // channels keeps title rows out of this window entirely, so a repeated
     // session label can never crowd body hits out of it.
-    let sql = format!(
-        "SELECT {ROW_COLUMNS}, bm25(units) AS score FROM units WHERE units MATCH ?1{filter} \
-         ORDER BY rank LIMIT {HYBRID_BRANCH_WINDOW}"
-    );
+    //
+    // The totality rests on `(rel_path, locator, kind)` being unique per row:
+    // `doc_keys.doc_key` is `TEXT PRIMARY KEY` and `source_id` is constant per
+    // index. Nothing enforces that on the FTS5 `units` table itself, so a future
+    // writer that inserted a `units` row without a matching `doc_keys` row would
+    // reintroduce full ties — SQLite's sorter would then pick the boundary rows
+    // in its own internal order and Rust's stable sort would not repair it.
+    // `score` aliases `bm25(units)` in the SELECT list; ordering by the alias
+    // instead of re-spelling `bm25(units)` keeps the sorter from evaluating
+    // the function a second time over every matched row (the plan check in
+    // `tests/recall_hybrid.rs` pins this).
+    let sql = lexical_window_sql(&filter);
     let mut statement = conn.prepare(&sql)?;
     let params: Vec<&dyn ToSql> = values.iter().map(|value| value.as_ref()).collect();
     let rows = statement.query_map(params.as_slice(), |row| {
@@ -254,8 +285,7 @@ fn lexical_branch(
         left.1
             .partial_cmp(&right.1)
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| right.0.ts.cmp(&left.0.ts))
-            .then_with(|| left.0.rowid.cmp(&right.0.rowid))
+            .then_with(|| source_tie_cmp(&left.0, &right.0))
     });
     Ok(scored.into_iter().map(|(row, _)| row).collect())
 }
@@ -281,8 +311,15 @@ fn title_branch(
     };
     if parts.is_empty() {
         // Every term is shorter than the trigram minimum: the label FTS table
-        // cannot answer, but the narrow per-session table can.
-        return super::query::session_label_channel(conn, terms, &rep).map(Some);
+        // cannot answer, but the narrow per-session table can. Bound retention
+        // to `HYBRID_BRANCH_WINDOW` (`FIN-F20`).
+        return super::query::session_label_channel_bounded(
+            conn,
+            terms,
+            &rep,
+            HYBRID_BRANCH_WINDOW,
+        )
+        .map(Some);
     }
     let Some(expression) = or_expression(parts) else {
         return Ok(None);
@@ -292,7 +329,8 @@ fn title_branch(
         .filter(|term| !term.is_long_enough())
         .map(|term| crate::recall::text::fold_ascii(&term.text))
         .collect();
-    title_channel(conn, &expression, &rep, &short).map(Some)
+    super::query::title_channel_bounded(conn, &expression, &rep, &short, HYBRID_BRANCH_WINDOW)
+        .map(Some)
 }
 
 struct SemanticCandidate {
@@ -397,11 +435,11 @@ fn lexical_accepts(distinct_terms: usize, query_terms: usize) -> bool {
 /// How many of the query's lexical parts occur in one unit. The parts are the
 /// same ones handed to `MATCH` (CJK trigrams included), so the coverage gate and
 /// the lexical branch speak about the same query.
-fn distinct_terms(text: &str, parts: &[String]) -> usize {
+fn distinct_terms(text: &str, folded_parts: &[String]) -> usize {
     let folded = fold_ascii(text);
-    parts
+    folded_parts
         .iter()
-        .filter(|part| folded.contains(fold_ascii(part).as_str()))
+        .filter(|part| folded.contains(part.as_str()))
         .count()
 }
 
@@ -432,11 +470,11 @@ impl Candidate {
     }
 }
 
-/// Run one hybrid query against one source.
+/// Run one hybrid query against one source on an already-opened index handle.
 #[allow(clippy::too_many_arguments)]
 pub fn search(
-    config: &RecallConfig,
     source: &SourceConfig,
+    opened: &Result<super::OpenedIndex, IndexState>,
     query: &str,
     filters: &HybridFilters<'_>,
     limit: usize,
@@ -464,19 +502,13 @@ pub fn search(
             title_scan_clipped: false,
         });
     }
-    let (conn, _path, state) = open_for_query(config, source);
-    if state != IndexState::Ready {
-        return HybridSearch::Fallback(FallbackReason {
-            code: state.reason().unwrap_or(INDEX_REASON_CORRUPT),
-            detail: state.detail().map(str::to_string),
-            title_hits: Vec::new(),
-            title_sessions_scanned: 0,
-            title_sessions: 0,
-            title_sessions_clipped: false,
-            title_scan_clipped: false,
-        });
-    }
-    let meta = IndexMeta::load(&conn).ok().flatten();
+    let opened = match opened {
+        Ok(index) if index.state == IndexState::Ready => index,
+        Ok(index) => return HybridSearch::Fallback(FallbackReason::of(&index.state)),
+        Err(state) => return HybridSearch::Fallback(FallbackReason::of(state)),
+    };
+    let conn = &opened.conn;
+    let meta = Some(opened.meta.clone());
 
     let lexical_rows = match lexical_branch(&conn, &lexical.parts, filters) {
         Ok(rows) => rows,
@@ -486,7 +518,7 @@ pub fn search(
                 detail: Some(format!("index_query_failed: {error}")),
                 title_hits: Vec::new(),
                 title_sessions_scanned: 0,
-            title_sessions: 0,
+                title_sessions: 0,
                 title_sessions_clipped: false,
                 title_scan_clipped: false,
             })
@@ -501,7 +533,7 @@ pub fn search(
                 detail: Some(format!("index_query_failed: {error}")),
                 title_hits: Vec::new(),
                 title_sessions_scanned: 0,
-            title_sessions: 0,
+                title_sessions: 0,
                 title_sessions_clipped: false,
                 title_scan_clipped: false,
             })
@@ -518,16 +550,11 @@ pub fn search(
     match plan {
         None => semantic_reason = Some("embedding_not_configured".to_string()),
         Some(plan) => {
-            let cache_root = match super::configured_cache_root(config) {
-                Err(_) => {
-                    semantic_reason = Some("cache_root_missing".to_string());
-                    None
-                }
-                Ok(root) => Some(root),
-            };
+            let cache_root = Some(opened.cache_root.clone());
             if let Some(cache_root) = cache_root {
                 let path = super::vectors_path(&cache_root, &source.source_id);
-                match VectorCache::load(&path, plan) {
+                let stamp_path = super::vectors_stamp_path(&cache_root, &source.source_id);
+                match crate::mcp_runtime::load_vectors(&path, &stamp_path, plan) {
                     Err(reason) => semantic_reason = Some(reason.to_string()),
                     Ok(cache) => match semantic_query.state() {
                         SemanticState::NotConfigured => {
@@ -545,8 +572,7 @@ pub fn search(
                                     semantic_available = true;
                                 }
                                 Err(error) => {
-                                    semantic_reason =
-                                        Some(format!("index_query_failed: {error}"))
+                                    semantic_reason = Some(format!("index_query_failed: {error}"))
                                 }
                             }
                         }
@@ -650,6 +676,9 @@ pub fn search(
     let before_gate = candidates.len();
     if semantic_available {
         let query_terms = lexical.parts.len();
+        // Fold the query parts once; the gate used to re-fold every part for
+        // every candidate.
+        let folded_parts: Vec<String> = lexical.parts.iter().map(|part| fold_ascii(part)).collect();
         candidates.retain(|_rowid, candidate| {
             let turn = (
                 candidate.row.session_id.clone(),
@@ -672,10 +701,7 @@ pub fn search(
                 candidate.row.unit_text()
             };
             let rule_b = (candidate.from_title && lexical.parts.is_empty())
-                || lexical_accepts(
-                    distinct_terms(evidence, &lexical.parts),
-                    query_terms,
-                );
+                || lexical_accepts(distinct_terms(evidence, &folded_parts), query_terms);
             let rule_c =
                 support >= SEMANTIC_SUPPORT_UNITS && turn_max >= SEMANTIC_TURN_MAX_SIMILARITY;
             rule_a || rule_b || rule_c
@@ -689,8 +715,7 @@ pub fn search(
             .score()
             .partial_cmp(&left.score())
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| right.row.ts.cmp(&left.row.ts))
-            .then_with(|| left.row.rowid.cmp(&right.row.rowid))
+            .then_with(|| source_tie_cmp(&left.row, &right.row))
     });
 
     // One hit per session: the best fused candidate represents its session and
@@ -730,7 +755,9 @@ pub fn search(
                 source,
                 &terms,
                 snippet_bytes,
-                meta.as_ref().map(|meta| meta.fallback.is_some()).unwrap_or(false),
+                meta.as_ref()
+                    .map(|meta| meta.fallback.is_some())
+                    .unwrap_or(false),
             );
             hit.score = Some(score);
             hit.score_kind = SCORE_KIND_RRF;
@@ -756,10 +783,7 @@ pub fn search(
     if let Some(reason) = semantic_reason {
         detail.insert("reason".into(), Value::String(reason));
     }
-    detail.insert(
-        "thresholdsVersion".into(),
-        json!(ARCHIVE_RELEVANCE_VERSION),
-    );
+    detail.insert("thresholdsVersion".into(), json!(ARCHIVE_RELEVANCE_VERSION));
     detail.insert("fusion".into(), json!("rrf"));
     detail.insert("rrf_k".into(), json!(RRF_K as u64));
     detail.insert("lexical_candidates".into(), json!(lexical_count));
@@ -803,7 +827,9 @@ pub fn search(
     let mut outer = Map::new();
     outer.insert("hybrid".into(), Value::Object(detail));
     outer.insert("resolved_mode".into(), json!("hybrid"));
-    if let Some(coverage) = super::coverage::source_coverage(config, source) {
+    if let Some(coverage) =
+        super::coverage::source_coverage_with_open(source, opened, semantic_query.plan())
+    {
         outer.insert("coverage".into(), coverage);
     }
     HybridSearch::Hits(Box::new(SourceOutcome {
@@ -855,7 +881,10 @@ mod tests {
         assert!(parts("失效").is_empty());
         assert!(parts("缓存 失效").is_empty());
         // ...but they do not swallow a longer neighbour either.
-        assert_eq!(parts("缓存 第二阶段的结论"), vec!["第二阶", "二阶段", "阶段的", "段的结", "的结论"]);
+        assert_eq!(
+            parts("缓存 第二阶段的结论"),
+            vec!["第二阶", "二阶段", "阶段的", "段的结", "的结论"]
+        );
     }
 
     #[test]

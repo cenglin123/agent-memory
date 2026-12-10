@@ -22,7 +22,9 @@
 use crate::recall::config::{RecallConfig, SourceConfig, SourceKind};
 use crate::recall::contract::status;
 use crate::recall::fulltext::coverage;
-use crate::recall::search::{memory_search_with, SearchOptions, SearchRequest, SearchResult, SearchResponse};
+use crate::recall::search::{
+    memory_search_with, SearchOptions, SearchRequest, SearchResponse, SearchResult,
+};
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -34,11 +36,8 @@ use std::time::Instant;
 pub const EVAL_SCHEMA_VERSION: u32 = 1;
 pub const EVAL_COMMAND: &str = "eval-recall";
 /// The three question kinds (§C).
-pub const EVAL_QUERY_KINDS: [&str; 3] = [
-    "single_session_quote",
-    "cross_session_fact",
-    "kb_multi_doc",
-];
+pub const EVAL_QUERY_KINDS: [&str; 3] =
+    ["single_session_quote", "cross_session_fact", "kb_multi_doc"];
 /// The three source groups, in report order.
 pub const EVAL_GROUPS: [&str; 3] = ["sessions", "kb", "all"];
 /// `hit@k` needs the first ten results; the request asks for exactly that.
@@ -197,21 +196,18 @@ pub fn parse_queries(text: &str) -> Result<Vec<EvalQuery>, EvalError> {
             Ok(query) => queries.push(query),
             Err(message) => issues.push(QueryIssue {
                 line,
-                id: value
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
+                id: value.get("id").and_then(Value::as_str).map(str::to_string),
                 message,
             }),
         }
     }
 
     // Cross-line rules: unique ids, and `rewrite_of` must name another line.
-    let ids: Vec<(usize, String)> = queries.iter().map(|q| (q.line, q.id.clone())).collect();
+    let mut seen_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut duplicates: Vec<(usize, String)> = Vec::new();
-    for (index, (line, id)) in ids.iter().enumerate() {
-        if ids[..index].iter().any(|(_, existing)| existing == id) {
-            duplicates.push((*line, id.clone()));
+    for query in &queries {
+        if !seen_ids.insert(query.id.as_str()) {
+            duplicates.push((query.line, query.id.clone()));
         }
     }
     for (line, id) in duplicates {
@@ -221,6 +217,8 @@ pub fn parse_queries(text: &str) -> Result<Vec<EvalQuery>, EvalError> {
             message: format!("duplicate question id {id:?}"),
         });
     }
+    let known_ids: std::collections::HashSet<&str> =
+        queries.iter().map(|query| query.id.as_str()).collect();
     for query in &queries {
         let Some(target) = query.rewrite_of.as_deref() else {
             continue;
@@ -231,7 +229,7 @@ pub fn parse_queries(text: &str) -> Result<Vec<EvalQuery>, EvalError> {
                 id: Some(query.id.clone()),
                 message: "rewrite_of must not name the question itself".to_string(),
             });
-        } else if !ids.iter().any(|(_, id)| id == target) {
+        } else if !known_ids.contains(target) {
             issues.push(QueryIssue {
                 line: query.line,
                 id: Some(query.id.clone()),
@@ -285,6 +283,7 @@ fn parse_query(value: &Value, line: usize) -> Result<EvalQuery, String> {
                 return Err("sources must not be an empty array".to_string());
             }
             let mut out: Vec<String> = Vec::new();
+            let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
             for (index, item) in items.iter().enumerate() {
                 let Some(id) = item.as_str() else {
                     return Err(format!("sources[{index}] must be a string"));
@@ -292,7 +291,7 @@ fn parse_query(value: &Value, line: usize) -> Result<EvalQuery, String> {
                 if id.is_empty() {
                     return Err(format!("sources[{index}] must not be empty"));
                 }
-                if out.iter().any(|existing| existing == id) {
+                if !seen.insert(id) {
                     return Err(format!("sources[{index}] repeats {id:?}"));
                 }
                 out.push(id.to_string());
@@ -377,7 +376,10 @@ fn string_field(map: &serde_json::Map<String, Value>, key: &str) -> Result<Strin
     }
 }
 
-fn optional_string(map: &serde_json::Map<String, Value>, key: &str) -> Result<Option<String>, String> {
+fn optional_string(
+    map: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<String>, String> {
     match map.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(value)) if !value.trim().is_empty() => Ok(Some(value.clone())),
@@ -686,6 +688,7 @@ pub fn eval_recall(config: &RecallConfig, options: &EvalOptions) -> Result<EvalR
             ),
         ),
         crate::eval_pause::PauseError::Io(message) => EvalError::runtime(message),
+        crate::eval_pause::PauseError::Contended(message) => EvalError::runtime(message),
     })?;
     let _pause_guard = acquired.guard;
     let prior = match options.against.as_deref() {
@@ -769,7 +772,11 @@ pub fn eval_recall(config: &RecallConfig, options: &EvalOptions) -> Result<EvalR
         elapsed_ms: started.elapsed().as_millis() as u64,
         queries: queries.len(),
         repeat: options.repeat,
-        groups_requested: options.groups.iter().map(|g| g.as_str().to_string()).collect(),
+        groups_requested: options
+            .groups
+            .iter()
+            .map(|g| g.as_str().to_string())
+            .collect(),
         corpus,
         corpus_changed,
         corpus_changed_reason,
@@ -958,11 +965,7 @@ fn build_request(query: &EvalQuery, sources: &[String]) -> Result<SearchRequest,
 
 /// The enabled source ids of one group, optionally intersected with the
 /// question's explicit `sources`.
-fn group_sources(
-    config: &RecallConfig,
-    group: Group,
-    explicit: Option<&[String]>,
-) -> Vec<String> {
+fn group_sources(config: &RecallConfig, group: Group, explicit: Option<&[String]>) -> Vec<String> {
     let base: Vec<String> = config
         .sources
         .iter()
@@ -979,57 +982,76 @@ fn group_sources(
     }
 }
 
+/// Private pre-normalized evaluation view of one [`Gold`] item: preserves the
+/// public `Gold` struct layout and avoids staleness if a caller mutates `Gold`.
+struct PreparedGold<'a> {
+    gold: &'a Gold,
+    normalized_rel_path: Option<String>,
+    normalized_snippet: Option<String>,
+}
+
 /// Positive: first result whose ref matches any gold item. Negative: the
 /// result list is empty. `top` carries refs only (never snippet text).
 fn judge(query: &EvalQuery, response: &SearchResponse) -> (bool, Option<usize>, Vec<EvalRef>) {
     if query.negative {
         return (response.results.is_empty(), None, Vec::new());
     }
-    let mut first_rank: Option<usize> = None;
-    let top: Vec<EvalRef> = response
-        .results
+    let prepared: Vec<PreparedGold<'_>> = query
+        .gold
         .iter()
-        .enumerate()
-        .map(|(index, result)| {
-            let rank = index + 1;
-            let hit = query
-                .gold
-                .iter()
-                .any(|gold| gold_matches(gold, result));
-            if hit && first_rank.is_none() {
-                first_rank = Some(rank);
-            }
-            EvalRef {
-                rank,
-                source_id: result.source_id.clone(),
-                source_kind: result.source_kind.clone(),
-                rel_path: result.reference.rel_path.clone(),
-                session_id: result.reference.locator.session_id.clone(),
-                hit,
-            }
+        .map(|gold| PreparedGold {
+            gold,
+            normalized_rel_path: gold.rel_path.as_deref().map(normalize_rel_path),
+            normalized_snippet: gold.snippet.as_deref().map(normalize_text),
         })
         .collect();
+    let mut first_rank: Option<usize> = None;
+    let mut top = Vec::with_capacity(response.results.len());
+    for (index, result) in response.results.iter().enumerate() {
+        let rank = index + 1;
+        // The result's normalized snippet is built at most once per result, not
+        // once per (gold, result) pair.
+        let mut normalized_snippet: Option<String> = None;
+        let hit = prepared
+            .iter()
+            .any(|gold| gold_matches_with(gold, result, &mut normalized_snippet));
+        if hit && first_rank.is_none() {
+            first_rank = Some(rank);
+        }
+        top.push(EvalRef {
+            rank,
+            source_id: result.source_id.clone(),
+            source_kind: result.source_kind.clone(),
+            rel_path: result.reference.rel_path.clone(),
+            session_id: result.reference.locator.session_id.clone(),
+            hit,
+        });
+    }
     (first_rank.is_some(), first_rank, top)
 }
 
-fn gold_matches(gold: &Gold, result: &SearchResult) -> bool {
-    if result.source_id != gold.source_id {
+fn gold_matches_with(
+    prepared: &PreparedGold<'_>,
+    result: &SearchResult,
+    normalized_result_snippet: &mut Option<String>,
+) -> bool {
+    if result.source_id != prepared.gold.source_id {
         return false;
     }
-    if let Some(session_id) = &gold.session_id {
+    if let Some(session_id) = &prepared.gold.session_id {
         if result.reference.locator.session_id.as_deref() != Some(session_id.as_str()) {
             return false;
         }
     }
-    if let Some(rel_path) = &gold.rel_path {
-        if normalize_rel_path(&result.reference.rel_path) != normalize_rel_path(rel_path) {
+    if let Some(rel_path) = prepared.normalized_rel_path.as_deref() {
+        if normalize_rel_path(&result.reference.rel_path) != rel_path {
             return false;
         }
     }
-    if let Some(snippet) = &gold.snippet {
-        let haystack = normalize_text(&result.snippet);
-        let needle = normalize_text(snippet);
-        if !needle.is_empty() && !haystack.contains(&needle) {
+    if let Some(needle) = prepared.normalized_snippet.as_deref() {
+        let haystack =
+            normalized_result_snippet.get_or_insert_with(|| normalize_text(&result.snippet));
+        if !needle.is_empty() && !haystack.contains(needle) {
             return false;
         }
     }
@@ -1079,16 +1101,9 @@ fn metrics_for(results: &[QueryResult]) -> Metrics {
     let mrr = if ranks.is_empty() {
         0.0
     } else {
-        ranks
-            .iter()
-            .map(|rank| 1.0 / *rank as f64)
-            .sum::<f64>()
-            / positives.len() as f64
+        ranks.iter().map(|rank| 1.0 / *rank as f64).sum::<f64>() / positives.len() as f64
     };
-    let negative_pass = negatives
-        .iter()
-        .filter(|r| r.hit == Some(true))
-        .count();
+    let negative_pass = negatives.iter().filter(|r| r.hit == Some(true)).count();
     let negative_empty_rate = if negatives.is_empty() {
         0.0
     } else {
@@ -1160,8 +1175,7 @@ fn build_comparison(groups: &[GroupReport]) -> Option<ComparisonReport> {
                     hit_at_5: metrics.hit_at_5 - baseline.hit_at_5,
                     hit_at_10: metrics.hit_at_10 - baseline.hit_at_10,
                     mrr: metrics.mrr - baseline.mrr,
-                    negative_empty_rate: metrics.negative_empty_rate
-                        - baseline.negative_empty_rate,
+                    negative_empty_rate: metrics.negative_empty_rate - baseline.negative_empty_rate,
                 })
             };
             GroupRow {
@@ -1188,17 +1202,19 @@ fn build_comparison(groups: &[GroupReport]) -> Option<ComparisonReport> {
     for kind in kinds {
         let kind_rows: Vec<GroupRow> = ran
             .iter()
-            .filter_map(|group| group.by_kind.get(&kind).map(|metrics| GroupRow {
-                group: group.group.clone(),
-                positives: metrics.positives,
-                negatives: metrics.negatives,
-                hit_at_1: metrics.hit_at_1,
-                hit_at_5: metrics.hit_at_5,
-                hit_at_10: metrics.hit_at_10,
-                mrr: metrics.mrr,
-                negative_empty_rate: metrics.negative_empty_rate,
-                delta_vs_baseline: None,
-            }))
+            .filter_map(|group| {
+                group.by_kind.get(&kind).map(|metrics| GroupRow {
+                    group: group.group.clone(),
+                    positives: metrics.positives,
+                    negatives: metrics.negatives,
+                    hit_at_1: metrics.hit_at_1,
+                    hit_at_5: metrics.hit_at_5,
+                    hit_at_10: metrics.hit_at_10,
+                    mrr: metrics.mrr,
+                    negative_empty_rate: metrics.negative_empty_rate,
+                    delta_vs_baseline: None,
+                })
+            })
             .collect();
         by_kind.push(KindRow {
             kind,
@@ -1213,31 +1229,33 @@ fn build_comparison(groups: &[GroupReport]) -> Option<ComparisonReport> {
 }
 
 fn build_rewrites(queries: &[EvalQuery], groups: &[GroupReport]) -> Vec<RewriteReport> {
+    let by_id: std::collections::HashMap<&str, &EvalQuery> = queries
+        .iter()
+        .map(|query| (query.id.as_str(), query))
+        .collect();
     let mut reports = Vec::new();
     for query in queries {
         let Some(target_id) = query.rewrite_of.as_deref() else {
             continue;
         };
-        let Some(target) = queries.iter().find(|candidate| candidate.id == target_id) else {
+        let Some(target) = by_id.get(target_id).copied() else {
             continue;
         };
-        let (natural, identifier) = if target.mode.as_deref() == Some("exact")
-            && query.mode.as_deref() != Some("exact")
-        {
-            (query, target)
-        } else {
-            (target, query)
-        };
+        let (natural, identifier) =
+            if target.mode.as_deref() == Some("exact") && query.mode.as_deref() != Some("exact") {
+                (query, target)
+            } else {
+                (target, query)
+            };
         let mut rows = Vec::new();
         for group in groups {
-            let natural_result = group
+            let results: std::collections::HashMap<&str, &QueryResult> = group
                 .queries
                 .iter()
-                .find(|result| result.id == natural.id);
-            let identifier_result = group
-                .queries
-                .iter()
-                .find(|result| result.id == identifier.id);
+                .map(|result| (result.id.as_str(), result))
+                .collect();
+            let natural_result = results.get(natural.id.as_str()).copied();
+            let identifier_result = results.get(identifier.id.as_str()).copied();
             let natural_hit = natural_result.and_then(|result| result.hit);
             let identifier_hit = identifier_result.and_then(|result| result.hit);
             let hit_delta = match (natural_hit, identifier_hit) {
@@ -1311,8 +1329,13 @@ fn build_against(
     let mut changes = Vec::new();
     let mut unchanged = 0usize;
     let mut missing = 0usize;
+    let after_by_id: std::collections::HashMap<&str, &QueryResult> = current
+        .queries
+        .iter()
+        .map(|entry| (entry.id.as_str(), entry))
+        .collect();
     for before in &prior_group.queries {
-        let Some(after) = current.queries.iter().find(|entry| entry.id == before.id) else {
+        let Some(after) = after_by_id.get(before.id.as_str()).copied() else {
             missing += 1;
             continue;
         };
@@ -1381,11 +1404,19 @@ fn build_against(
 
     let new_hits = changes.iter().filter(|c| c.change == "new_hit").count();
     let new_misses = changes.iter().filter(|c| c.change == "new_miss").count();
-    let rank_changes = changes.iter().filter(|c| c.change == "rank_changed").count();
+    let rank_changes = changes
+        .iter()
+        .filter(|c| c.change == "rank_changed")
+        .count();
+    let prior_ids: std::collections::HashSet<&str> = prior_group
+        .queries
+        .iter()
+        .map(|before| before.id.as_str())
+        .collect();
     let added = current
         .queries
         .iter()
-        .filter(|entry| !prior_group.queries.iter().any(|before| before.id == entry.id))
+        .filter(|entry| !prior_ids.contains(entry.id.as_str()))
         .count();
     Ok(AgainstReport {
         path: options
@@ -1451,10 +1482,7 @@ fn probe_corpus(config: &RecallConfig, sources: &[&SourceConfig]) -> Vec<CorpusP
                         .get("indexed_at")
                         .and_then(Value::as_str)
                         .unwrap_or("unknown");
-                    let rows = coverage
-                        .get("rows")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
+                    let rows = coverage.get("rows").and_then(Value::as_u64).unwrap_or(0);
                     CorpusProbe {
                         source_id: source.source_id.clone(),
                         kind: source.kind.as_str().to_string(),
@@ -1506,7 +1534,10 @@ fn corpus_report(before: &[CorpusProbe], after: &[CorpusProbe]) -> CorpusReport 
             .iter()
             .find(|candidate| candidate.source_id == probe.source_id);
         let after_value = counterpart.and_then(|entry| entry.value.clone());
-        let changed = match (&probe.status[..], counterpart.map(|entry| entry.status.as_str())) {
+        let changed = match (
+            &probe.status[..],
+            counterpart.map(|entry| entry.status.as_str()),
+        ) {
             ("tracked", Some("tracked")) => probe.value != after_value,
             ("tracked", _) => true,
             _ => false,
@@ -1540,7 +1571,10 @@ fn prior_corpus_changes(prior: &EvalReport, before: &[CorpusProbe]) -> Vec<Strin
         if source.status != "tracked" {
             continue;
         }
-        let Some(current) = before.iter().find(|probe| probe.source_id == source.source_id) else {
+        let Some(current) = before
+            .iter()
+            .find(|probe| probe.source_id == source.source_id)
+        else {
             changed.push(source.source_id.clone());
             continue;
         };

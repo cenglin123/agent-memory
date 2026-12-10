@@ -6,7 +6,7 @@
 //! it) is always refused.
 
 use crate::recall::config::{RecallConfig, SourceConfig, SourceKind};
-use crate::recall::fulltext::{index_path, sanitize_source_id};
+use crate::recall::fulltext::sanitize_source_id;
 use crate::recall::hash::sha256_hex;
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Map, Value};
@@ -151,6 +151,11 @@ fn open_read(path: &Path) -> Result<Connection, ExportError> {
     let flags =
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
     Connection::open_with_flags(path, flags)
+        .map_err(|error| ExportError::new("SOURCE_UNAVAILABLE", error.to_string()))
+}
+
+fn open_host_read(path: &Path) -> Result<Connection, ExportError> {
+    crate::grounding::tcf::open_host_sqlite_readonly(path)
         .map_err(|error| ExportError::new("SOURCE_UNAVAILABLE", error.to_string()))
 }
 
@@ -1019,6 +1024,7 @@ fn export_opencode_json(
 /// Index-mode export: rebuilds the message/part shape from `doc_keys` + `units`.
 fn export_index(
     conn: &Connection,
+    config: &RecallConfig,
     source: &SourceConfig,
     session_id: &str,
     options: &ExportOptions,
@@ -1041,10 +1047,21 @@ fn export_index(
             "the last rebuild produced no rows while the source has data; keep the old snapshot and rebuild",
         ));
     }
-    // One read transaction: title, session existence and every doc_keys/units
-    // row come from the same snapshot even when a build runs concurrently.
+    // One read transaction: title, session existence, the identity/redaction
+    // validation and every doc_keys/units row come from the same snapshot
+    // even when a build runs concurrently.
     conn.execute_batch("BEGIN")
         .map_err(|error| ExportError::new("INDEX_UNAVAILABLE", error.to_string()))?;
+    // The index must still belong to THIS source and to the CURRENT redaction
+    // policy on the very connection and transaction the export reads from
+    // (`FIN-F02`): resolving the path earlier does not prove the file still
+    // describes the same source, and rows masked under another policy (or
+    // copied from another root) must never be exported. A mismatch fails
+    // closed exactly like the query-time gate.
+    if let Err(error) = validate_index_identity(conn, source, config) {
+        let _ = conn.execute_batch("ROLLBACK");
+        return Err(error);
+    }
     let title: Option<String> = conn
         .query_row(
             "SELECT title FROM sessions WHERE session_id = ?1",
@@ -1400,6 +1417,51 @@ fn session_exists(conn: &Connection, session_id: &str) -> Result<bool, ExportErr
     .map_err(|error| ExportError::new("INDEX_UNAVAILABLE", error.to_string()))
 }
 
+/// Validate the opened index's stored source identity and redaction policy
+/// (`FIN-F02`) — the same facts `open_for_query_handle` checks before a
+/// query may read rows. Exported bodies are plaintext projections: an index
+/// built for another root, another kind or another redaction policy must
+/// never be the source of an export.
+fn validate_index_identity(
+    conn: &Connection,
+    source: &SourceConfig,
+    config: &RecallConfig,
+) -> Result<(), ExportError> {
+    let meta = crate::recall::fulltext::IndexMeta::load(conn)
+        .map_err(|error| ExportError::new("INDEX_UNAVAILABLE", error.to_string()))?
+        .ok_or_else(|| {
+            ExportError::new(
+                "INDEX_NOT_READY",
+                "index meta is missing; run agent-memory index first",
+            )
+        })?;
+    if meta.source_id != source.source_id
+        || meta.source_kind != source.kind.as_str()
+        || meta.source_root != source.root
+    {
+        return Err(ExportError::new(
+            "INDEX_NOT_READY",
+            "the active index belongs to another source configuration; run agent-memory index first",
+        ));
+    }
+    let redactor =
+        crate::recall::fulltext::redact::Redactor::from_config(config).map_err(|error| {
+            ExportError::new(
+                "USAGE",
+                format!("invalid redaction configuration: {}", error.message),
+            )
+        })?;
+    if meta.redaction_enabled != redactor.enabled()
+        || meta.redaction_patterns_sha256 != redactor.patterns_sha256()
+    {
+        return Err(ExportError::new(
+            "INDEX_NOT_READY",
+            "the active index was built under a different redaction policy; run agent-memory index first",
+        ));
+    }
+    Ok(())
+}
+
 fn split_tool_input(text: &str) -> (Option<String>, Value) {
     let mut lines = text.splitn(2, '\n');
     let name = lines.next().map(str::to_string);
@@ -1458,9 +1520,322 @@ impl<W: Write> Write for DigestWriter<W> {
     }
 }
 
-impl<W: Write> DigestWriter<W> {
-    fn finish(self) -> (String, u64) {
-        (hex(&self.hasher), self.bytes)
+/// Bounded retry budget for a replacement whose destination is briefly held
+/// open by an indexer/antivirus/reader (5 tries × 10 ms < 150 ms).
+const REPLACE_RETRIES: usize = 5;
+const REPLACE_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Windows transient rename errors: the destination is briefly held open by
+/// another process (`ERROR_ACCESS_DENIED`, `ERROR_SHARING_VIOLATION`,
+/// `ERROR_LOCK_VIOLATION`).
+fn is_transient_share_error(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(5) | Some(32) | Some(33))
+}
+
+/// Replace `path` with `tmp` atomically — the old file is never unlinked
+/// first, so a crash mid-replacement keeps either the old or the new file,
+/// never none. Unix: same-volume rename. Windows:
+/// `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` (kernel32 only) with a bounded
+/// retry for the transient sharing errors above.
+#[cfg(windows)]
+fn replace_file_atomic(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+    }
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    let to_wide = |value: &Path| -> Vec<u16> {
+        value
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    let existing_wide = to_wide(tmp);
+    let new_wide = to_wide(path);
+    let mut last = None;
+    for _ in 0..REPLACE_RETRIES {
+        // SAFETY: both arguments are NUL-terminated wide strings that outlive
+        // the call; nothing else is dereferenced.
+        let ok = unsafe {
+            MoveFileExW(
+                existing_wide.as_ptr(),
+                new_wide.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if !is_transient_share_error(&error) {
+            return Err(error);
+        }
+        last = Some(error);
+        std::thread::sleep(REPLACE_RETRY_BACKOFF);
+    }
+    Err(last.unwrap_or_else(std::io::Error::last_os_error))
+}
+
+#[cfg(not(windows))]
+fn replace_file_atomic(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    fs::rename(tmp, path)
+}
+
+/// Whether a directory entry is a symlink or a Windows reparse point: any
+/// such entry redirects the writes that follow its name, so callers must
+/// judge the redirect's destination instead of the name itself.
+fn is_reparse_like(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// Refuse to write through a symlink/reparse-point entry that already exists
+/// (`role` names it in the error). A missing entry is fine: the publish then
+/// creates it as a regular file inside the pinned parent. Any probe error
+/// other than a clear NotFound is an unknown state and refuses (fail closed).
+fn reject_reparse_entry(path: &Path, role: &str) -> Result<(), ExportError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_reparse_like(&meta) {
+                Err(ExportError::new(
+                    "EXPORT_PATH_IS_LINK",
+                    format!(
+                        "{role} is a symlink or reparse point; export refuses to write through it"
+                    ),
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(ExportError::new(
+            "EXPORT_PATH_UNRESOLVABLE",
+            format!("{role} could not be probed ({error}); export refuses to write"),
+        )),
+    }
+}
+
+/// Drop the Windows verbatim (`\\?\`) prefix so kernel-reported spellings and
+/// `canonicalize`-derived spellings compare equal (UNC keeps a plain `\\`).
+#[cfg(windows)]
+fn strip_verbatim(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
+/// The physical path an open Windows file handle points at, resolved by the
+/// kernel itself (never by re-walking a spelling).
+#[cfg(windows)]
+#[allow(clashing_extern_declarations)]
+fn final_path_from_pinned(file: &std::fs::File) -> Option<PathBuf> {
+    use std::os::windows::io::AsRawHandle;
+    // Same declaration shape as `grounding/tcf.rs` / `recall/carrier.rs`, so
+    // the crate does not carry a second spelling of the same kernel32 symbol.
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFinalPathNameByHandleW(
+            handle: *mut std::ffi::c_void,
+            buffer: *mut u16,
+            len: u32,
+            flags: u32,
+        ) -> u32;
+    }
+    const VOLUME_NAME_DOS: u32 = 0x0;
+    let mut buffer = [0u16; 32_768];
+    // SAFETY: `handle` is a live directory handle borrowed from `file` and
+    // `buffer` is a writable buffer of `buffer.len()` shorts for the duration
+    // of the call.
+    let written = unsafe {
+        GetFinalPathNameByHandleW(
+            file.as_raw_handle() as *mut std::ffi::c_void,
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+            VOLUME_NAME_DOS,
+        )
+    };
+    if written == 0 || written as usize > buffer.len() {
+        return None;
+    }
+    Some(strip_verbatim(Path::new(&String::from_utf16_lossy(
+        &buffer[..written as usize],
+    ))))
+}
+
+/// The digest sidecar must be publishable INSIDE the pinned parent: an
+/// existing directory or link at its path would make the sidecar publish
+/// fail only AFTER the export file was already replaced, so the export
+/// aborts BEFORE touching `target` instead.
+fn reject_unpublishable_sidecar(path: &Path) -> Result<(), ExportError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_reparse_like(&meta) || meta.is_dir() {
+                Err(ExportError::new(
+                    "TARGET_BUSY",
+                    format!(
+                        "the digest sidecar path {path:?} is occupied by a directory or link; \
+                         export aborts without touching the export file"
+                    ),
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(ExportError::new(
+            "EXPORT_PATH_UNRESOLVABLE",
+            format!("the digest sidecar could not be probed ({error}); export refuses to write"),
+        )),
+    }
+}
+
+/// Pin the validated export parent directory across the entire write +
+/// publish + sidecar boundary: a parent swapped for a link to another
+/// directory between validation and publish would redirect the export bytes
+/// (and the digest sidecar) somewhere the containment verdict never judged.
+struct ParentPin {
+    /// The approved physical spelling of the parent directory.
+    path: PathBuf,
+    /// Identity recorded at approval; re-verified before every publish.
+    expected_id: FileId,
+    /// Windows: an attribute handle on the directory that deliberately omits
+    /// `FILE_SHARE_DELETE`, so the kernel refuses rename/delete/retarget of
+    /// the validated directory while the pin lives. Kept alive until both
+    /// the main export and the `.sha256` sidecar are published.
+    #[cfg(windows)]
+    handle: std::fs::File,
+}
+
+impl ParentPin {
+    fn acquire(config: &RecallConfig, parent: &Path) -> Result<Self, ExportError> {
+        // The parent must be a plain directory: a link as the final component
+        // redirects every publish below.
+        reject_reparse_entry(parent, "the export parent directory")?;
+        if conflicts_with_configured_source(config, parent) {
+            return Err(ExportError::new(
+                "EXPORT_PATH_IN_SOURCE",
+                "the export parent directory is inside a configured source",
+            ));
+        }
+        let expected_id = file_id(parent).ok_or_else(|| {
+            ExportError::new(
+                "EXPORT_PARENT_IDENTITY_UNAVAILABLE",
+                "the export parent directory's file identity is unavailable",
+            )
+        })?;
+        #[cfg(windows)]
+        let handle = {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_LIST_DIRECTORY: u32 = 0x0001;
+            const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+            const FILE_SHARE_READ: u32 = 0x0000_0001;
+            const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+            // Requesting `FILE_LIST_DIRECTORY` (a real directory data access
+            // right, not attribute-only) while deliberately omitting
+            // `FILE_SHARE_DELETE` makes Windows enforce share-delete refusal
+            // so the validated directory cannot be renamed, deleted, or
+            // retargeted while the pin lives (kernel32 only).
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            std::fs::OpenOptions::new()
+                .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(parent)
+                .map_err(|error| {
+                    ExportError::new(
+                        "EXPORT_PARENT_IDENTITY_UNAVAILABLE",
+                        format!("the export parent directory could not be pinned ({error})"),
+                    )
+                })?
+        };
+        // The pinned handle must resolve to the approved physical parent: the
+        // verdict binds to where the bytes will actually land.
+        #[cfg(windows)]
+        {
+            let Some(pinned) = final_path_from_pinned(&handle) else {
+                return Err(ExportError::new(
+                    "EXPORT_PARENT_IDENTITY_UNAVAILABLE",
+                    "the pinned export parent could not be resolved through its handle",
+                ));
+            };
+            if !paths_equal(&pinned, &strip_verbatim(parent)) {
+                return Err(ExportError::new(
+                    "TARGET_CHANGED",
+                    format!(
+                        "the export parent resolves to {pinned:?} through its handle, not the \
+                         approved {:?}",
+                        parent
+                    ),
+                ));
+            }
+        }
+        Ok(Self {
+            path: parent.to_path_buf(),
+            expected_id,
+            #[cfg(windows)]
+            handle,
+        })
+    }
+
+    /// Re-bind immediately before a publish: the parent must still be the
+    /// same physical directory the verdict judged.
+    fn verify(&self) -> Result<(), ExportError> {
+        match file_id(&self.path) {
+            Some(id) if id == self.expected_id => {}
+            Some(_) => {
+                return Err(ExportError::new(
+                    "TARGET_CHANGED",
+                    "the export parent directory was replaced between validation and publish",
+                ));
+            }
+            None => {
+                return Err(ExportError::new(
+                    "EXPORT_PARENT_IDENTITY_UNAVAILABLE",
+                    "the export parent directory's identity is unavailable before publish",
+                ));
+            }
+        }
+        #[cfg(windows)]
+        {
+            let Some(pinned) = final_path_from_pinned(&self.handle) else {
+                return Err(ExportError::new(
+                    "EXPORT_PARENT_IDENTITY_UNAVAILABLE",
+                    "the pinned export parent could not be resolved before publish",
+                ));
+            };
+            let expected = normalized(&self.path).ok_or_else(|| {
+                ExportError::new(
+                    "EXPORT_PARENT_IDENTITY_UNAVAILABLE",
+                    "the export parent directory could not be re-resolved before publish",
+                )
+            })?;
+            if !paths_equal(&pinned, &strip_verbatim(&expected)) {
+                return Err(ExportError::new(
+                    "TARGET_CHANGED",
+                    "the pinned export parent directory moved before publish",
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1469,17 +1844,36 @@ fn write_output(
     path: &Path,
     write: impl FnOnce(&mut dyn Write) -> Result<Value, ExportError>,
 ) -> Result<(Value, String, u64), ExportError> {
-    validate_output_path(config, path)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| ExportError::new("IO", error.to_string()))?;
-    }
+    // Approval binds the containment verdict to one physical spelling; every
+    // file operation below — temporary file, replacement, digest sidecar —
+    // uses ONLY that spelling, never the caller's original one.
+    let approved = approve_output_path(config, path)?;
+    let target = approved.as_path().to_path_buf();
+    let parent = target
+        .parent()
+        .ok_or_else(|| {
+            ExportError::new(
+                "EXPORT_PATH_UNRESOLVABLE",
+                "the export path has no parent directory",
+            )
+        })?
+        .to_path_buf();
+    fs::create_dir_all(&parent).map_err(|error| ExportError::new("IO", error.to_string()))?;
+    // Reject a link spelled as the parent or the existing target, then pin
+    // the validated parent for the WHOLE boundary (staging, publish, sidecar
+    // publish): both files land in exactly the directory that was judged.
+    let parent_pin = ParentPin::acquire(config, &parent)?;
+    reject_reparse_entry(&target, "the existing export target")?;
     let stamp = format!(
         "{}-{}",
         std::process::id(),
         chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
     );
-    let tmp = PathBuf::from(format!("{}.tmp-{stamp}", path.display()));
-    validate_output_path(config, &tmp)?;
+    // The temporary file lives beside the approved target and is approved on
+    // its own spelling, so the containment verdict covers it too.
+    let tmp = PathBuf::from(format!("{}.tmp-{stamp}", target.display()));
+    let tmp_approved = approve_output_path(config, &tmp)?;
+    let tmp = tmp_approved.as_path().to_path_buf();
     let file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1490,35 +1884,153 @@ fn write_output(
         hasher: Sha256::new(),
         bytes: 0,
     };
-    let result = write(&mut writer)?;
-    writer
-        .flush()
-        .map_err(|error| ExportError::new("IO", error.to_string()))?;
-    let (digest, bytes) = writer.finish();
-    // Re-check immediately before replacing: the target could have been
-    // swapped for a source alias between the first check and this point.
-    validate_output_path(config, path)?;
-    if path.exists() {
-        fs::remove_file(path).map_err(|error| ExportError::new("IO", error.to_string()))?;
+    let result = match write(&mut writer) {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(error);
+        }
+    };
+    writer.flush().map_err(|error| {
+        let _ = fs::remove_file(&tmp);
+        ExportError::new("IO", error.to_string())
+    })?;
+    let DigestWriter {
+        inner,
+        hasher,
+        bytes,
+    } = writer;
+    let file = match inner.into_inner() {
+        Ok(file) => file,
+        Err(error) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(ExportError::new("IO", error.to_string()));
+        }
+    };
+    // Durability before the replacement: a crash right after the rename must
+    // not expose an empty or short new file instead of the old one.
+    if let Err(error) = file.sync_all() {
+        let _ = fs::remove_file(&tmp);
+        return Err(ExportError::new("IO", error.to_string()));
     }
-    fs::rename(&tmp, path).map_err(|error| ExportError::new("IO", error.to_string()))?;
+    let (digest, bytes) = (hex(&hasher), bytes);
+    // Re-approve the SAME approved physical path immediately before
+    // replacing: a link on the route could have been retargeted between
+    // approval and publish; re-resolving must return the same physical
+    // location or the original verdict no longer holds.
+    let recheck = match approve_output_path(config, approved.as_path()) {
+        Ok(recheck) => recheck,
+        Err(error) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(error);
+        }
+    };
+    if !paths_equal(recheck.as_path(), &target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(ExportError::new(
+            "TARGET_CHANGED",
+            "the approved physical path changed between validation and publish",
+        ));
+    }
+    // The digest sidecar is derived INSIDE the pinned parent and staged
+    // (written + synced) BEFORE the main export is published, so any failure
+    // staging the sidecar aborts while `target` is still byte-for-byte
+    // untouched. Both files stay in exactly the directory that was judged.
+    // Every refusal on this stretch takes BOTH staged temporaries with it.
+    let target_name = target
+        .file_name()
+        .ok_or_else(|| {
+            ExportError::new(
+                "EXPORT_PATH_UNRESOLVABLE",
+                "the export path has no file name",
+            )
+        })?
+        .to_os_string();
+    let mut sidecar_name = target_name.clone();
+    sidecar_name.push(".sha256");
+    let sidecar_raw = parent.join(&sidecar_name);
+    if conflicts_with_configured_source(config, &sidecar_raw) {
+        let _ = fs::remove_file(&tmp);
+        return Err(ExportError::new(
+            "TARGET_IS_CONFIGURED_SOURCE",
+            "the digest sidecar path conflicts with a configured live source; export refuses to write",
+        ));
+    }
+    if let Err(error) = reject_unpublishable_sidecar(&sidecar_raw) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
+    let sidecar_approved = match approve_output_path(config, &sidecar_raw) {
+        Ok(approved_sidecar) => approved_sidecar,
+        Err(error) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(error);
+        }
+    };
+    let sidecar = sidecar_approved.as_path().to_path_buf();
+    let mut staged_name = target_name.clone();
+    staged_name.push(format!(".sha256.tmp-{stamp}"));
+    let sidecar_tmp_raw = parent.join(&staged_name);
+    let sidecar_tmp = match approve_output_path(config, &sidecar_tmp_raw) {
+        Ok(approved_tmp) => approved_tmp.as_path().to_path_buf(),
+        Err(error) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(error);
+        }
+    };
+    let staging = reject_reparse_entry(&sidecar_tmp, "the staged digest sidecar")
+        .and_then(|()| reject_unpublishable_sidecar(&sidecar))
+        .and_then(|()| {
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&sidecar_tmp)
+                .and_then(|mut side| {
+                    use std::io::Write;
+                    writeln!(side, "{digest}  {}", target.display())?;
+                    side.sync_all()
+                })
+                .map_err(|error| ExportError::new("IO", error.to_string()))
+        });
+    if let Err(error) = staging {
+        let _ = fs::remove_file(&sidecar_tmp);
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
+    // Pre-publish binding checks: the target must still be a plain entry (a
+    // publish replaces it in place, never through a link) and the pinned
+    // parent must still be the same physical directory.
+    let pre_publish = reject_reparse_entry(&target, "the existing export target")
+        .and_then(|()| parent_pin.verify());
+    if let Err(error) = pre_publish {
+        let _ = fs::remove_file(&sidecar_tmp);
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
+    // Atomic replacement — the previous file is never removed first. The old
+    // order (unlink, then rename) lost the previous export entirely when the
+    // process died between the two calls. The publish gets the approved
+    // physical spelling, never the user's original one.
+    if let Err(error) = replace_file_atomic(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(&sidecar_tmp);
+        return Err(ExportError::new("IO", error.to_string()));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o600));
     }
-    let sidecar = PathBuf::from(format!("{}.sha256", path.display()));
-    validate_output_path(config, &sidecar)?;
-    if sidecar.exists() {
-        fs::remove_file(&sidecar).map_err(|error| ExportError::new("IO", error.to_string()))?;
+    // Publish the staged sidecar immediately inside the same pinned parent;
+    // the parent is re-bound first so the second publish lands where the
+    // first one did.
+    parent_pin.verify()?;
+    if let Err(error) = replace_file_atomic(&sidecar_tmp, &sidecar) {
+        let _ = fs::remove_file(&sidecar_tmp);
+        return Err(ExportError::new("IO", error.to_string()));
     }
-    let mut side = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&sidecar)
-        .map_err(|error| ExportError::new("IO", error.to_string()))?;
-    writeln!(side, "{digest}  {}", path.display())
-        .map_err(|error| ExportError::new("IO", error.to_string()))?;
+    // Hold the pin across BOTH publishes; release it only now.
+    drop(parent_pin);
     Ok((result, digest, bytes))
 }
 
@@ -1539,7 +2051,8 @@ pub fn export_session(
         .cache_root
         .as_deref()
         .ok_or_else(|| ExportError::new("USAGE", "cache_root is required"))?;
-    let index_path = index_path(Path::new(cache_root), &source.source_id);
+    let index_path_result =
+        crate::recall::fulltext::resolve_active_index(Path::new(cache_root), &source.source_id);
     let live = db_path.is_file();
     let mode = match options.mode {
         ExportMode::Live if !live => {
@@ -1552,7 +2065,7 @@ pub fn export_session(
         ExportMode::Index => ExportMode::Index,
         ExportMode::Auto => {
             if live
-                && open_read(&db_path)
+                && open_host_read(&db_path)
                     .and_then(|conn| session_info(&conn, session_id).map(|_| ()))
                     .is_ok()
             {
@@ -1563,7 +2076,7 @@ pub fn export_session(
         }
     };
     if mode == ExportMode::Live && options.format == ExportFormat::OpencodeJson {
-        let conn = open_read(&db_path)?;
+        let conn = open_host_read(&db_path)?;
         let path = export_path(config, session_id, options.out.as_deref())?;
         let (result, digest, bytes) = write_output(config, &path, |writer| {
             export_opencode_json(&conn, session_id, options, writer)
@@ -1595,16 +2108,30 @@ pub fn export_session(
     let path = export_path(config, session_id, options.out.as_deref())?;
     let (result, digest, bytes) = match mode {
         ExportMode::Live => {
-            let conn = open_read(&db_path)?;
+            let conn = open_host_read(&db_path)?;
             write_output(config, &path, |writer| {
                 export_live(&conn, source, session_id, options, &exported_at, writer)
             })?
         }
         ExportMode::Index => {
+            let index_path = index_path_result.map_err(|reason| {
+                ExportError::new(
+                    "INDEX_UNAVAILABLE",
+                    format!("active index pointer invalid: {reason}"),
+                )
+            })?;
             let conn = open_read(&index_path)
                 .map_err(|error| ExportError::new("INDEX_UNAVAILABLE", error.message))?;
             write_output(config, &path, |writer| {
-                export_index(&conn, source, session_id, options, &exported_at, writer)
+                export_index(
+                    &conn,
+                    config,
+                    source,
+                    session_id,
+                    options,
+                    &exported_at,
+                    writer,
+                )
             })?
         }
         ExportMode::Auto => unreachable!(),
@@ -1642,7 +2169,11 @@ fn read_index_state(config: &RecallConfig, source: &SourceConfig) -> String {
     let Some(root) = config.cache_root.as_deref() else {
         return "old".into();
     };
-    let path = index_path(Path::new(root), &source.source_id);
+    let Ok(path) =
+        crate::recall::fulltext::resolve_active_index(Path::new(root), &source.source_id)
+    else {
+        return "old".into();
+    };
     match open_read(&path) {
         Ok(conn) => index_state(
             &conn,
@@ -1676,26 +2207,52 @@ struct FileId {
     index: u64,
 }
 
+/// Windows file attributes obtained from one handle: the volume/file index
+/// identity and the hard-link count.
 #[cfg(windows)]
-fn file_id(path: &Path) -> Option<FileId> {
-    use std::os::windows::io::AsRawHandle;
-    let file = fs::File::open(path).ok()?;
-    file_id_from_windows_handle(file.as_raw_handle() as _)
+struct WindowsFileInfo {
+    id: FileId,
+    links: u32,
+}
+
+/// Open a file for attribute reads only (`dwDesiredAccess = 0`, full sharing).
+/// Unlike a read handle this succeeds on a database file another process keeps
+/// exclusively locked, so an identity probe never fails just because the file
+/// is busy — and a failed probe must never read as "not the same file".
+/// `FILE_FLAG_BACKUP_SEMANTICS` is required to open a DIRECTORY handle at all
+/// on Windows, and is a no-op for plain files, so parent-directory identity
+/// probes work too.
+#[cfg(windows)]
+fn windows_attribute_handle(path: &Path) -> Option<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 0x1;
+    const FILE_SHARE_WRITE: u32 = 0x2;
+    const FILE_SHARE_DELETE: u32 = 0x4;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .open(path)
+        .ok()
 }
 
 #[cfg(windows)]
-fn file_id_from_windows_handle(handle: *mut std::ffi::c_void) -> Option<FileId> {
+#[allow(clashing_extern_declarations)]
+fn windows_file_info_from_handle(handle: *mut std::ffi::c_void) -> Option<WindowsFileInfo> {
+    // Same declaration shape as `grounding/tcf.rs` / `fulltext/stamp.rs`
+    // (`isize` handle + `BY_HANDLE_FILE_INFORMATION` layout), so the crate does
+    // not carry a second, pointer-based spelling of the same kernel32 symbol.
+    type Handle = isize;
     #[repr(C)]
-    struct FileTime {
-        low: u32,
-        high: u32,
-    }
-    #[repr(C)]
-    struct Info {
+    struct ByHandleFileInformation {
         attributes: u32,
-        creation: FileTime,
-        access: FileTime,
-        write: FileTime,
+        creation_low: u32,
+        creation_high: u32,
+        access_low: u32,
+        access_high: u32,
+        write_low: u32,
+        write_high: u32,
         volume: u32,
         size_high: u32,
         size_low: u32,
@@ -1705,13 +2262,19 @@ fn file_id_from_windows_handle(handle: *mut std::ffi::c_void) -> Option<FileId> 
     }
     #[link(name = "kernel32")]
     extern "system" {
-        fn GetFileInformationByHandle(handle: *mut std::ffi::c_void, info: *mut Info) -> i32;
+        fn GetFileInformationByHandle(
+            file: Handle,
+            information: *mut ByHandleFileInformation,
+        ) -> i32;
     }
-    let mut info = Info {
+    let mut information = ByHandleFileInformation {
         attributes: 0,
-        creation: FileTime { low: 0, high: 0 },
-        access: FileTime { low: 0, high: 0 },
-        write: FileTime { low: 0, high: 0 },
+        creation_low: 0,
+        creation_high: 0,
+        access_low: 0,
+        access_high: 0,
+        write_low: 0,
+        write_high: 0,
         volume: 0,
         size_high: 0,
         size_low: 0,
@@ -1719,11 +2282,49 @@ fn file_id_from_windows_handle(handle: *mut std::ffi::c_void) -> Option<FileId> 
         index_high: 0,
         index_low: 0,
     };
-    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
-    (ok != 0).then_some(FileId {
-        volume: u64::from(info.volume),
-        index: (u64::from(info.index_high) << 32) | u64::from(info.index_low),
+    // SAFETY: `handle` is a live file handle borrowed from the caller and
+    // `information` is a valid, writable `BY_HANDLE_FILE_INFORMATION` buffer.
+    let ok = unsafe { GetFileInformationByHandle(handle as Handle, &mut information) };
+    (ok != 0).then_some(WindowsFileInfo {
+        id: FileId {
+            volume: u64::from(information.volume),
+            index: (u64::from(information.index_high) << 32) | u64::from(information.index_low),
+        },
+        links: information.links,
     })
+}
+
+#[cfg(windows)]
+fn file_id(path: &Path) -> Option<FileId> {
+    use std::os::windows::io::AsRawHandle;
+    let file = windows_attribute_handle(path)?;
+    file_id_from_windows_handle(file.as_raw_handle() as _)
+}
+
+#[cfg(windows)]
+fn file_id_from_windows_handle(handle: *mut std::ffi::c_void) -> Option<FileId> {
+    windows_file_info_from_handle(handle).map(|info| info.id)
+}
+
+/// Hard-link count of a file. A restore target with more than one link would
+/// write through to another directory entry (the classic way a "copy" aliases
+/// a source database or shares its WAL), so callers refuse those.
+#[cfg(windows)]
+fn file_link_count(path: &Path) -> Option<u32> {
+    use std::os::windows::io::AsRawHandle;
+    let file = windows_attribute_handle(path)?;
+    windows_file_info_from_handle(file.as_raw_handle() as _).map(|info| info.links)
+}
+
+#[cfg(unix)]
+fn file_link_count(path: &Path) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    u32::try_from(fs::metadata(path).ok()?.nlink()).ok()
+}
+
+#[cfg(not(any(windows, unix)))]
+fn file_link_count(_path: &Path) -> Option<u32> {
+    None
 }
 
 #[cfg(unix)]
@@ -1801,106 +2402,339 @@ fn connection_file_id(conn: &Connection) -> Option<FileId> {
     }
 }
 
-/// Absolute path with the nearest existing ancestor canonicalized, so a file
-/// that does not exist yet is compared by its real parent directory.
+/// Absolute path resolved the way the filesystem itself resolves it, so the
+/// verdict a containment check sees is the directory a write actually lands in.
+///
+/// Every *existing* component is resolved against the real filesystem while
+/// walking outward from the root: a directory that exists is canonicalized in
+/// place, so a following `..` pops the link's *target*, never the link's
+/// spelling. Folding `..` lexically first (the old behavior) misjudged an
+/// external symlink pointing into a source root: the check saw the folded
+/// external path while the write landed inside the source. Components past the
+/// first non-existent one have no filesystem meaning yet and are kept as a
+/// lexical tail. An unknown probe error (permissions, races) fails closed with
+/// `None`, which every containment check reads as "inside".
 fn normalized(path: &Path) -> Option<PathBuf> {
+    // Anchor a relative spelling without letting the OS fold `..` for us:
+    // Windows `std::path::absolute` resolves parent hops lexically
+    // (`GetFullPathNameW` semantics), which would hide exactly the hop this
+    // function must judge by the filesystem's own rules. `PathBuf::join`
+    // keeps the `..` components verbatim, so the walk below sees them.
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
         std::env::current_dir().ok()?.join(path)
     };
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    let mut current = absolute.as_path();
-    loop {
-        if let Ok(canonical) = fs::canonicalize(current) {
-            let mut out = canonical;
-            for part in tail.iter().rev() {
-                out.push(part);
-            }
-            return Some(out);
-        }
-        let name = current.file_name()?.to_os_string();
-        tail.push(name);
-        current = current.parent()?;
+    // Split the immutable prefix/root from the components the walk resolves.
+    let mut split = 0;
+    let components: Vec<std::path::Component<'_>> = absolute.components().collect();
+    while split < components.len()
+        && matches!(
+            components[split],
+            std::path::Component::Prefix(_) | std::path::Component::RootDir
+        )
+    {
+        split += 1;
     }
+    let root: PathBuf = components[..split]
+        .iter()
+        .map(|component| component.as_os_str())
+        .collect();
+    // Start from the real root so symlinked ancestors are resolved before any
+    // `..` is interpreted against them.
+    let mut current = match fs::canonicalize(&root) {
+        Ok(real) => real,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => root.clone(),
+        // The root cannot be probed: containment cannot be decided.
+        Err(_) => return None,
+    };
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    for component in &components[split..] {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if tail.is_empty() {
+                    // `current` is a fully resolved real directory: popping it
+                    // is exactly what the filesystem means by `..`.
+                    current.pop();
+                } else {
+                    tail.pop();
+                }
+            }
+            component => {
+                let name = component.as_os_str();
+                if tail.is_empty() {
+                    let candidate = current.join(name);
+                    match fs::canonicalize(&candidate) {
+                        // An existing component resolves through any symlink it
+                        // sits behind; a following `..` sees the target.
+                        Ok(real) => current = real,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            // From here on the path has no filesystem meaning.
+                            tail.push(name.to_os_string());
+                        }
+                        // Unknown probe error: fail closed.
+                        Err(_) => return None,
+                    }
+                } else {
+                    tail.push(name.to_os_string());
+                }
+            }
+        }
+    }
+    let mut out = current;
+    for part in tail {
+        out.push(part);
+    }
+    Some(out)
+}
+
+/// `starts_with` on path components: exact first, then — Windows only —
+/// case-insensitively, because one directory can be spelled with different
+/// case without any canonicalize hit. Never matches a partial component
+/// (`C:\source-evil` is not inside `C:\source`).
+fn path_starts_with(child: &Path, prefix: &Path) -> bool {
+    if child.starts_with(prefix) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let child_text = child.to_string_lossy();
+        let prefix_text = prefix.to_string_lossy();
+        if child_text.len() < prefix_text.len() {
+            return false;
+        }
+        let head_len = prefix_text.len();
+        if !child_text.as_bytes()[..head_len].eq_ignore_ascii_case(prefix_text.as_bytes()) {
+            return false;
+        }
+        // Component boundary: same length, or the next byte is a separator.
+        child_text.len() == head_len || matches!(child_text.as_bytes()[head_len], b'\\' | b'/')
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+/// Whole-path equality with the same Windows case tolerance.
+fn paths_equal(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let (left_text, right_text) = (left.to_string_lossy(), right.to_string_lossy());
+        left_text.len() == right_text.len()
+            && left_text
+                .as_bytes()
+                .eq_ignore_ascii_case(right_text.as_bytes())
+    }
+    #[cfg(not(windows))]
+    false
 }
 
 fn same_file(left: &Path, right: &Path) -> bool {
-    if normalized(left).is_some() && normalized(left) == normalized(right) {
-        return true;
+    if let (Some(left), Some(right)) = (normalized(left), normalized(right)) {
+        if paths_equal(&left, &right) {
+            return true;
+        }
     }
     match (file_id(left), file_id(right)) {
         (Some(left), Some(right)) => left == right,
-        _ => false,
+        // Fail closed: when the spellings differ but at least one identity
+        // probe fails on two existing files, treat them as the same file. An
+        // unreadable identity must never read as "different" (that verdict
+        // allowed an export onto a source alias).
+        _ => left.exists() && right.exists(),
     }
 }
 
 fn inside_source_root(config: &RecallConfig, path: &Path) -> bool {
     let Some(path) = normalized(path) else {
-        return false;
+        // Unresolvable spelling: assume the worst (fail closed).
+        return true;
     };
     config.sources.iter().any(|source| {
-        normalized(Path::new(&source.root))
-            .map(|root| path.starts_with(root))
-            .unwrap_or(false)
+        match normalized(Path::new(&source.root)) {
+            Some(root) => path_starts_with(&path, &root),
+            // A source root that cannot be normalized counts as a hit
+            // (fail closed), never as a miss.
+            None => true,
+        }
     })
+}
+
+/// `<db><suffix>` without going through string round-trips.
+fn with_suffix(db: &Path, suffix: &str) -> PathBuf {
+    let mut os = db.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
 }
 
 fn conflicts_with_configured_source(config: &RecallConfig, path: &Path) -> bool {
     if inside_source_root(config, path) {
         return true;
     }
-    config
-        .sources
-        .iter()
-        .any(|source| same_file(&source_db(source), path))
+    config.sources.iter().any(|source| {
+        let db = source_db(source);
+        // Every configured SQLite source is protected with its WAL/SHM
+        // sidecars: an export written onto `…-wal` corrupts the source as
+        // surely as one written onto the main database.
+        same_file(&db, path)
+            || same_file(&with_suffix(&db, "-wal"), path)
+            || same_file(&with_suffix(&db, "-shm"), path)
+    })
 }
 
-fn validate_output_path(config: &RecallConfig, path: &Path) -> Result<(), ExportError> {
-    if conflicts_with_configured_source(config, path) {
+/// A path spelling approved for file operations: resolved the way the
+/// filesystem itself resolves it, so every later open, rename and probe lands
+/// on exactly the location the containment check judged. Windows folds `..`
+/// lexically BEFORE traversing junctions, so handing the user's original
+/// spelling to Win32 or SQLite can land somewhere the verdict never saw —
+/// the approved physical path is the only spelling anything downstream may
+/// use.
+#[derive(Debug, Clone)]
+struct ApprovedPath {
+    /// Existing components resolved through any symlink/junction, `..`
+    /// interpreted by the filesystem's own rules, no unresolved parent hop
+    /// left.
+    physical: PathBuf,
+}
+
+impl ApprovedPath {
+    fn as_path(&self) -> &Path {
+        &self.physical
+    }
+}
+
+/// The approved physical spelling of an existing path; an unresolvable
+/// spelling is an unknown state and fails closed.
+fn approved_physical(path: &Path) -> Result<ApprovedPath, ExportError> {
+    match normalized(path) {
+        Some(physical) => Ok(ApprovedPath { physical }),
+        None => Err(ExportError::new(
+            "TARGET_IDENTITY_UNAVAILABLE",
+            "the target path could not be resolved to a physical location",
+        )),
+    }
+}
+
+/// Validate an export target and return its approved physical path. Every
+/// file operation that follows must use this spelling.
+fn approve_output_path(config: &RecallConfig, path: &Path) -> Result<ApprovedPath, ExportError> {
+    let Some(physical) = normalized(path) else {
+        // An unresolvable spelling cannot be judged: fail closed.
+        return Err(ExportError::new(
+            "EXPORT_PATH_UNRESOLVABLE",
+            "the export path could not be resolved to a physical location",
+        ));
+    };
+    if conflicts_with_configured_source(config, &physical) {
         return Err(ExportError::new(
             "EXPORT_PATH_IN_SOURCE",
             "the export file must not be written inside or onto a configured source",
         ));
     }
-    if path.is_dir() {
+    if physical.is_dir() {
         return Err(ExportError::new("IO", "the export path is a directory"));
     }
+    Ok(ApprovedPath { physical })
+}
+
+/// Restore-time sidecar check on the *real* target path. A non-empty `-wal`
+/// or `-journal`, or any `-shm`, means another process may be attached to the
+/// database, so the restore refuses. Any metadata error other than a clear
+/// NotFound is an unknown state and refuses too (fail closed): a sidecar that
+/// cannot be probed must never read as "no sidecar".
+fn refuse_active_sidecars(target: &Path) -> Result<(), ExportError> {
+    for (suffix, busy_when) in [
+        ("-wal", SidecarBusy::NonEmpty),
+        ("-shm", SidecarBusy::Any),
+        ("-journal", SidecarBusy::NonEmpty),
+    ] {
+        let path = with_suffix(target, suffix);
+        match fs::metadata(&path) {
+            Ok(meta) => {
+                let busy = match busy_when {
+                    SidecarBusy::Any => true,
+                    SidecarBusy::NonEmpty => meta.len() > 0,
+                };
+                if busy {
+                    return Err(ExportError::new(
+                        "TARGET_BUSY",
+                        format!(
+                            "the target has an active {suffix} sidecar; stop the writer \
+                             before restoring"
+                        ),
+                    ));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(ExportError::new(
+                    "TARGET_STATE_UNKNOWN",
+                    format!(
+                        "the {suffix} sidecar of the target could not be probed \
+                         ({error}); restore is refused"
+                    ),
+                ));
+            }
+        }
+    }
     Ok(())
+}
+
+enum SidecarBusy {
+    Any,
+    NonEmpty,
 }
 
 fn target_guard(
     config: &RecallConfig,
     target: &Path,
     options: &RestoreOptions,
-) -> Result<(), ExportError> {
-    if conflicts_with_configured_source(config, target) {
+) -> Result<ApprovedPath, ExportError> {
+    // Resolve the physical spelling FIRST and judge only that location: a raw
+    // spelling can lexically fold `..` differently through a Windows junction
+    // (the filesystem resolves `junction/..` to the junction target's parent,
+    // not to the junction's own directory), so every verdict below must
+    // describe the file a write actually lands in. An unresolvable spelling
+    // cannot be judged at all and fails closed here.
+    let approved = approved_physical(target)?;
+    if conflicts_with_configured_source(config, approved.as_path()) {
         return Err(ExportError::new(
             "TARGET_IS_CONFIGURED_SOURCE",
             "the target is a configured live source (or an alias of it); restore never writes it",
         ));
     }
-    if !target.is_file() {
+    if !approved.as_path().is_file() {
         return Err(ExportError::new(
             "IO",
             "the restore target must already exist",
         ));
     }
-    if !options.allow_live && !options.understand_live {
-        // Default mode still refuses an active database: a non-empty WAL or a
-        // live SHM file means another process may be writing it.
-        let wal = PathBuf::from(format!("{}-wal", target.display()));
-        let shm = PathBuf::from(format!("{}-shm", target.display()));
-        if fs::metadata(&wal)
-            .map(|meta| meta.len() > 0)
-            .unwrap_or(false)
-            || shm.exists()
-        {
+    // A multi-link target writes through to another directory entry: a
+    // hardlink to a source database (or to a file sharing its WAL) would let
+    // the restore corrupt the source from outside its root. Refuse, and never
+    // guess when the platform cannot tell (fail closed on an existing file).
+    // The identity probes below are spelling-independent (they follow the
+    // file, not the name).
+    match file_link_count(approved.as_path()) {
+        Some(links) if links > 1 => {
             return Err(ExportError::new(
-                "TARGET_BUSY",
-                "the target has an active WAL/SHM; stop the writer before restoring",
+                "TARGET_HARDLINKED",
+                format!(
+                    "the restore target has {links} hard links; restoring would write through \
+                     to every other link, so it is refused"
+                ),
             ));
         }
+        None if approved.as_path().exists() => {
+            return Err(ExportError::new(
+                "TARGET_IDENTITY_UNAVAILABLE",
+                "the restore target's link count is unavailable; restore is refused",
+            ));
+        }
+        _ => {}
     }
     if options.allow_live && !options.understand_live {
         return Err(ExportError::new(
@@ -1908,26 +2742,24 @@ fn target_guard(
             "--allow-live also requires --i-understand-live-write",
         ));
     }
-    let wal = PathBuf::from(format!("{}-wal", target.display()));
-    let shm = PathBuf::from(format!("{}-shm", target.display()));
-    if fs::metadata(&wal)
-        .map(|meta| meta.len() > 0)
-        .unwrap_or(false)
-        || shm.exists()
-    {
-        return Err(ExportError::new(
-            "TARGET_BUSY",
-            "the target has an active WAL/SHM; stop the writer before restoring",
-        ));
-    }
-    Ok(())
+    // Run the WAL / SHM / rollback-journal check on the approved physical
+    // spelling: every later open uses the same spelling, so the sidecar
+    // verdict always describes the file that is opened. `--allow-live` does
+    // not waive it: the flag confirms the caller accepts live-write
+    // semantics, not that the database has no attached writer. Unknown
+    // sidecar state refuses (fail closed) instead of passing as "no WAL".
+    refuse_active_sidecars(approved.as_path())?;
+    Ok(approved)
 }
 
 /// The physical main database file SQLite actually opened. It is checked by
 /// identity, not by string, and must be the same file captured before open.
+/// The actually opened path is re-bound to the approved target spelling and
+/// its resolved form is kept for the sidecar check — nothing downstream ever
+/// goes back to SQLite's reported raw spelling.
 fn ensure_opened_target(
     config: &RecallConfig,
-    target: &Path,
+    target: &ApprovedPath,
     conn: &Connection,
     expected: FileId,
 ) -> Result<(), ExportError> {
@@ -1944,13 +2776,38 @@ fn ensure_opened_target(
             "SQLite did not report a main database file",
         ));
     }
-    let opened = Path::new(&opened_path);
-    if conflicts_with_configured_source(config, opened) {
+    let Some(opened_norm) = normalized(Path::new(&opened_path)) else {
+        return Err(ExportError::new(
+            "TARGET_IDENTITY_UNAVAILABLE",
+            "the opened database path could not be resolved",
+        ));
+    };
+    if conflicts_with_configured_source(config, &opened_norm) {
         return Err(ExportError::new(
             "TARGET_IS_CONFIGURED_SOURCE",
             "the opened main database is a configured source (or an alias)",
         ));
     }
+    // Re-bind the actual open path to the approved target: SQLite could have
+    // resolved a different spelling (or a swap) than the one that was
+    // checked. The resolved spelling is kept — the sidecar check below runs
+    // on it, never on the raw reported string.
+    let Some(target_norm) = normalized(target.as_path()) else {
+        return Err(ExportError::new(
+            "TARGET_IDENTITY_UNAVAILABLE",
+            "the approved target path could not be resolved",
+        ));
+    };
+    if !paths_equal(&opened_norm, &target_norm) {
+        return Err(ExportError::new(
+            "TARGET_CHANGED",
+            "SQLite opened a different path than the approved target",
+        ));
+    }
+    // The actually opened physical path must also have no live sidecars: a
+    // writer that attached between the guard and this check would surface
+    // here.
+    refuse_active_sidecars(&opened_norm)?;
     let Some(opened_id) = connection_file_id(conn) else {
         return Err(ExportError::new(
             "TARGET_IDENTITY_UNAVAILABLE",
@@ -1963,7 +2820,7 @@ fn ensure_opened_target(
             "the SQLite connection opened a different file than the approved target",
         ));
     }
-    let Some(target_id) = file_id(target) else {
+    let Some(target_id) = file_id(target.as_path()) else {
         return Err(ExportError::new(
             "TARGET_IDENTITY_UNAVAILABLE",
             "the target file disappeared after the SQLite open",
@@ -2143,16 +3000,31 @@ pub fn restore_session(
     options: &RestoreOptions,
 ) -> Result<RestoreReport, ExportError> {
     let export = load_export(&options.from)?;
-    let expected_identity = file_id(&options.target).ok_or_else(|| {
+    // The guard approves one physical spelling FIRST; the identity probe and
+    // the open below use that spelling — never the caller's raw one. Probing
+    // `options.target` directly could read a different file than the one the
+    // guard judged (a raw spelling can fold `..` differently through a
+    // junction), pinning the wrong identity.
+    let approved = target_guard(config, &options.target, options)?;
+    let expected_identity = file_id(approved.as_path()).ok_or_else(|| {
         ExportError::new(
             "TARGET_IDENTITY_UNAVAILABLE",
             "the target file identity is unavailable before opening",
         )
     })?;
-    target_guard(config, &options.target, options)?;
-    let conn = Connection::open(&options.target)
-        .map_err(|error| ExportError::new("IO", error.to_string()))?;
-    ensure_opened_target(config, &options.target, &conn, expected_identity)?;
+    let target = approved.as_path().to_path_buf();
+    // The target must already exist (the guard above checked), so the open
+    // never needs SQLite's CREATE semantics: an open-with-create on a target
+    // that vanished (or was swapped) between the guard and here would
+    // fabricate a fresh, empty database and write into it. The open uses the
+    // approved physical spelling, so Windows cannot re-fold anything the
+    // verdict did not judge.
+    let conn = Connection::open_with_flags(
+        &target,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|error| ExportError::new("IO", error.to_string()))?;
+    ensure_opened_target(config, &approved, &conn, expected_identity)?;
     conn.execute_batch("PRAGMA foreign_keys = ON;")
         .map_err(|error| ExportError::new("IO", error.to_string()))?;
     let integrity_check: String = conn
@@ -2184,7 +3056,7 @@ pub fn restore_session(
         .cloned()
         .unwrap_or_default();
     // The repair branch writes before the main transaction check below.
-    ensure_opened_target(config, &options.target, &conn, expected_identity)?;
+    ensure_opened_target(config, &approved, &conn, expected_identity)?;
     if options.repair_parts {
         let (parts, byte_exact) = repair_parts(&conn, &session_id, &messages, options)?;
         return Ok(RestoreReport {
@@ -2205,7 +3077,7 @@ pub fn restore_session(
     }
     let _ = source;
     // Final binding check immediately before the write transaction.
-    ensure_opened_target(config, &options.target, &conn, expected_identity)?;
+    ensure_opened_target(config, &approved, &conn, expected_identity)?;
     let tx = conn
         .unchecked_transaction()
         .map_err(|error| ExportError::new("IO", error.to_string()))?;
@@ -2810,6 +3682,7 @@ pub fn export_dir(config: &RecallConfig, source: &SourceConfig) -> Option<PathBu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::recall::config::{InterpreterConfig, KbInterpreter};
 
     #[test]
     fn connection_file_identity_is_the_physical_file() {
@@ -2827,5 +3700,380 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         assert!(probe_table_columns(&conn, "missing").unwrap().is_none());
         assert!(probe_table_columns(&conn, "session_part; broken").is_err());
+    }
+
+    fn one_source_config(root: &Path) -> RecallConfig {
+        RecallConfig {
+            version: 2,
+            sources: vec![SourceConfig {
+                source_id: "oc".to_string(),
+                kind: SourceKind::Opencode,
+                root: root.to_string_lossy().to_string(),
+                enabled: true,
+                index: true,
+                db: None,
+                storage: None,
+                include: Vec::new(),
+                exclude: Vec::new(),
+                files: Vec::new(),
+                host: None,
+                config_path: None,
+                key: None,
+                extra_files: Vec::new(),
+                carrier: Default::default(),
+                reason: None,
+            }],
+            source_order: vec!["oc".to_string()],
+            interpreter: InterpreterConfig {
+                kb: KbInterpreter {
+                    command: String::new(),
+                    args: Vec::new(),
+                    env: Default::default(),
+                    timeout_ms: 1000,
+                },
+                embedding: None,
+            },
+            domain: "default".to_string(),
+            telemetry: None,
+            cache_root: None,
+            unsupported_sources: Vec::new(),
+            unsupported_keys: Vec::new(),
+            freshness: Default::default(),
+            redact: true,
+            redact_patterns: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn normalized_resolves_parent_hops_without_an_existing_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let child = dir.path().join("sub").join("..").join("target.db");
+        let resolved = normalized(&child).expect("parent hop resolves");
+        assert!(
+            !resolved.to_string_lossy().contains(".."),
+            "lexical hops must be resolved: {resolved:?}"
+        );
+        let root = normalized(dir.path()).expect("root normalizes");
+        assert!(path_starts_with(&resolved, &root));
+    }
+
+    #[test]
+    fn normalized_resolves_a_linked_ancestor_before_a_parent_hop() {
+        // A link (Unix symlink / Windows junction) pointing INTO a source root:
+        // the spelling `link/..` folds lexically to the external directory, but
+        // the filesystem lands in the link target's parent — inside the root.
+        // The resolution must follow the link before the `..` is interpreted,
+        // or an export through this spelling writes into the source root that
+        // the check just declared "outside".
+        let dir = tempfile::tempdir().unwrap();
+        let source_root = dir.path().join("opencode");
+        let sub = source_root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let external = dir.path().join("external");
+        std::fs::create_dir_all(&external).unwrap();
+        let link = external.join("link");
+        #[cfg(windows)]
+        let created = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &link.to_string_lossy(),
+                &sub.to_string_lossy(),
+            ])
+            .status()
+            .expect("mklink /J")
+            .success();
+        #[cfg(unix)]
+        let created = std::os::unix::fs::symlink(&sub, &link).is_ok();
+        if !created {
+            // The platform refused the link; the invariant is untestable here.
+            return;
+        }
+        let config = one_source_config(&source_root);
+        let through_link = link.join("..").join("opencode.db");
+        let resolved = normalized(&through_link).expect("the path resolves");
+        let root = normalized(&source_root).expect("root normalizes");
+        assert!(
+            path_starts_with(&resolved, &root),
+            "the parent hop past a link into the source root must land inside it: {resolved:?}"
+        );
+        assert!(
+            approve_output_path(&config, &through_link).is_err(),
+            "an export through the link spelling must be refused"
+        );
+        // Sanity: the spelling alone (without the hop) is genuinely outside.
+        let outside = normalized(&external).expect("external resolves");
+        assert!(!path_starts_with(&outside, &root));
+    }
+
+    #[test]
+    fn normalized_is_total_for_fully_nonexistent_trees() {
+        // A tree that does not exist at all used to make `normalized` return
+        // `None`, which containment checks read as "not inside" (fail-open).
+        let base = std::env::temp_dir()
+            .join(format!("am-exp-nonexistent-{}", std::process::id()))
+            .join("src");
+        let path = base.join("nonexistent").join("carrier.jsonl");
+        let resolved = normalized(&path).expect("lexical fallback");
+        assert!(resolved.is_absolute());
+        let root = normalized(&base).expect("root normalizes");
+        assert!(path_starts_with(&resolved, &root));
+    }
+
+    #[test]
+    fn path_prefix_never_matches_a_partial_component() {
+        let root = Path::new("/data/src");
+        assert!(path_starts_with(Path::new("/data/src/child"), root));
+        assert!(path_starts_with(Path::new("/data/src"), root));
+        assert!(!path_starts_with(Path::new("/data/src-evil"), root));
+        #[cfg(windows)]
+        {
+            // One spelling difference is case only: still the same directory.
+            assert!(path_starts_with(
+                Path::new("C:\\Data\\SRC\\child"),
+                Path::new("c:\\data\\src")
+            ));
+            assert!(!path_starts_with(
+                Path::new("C:\\data\\src-evil\\x"),
+                Path::new("C:\\data\\src")
+            ));
+        }
+    }
+
+    #[test]
+    fn export_into_a_configured_source_is_refused_through_parent_hops() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("opencode");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("opencode.db"), b"sqlite").unwrap();
+        let config = one_source_config(&root);
+        // Inside the source: refused, spelled through a parent hop with a
+        // non-existent tail directory.
+        let hop = root.join("exports").join("..").join("opencode.db");
+        assert!(approve_output_path(&config, &hop).is_err());
+        // Outside the source: allowed.
+        let outside = dir.path().join("export.json");
+        assert!(approve_output_path(&config, &outside).is_ok());
+    }
+
+    #[test]
+    fn source_sidecars_are_protected_from_export_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("opencode");
+        std::fs::create_dir_all(&root).unwrap();
+        let db = root.join("opencode.db");
+        std::fs::write(&db, b"sqlite").unwrap();
+        let config = one_source_config(&root);
+        for sidecar in ["-wal", "-shm"] {
+            let mut name = db.clone().into_os_string();
+            name.push(sidecar);
+            let path = PathBuf::from(name);
+            assert!(
+                conflicts_with_configured_source(&config, &path),
+                "the {sidecar} sidecar of a source database must count as a source"
+            );
+        }
+    }
+
+    /// F1 end to end: an export spelled through a junction — plainly and
+    /// through a junction plus `..` — is judged and WRITTEN at the junction's
+    /// resolved physical target. The temporary file, the MoveFileExW publish
+    /// and the digest sidecar all carry the approved physical spelling, so
+    /// the lexical `..` fold Windows applies before junction traversal can
+    /// never land the bytes somewhere the verdict did not see.
+    #[test]
+    fn export_writes_the_approved_physical_path_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        let physical = out.join("physical");
+        let alias = dir.path().join("alias");
+        std::fs::create_dir_all(&physical).unwrap();
+        std::fs::create_dir_all(&alias).unwrap();
+        let link = alias.join("link");
+        #[cfg(windows)]
+        let created = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &link.to_string_lossy(),
+                &physical.to_string_lossy(),
+            ])
+            .status()
+            .expect("mklink /J")
+            .success();
+        #[cfg(unix)]
+        let created = std::os::unix::fs::symlink(&physical, &link).is_ok();
+        if !created {
+            // The platform refused the link; the invariant is untestable here.
+            return;
+        }
+        // The source root lives elsewhere; nothing in the layout is protected.
+        let config = one_source_config(&dir.path().join("opencode"));
+
+        // Approval returns the junction's TARGET, with no unresolved `..`.
+        let spelled = link.join("export.json");
+        let approved = approve_output_path(&config, &spelled).expect("approve");
+        let expected = normalized(&physical).unwrap().join("export.json");
+        assert!(
+            paths_equal(approved.as_path(), &expected),
+            "the approved path must be the resolved physical one: {:?} != {:?}",
+            approved.as_path(),
+            expected
+        );
+        assert!(
+            !approved.as_path().to_string_lossy().contains(".."),
+            "no unresolved parent hop survives: {:?}",
+            approved.as_path()
+        );
+
+        // The whole write pipeline uses the approved spelling.
+        let (value, _digest, _bytes) = write_output(&config, &spelled, |writer| {
+            writer
+                .write_all(b"payload")
+                .map_err(|error| ExportError::new("IO", error.to_string()))?;
+            Ok(json!({ "complete": true }))
+        })
+        .expect("write through the junction");
+        assert_eq!(value["complete"], json!(true));
+        assert_eq!(fs::read(&expected).expect("physical bytes"), b"payload");
+        let sidecar_text =
+            fs::read_to_string(format!("{}.sha256", expected.display())).expect("digest sidecar");
+        assert!(
+            sidecar_text.contains(&expected.to_string_lossy().to_string()),
+            "the sidecar must reference the approved physical path: {sidecar_text}"
+        );
+
+        // Junction + `..`: the filesystem resolves `link/..` to the link
+        // target's PARENT, not to the junction's own directory. The old
+        // lexical fold put the bytes in `alias/` — a directory the check
+        // never judged.
+        let hop = link.join("..").join("hop.json");
+        let hop_approved = approve_output_path(&config, &hop).expect("approve the hop");
+        let hop_physical = normalized(&out).unwrap().join("hop.json");
+        assert!(
+            paths_equal(hop_approved.as_path(), &hop_physical),
+            "the hop must resolve to the link target's parent: {:?} != {:?}",
+            hop_approved.as_path(),
+            hop_physical
+        );
+        write_output(&config, &hop, |writer| {
+            writer
+                .write_all(b"hopped")
+                .map_err(|error| ExportError::new("IO", error.to_string()))?;
+            Ok(json!({ "complete": true }))
+        })
+        .expect("write through the hop");
+        assert!(
+            hop_physical.is_file(),
+            "the bytes land at the resolved parent"
+        );
+        let lexical_misread = alias.join("hop.json");
+        assert!(
+            !lexical_misread.exists(),
+            "the lexically-folded spelling must never receive the bytes"
+        );
+
+        // No temporary residue anywhere along the physical layout.
+        for directory in [&physical, &out] {
+            let residues: Vec<String> = fs::read_dir(directory)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name().to_string_lossy().to_string())
+                .filter(|name| name.contains(".tmp-"))
+                .collect();
+            assert!(residues.is_empty(), "{residues:?}");
+        }
+    }
+
+    /// F1 export: a failure STAGING the digest sidecar aborts while the
+    /// export file is still byte-for-byte untouched. A directory parked at
+    /// `<target>.sha256` makes the sidecar unpublishable inside the pinned
+    /// parent, so the export refuses BEFORE the `tmp -> target` publish.
+    #[test]
+    fn export_sidecar_staging_failure_leaves_the_existing_target_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let config = one_source_config(&dir.path().join("opencode"));
+        let target = out.join("session.json");
+        std::fs::write(&target, b"previous export bytes").unwrap();
+        // The sidecar path is occupied by a DIRECTORY: the sidecar could
+        // never be published there, so the whole export must abort first.
+        std::fs::create_dir(out.join("session.json.sha256")).unwrap();
+        let error = write_output(&config, &target, |writer| {
+            writer
+                .write_all(b"new export bytes")
+                .map_err(|e| ExportError::new("IO", e.to_string()))?;
+            Ok(json!({ "complete": true }))
+        })
+        .expect_err("an unpublishable sidecar aborts the export");
+        assert_eq!(error.code, "TARGET_BUSY", "{error:?}");
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            b"previous export bytes",
+            "the existing export file must stay untouched"
+        );
+        // No temporary residue survives in the pinned parent.
+        let residues: Vec<String> = fs::read_dir(&out)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(residues.is_empty(), "{residues:?}");
+    }
+
+    /// F1 on the restore path: the sidecar refusal runs on the APPROVED
+    /// physical spelling of the target. A live `-wal` sidecar on the physical
+    /// file is refused no matter which alias spelling the caller used.
+    #[test]
+    fn a_restore_sidecar_refusal_follows_the_approved_physical_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let alias = dir.path().join("alias");
+        std::fs::create_dir_all(&alias).unwrap();
+        let link = alias.join("link");
+        #[cfg(windows)]
+        let created = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &link.to_string_lossy(),
+                &real.to_string_lossy(),
+            ])
+            .status()
+            .expect("mklink /J")
+            .success();
+        #[cfg(unix)]
+        let created = std::os::unix::fs::symlink(&real, &link).is_ok();
+        if !created {
+            return;
+        }
+        let config = one_source_config(&dir.path().join("opencode"));
+        let target = link.join("copy.db");
+        std::fs::write(&target, b"sqlite").unwrap();
+        let options = RestoreOptions {
+            from: dir.path().join("export.json"),
+            target: target.clone(),
+            session_id: None,
+            project_id: None,
+            replace: false,
+            allow_live: false,
+            understand_live: false,
+            verify: false,
+            repair_parts: false,
+        };
+        // A non-empty `-wal` at the PHYSICAL file (real/copy.db-wal) must be
+        // refused through the junction spelling: the guard approves the
+        // physical target and judges ITS sidecars.
+        let physical = normalized(&real).unwrap().join("copy.db-wal");
+        std::fs::write(&physical, b"live frames").unwrap();
+        let error = target_guard(&config, &target, &options)
+            .expect_err("a live sidecar is refused through any alias");
+        assert_eq!(error.code, "TARGET_BUSY", "{error:?}");
     }
 }

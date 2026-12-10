@@ -1,3 +1,4 @@
+#![cfg(feature = "test-hooks")]
 //! implementation-005 spec 5: the §E heavy-job gate.
 //!
 //! Two shapes are pinned here:
@@ -12,12 +13,19 @@
 //! The light paths are not gated by construction (they never call this module);
 //! `capture-all`, `index` and the readback commands keep running while a heavy
 //! job is deferred.
+//!
+//! The whole file is compiled only under `--features test-hooks`: the seam it
+//! exercises does not exist in the default build (the release build never
+//! reads an environment variable), so these cases would fail against the
+//! real, host-dependent probes.
 
 use std::path::Path;
 use std::process::Command;
 
 use agent_memory::archive::Archive;
-use agent_memory::capture::{capture_source, capture_source_with_options, CaptureOptions, CaptureReport};
+use agent_memory::capture::{
+    capture_source, capture_source_with_options, CaptureOptions, CaptureReport,
+};
 use agent_memory::gate;
 use serde_json::{json, Value};
 
@@ -62,10 +70,7 @@ fn gate_command_reports_every_signal_and_its_detection_method() {
     let state = temp.path().join("gate-grounding.json");
     let state_arg = state.to_string_lossy().to_string();
 
-    let free = run_gate(
-        &["gate", "--job", "grounding", "--state", &state_arg],
-        FREE,
-    );
+    let free = run_gate(&["gate", "--job", "grounding", "--state", &state_arg], FREE);
     assert_eq!(free["action"], "run");
     assert_eq!(free["blocked"], false);
     assert_eq!(free["deferrals"], 0);
@@ -87,10 +92,7 @@ fn gate_command_reports_every_signal_and_its_detection_method() {
     assert_eq!(free["maxDeferMs"], 172800000);
 
     // Busy: deferred, counted, and the reasons name each blocker.
-    let busy = run_gate(
-        &["gate", "--job", "grounding", "--state", &state_arg],
-        BUSY,
-    );
+    let busy = run_gate(&["gate", "--job", "grounding", "--state", &state_arg], BUSY);
     assert_eq!(busy["action"], "defer");
     assert_eq!(busy["blocked"], true);
     assert_eq!(busy["deferrals"], 1);
@@ -102,10 +104,7 @@ fn gate_command_reports_every_signal_and_its_detection_method() {
     let deferred_at = busy["deferredMs"].clone();
     assert!(deferred_at.is_null() || deferred_at.as_i64().is_some());
 
-    let again = run_gate(
-        &["gate", "--job", "grounding", "--state", &state_arg],
-        BUSY,
-    );
+    let again = run_gate(&["gate", "--job", "grounding", "--state", &state_arg], BUSY);
     assert_eq!(again["deferrals"], 2, "each blocked round counts once");
 }
 
@@ -114,10 +113,7 @@ fn a_block_longer_than_48_hours_runs_unconditionally() {
     let temp = support::stable_tempdir();
     let state = temp.path().join("gate-grounding.json");
     let state_arg = state.to_string_lossy().to_string();
-    let busy = run_gate(
-        &["gate", "--job", "grounding", "--state", &state_arg],
-        BUSY,
-    );
+    let busy = run_gate(&["gate", "--job", "grounding", "--state", &state_arg], BUSY);
     assert_eq!(busy["action"], "defer");
 
     // Age the block past the ceiling, as three days of blocked rounds would.
@@ -127,10 +123,7 @@ fn a_block_longer_than_48_hours_runs_unconditionally() {
     value["firstDeferredAt"] = json!(old);
     std::fs::write(&state, serde_json::to_vec_pretty(&value).unwrap()).expect("rewrite state");
 
-    let forced = run_gate(
-        &["gate", "--job", "grounding", "--state", &state_arg],
-        BUSY,
-    );
+    let forced = run_gate(&["gate", "--job", "grounding", "--state", &state_arg], BUSY);
     assert_eq!(forced["action"], "run_forced", "{forced}");
     assert_eq!(forced["forced"], true);
     assert!(forced["reasons"].to_string().contains("forced_after_defer"));
@@ -179,7 +172,12 @@ fn last_verify(archive: &Archive) -> i64 {
 /// the whole capture.
 static OBSERVATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn capture_with(archive: &Archive, db: &Path, observation: &str, options: CaptureOptions) -> CaptureReport {
+fn capture_with(
+    archive: &Archive,
+    db: &Path,
+    observation: &str,
+    options: CaptureOptions,
+) -> CaptureReport {
     let _guard = OBSERVATION_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -201,7 +199,9 @@ fn gate_file(archive: &Archive) -> std::path::PathBuf {
                 .unwrap_or(false)
         })
         .collect();
-    entries.pop().expect("the verification gate state file exists")
+    entries
+        .pop()
+        .expect("the verification gate state file exists")
 }
 
 #[test]
@@ -213,8 +213,8 @@ fn a_blocked_verification_round_defers_and_the_next_free_round_runs_it() {
     let fixture = support::build_v1(&env);
 
     // Baseline: a fresh baseline counts as verified.
-    let baseline = capture_source(&archive, &fixture.db, "opencode", DOMAIN, None)
-        .expect("baseline capture");
+    let baseline =
+        capture_source(&archive, &fixture.db, "opencode", DOMAIN, None).expect("baseline capture");
     assert!(baseline.ok, "{baseline:?}");
 
     // Eight days later the 7-day cycle is due. A busy desktop defers it.
@@ -227,7 +227,10 @@ fn a_blocked_verification_round_defers_and_the_next_free_round_runs_it() {
         .as_ref()
         .expect("the automatic cycle publishes its gate verdict");
     assert_eq!(verdict.action, gate::GateAction::Defer, "{verdict:?}");
-    assert!(!info.verify, "a deferred round does not run the full-table pass");
+    assert!(
+        !info.verify,
+        "a deferred round does not run the full-table pass"
+    );
     assert_eq!(
         last_verify(&archive),
         aged,

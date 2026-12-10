@@ -25,7 +25,14 @@ const CARD_CHARS: usize = 1200;
 /// Whole fenced block, closing fence included.
 const POINTER_MAX_CHARS: usize = 400;
 
-const REQUEST_KEYS: &[&str] = &["query", "session_id", "cwd", "now", "host", "max_candidates"];
+const REQUEST_KEYS: &[&str] = &[
+    "query",
+    "session_id",
+    "cwd",
+    "now",
+    "host",
+    "max_candidates",
+];
 
 /// Prompts that the opening brief answers instead of a pointer.
 const TEMPLATE_MARKERS: &[&str] = &[
@@ -66,10 +73,20 @@ impl PointerRequest {
         let query = match map.get("query") {
             Some(Value::String(text)) if !text.trim().is_empty() => text.trim().to_string(),
             Some(Value::String(_)) => {
-                return Err(RecallError::invalid("query", "empty_value", "query must not be empty"))
+                return Err(RecallError::invalid(
+                    "query",
+                    "empty_value",
+                    "query must not be empty",
+                ))
             }
             Some(_) => return Err(invalid_type("query", "string")),
-            None => return Err(RecallError::invalid("query", "missing_key", "query is required")),
+            None => {
+                return Err(RecallError::invalid(
+                    "query",
+                    "missing_key",
+                    "query is required",
+                ))
+            }
         };
         let session_id = optional_string(map, "session_id")?;
         let cwd = optional_string(map, "cwd")?;
@@ -82,7 +99,11 @@ impl PointerRequest {
                 .filter(|value| (1..=10).contains(value))
                 .map(|value| value as usize)
                 .ok_or_else(|| {
-                    RecallError::invalid("max_candidates", "out_of_range", "max_candidates must be 1..=10")
+                    RecallError::invalid(
+                        "max_candidates",
+                        "out_of_range",
+                        "max_candidates must be 1..=10",
+                    )
                 })?,
             Some(_) => return Err(invalid_type("max_candidates", "positive integer")),
         };
@@ -133,7 +154,8 @@ impl PointerResponse {
     }
 
     pub fn to_value(&self) -> Value {
-        serde_json::to_value(self).unwrap_or_else(|_| json!({"contract_version": 1, "pointer": null}))
+        serde_json::to_value(self)
+            .unwrap_or_else(|_| json!({"contract_version": 1, "pointer": null}))
     }
 }
 
@@ -183,11 +205,14 @@ fn bm25(query: &str, documents: &[String]) -> Vec<f64> {
             let length = doc.len() as f64;
             let mut score = 0.0;
             for term in &query_terms {
-                let Some(&tf) = frequency.get(term) else { continue };
+                let Some(&tf) = frequency.get(term) else {
+                    continue;
+                };
                 let df = *document_frequency.get(term).unwrap_or(&0) as f64;
                 let idf = (1.0 + (count - df + 0.5) / (df + 0.5)).ln();
                 let tf = tf as f64;
-                score += idf * (tf * (K1 + 1.0)) / (tf + K1 * (1.0 - B + B * length / average.max(1.0)));
+                score +=
+                    idf * (tf * (K1 + 1.0)) / (tf + K1 * (1.0 - B + B * length / average.max(1.0)));
             }
             score
         })
@@ -196,12 +221,16 @@ fn bm25(query: &str, documents: &[String]) -> Vec<f64> {
 
 fn is_template(query: &str) -> bool {
     let lowered = query.to_lowercase();
-    TEMPLATE_MARKERS.iter().any(|marker| lowered.contains(marker))
+    TEMPLATE_MARKERS
+        .iter()
+        .any(|marker| lowered.contains(marker))
 }
 
 fn is_continuation(query: &str) -> bool {
     let lowered = query.to_lowercase();
-    CONTINUATION_MARKERS.iter().any(|marker| lowered.contains(marker))
+    CONTINUATION_MARKERS
+        .iter()
+        .any(|marker| lowered.contains(marker))
 }
 
 /// Run the pointer decision. Never panics; every failure is an empty pointer
@@ -283,15 +312,21 @@ pub fn run(config: &RecallConfig, request: &PointerRequest) -> PointerResponse {
             source_id: hit.source_id.clone(),
             title: hit.title.clone(),
             when: hit.timestamp.clone(),
-            card: format!("{}
-{}", hit.title, hit.snippet),
+            card: format!(
+                "{}
+{}",
+                hit.title, hit.snippet
+            ),
         });
     }
     if candidates.is_empty() {
         return PointerResponse::empty("no_candidate", 0, elapsed());
     }
 
-    let query_project = request.cwd.as_deref().map(|cwd| project_key(std::path::Path::new(cwd)));
+    let query_project = request
+        .cwd
+        .as_deref()
+        .map(|cwd| project_key(std::path::Path::new(cwd)));
     // The hit itself carries the matched text: scoring it avoids reading every
     // candidate session's tail on the hot path (measured 2-3 s for five).
     let documents: Vec<String> = candidates
@@ -371,7 +406,9 @@ pub fn run(config: &RecallConfig, request: &PointerRequest) -> PointerResponse {
 }
 
 /// The fenced pointer block. Marker occurrences in the fields are defused so
-/// a title can never close or forge the fence.
+/// a title can never close or forge the fence — using the shared sanitizer
+/// (`FIN-F21`), which also strips Unicode bidi controls and folds fullwidth
+/// bracket spellings before defusing BOTH fence envelopes.
 fn render_pointer_text(
     title: &str,
     project: &str,
@@ -380,15 +417,12 @@ fn render_pointer_text(
     session_id: &str,
     why: &str,
 ) -> String {
-    fn defuse(value: &str) -> String {
-        value
-            .replace("<agent-memory-pointer", "<agent-memory\u{200b}-pointer")
-            .replace("</agent-memory-pointer", "</agent-memory\u{200b}-pointer")
-    }
     /// Clip by characters, marking a cut with an ellipsis that stays inside
     /// the limit. The closing fence is never part of what gets clipped.
     fn clip(value: &str, max_chars: usize) -> String {
-        let defused = defuse(value);
+        // Sanitize before clipping so a cut cannot splice a defused marker
+        // back together across the ellipsis boundary.
+        let defused = crate::recall::brief::sanitize_fenced_text(value);
         let count = defused.chars().count();
         if count <= max_chars {
             return defused;
@@ -504,10 +538,13 @@ mod tests {
 
     #[test]
     fn bm25_prefers_the_matching_document() {
-        let scores = bm25("远程桌面 卡死", &[
-            "远程桌面 卡死 排查".to_string(),
-            "完全无关的内容".to_string(),
-        ]);
+        let scores = bm25(
+            "远程桌面 卡死",
+            &[
+                "远程桌面 卡死 排查".to_string(),
+                "完全无关的内容".to_string(),
+            ],
+        );
         assert!(scores[0] > scores[1]);
         assert!(scores[0] > 0.0);
     }
@@ -531,12 +568,24 @@ mod tests {
     #[test]
     fn a_long_title_still_leaves_a_balanced_block() {
         let cases = [
-            ("很长的标题".repeat(40), "项目".to_string(), "ses_1".to_string()),
-            ("标题".to_string(), "很长的项目名".repeat(30), "ses_2".to_string()),
+            (
+                "很长的标题".repeat(40),
+                "项目".to_string(),
+                "ses_1".to_string(),
+            ),
+            (
+                "标题".to_string(),
+                "很长的项目名".repeat(30),
+                "ses_2".to_string(),
+            ),
             ("标题".to_string(), "项目".to_string(), "s".repeat(400)),
             // All three fields over-long at once: only this case exercises the
             // clipping loop's iterations, not just its first pass.
-            ("很长的标题".repeat(60), "很长的项目名".repeat(60), "s".repeat(400)),
+            (
+                "很长的标题".repeat(60),
+                "很长的项目名".repeat(60),
+                "s".repeat(400),
+            ),
             (
                 "<agent-memory-pointer 标题".repeat(30),
                 "<agent-memory-pointer 项目".repeat(30),

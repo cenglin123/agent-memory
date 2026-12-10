@@ -23,10 +23,24 @@
 //!   changed) → rebuild from scratch, so a manifest edited behind the snapshot
 //!   is re-read instead of served stale.
 //!
-//! A rewrite that keeps both the size and the modification time is not
-//! detected (the same limit the capture-all skip ledger has); the recovery is
-//! the documented one for that case — rewrite it so a stamp moves, or drop the
-//! cache by starting a new process.
+//! # Authorization is content-verified
+//!
+//! The stamp above is a cache key, never an authorization: every field of it —
+//! size, mtime, creation time, NTFS change time, file index — can be restored
+//! by anyone who can write a manifest (`SetFileInformationByHandle(FileBasicInfo)`
+//! needs only `FILE_WRITE_ATTRIBUTES`). An access decision therefore re-reads
+//! and re-hashes the manifests that decide it before their tags are trusted
+//! ([`ManifestSnapshot::object_manifest_indices`] /
+//! [`ManifestSnapshot::record_manifest_indices`] +
+//! [`ManifestSnapshot::verify_manifest_content`], falling back to
+//! [`ManifestSnapshot::matches_verified_content`]), so a rewrite that keeps
+//! every stamp field is never served stale to a caller that authorizes bytes.
+//!
+//! The residual stamp staleness is confined to the projections that do not
+//! authorize anything: coverage, reconcile, storage stats and replay inputs may
+//! observe a snapshot one in-place rewrite behind, and their recovery is the
+//! documented one for that case — rewrite it so a stamp moves, or drop the cache
+//! by starting a new process.
 //!
 //! # Build path
 //!
@@ -56,20 +70,33 @@
 //! the caller compares the candidate's sha with the requested one, so a collision
 //! costs work but never changes a decision.
 
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
-use super::{ArchiveError, Manifest, RecordRef, MANIFEST_PARSES};
+use super::{record_manifest_parse, ArchiveError, Manifest, RecordRef};
 
-/// Size + modification time of one manifest file, captured from the directory
-/// listing. A change in either means the body must be re-read.
+/// On-disk identity of one manifest file captured from the directory listing
+/// (size, sub-millisecond write timestamp, and platform file identity). A
+/// change in any field forces a re-read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileStamp {
     pub len: u64,
     pub mtime_ms: i64,
+    pub mtime_ns: u32,
+    #[cfg(windows)]
+    pub creation_time_100ns: u64,
+    #[cfg(unix)]
+    pub dev: u64,
+    #[cfg(unix)]
+    pub ino: u64,
+    #[cfg(unix)]
+    pub ctime_sec: i64,
+    #[cfg(unix)]
+    pub ctime_nsec: i64,
 }
 
 /// One manifest file of the listing.
@@ -345,7 +372,7 @@ const MAX_PARSE_WORKERS: usize = 8;
 /// A large set is parsed on scoped worker threads (the files are independent) and
 /// merged back in listing order, so the snapshot content and the reported error
 /// are the ones a sequential read produces: the error of the lowest file index.
-fn parse_manifests(files: &[ManifestFile]) -> Result<Vec<Manifest>, ArchiveError> {
+fn parse_manifests(files: &[ManifestFile]) -> Result<Vec<(Manifest, [u8; 32])>, ArchiveError> {
     let workers = if files.len() < PARALLEL_MIN_FILES {
         1
     } else {
@@ -363,7 +390,7 @@ fn parse_manifests(files: &[ManifestFile]) -> Result<Vec<Manifest>, ArchiveError
         return Ok(parsed);
     }
     let chunk = files.len().div_ceil(workers);
-    let mut slots: Vec<Option<Result<Manifest, ArchiveError>>> =
+    let mut slots: Vec<Option<Result<(Manifest, [u8; 32]), ArchiveError>>> =
         (0..files.len()).map(|_| None).collect();
     std::thread::scope(|scope| {
         let mut handles = Vec::new();
@@ -403,12 +430,13 @@ fn parse_manifests(files: &[ManifestFile]) -> Result<Vec<Manifest>, ArchiveError
     Ok(parsed)
 }
 
-fn parse_one(file: &ManifestFile) -> Result<Manifest, ArchiveError> {
+fn parse_one(file: &ManifestFile) -> Result<(Manifest, [u8; 32]), ArchiveError> {
     let raw = std::fs::read(&file.path).map_err(|e| crate::error::AppError::io(&file.path, e))?;
+    let digest: [u8; 32] = Sha256::digest(&raw).into();
     let manifest: Manifest = serde_json::from_slice(&raw)
         .map_err(|e| ArchiveError::Corrupt(format!("manifest {}: {e}", file.name)))?;
-    MANIFEST_PARSES.fetch_add(1, Ordering::Relaxed);
-    Ok(manifest)
+    record_manifest_parse();
+    Ok((manifest, digest))
 }
 
 // ---------------------------------------------------------------------------
@@ -432,6 +460,7 @@ struct RecordIndex {
 /// `&snapshot[..]` behave like the `Vec<Manifest>` the callers used to get.
 pub struct ManifestSnapshot {
     files: Vec<(String, FileStamp)>,
+    file_hashes: Vec<[u8; 32]>,
     manifests: Vec<Manifest>,
     /// object sha -> its committed references (probe order; the decision puts
     /// them back in manifest order, see `check_object`.)
@@ -451,6 +480,7 @@ impl Clone for ManifestSnapshot {
         }
         ManifestSnapshot {
             files: self.files.clone(),
+            file_hashes: self.file_hashes.clone(),
             manifests: self.manifests.clone(),
             objects: self.objects.clone(),
             records,
@@ -471,6 +501,7 @@ impl ManifestSnapshot {
     pub(crate) fn parse(files: &[ManifestFile]) -> Result<ManifestSnapshot, ArchiveError> {
         let mut snapshot = ManifestSnapshot {
             files: Vec::with_capacity(files.len()),
+            file_hashes: Vec::with_capacity(files.len()),
             manifests: Vec::with_capacity(files.len()),
             objects: RefTable::new(),
             records: OnceLock::new(),
@@ -494,10 +525,11 @@ impl ManifestSnapshot {
         let mut probes = 0u64;
         let mut object_refs = 0u64;
         let mut record_refs = 0u64;
-        for (file, manifest) in files.iter().zip(parsed) {
+        for (file, (manifest, digest)) in files.iter().zip(parsed) {
             let manifest_index = u32::try_from(self.manifests.len())
                 .map_err(|_| ArchiveError::Corrupt("manifest set is too large".to_string()))?;
             self.files.push((file.name.clone(), file.stamp));
+            self.file_hashes.push(digest);
             self.objects.reserve(manifest.objects.len());
             for (entry, object) in manifest.objects.iter().enumerate() {
                 probes += self.objects.insert(
@@ -543,23 +575,30 @@ impl ManifestSnapshot {
         self.records.get_or_init(|| {
             RECORD_INDEX_BUILDS.fetch_add(1, Ordering::Relaxed);
             crate::cost::counter("manifest_index.record_builds", 1);
+            // One reservation for the whole table: per-manifest reserves grow
+            // the table log(reuses) times and re-probe every stored slot on
+            // each growth; the total is known before the first insert.
+            let total_records: usize = self
+                .manifests
+                .iter()
+                .map(|manifest| manifest.records.len())
+                .sum();
             let mut index = RecordIndex::default();
+            index.records.reserve(total_records);
             let mut refs = 0u64;
+            // Probe counts accumulate locally: 500k atomic RMWs on the shared
+            // counter during one build used to serialize the build thread for
+            // nothing; the counter is bumped once with the total.
+            let mut probes = 0u64;
             for (manifest_index, manifest) in self.manifests.iter().enumerate() {
                 let manifest_index = u32::try_from(manifest_index).unwrap_or(u32::MAX);
-                index.records.reserve(manifest.records.len());
                 for (entry, record) in manifest.records.iter().enumerate() {
-                    // The probe count of this lazy pass is reported through the
-                    // same counter as the eager build.
-                    INSERT_PROBES.fetch_add(
-                        index.records.insert(
-                            &record.sha256,
-                            EntryRef {
-                                manifest: manifest_index,
-                                entry: u32::try_from(entry).unwrap_or(u32::MAX),
-                            },
-                        ),
-                        Ordering::Relaxed,
+                    probes += index.records.insert(
+                        &record.sha256,
+                        EntryRef {
+                            manifest: manifest_index,
+                            entry: u32::try_from(entry).unwrap_or(u32::MAX),
+                        },
                     );
                     refs += 1;
                 }
@@ -568,6 +607,7 @@ impl ManifestSnapshot {
                     manifest.source.kind == "sqlite",
                 );
             }
+            INSERT_PROBES.fetch_add(probes, Ordering::Relaxed);
             RECORD_REFS.fetch_add(refs, Ordering::Relaxed);
             crate::cost::counter("manifest_index.record_refs", refs);
             Box::new(index)
@@ -580,7 +620,7 @@ impl ManifestSnapshot {
     }
 
     /// True when `files` is exactly the listing this snapshot was built from
-    /// (same names, same sizes, same modification times).
+    /// (same names, same sizes, same modification times / file identities).
     pub(crate) fn matches(&self, files: &[ManifestFile]) -> bool {
         self.files.len() == files.len()
             && self
@@ -588,6 +628,34 @@ impl ManifestSnapshot {
                 .iter()
                 .zip(files.iter())
                 .all(|((name, stamp), file)| name == &file.name && *stamp == file.stamp)
+    }
+
+    /// Cryptographic content verification against disk: returns `true` iff the
+    /// manifest directory listing has the exact same file names and every file
+    /// currently on disk hashes to the SHA-256 recorded when this snapshot was
+    /// parsed (`W1-F27`).
+    pub(crate) fn matches_verified_content(&self, files: &[ManifestFile]) -> bool {
+        if self.files.len() != files.len() || self.file_hashes.len() != files.len() {
+            return false;
+        }
+        for (((name, _), expected_hash), file) in self
+            .files
+            .iter()
+            .zip(self.file_hashes.iter())
+            .zip(files.iter())
+        {
+            if name != &file.name {
+                return false;
+            }
+            let Ok(raw) = std::fs::read(&file.path) else {
+                return false;
+            };
+            let actual: [u8; 32] = Sha256::digest(&raw).into();
+            if &actual != expected_hash {
+                return false;
+            }
+        }
+        true
     }
 
     /// The manifest files appended after this snapshot, or `None` when the
@@ -665,6 +733,93 @@ impl ManifestSnapshot {
             .collect();
         references.sort_unstable();
         references
+    }
+
+    /// The manifest indices that decide one object access decision: every
+    /// committed reference to `sha256`, deduplicated (`W1-F27`).
+    ///
+    /// Accepted residual: this set comes from the **cached** parse, so an
+    /// in-place rewrite that ADDS a reference to a manifest which did not
+    /// previously reference the sha is not seen here — the added reference is
+    /// not in the deciding set, and the rewritten file is therefore not
+    /// re-hashed. The legitimate revocation path commits a NEW manifest, which
+    /// changes the directory listing and is already detected by
+    /// [`matches`](Self::matches). Any sound closure would require re-deriving
+    /// the reference set from disk (a full re-read of the manifest set), which
+    /// is the cost that was rejected.
+    pub(crate) fn object_manifest_indices(&self, sha256: &str) -> Vec<u32> {
+        let mut indices: Vec<u32> = self
+            .object_refs(sha256)
+            .into_iter()
+            .map(|reference| reference.manifest)
+            .collect();
+        indices.sort_unstable();
+        indices.dedup();
+        indices
+    }
+
+    /// The manifest indices that decide one record access decision (`W1-F27`).
+    pub(crate) fn record_manifest_indices(&self, record_sha: &str) -> Vec<u32> {
+        let mut indices: Vec<u32> = self
+            .record_refs(record_sha)
+            .into_iter()
+            .map(|reference| reference.manifest)
+            .collect();
+        indices.sort_unstable();
+        indices.dedup();
+        indices
+    }
+
+    /// Re-read and re-hash exactly the manifest files at `indices` against the
+    /// digests recorded when this snapshot was parsed; `true` when every one
+    /// still matches. `files` must be the listing this snapshot was matched
+    /// against (same names in the same order, same length).
+    ///
+    /// The stamp cannot answer this. Size, mtime, creation time, NTFS change
+    /// time and the file index are all restorable by anyone who can write the
+    /// manifest — `SetFileInformationByHandle(FileBasicInfo)` needs only
+    /// `FILE_WRITE_ATTRIBUTES` — so an access decision verifies the content of
+    /// the manifests that decide it. The cost stays bounded by the references of
+    /// one sha (typically a single small manifest file), unlike
+    /// [`matches_verified_content`](Self::matches_verified_content), which
+    /// re-hashes the whole set (`W1-F27`).
+    ///
+    /// The contract is enforced, not assumed: a listing of a different length
+    /// than the one this snapshot was built from is never verified positionally
+    /// (an appended manifest shifts nothing, a removed one makes every later
+    /// index a different file) — it returns `false` and the caller rebuilds with
+    /// full per-file verification.
+    ///
+    /// Accepted residual: `indices` is derived from the cached parse (see
+    /// [`object_manifest_indices`](Self::object_manifest_indices)), so an
+    /// in-place rewrite that ADDS a reference to a manifest which did not
+    /// previously reference the sha is not re-hashed here. The legitimate
+    /// revocation path commits a NEW manifest, which changes the directory
+    /// listing and is already detected; closing the gap would require
+    /// re-deriving the reference set from disk (a full re-read), the cost that
+    /// was rejected.
+    pub(crate) fn verify_manifest_content(&self, files: &[ManifestFile], indices: &[u32]) -> bool {
+        if files.len() != self.files.len() {
+            return false;
+        }
+        for &index in indices {
+            let position = index as usize;
+            let (Some((name, _)), Some(file)) = (self.files.get(position), files.get(position))
+            else {
+                return false;
+            };
+            if *name != file.name {
+                return false;
+            }
+            let Ok(raw) = std::fs::read(&file.path) else {
+                return false;
+            };
+            let actual: [u8; 32] = Sha256::digest(&raw).into();
+            if Some(&actual) != self.file_hashes.get(position) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Access decision for one record; `Ok(true)` when the record's carrier is an
@@ -820,6 +975,7 @@ mod tests {
         }
         ManifestSnapshot {
             files: Vec::new(),
+            file_hashes: Vec::new(),
             manifests,
             objects,
             records: OnceLock::new(),
@@ -898,8 +1054,20 @@ mod tests {
         let second = "2".repeat(64);
         let absent = "3".repeat(64);
         let mut snapshot = snapshot_from(vec![
-            manifest("cap-one", "claude_code", std::slice::from_ref(&first), &[], &["default"]),
-            manifest("cap-two", "claude_code", std::slice::from_ref(&second), &[], &["default"]),
+            manifest(
+                "cap-one",
+                "claude_code",
+                std::slice::from_ref(&first),
+                &[],
+                &["default"],
+            ),
+            manifest(
+                "cap-two",
+                "claude_code",
+                std::slice::from_ref(&second),
+                &[],
+                &["default"],
+            ),
         ]);
         // Force the collision shape: these slots hash like `absent`, but point at
         // the first manifest's object (a different sha).

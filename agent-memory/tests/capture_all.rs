@@ -174,8 +174,15 @@ fn build_fixture(name: &str) -> Fixture {
         ],
     );
     write_lines(
-        &project.join("11111111-1111-4111-8111-111111111111").join("subagents").join("worker.jsonl"),
-        &[claude_line("s1-worker", "w1", &format!("{SENTINEL} claude subagent"))],
+        &project
+            .join("11111111-1111-4111-8111-111111111111")
+            .join("subagents")
+            .join("worker.jsonl"),
+        &[claude_line(
+            "s1-worker",
+            "w1",
+            &format!("{SENTINEL} claude subagent"),
+        )],
     );
     write_lines(
         &project.join("tool-results").join("tr-1.jsonl"),
@@ -198,7 +205,12 @@ fn build_fixture(name: &str) -> Fixture {
         "{\"timestamp\":\"2026-10-24T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"cs-b\"}}\n",
     );
     write_lines(
-        &codex_root.join("sessions").join("2026").join("10").join("23").join("history-c.jsonl"),
+        &codex_root
+            .join("sessions")
+            .join("2026")
+            .join("10")
+            .join("23")
+            .join("history-c.jsonl"),
         &[rollout_line(1, "not a rollout prefix")],
     );
     write_lines(
@@ -230,19 +242,19 @@ fn build_fixture(name: &str) -> Fixture {
     .expect("storage part");
 
     let config_value = json!({
-            "version": 2,
-            "sources": [
-                {"source_id": "kb", "kind": "kb", "root": env.path().join("unused-vault"), "enabled": true},
-                {"source_id": "claude_code", "kind": "claude_code", "root": claude_root, "enabled": true},
-                {"source_id": "codex", "kind": "codex", "root": codex_root, "enabled": true},
-                {"source_id": "opencode", "kind": "opencode", "root": oc_root, "enabled": true},
-                {"source_id": "archive", "kind": "archive", "root": archive_root, "enabled": true}
-            ],
-            "source_order": ["kb", "claude_code", "codex", "opencode", "archive"],
-            "interpreter": {"kb": {"command": "C:/python/python.exe"}},
-            "domain": "default",
-            "telemetry": {"enabled": false}
-        });
+        "version": 2,
+        "sources": [
+            {"source_id": "kb", "kind": "kb", "root": env.path().join("unused-vault"), "enabled": true},
+            {"source_id": "claude_code", "kind": "claude_code", "root": claude_root, "enabled": true},
+            {"source_id": "codex", "kind": "codex", "root": codex_root, "enabled": true},
+            {"source_id": "opencode", "kind": "opencode", "root": oc_root, "enabled": true},
+            {"source_id": "archive", "kind": "archive", "root": archive_root, "enabled": true}
+        ],
+        "source_order": ["kb", "claude_code", "codex", "opencode", "archive"],
+        "interpreter": {"kb": {"command": "C:/python/python.exe"}},
+        "domain": "default",
+        "telemetry": {"enabled": false}
+    });
     let config = env.write_json(&format!("{name}-recall.json"), &config_value);
 
     Fixture {
@@ -311,9 +323,16 @@ fn first_run_captures_every_enumerated_file() {
     // The skip ledger exists and the report never carries session bodies.
     assert!(fx.ledger_path().is_file());
     let ledger: Value =
-        serde_json::from_str(&fs::read_to_string(fx.ledger_path()).expect("ledger")).expect("ledger json");
+        serde_json::from_str(&fs::read_to_string(fx.ledger_path()).expect("ledger"))
+            .expect("ledger json");
     assert_eq!(ledger["version"], 1);
-    assert_eq!(ledger["sources"]["claude_code"]["files"].as_object().expect("files").len(), 3);
+    assert_eq!(
+        ledger["sources"]["claude_code"]["files"]
+            .as_object()
+            .expect("files")
+            .len(),
+        3
+    );
     assert!(
         !run.stdout.contains(SENTINEL),
         "driver report must not contain session bodies"
@@ -346,7 +365,10 @@ fn second_run_skips_unchanged_files_but_still_observes_sqlite() {
     assert_eq!(codex["files_captured"], 0);
     assert_eq!(codex["files_skipped_unchanged"], 3);
     let opencode = source(&report, "opencode");
-    assert_eq!(opencode["files_captured"], 1, "SQLite is observed every run");
+    assert_eq!(
+        opencode["files_captured"], 1,
+        "SQLite is observed every run"
+    );
     assert_eq!(opencode["files_skipped_unchanged"], 3);
 
     // Neither the ledger-skipped files nor the unchanged SQLite observation
@@ -371,7 +393,12 @@ fn only_the_changed_file_is_recaptured() {
         .append(true)
         .open(&fx.main_jsonl)
         .expect("append");
-    writeln!(file, "{}", claude_line("s1", "u3", "claude appended record")).expect("append line");
+    writeln!(
+        file,
+        "{}",
+        claude_line("s1", "u3", "claude appended record")
+    )
+    .expect("append line");
     drop(file);
 
     let run = run_capture_all(&["--config", &fx.config_arg()]);
@@ -423,12 +450,16 @@ fn corrupt_ledger_forces_full_rescan() {
     let report = report_of(&run);
     assert_eq!(report["ledger"], "corrupt");
     let claude = source(&report, "claude_code");
-    assert_eq!(claude["files_skipped_unchanged"], 0, "corrupt ledger must not skip");
+    assert_eq!(
+        claude["files_skipped_unchanged"], 0,
+        "corrupt ledger must not skip"
+    );
     assert_eq!(claude["files_captured"], 3);
 
     // The ledger was rebuilt and is valid JSON again.
-    let ledger: Value = serde_json::from_str(&fs::read_to_string(fx.ledger_path()).expect("ledger"))
-        .expect("rebuilt ledger is valid JSON");
+    let ledger: Value =
+        serde_json::from_str(&fs::read_to_string(fx.ledger_path()).expect("ledger"))
+            .expect("rebuilt ledger is valid JSON");
     assert_eq!(ledger["version"], 1);
 }
 
@@ -526,7 +557,10 @@ fn plan_writes_nothing_and_reports_planned_bytes() {
     let report = report_of(&run);
     assert_eq!(report["plan"], true);
     assert_eq!(report["ok"], true);
-    assert_eq!(report["ledger"], "ok", "the plan reports the real ledger state");
+    assert_eq!(
+        report["ledger"], "ok",
+        "the plan reports the real ledger state"
+    );
     let claude = source(&report, "claude_code");
     assert_eq!(claude["files_total"], 3);
     assert!(claude["bytes_total"].as_u64().expect("bytes_total") > 0);
@@ -580,8 +614,14 @@ fn session_since_filters_old_files_and_reaches_the_sqlite_engine() {
     let report = report_of(&run);
     assert_eq!(report["session_since"], "1970-01-02T00:00:00Z");
     let claude = source(&report, "claude_code");
-    assert_eq!(claude["files_skipped_since"], 1, "the old-mtime file is skipped");
-    assert_eq!(claude["files_captured"], 0, "the two fresh files are ledger-skipped");
+    assert_eq!(
+        claude["files_skipped_since"], 1,
+        "the old-mtime file is skipped"
+    );
+    assert_eq!(
+        claude["files_captured"], 0,
+        "the two fresh files are ledger-skipped"
+    );
     assert_eq!(claude["files_skipped_unchanged"], 2);
     let opencode = source(&report, "opencode");
     assert_eq!(
@@ -611,15 +651,15 @@ fn no_archive_source_and_bad_source_selection_exit_two() {
 
     // Without an archive source and without --root: usage error.
     let config_value = json!({
-            "version": 2,
-            "sources": [
-                {"source_id": "kb", "kind": "kb", "root": fx.env.path().join("unused-vault"), "enabled": true}
-            ],
-            "source_order": ["kb"],
-            "interpreter": {"kb": {"command": "C:/python/python.exe"}},
-            "domain": "default",
-            "telemetry": {"enabled": false}
-        });
+        "version": 2,
+        "sources": [
+            {"source_id": "kb", "kind": "kb", "root": fx.env.path().join("unused-vault"), "enabled": true}
+        ],
+        "source_order": ["kb"],
+        "interpreter": {"kb": {"command": "C:/python/python.exe"}},
+        "domain": "default",
+        "telemetry": {"enabled": false}
+    });
     let config = fx.env.write_json("capall-no-archive.json", &config_value);
     let run = run_capture_all(&["--config", &config.to_string_lossy()]);
     assert_eq!(run.code, 2);
@@ -682,7 +722,13 @@ fn deleted_files_are_pruned_from_the_ledger() {
     assert_eq!(run_capture_all(&["--config", &fx.config_arg()]).code, 0);
     let ledger: Value =
         serde_json::from_str(&fs::read_to_string(fx.ledger_path()).expect("ledger")).expect("json");
-    assert_eq!(ledger["sources"]["claude_code"]["files"].as_object().expect("files").len(), 3);
+    assert_eq!(
+        ledger["sources"]["claude_code"]["files"]
+            .as_object()
+            .expect("files")
+            .len(),
+        3
+    );
 
     let project = fx.claude_root.join("proj");
     fs::remove_file(project.join("tool-results").join("tr-1.jsonl")).expect("delete");
@@ -691,6 +737,12 @@ fn deleted_files_are_pruned_from_the_ledger() {
     assert_eq!(run.code, 0, "{} {}", run.stdout, run.stderr);
     let ledger: Value =
         serde_json::from_str(&fs::read_to_string(fx.ledger_path()).expect("ledger")).expect("json");
-    let files = ledger["sources"]["claude_code"]["files"].as_object().expect("files");
-    assert_eq!(files.len(), 2, "deleted files must leave the ledger: {files:?}");
+    let files = ledger["sources"]["claude_code"]["files"]
+        .as_object()
+        .expect("files");
+    assert_eq!(
+        files.len(),
+        2,
+        "deleted files must leave the ledger: {files:?}"
+    );
 }

@@ -29,7 +29,9 @@ use crate::recall::text::{fold_ascii, snippet};
 use rusqlite::Connection;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
+#[cfg(feature = "test-hooks")]
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -70,10 +72,12 @@ pub(crate) fn open_db_legacy(
     if !path.is_file() {
         return Err(open_error(format!("hermes db is not a file: {mapped}")));
     }
-    Connection::open_with_flags(
+    let conn = Connection::open_with_flags(
         &path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
+    )?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+    Ok(conn)
 }
 
 fn open_error(message: impl Into<String>) -> rusqlite::Error {
@@ -266,7 +270,7 @@ impl BudgetTracker {
     }
 }
 
-pub(crate) fn install_progress(conn: &Connection, tracker: &BudgetTracker) {
+pub(crate) fn install_progress(conn: &mut Connection, tracker: &BudgetTracker) {
     #[cfg(feature = "test-hooks")]
     if crate::recall::test_hooks::disable_progress() {
         return;
@@ -274,7 +278,7 @@ pub(crate) fn install_progress(conn: &Connection, tracker: &BudgetTracker) {
     let started = tracker.started;
     let max_elapsed_ms = tracker.max_elapsed_ms;
     let statement_id = tracker.statement_id.clone();
-    conn.progress_handler(
+    let _ = conn.progress_handler(
         1000,
         Some(move || {
             let elapsed = started.elapsed().as_millis() as u64;
@@ -299,8 +303,8 @@ pub(crate) fn install_progress(conn: &Connection, tracker: &BudgetTracker) {
     );
 }
 
-pub(crate) fn remove_progress(conn: &Connection) {
-    conn.progress_handler(0, None::<fn() -> bool>);
+pub(crate) fn remove_progress(conn: &mut Connection) {
+    let _ = conn.progress_handler(0, None::<fn() -> bool>);
 }
 
 /// Test-only cross-process barrier: after O1/O2 are sampled, create `ready`
@@ -422,6 +426,82 @@ const MESSAGES_SQL: &str = "SELECT id, role, content, timestamp, display_metadat
      WHERE session_id = ?1 AND active = 1 AND role IN ('user', 'assistant') \
        AND content IS NOT NULL AND content != '' \
      ORDER BY id ASC";
+/// One bulk pass over every projected message of every session (the
+/// incremental hermes build). The join and the row filter are exactly
+/// [`load_sessions`] + [`load_messages`]: sessions carry their label fallback
+/// and activity clock, orphan messages (no session row) are excluded as the
+/// per-session walk always was, and the traversal order is the full rebuild's
+/// own: sessions newest-activity first with `id ASC`, messages `id ASC`
+/// (`W1-F4`). Matching the rebuild walk keeps rowid assignment — and every
+/// equal-timestamp tie a reader can observe — identical between an append
+/// round and a rebuild.
+const ACTIVE_MESSAGES_SQL: &str = "SELECT m.session_id, s.title, \
+       COALESCE(s.last_activity_at, s.started_at), m.id, m.role, m.content, m.timestamp, m.display_metadata \
+     FROM messages m JOIN sessions s ON s.id = m.session_id \
+     WHERE m.active = 1 AND m.role IN ('user', 'assistant') \
+       AND m.content IS NOT NULL AND m.content != '' \
+     ORDER BY COALESCE(s.last_activity_at, s.started_at, 0) DESC, s.id ASC, m.id ASC";
+
+/// One row of [`load_active_messages`].
+pub(crate) struct HermesActiveMessage {
+    pub session_id: String,
+    pub title: Option<String>,
+    pub last_activity_ms: Option<i64>,
+    pub id: i64,
+    pub role: &'static str,
+    pub content: String,
+    pub timestamp_ms: i64,
+}
+
+/// Load every projected message of the whole database in one ordered query.
+pub(crate) fn load_active_messages(
+    conn: &Connection,
+) -> Result<Vec<HermesActiveMessage>, rusqlite::Error> {
+    let mut stmt = conn.prepare_cached(ACTIVE_MESSAGES_SQL)?;
+    let rows = stmt.query_map([], |row| {
+        let session_id: String = row.get(0)?;
+        let title: Option<String> = row.get(1)?;
+        let last_activity: Option<f64> = row.get(2)?;
+        let id: i64 = row.get(3)?;
+        let role: String = row.get(4)?;
+        let content: String = row.get(5)?;
+        let timestamp: Option<f64> = row.get(6)?;
+        let metadata: Option<String> = row.get(7)?;
+        Ok((
+            session_id,
+            title,
+            last_activity,
+            id,
+            role,
+            content,
+            timestamp,
+            metadata,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (session_id, title, last_activity, id, role, content, timestamp, metadata) = row?;
+        if model_only(metadata.as_deref()) {
+            continue;
+        }
+        out.push(HermesActiveMessage {
+            title: title.filter(|value| !value.is_empty()),
+            last_activity_ms: last_activity.map(|value| (value * 1000.0).round() as i64),
+            id,
+            role: if role == "assistant" {
+                ROLE_ASSISTANT
+            } else {
+                ROLE_USER
+            },
+            content,
+            timestamp_ms: timestamp
+                .map(|value| (value * 1000.0).round() as i64)
+                .unwrap_or(0),
+            session_id,
+        });
+    }
+    Ok(out)
+}
 
 fn model_only(metadata: Option<&str>) -> bool {
     metadata
@@ -949,6 +1029,211 @@ pub(crate) fn load_sessions(conn: &Connection) -> Result<Vec<HermesSession>, rus
         .collect())
 }
 
+/// Keyset-paginated sessions (newest first, ordered by
+/// `COALESCE(last_activity_at, started_at, 0) DESC, id ASC`) so `memory_recent`
+/// can stream past excluded/filtered sessions without truncating early and
+/// without `OFFSET` drift inside its single `BEGIN DEFERRED` snapshot (`W1-F18`).
+pub(crate) fn load_sessions_batch(
+    conn: &Connection,
+    after: Option<(f64, &str)>,
+    limit: usize,
+    session_id: Option<&str>,
+) -> Result<Vec<(HermesSession, f64)>, rusqlite::Error> {
+    if limit == 0 && session_id.is_none() {
+        return Ok(Vec::new());
+    }
+    let map = |row: &rusqlite::Row<'_>| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, Option<f64>>(3)?,
+            row.get::<_, f64>(4)?,
+        ))
+    };
+    let rows: Vec<(String, Option<String>, Option<String>, Option<f64>, f64)> = match session_id {
+        Some(id) => {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, title, cwd, COALESCE(last_activity_at, started_at), \
+                        COALESCE(last_activity_at, started_at, 0.0) \
+                 FROM sessions WHERE id = ?1 LIMIT 1",
+            )?;
+            let out = stmt.query_map([id], map)?.collect::<Result<Vec<_>, _>>()?;
+            out
+        }
+        None => match after {
+            None => {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT id, title, cwd, COALESCE(last_activity_at, started_at), \
+                            COALESCE(last_activity_at, started_at, 0.0) AS sort_ts \
+                     FROM sessions ORDER BY sort_ts DESC, id ASC LIMIT ?1",
+                )?;
+                let out = stmt
+                    .query_map([limit as i64], map)?
+                    .collect::<Result<Vec<_>, _>>()?;
+                out
+            }
+            Some((last_ts, last_id)) => {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT id, title, cwd, COALESCE(last_activity_at, started_at), \
+                            COALESCE(last_activity_at, started_at, 0.0) AS sort_ts \
+                     FROM sessions \
+                     WHERE COALESCE(last_activity_at, started_at, 0.0) < ?1 \
+                        OR (COALESCE(last_activity_at, started_at, 0.0) = ?1 AND id > ?2) \
+                     ORDER BY sort_ts DESC, id ASC LIMIT ?3",
+                )?;
+                let out = stmt
+                    .query_map(rusqlite::params![last_ts, last_id, limit as i64], map)?
+                    .collect::<Result<Vec<_>, _>>()?;
+                out
+            }
+        },
+    };
+    Ok(rows
+        .into_iter()
+        .map(|(id, title, cwd, last_activity_at, sort_ts)| {
+            (
+                HermesSession {
+                    id,
+                    title: title.filter(|value| !value.is_empty()),
+                    cwd: cwd.filter(|value| !value.is_empty()),
+                    last_activity_ms: last_activity_at.map(|value| (value * 1000.0).round() as i64),
+                },
+                sort_ts,
+            )
+        })
+        .collect())
+}
+
+/// Newest `limit` eligible messages of one session, newest first, using keyset
+/// pagination (`id < ?last_id`) inside the caller's read snapshot so concurrent
+/// inserts can never duplicate boundary turns (`W1-F18`).
+pub(crate) fn load_message_tail(
+    conn: &Connection,
+    session_id: &str,
+    limit: usize,
+    roles: &[&str],
+) -> Result<Vec<HermesMessage>, rusqlite::Error> {
+    #[cfg(feature = "test-hooks")]
+    if let Some(code) = crate::recall::test_hooks::injected_statement_error("messages") {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(code as i32),
+            Some("injected statement error".into()),
+        ));
+    }
+    let allowed: Vec<&str> = roles
+        .iter()
+        .copied()
+        .filter(|role| matches!(*role, "user" | "assistant"))
+        .collect();
+    if limit == 0 || allowed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut role_placeholders = String::new();
+    for index in 0..allowed.len() {
+        if index > 0 {
+            role_placeholders.push_str(", ");
+        }
+        role_placeholders.push_str(&format!("?{}", index + 2));
+    }
+    let first_limit_slot = allowed.len() + 2;
+    let first_sql = format!(
+        "SELECT id, role, content, timestamp, display_metadata FROM messages \
+         WHERE session_id = ?1 AND active = 1 AND content IS NOT NULL AND content != '' \
+           AND role IN ({role_placeholders}) \
+         ORDER BY id DESC LIMIT ?{first_limit_slot}"
+    );
+    let next_before_slot = allowed.len() + 2;
+    let next_limit_slot = allowed.len() + 3;
+    let next_sql = format!(
+        "SELECT id, role, content, timestamp, display_metadata FROM messages \
+         WHERE session_id = ?1 AND active = 1 AND content IS NOT NULL AND content != '' \
+           AND role IN ({role_placeholders}) AND id < ?{next_before_slot} \
+         ORDER BY id DESC LIMIT ?{next_limit_slot}"
+    );
+    // `display_metadata` filtering happens after the query, so a fixed
+    // `LIMIT limit` could stop before the needed projected rows. Keyset-page
+    // until `limit` survive (or the session is exhausted).
+    let page = (limit.saturating_mul(2)).max(32);
+    let page_value = page as i64;
+    let mut out: Vec<HermesMessage> = Vec::new();
+    let mut last_id: Option<i64> = None;
+    loop {
+        let rows: Vec<(i64, String, String, Option<f64>, Option<String>)> = match last_id {
+            None => {
+                let mut stmt = conn.prepare_cached(&first_sql)?;
+                let mut values: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(allowed.len() + 2);
+                let session_value: &str = session_id;
+                values.push(&session_value);
+                for role in &allowed {
+                    values.push(role);
+                }
+                values.push(&page_value);
+                let out = stmt
+                    .query_map(values.as_slice(), |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, Option<f64>>(3)?,
+                            row.get::<_, Option<String>>(4)?,
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                out
+            }
+            Some(before) => {
+                let mut stmt = conn.prepare_cached(&next_sql)?;
+                let mut values: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(allowed.len() + 3);
+                let session_value: &str = session_id;
+                values.push(&session_value);
+                for role in &allowed {
+                    values.push(role);
+                }
+                values.push(&before);
+                values.push(&page_value);
+                let out = stmt
+                    .query_map(values.as_slice(), |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, Option<f64>>(3)?,
+                            row.get::<_, Option<String>>(4)?,
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                out
+            }
+        };
+        let fetched = rows.len();
+        for (id, role, content, timestamp, metadata) in rows {
+            last_id = Some(id);
+            if model_only(metadata.as_deref()) {
+                continue;
+            }
+            out.push(HermesMessage {
+                id,
+                role: if role == "assistant" {
+                    ROLE_ASSISTANT
+                } else {
+                    ROLE_USER
+                },
+                content,
+                timestamp_ms: timestamp
+                    .map(|value| (value * 1000.0).round() as i64)
+                    .unwrap_or(0),
+            });
+            if out.len() >= limit {
+                return Ok(out);
+            }
+        }
+        if fetched < page {
+            return Ok(out);
+        }
+    }
+}
+
 /// Load one session's projected messages, insertion order (recent path).
 pub(crate) fn load_messages(
     conn: &Connection,
@@ -1069,7 +1354,7 @@ fn hit_for(
         sort_id: format!("{}:{}", session.id, message.id),
         related: Vec::new(),
         exact: None,
-                        scan_meta: None,
+        scan_meta: None,
     })
 }
 
@@ -1256,7 +1541,7 @@ fn search_carrier(
     }
 
     if let Some(carrier) = &carrier {
-        if let Some(conn) = conn.as_ref() {
+        if let Some(conn) = conn.as_mut() {
             schema_probe(conn, &mut signals);
             let observation = carrier::observe_before(conn, carrier);
             if barrier_wait(carrier).is_err() {

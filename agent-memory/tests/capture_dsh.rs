@@ -94,7 +94,10 @@ fn write_frames(path: &Path, frames: &[Vec<u8>]) {
 
 fn append_frame(path: &Path, lines: &[String]) {
     use std::io::Write;
-    let mut file = fs::OpenOptions::new().append(true).open(path).expect("open carrier");
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .expect("open carrier");
     file.write_all(&frame_of(lines)).expect("append frame");
 }
 
@@ -237,13 +240,17 @@ impl World {
 
     fn read(&self, config: &Path, reference: &Value) -> Value {
         let parsed = load_config(config).expect("config loads");
-        let request =
-            ReadRequest::parse(&json!({"ref": reference, "max_bytes": 65536})).expect("read parses");
+        let request = ReadRequest::parse(&json!({"ref": reference, "max_bytes": 65536}))
+            .expect("read parses");
         let response = memory_read(&parsed, &request);
         serde_json::to_value(&response).expect("response json")
     }
 
-    fn read_request(&self, config: &Path, request: Value) -> agent_memory::recall::read::ReadResponse {
+    fn read_request(
+        &self,
+        config: &Path,
+        request: Value,
+    ) -> agent_memory::recall::read::ReadResponse {
         let parsed = load_config(config).expect("config loads");
         let request = ReadRequest::parse(&request).expect("read parses");
         memory_read(&parsed, &request)
@@ -302,7 +309,11 @@ fn base_lines(text: &str) -> Vec<String> {
     vec![
         header(4, SESSION),
         event("user/message", 1, user(&format!("{text} user question"))),
-        event("assistant/message", 2, assistant(&format!("{text} assistant answer"))),
+        event(
+            "assistant/message",
+            2,
+            assistant(&format!("{text} assistant answer")),
+        ),
     ]
 }
 
@@ -353,7 +364,10 @@ fn first_capture_archives_logical_lines_and_never_the_carrier() {
         manifest["objects"][0]["bytes"],
         json!(manifest["objects"][0]["bytes"].as_u64().unwrap())
     );
-    assert!(file_len(&carrier) < logical_len, "compressed carrier is smaller");
+    assert!(
+        file_len(&carrier) < logical_len,
+        "compressed carrier is smaller"
+    );
 
     // The checkpoint is the carrier path + committed lines + last-line digest.
     let state = world.source_state();
@@ -377,7 +391,9 @@ fn first_capture_archives_logical_lines_and_never_the_carrier() {
     assert_eq!(entry["watermark"]["offset"], json!(logical_len));
 
     let ledger = world.ledger();
-    let files = ledger["sources"]["dsh"]["files"].as_object().expect("files");
+    let files = ledger["sources"]["dsh"]["files"]
+        .as_object()
+        .expect("files");
     assert_eq!(files.len(), 1);
     let ledger_entry = files.values().next().expect("entry");
     assert_eq!(ledger_entry["dsh_lines"], 3);
@@ -424,7 +440,10 @@ fn append_frame_continues_from_the_checkpoint_and_unchanged_is_skipped() {
         .expect("append manifest");
     assert_eq!(appended["source"]["generation"], 1);
     assert_eq!(appended["source"]["capture_reason"], "append");
-    assert_eq!(appended["records"][0]["source_offset"], json!(logical_first));
+    assert_eq!(
+        appended["records"][0]["source_offset"],
+        json!(logical_first)
+    );
     assert_eq!(appended["records"][0]["source_line"], 4);
 
     let state = world.source_state();
@@ -460,8 +479,12 @@ fn torn_tail_is_held_back_until_the_frame_completes() {
     let last_frame = frame_of(&[last.clone()]);
     {
         use std::io::Write;
-        let mut file = fs::OpenOptions::new().append(true).open(&carrier).expect("open");
-        file.write_all(&last_frame[..last_frame.len() - 6]).expect("torn frame");
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(&carrier)
+            .expect("open");
+        file.write_all(&last_frame[..last_frame.len() - 6])
+            .expect("torn frame");
     }
     let config = world.config(false);
     let first = world.capture(&config);
@@ -470,13 +493,20 @@ fn torn_tail_is_held_back_until_the_frame_completes() {
     assert_eq!(dsh["records_added"], 3);
     assert_eq!(dsh["dsh"]["partial_tail"], 1);
     let manifests = world.manifest_values();
-    assert_eq!(manifests[0]["records"].as_array().expect("records").len(), 3);
+    assert_eq!(
+        manifests[0]["records"].as_array().expect("records").len(),
+        3
+    );
 
     // Finish the frame: the held-back line is the only thing appended.
     {
         use std::io::Write;
-        let mut file = fs::OpenOptions::new().append(true).open(&carrier).expect("open");
-        file.write_all(&last_frame[last_frame.len() - 6..]).expect("complete frame");
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(&carrier)
+            .expect("open");
+        file.write_all(&last_frame[last_frame.len() - 6..])
+            .expect("complete frame");
     }
     let second = world.capture(&config);
     let dsh = source(&second, "dsh");
@@ -522,7 +552,10 @@ fn interior_corrupt_frame_is_counted_and_later_lines_are_not_archived() {
     assert_eq!(dsh["records_added"], 3);
     assert_eq!(dsh["dsh"]["corrupt"], 1);
     let manifests = world.manifest_values();
-    assert_eq!(manifests[0]["records"].as_array().expect("records").len(), 3);
+    assert_eq!(
+        manifests[0]["records"].as_array().expect("records").len(),
+        3
+    );
     let recorded: Vec<&str> = manifests[0]["records"]
         .as_array()
         .expect("records")
@@ -603,7 +636,11 @@ fn rewritten_log_forces_recapture_and_links_the_previous_capture() {
 
     // A middle-line rewrite (last line unchanged) is classified separately.
     let mut middle = rewritten.clone();
-    middle[1] = event("user/message", 1, user(&format!("{SENTINEL} rewritten question")));
+    middle[1] = event(
+        "user/message",
+        1,
+        user(&format!("{SENTINEL} rewritten question")),
+    );
     write_frames(&carrier, &[frame_of(&middle)]);
     let report = world.capture(&config);
     let dsh = source(&report, "dsh");
@@ -625,12 +662,18 @@ fn generation_switch_restarts_from_the_new_carrier_and_links_the_old_one() {
     write_frames(&v3, &[frame_of(&lines[..2])]);
     let config = world.config(false);
     world.capture(&config);
-    assert_eq!(source(&world.capture(&config), "dsh")["files_skipped_unchanged"], 1);
+    assert_eq!(
+        source(&world.capture(&config), "dsh")["files_skipped_unchanged"],
+        1
+    );
 
     write_frames(&v4, &[frame_of(&lines)]);
     let report = world.capture(&config);
     let dsh = source(&report, "dsh");
-    assert_eq!(dsh["files_total"], 1, "only the highest generation is captured");
+    assert_eq!(
+        dsh["files_total"], 1,
+        "only the highest generation is captured"
+    );
     assert_eq!(dsh["files_captured"], 1);
     // The first two lines are byte-identical to the v3 evidence, so only the
     // third line is new content (records are deduplicated across generations).
@@ -671,7 +714,11 @@ fn generation_switch_restarts_from_the_new_carrier_and_links_the_old_one() {
     // stays active (the link is not forgotten on the next run).
     append_frame(
         &v4,
-        &[event("user/message", 4, user(&format!("{SENTINEL} appended after migration")))],
+        &[event(
+            "user/message",
+            4,
+            user(&format!("{SENTINEL} appended after migration")),
+        )],
     );
     let report = world.capture(&config);
     assert_eq!(source(&report, "dsh")["records_added"], 1);
@@ -706,7 +753,11 @@ fn plan_writes_nothing_and_reports_unknown_generations() {
     let config = world.config(false);
     let before = tree_hash(&world.archive_root);
     let plan = world.plan(&config);
-    assert_eq!(before, tree_hash(&world.archive_root), "--plan must write nothing");
+    assert_eq!(
+        before,
+        tree_hash(&world.archive_root),
+        "--plan must write nothing"
+    );
     assert_eq!(plan["plan"], true);
     let dsh = source(&plan, "dsh");
     assert_eq!(dsh["files_total"], 1);
@@ -715,9 +766,15 @@ fn plan_writes_nothing_and_reports_unknown_generations() {
     assert_eq!(dsh["dsh"]["sessions_unsupported"], 1);
     assert_eq!(
         dsh["dsh"]["unsupported"],
-        json!([format!("{PROJECT}/session-22222222-2222-4222-8222-222222222222")])
+        json!([format!(
+            "{PROJECT}/session-22222222-2222-4222-8222-222222222222"
+        )])
     );
-    assert!(!world.archive_root.join("state").join("capture-all.json").exists());
+    assert!(!world
+        .archive_root
+        .join("state")
+        .join("capture-all.json")
+        .exists());
 }
 
 // ---------------------------------------------------------------------------
@@ -746,10 +803,7 @@ fn archived_dsh_session_is_searchable_and_readable_from_the_archive_source() {
     let text = read["text"].as_str().expect("readback text");
     assert!(text.contains(SENTINEL), "readback: {text}");
 
-    let turn = world.read_request(
-        &config,
-        json!({"ref": reference, "context": "turn"}),
-    );
+    let turn = world.read_request(&config, json!({"ref": reference, "context": "turn"}));
     assert_eq!(turn.code, Some(codes::INVALID_REQUEST));
     assert_eq!(turn.exit_code, 2);
 
@@ -757,7 +811,11 @@ fn archived_dsh_session_is_searchable_and_readable_from_the_archive_source() {
     // provider selects only the current generation).
     append_frame(
         &carrier,
-        &[event("user/message", 3, user(&format!("{SENTINEL} appended archive")))],
+        &[event(
+            "user/message",
+            3,
+            user(&format!("{SENTINEL} appended archive")),
+        )],
     );
     world.capture(&config);
     let response = world.search(
@@ -766,9 +824,10 @@ fn archived_dsh_session_is_searchable_and_readable_from_the_archive_source() {
     );
     let results = response["results"].as_array().expect("results");
     assert!(
-        results
-            .iter()
-            .any(|hit| hit["snippet"].as_str().unwrap_or_default().contains("appended archive")),
+        results.iter().any(|hit| hit["snippet"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("appended archive")),
         "{response}"
     );
 }

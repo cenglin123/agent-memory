@@ -465,9 +465,7 @@ impl TranscriptBuilder {
         let mut messages: Vec<SessionMessage> = self
             .drafts
             .into_iter()
-            .filter(|draft| {
-                !(draft.queued_command && dedup.is_duplicate(&draft_text(draft)))
-            })
+            .filter(|draft| !(draft.queued_command && dedup.is_duplicate(&draft_text(draft))))
             .map(|draft| {
                 let mut message = SessionMessage::from_blocks(draft.role, draft.ts, draft.blocks);
                 message.id = draft.id;
@@ -887,16 +885,26 @@ impl TranscriptBuilder {
         if !human {
             return;
         }
-        let ts = ts.or_else(|| attachment.timestamp.as_ref().and_then(parse_timestamp_to_ms));
+        let ts = ts.or_else(|| {
+            attachment
+                .timestamp
+                .as_ref()
+                .and_then(parse_timestamp_to_ms)
+        });
         let mut texts = Vec::new();
         let mut images = Vec::new();
         match &attachment.prompt {
             RawContent::Text(text) => {
-                texts.push((Cow::Borrowed(text.as_ref()), line.content_ref(QUEUED_PROMPT_POINTER)));
+                texts.push((
+                    Cow::Borrowed(text.as_ref()),
+                    line.content_ref(QUEUED_PROMPT_POINTER),
+                ));
             }
             RawContent::Items(items) => {
                 for (index, item) in items.iter().enumerate() {
-                    let Some(item) = item.0.as_ref() else { continue };
+                    let Some(item) = item.0.as_ref() else {
+                        continue;
+                    };
                     match item.kind.as_str().unwrap_or_default() {
                         "text" => {
                             if let Some(text) = item.text.0.as_ref() {
@@ -3209,10 +3217,12 @@ mod transcript_tests {
     fn peer_notifications_and_bookkeeping_are_not_user_text() {
         let mut peer = queued_command("q1", "2026-10-03T10:00:00Z", json!("另一会话发来的指示"));
         peer["attachment"]["origin"] = json!({ "kind": "peer" });
-        let mut notification = queued_command("q2", "2026-10-03T10:00:01Z", json!("后台任务已完成"));
+        let mut notification =
+            queued_command("q2", "2026-10-03T10:00:01Z", json!("后台任务已完成"));
         notification["attachment"]["commandMode"] = json!("task-notification");
         notification["attachment"]["origin"] = json!({ "kind": "task-notification" });
-        let mut sidechain = queued_command("q3", "2026-10-03T10:00:02Z", json!("子代理里的中途消息"));
+        let mut sidechain =
+            queued_command("q3", "2026-10-03T10:00:02Z", json!("子代理里的中途消息"));
         sidechain["isSidechain"] = json!(true);
         let mut meta = queued_command("q4", "2026-10-03T10:00:03Z", json!("元数据记录"));
         meta["isMeta"] = json!(true);

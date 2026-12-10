@@ -55,7 +55,9 @@ fn exec(path: &Path, sql: &str) {
 }
 
 fn rows_by_table(path: &Path) -> BTreeMap<String, BTreeMap<String, Value>> {
-    agent_memory::capture_sqlite::observe_database(path).unwrap().tables
+    agent_memory::capture_sqlite::observe_database(path)
+        .unwrap()
+        .tables
 }
 
 fn make_root() -> (tempfile::TempDir, Archive) {

@@ -17,7 +17,6 @@
 //! index stores them with `session_kind = worker` so an exact query can include
 //! or exclude them explicitly.
 
-use crate::recall::port::compact_json;
 use crate::providers::claude::{QueuedDedup, QueuedVerdict};
 use crate::providers::utils::parse_timestamp_to_ms;
 use crate::recall::budget::Budget;
@@ -28,6 +27,7 @@ use crate::recall::contract::{
 };
 use crate::recall::fulltext::CLAUDE_SIDECHAIN_FIELD;
 use crate::recall::hash::{root_sha256, sha256_hex, TextRange};
+use crate::recall::port::compact_json;
 use crate::recall::port::reader::{read_line_bounded, rel_from_root, BoundedLine};
 use crate::recall::port::Health;
 use crate::recall::providers::{rank_hits, SourceHit, SourceOutcome};
@@ -87,7 +87,10 @@ pub fn record_meta(value: &Value) -> RecordMeta {
             .get(CLAUDE_SIDECHAIN_FIELD)
             .and_then(Value::as_bool)
             .unwrap_or(false),
-        is_meta: value.get("isMeta").and_then(Value::as_bool).unwrap_or(false),
+        is_meta: value
+            .get("isMeta")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     }
 }
 
@@ -120,9 +123,13 @@ pub enum ClaudeRecordOutcome {
     /// Client-injected context (`isMeta`, `<system-reminder>`, …).
     Injected,
     /// A record type this source does not index; counted by literal.
-    Ignored { type_literal: String },
+    Ignored {
+        type_literal: String,
+    },
     /// Structural damage in a known record.
-    Unresolved { reason: &'static str },
+    Unresolved {
+        reason: &'static str,
+    },
 }
 
 fn is_injected_text(text: &str) -> bool {
@@ -374,10 +381,7 @@ fn assistant_units(content: Option<&Value>) -> ClaudeRecordOutcome {
                         });
                     }
                     "tool_use" => {
-                        let name = item
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
+                        let name = item.get("name").and_then(Value::as_str).unwrap_or_default();
                         let input = item.get("input").cloned().unwrap_or(Value::Null);
                         let text = format!("{name}\n{}", compact_json(&input));
                         units.push(ClaudeUnit {
@@ -414,7 +418,8 @@ pub fn transcript_files(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
         .map_err(|error| format!("claude code root cannot be enumerated: {error}"))?;
     let mut projects: Vec<PathBuf> = Vec::new();
     for entry in entries {
-        let entry = entry.map_err(|error| format!("claude code root cannot be enumerated: {error}"))?;
+        let entry =
+            entry.map_err(|error| format!("claude code root cannot be enumerated: {error}"))?;
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
@@ -669,8 +674,12 @@ pub fn search_at(
                             continue;
                         };
                         let text_bytes = unit.text.as_bytes();
-                        let (display, truncated) =
-                            snippet(&unit.text, found.first_byte, found.first_term_len, snippet_bytes);
+                        let (display, truncated) = snippet(
+                            &unit.text,
+                            found.first_byte,
+                            found.first_term_len,
+                            snippet_bytes,
+                        );
                         let reference = HitRef {
                             source_id: source.source_id.clone(),
                             source_kind: crate::recall::contract::SOURCE_KIND_CLAUDE_CODE
@@ -709,7 +718,7 @@ pub fn search_at(
                             sort_id: format!("{}:{:020}", session_id, line_index),
                             related: Vec::new(),
                             exact: None,
-                        scan_meta: None,
+                            scan_meta: None,
                         };
                         if verdict == QueuedVerdict::Hold {
                             held.push((unit.text.trim().to_string(), hit));
@@ -918,7 +927,11 @@ mod tests {
         let peer = attachment(json!("另一会话的指示"), "prompt", "peer");
         assert_eq!(project_record(&peer), ClaudeRecordOutcome::Injected);
 
-        let notification = attachment(json!("任务已完成"), "task-notification", "task-notification");
+        let notification = attachment(
+            json!("任务已完成"),
+            "task-notification",
+            "task-notification",
+        );
         assert_eq!(
             project_record(&notification),
             ClaudeRecordOutcome::Ignored {
@@ -926,7 +939,8 @@ mod tests {
             }
         );
 
-        let other = json!({ "type": "attachment", "attachment": { "type": "deferred_tools_delta" } });
+        let other =
+            json!({ "type": "attachment", "attachment": { "type": "deferred_tools_delta" } });
         assert_eq!(
             project_record(&other),
             ClaudeRecordOutcome::Ignored {
@@ -951,11 +965,17 @@ mod tests {
             dedup.observe(Some("/attachment/prompt"), false, "用 pnpm 安装"),
             QueuedVerdict::Hold
         );
-        assert_eq!(dedup.observe(None, true, "  用 pnpm 安装  "), QueuedVerdict::Keep);
+        assert_eq!(
+            dedup.observe(None, true, "  用 pnpm 安装  "),
+            QueuedVerdict::Keep
+        );
         assert!(!dedup.release("用 pnpm 安装"), "被普通记录取消");
 
         // ordinary first, queued later
-        assert_eq!(dedup.observe(None, true, "改用 rustls"), QueuedVerdict::Keep);
+        assert_eq!(
+            dedup.observe(None, true, "改用 rustls"),
+            QueuedVerdict::Keep
+        );
         assert_eq!(
             dedup.observe(Some("/attachment/prompt/0/text"), false, "改用 rustls"),
             QueuedVerdict::Drop

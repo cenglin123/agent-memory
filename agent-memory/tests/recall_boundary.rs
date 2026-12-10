@@ -9,7 +9,7 @@ use agent_memory::recall::search::{memory_search, SearchRequest};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
-const WHITELIST: [&str; 10] = [
+const WHITELIST: [&str; 11] = [
     "serde",
     "serde_json",
     "log",
@@ -20,6 +20,7 @@ const WHITELIST: [&str; 10] = [
     "rusqlite",
     "sha2",
     "unicode-normalization",
+    "mimalloc",
 ];
 
 fn manifest_dir() -> PathBuf {
@@ -87,6 +88,22 @@ fn recall_sources_have_no_home_or_default_root_channel() {
             assert!(
                 !narrowed.contains("canonicalize("),
                 "{} must confine physical-path resolution to the readback helpers",
+                path.display()
+            );
+        } else if path.as_path()
+            == manifest_dir()
+                .join("src/recall/fulltext/freshness.rs")
+                .as_path()
+        {
+            // F4's copy-based FTS validation must prove the index's REAL
+            // physical location sits inside AM's own cache before any copy
+            // is made; the resolution is confined to that one ownership
+            // guard and is never a source-discovery channel.
+            let narrowed = without_function(&code, "verify_fts5_via_copy");
+            assert!(
+                !narrowed.contains("canonicalize("),
+                "{} must confine physical-path resolution to the FTS copy's \
+                 ownership guard",
                 path.display()
             );
         } else {

@@ -276,10 +276,16 @@ fn index_opt_out_preserves_cache_but_does_not_serve_a_different_db() {
     let fixture = fixture();
     let path = write_indexed_config(&fixture, "hybrid");
     let config = load_config(&path).unwrap();
-    assert_eq!(index_all(&config, Some("hermes"), false).unwrap()[0].status, "built");
+    assert_eq!(
+        index_all(&config, Some("hermes"), false).unwrap()[0].status,
+        "built"
+    );
     let cache = Path::new(config.cache_root.as_ref().unwrap());
     let artifacts = [index_path(cache, "hermes"), vectors_path(cache, "hermes")];
-    let before: Vec<_> = artifacts.iter().map(|file| std::fs::read(file).unwrap()).collect();
+    let before: Vec<_> = artifacts
+        .iter()
+        .map(|file| std::fs::read(file).unwrap())
+        .collect();
     let mut value: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     value["sources"][0]["index"] = json!(false);
     std::fs::write(&path, value.to_string()).unwrap();
@@ -293,7 +299,10 @@ fn index_opt_out_preserves_cache_but_does_not_serve_a_different_db() {
     });
     let same = search(request.clone(), &path);
     assert_eq!(same["results"].as_array().unwrap().len(), 1);
-    assert_ne!(same["source_status"][0]["detail"]["exact"]["mode"], "scan_fallback");
+    assert_ne!(
+        same["source_status"][0]["detail"]["exact"]["mode"],
+        "scan_fallback"
+    );
 
     let different = fixture.root.join("different.db");
     hermes_db(&different);
@@ -309,7 +318,10 @@ fn index_opt_out_preserves_cache_but_does_not_serve_a_different_db() {
         changed["source_status"][0]["detail"]["exact"]["mode"],
         "scan_fallback"
     );
-    assert_eq!(changed["source_status"][0]["detail"]["exact"]["cause"], "source_db_mismatch");
+    assert_eq!(
+        changed["source_status"][0]["detail"]["exact"]["cause"],
+        "source_db_mismatch"
+    );
 
     #[cfg(windows)]
     for source_id in ["Hermes", "hermes."] {
@@ -318,11 +330,31 @@ fn index_opt_out_preserves_cache_but_does_not_serve_a_different_db() {
         alias["source_id"] = json!(source_id);
         alias["index"] = json!(true);
         value["sources"].as_array_mut().unwrap().push(alias);
-        value["source_order"].as_array_mut().unwrap().push(json!(source_id));
+        value["source_order"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(source_id));
         std::fs::write(&path, value.to_string()).unwrap();
-        let report = index_all(&load_config(&path).unwrap(), Some(source_id), false).unwrap();
-        assert_eq!(report[0].status, "failed");
-        assert_eq!(report[0].reason.as_deref(), Some("cache_path_aliases_index_opt_out"));
+        match load_config(&path) {
+            Err(err) => {
+                // `FIN-F05`: case-insensitive / sanitized cache directory
+                // collisions are rejected upfront at config load.
+                assert_eq!(err.code, "INVALID_REQUEST", "{source_id}: {err:?}");
+                assert_eq!(
+                    err.detail.as_ref().and_then(|d| d["reason"].as_str()),
+                    Some("duplicate_source_id"),
+                    "{source_id}: {err:?}"
+                );
+            }
+            Ok(cfg) => {
+                let report = index_all(&cfg, Some(source_id), false).unwrap();
+                assert_eq!(report[0].status, "failed");
+                assert_eq!(
+                    report[0].reason.as_deref(),
+                    Some("cache_path_aliases_index_opt_out")
+                );
+            }
+        }
     }
     for (file, expected) in artifacts.iter().zip(before) {
         assert_eq!(std::fs::read(file).unwrap(), expected);
@@ -357,7 +389,10 @@ fn an_empty_hermes_cache_does_not_hide_a_different_db() {
         &path,
     );
     assert_eq!(response["results"].as_array().unwrap().len(), 1);
-    assert_eq!(response["source_status"][0]["detail"]["exact"]["cause"], "source_db_mismatch");
+    assert_eq!(
+        response["source_status"][0]["detail"]["exact"]["cause"],
+        "source_db_mismatch"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -403,7 +438,10 @@ fn exact_index_round_trips_without_writing_the_source() {
     let before = std::fs::read(fixture.db()).unwrap();
     let config_path = write_indexed_config(&fixture, "exact");
     let config = load_config(&config_path).unwrap();
-    assert!(config.sources[0].index, "legacy config defaults to indexing");
+    assert!(
+        config.sources[0].index,
+        "legacy config defaults to indexing"
+    );
     let reports = index_all(&config, Some("hermes"), false).unwrap();
     assert_eq!(reports[0].status, "built", "{:?}", reports[0]);
     assert_eq!(reports[0].rows, 4, "{:?}", reports[0]);
@@ -826,13 +864,20 @@ fn wal_commit_invalidates_and_updates_the_exact_index() {
     );
     assert!(stale["source_status"][0]["detail"]["coverage"]["stale_since"].is_string());
     let second = index_all(&config, Some("hermes"), false).unwrap();
+    assert_eq!(second[0].status, "updated", "{:?}", second[0]);
     assert_eq!(second[0].rows, 5, "{:?}", second[0]);
-    assert_eq!(second[0].added, 5, "{:?}", second[0]);
-    assert!(second[0].rebuilt, "{:?}", second[0]);
+    assert_eq!(second[0].added, 1, "{:?}", second[0]);
+    assert_eq!(second[0].removed, 0, "{:?}", second[0]);
+    assert!(!second[0].rebuilt, "{:?}", second[0]);
     let third = index_all(&config, Some("hermes"), false).unwrap();
     assert_eq!(third[0].status, "unchanged", "{:?}", third[0]);
     assert_eq!(third[0].added, 0, "{:?}", third[0]);
     assert!(!third[0].rebuilt, "{:?}", third[0]);
+    // Explicit `--rebuild` still performs a full rebuild.
+    let rebuilt = index_all(&config, Some("hermes"), true).unwrap();
+    assert_eq!(rebuilt[0].rows, 5, "{:?}", rebuilt[0]);
+    assert_eq!(rebuilt[0].added, 5, "{:?}", rebuilt[0]);
+    assert!(rebuilt[0].rebuilt, "{:?}", rebuilt[0]);
     let response = search(
         json!({"query": "wal-indexed unique phrase", "mode": "exact", "sources": ["hermes"]}),
         &config_path,
@@ -1138,7 +1183,11 @@ fn existing_index_does_not_hide_a_missing_or_corrupt_source() {
         );
         assert_eq!(
             response["source_status"][0]["code"],
-            if corrupt { "DB_CORRUPT" } else { "DB_UNAVAILABLE" },
+            if corrupt {
+                "DB_CORRUPT"
+            } else {
+                "DB_UNAVAILABLE"
+            },
             "{response}"
         );
         assert!(

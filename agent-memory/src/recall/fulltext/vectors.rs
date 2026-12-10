@@ -36,7 +36,8 @@ use crate::recall::semantic::index::{
     quantize_vector, quantized_row_bytes, VectorRow, VECTORS_QUANTIZATION,
 };
 use rusqlite::{params, Connection};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Instant;
@@ -78,7 +79,12 @@ pub fn live_generation_key(plan: &EmbeddingPlan) -> String {
 
 /// One embedding input: the session title, the preceding user turn (assistant
 /// units only) and the unit body, newline separated.
-pub fn embedding_input(role: &str, title: &str, preceding_user: Option<&str>, body: &str) -> String {
+pub fn embedding_input(
+    role: &str,
+    title: &str,
+    preceding_user: Option<&str>,
+    body: &str,
+) -> String {
     let mut out = String::new();
     out.push_str(title);
     out.push('\n');
@@ -97,10 +103,18 @@ pub fn embedding_input(role: &str, title: &str, preceding_user: Option<&str>, bo
 
 /// Truncate by characters (never splitting one).
 pub fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
+    if text.len() <= max_chars {
+        // Byte length is an upper bound of the character count: when the byte
+        // length already fits, the character count fits too and the string is
+        // returned unchanged.
         return text.to_string();
     }
-    text.chars().take(max_chars).collect()
+    // One scan to the max-th character boundary; `text.chars().count()` would
+    // walk the whole string first.
+    match text.char_indices().nth(max_chars) {
+        Some((offset, _)) => text[..offset].to_string(),
+        None => text.to_string(),
+    }
 }
 
 /// Report of one vector build (embedded into the `index` report detail).
@@ -327,7 +341,13 @@ impl VectorCache {
             if cursor + row_bytes > bytes.len() {
                 return Err("vectors_corrupt");
             }
-            entries.insert(doc_key, Entry { offset: cursor, text_sha256 });
+            entries.insert(
+                doc_key,
+                Entry {
+                    offset: cursor,
+                    text_sha256,
+                },
+            );
             cursor += row_bytes;
         }
         if cursor != bytes.len() {
@@ -562,6 +582,181 @@ fn conversation_metadata(conn: &Connection) -> rusqlite::Result<Vec<UnitMeta>> {
     rows.collect()
 }
 
+/// Sidecar integrity stamp written beside `vectors.bin` only when a build
+/// succeeds without degradation (`W1-F5`).
+///
+/// Binds the published payload SHA-256 to the exact digest of all indexed
+/// `conversation_units` metadata rows (`doc_key, text_sha256, session_id,
+/// role, title`), so both non-tail edits after a failed embedding and interior
+/// byte corruption of `vectors.bin` reliably fall back to the full rebuild.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct VectorsStamp {
+    generation_key: String,
+    projector_version: String,
+    dimension: u64,
+    count: u64,
+    sessions: u64,
+    bytes: u64,
+    inputs_sha256: String,
+    payload_sha256: String,
+}
+
+fn feed_unit_meta_digest(
+    hasher: &mut Sha256,
+    doc_key: &str,
+    text_sha256: &str,
+    session_id: &str,
+    role: &str,
+    title: &str,
+) {
+    for field in [doc_key, text_sha256, session_id, role, title] {
+        hasher.update((field.len() as u64).to_le_bytes());
+        hasher.update(field.as_bytes());
+    }
+    hasher.update(b"\x1f");
+}
+
+fn inputs_digest_from_units(units: &[UnitMeta]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"vectors-inputs-v1\0");
+    for unit in units {
+        feed_unit_meta_digest(
+            &mut hasher,
+            &unit.doc_key,
+            &unit.text_sha256,
+            &unit.session_id,
+            &unit.role,
+            &unit.title,
+        );
+    }
+    crate::recall::hash::hex_lookup(&hasher.finalize())
+}
+
+/// Stream the narrow `conversation_units` table (never touching `units`) to
+/// compute `(count, distinct_sessions, inputs_sha256)`.
+fn stream_inputs_digest(conn: &Connection) -> rusqlite::Result<(u64, u64, String)> {
+    let mut statement = conn.prepare(CONVERSATION_METADATA_SQL)?;
+    let mut rows = statement.query([])?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"vectors-inputs-v1\0");
+    let mut count = 0u64;
+    let mut sessions = 0u64;
+    let mut prev_session: Option<String> = None;
+    while let Some(row) = rows.next()? {
+        let doc_key: String = row.get(0)?;
+        let text_sha256: String = row.get(1)?;
+        let session_id: String = row.get(2)?;
+        let role: String = row.get(3)?;
+        let title: String = row.get::<_, Option<String>>(4)?.unwrap_or_default();
+        if prev_session.as_deref() != Some(session_id.as_str()) {
+            sessions += 1;
+            prev_session = Some(session_id.clone());
+        }
+        count += 1;
+        feed_unit_meta_digest(
+            &mut hasher,
+            &doc_key,
+            &text_sha256,
+            &session_id,
+            &role,
+            &title,
+        );
+    }
+    Ok((
+        count,
+        sessions,
+        crate::recall::hash::hex_lookup(&hasher.finalize()),
+    ))
+}
+
+/// The vectors unchanged skip (`IDX-04` + `W1-F5`): when the round changed
+/// nothing in the full-text index and `vectors.stamp.json` + streaming SHA-256
+/// of `vectors.bin` prove the exact indexed input generation and full payload
+/// integrity, skip deserializing rows and re-serializing the cache.
+fn vectors_unchanged_report(
+    conn: &Connection,
+    path: &Path,
+    stamp_path: &Path,
+    plan: &EmbeddingPlan,
+    started: Instant,
+) -> Option<VectorReport> {
+    let stamp: VectorsStamp = serde_json::from_slice(&std::fs::read(stamp_path).ok()?).ok()?;
+    let generation_key = live_generation_key(plan);
+    let projector_version = super::EMBEDDING_PROJECTOR_VERSION;
+    if stamp.generation_key != generation_key
+        || stamp.projector_version != projector_version
+        || stamp.dimension != plan.spec.dimension
+    {
+        return None;
+    }
+    let file_len = std::fs::metadata(path).ok()?.len();
+    if file_len != stamp.bytes || file_len == 0 {
+        return None;
+    }
+    let (count, sessions, inputs_sha256) = stream_inputs_digest(conn).ok()?;
+    if count == 0
+        || count != stamp.count
+        || sessions != stamp.sessions
+        || inputs_sha256 != stamp.inputs_sha256
+    {
+        return None;
+    }
+    // Stream the entire cache file in fixed stack chunks to verify both the
+    // header and the full payload SHA-256 without allocating row structures.
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut header_checked = false;
+    let mut total_read = 0u64;
+    let mut hasher = Sha256::new();
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        if !header_checked {
+            let (header, _cursor) = parse_header(&buf[..n]).ok()?;
+            if header.generation_key != generation_key
+                || header.quantization != VECTORS_QUANTIZATION
+                || header.projector_version != projector_version
+                || header.dimension != plan.spec.dimension as usize
+                || header.count as u64 != count
+                || header.sessions as u64 != sessions
+            {
+                return None;
+            }
+            header_checked = true;
+        }
+        hasher.update(&buf[..n]);
+        total_read += n as u64;
+    }
+    if !header_checked || total_read != file_len {
+        return None;
+    }
+    if crate::recall::hash::hex_lookup(&hasher.finalize()) != stamp.payload_sha256 {
+        return None;
+    }
+    // Emit truthful counters for the verified unchanged skip.
+    crate::cost::counter("vectors.units_read", 0);
+    crate::cost::counter("vectors.sessions_recomputed", 0);
+    crate::cost::counter("vectors.sessions_reused", sessions);
+    crate::cost::counter("vectors.rows_reused", count);
+    crate::cost::counter("vectors.embedded", 0);
+    crate::cost::counter("vectors.cache_bytes_read", total_read);
+    Some(VectorReport {
+        status: "unchanged".to_string(),
+        reason: None,
+        generation_key,
+        projector_version: projector_version.to_string(),
+        dimension: plan.spec.dimension,
+        units: count,
+        reused: count,
+        embedded: 0,
+        duration_ms: started.elapsed().as_millis() as u64,
+        bytes: file_len,
+    })
+}
+
 /// The bodies of one session, in the same order as the metadata query. Only
 /// sessions whose fingerprint changed are read.
 fn session_bodies(conn: &Connection, session_id: &str) -> rusqlite::Result<Vec<(String, String)>> {
@@ -653,6 +848,29 @@ struct PreviousCache {
     compatible: bool,
 }
 
+/// `true` when a readable sidecar stamp names a payload digest that the
+/// cached bytes on disk do not match — the file is damaged, and reuse from
+/// it is forbidden (`W1-F5`). No stamp at all is not damage (a fresh source,
+/// or one where the full-text stage never ran): the normal header checks in
+/// [`load_previous`] govern reuse in that case.
+fn stamp_declared_digest_failed(stamp_path: &Path, payload: Option<&[u8]>) -> bool {
+    let Ok(stamp_bytes) = std::fs::read(stamp_path) else {
+        return false;
+    };
+    let Ok(stamp) = serde_json::from_slice::<VectorsStamp>(&stamp_bytes) else {
+        return false;
+    };
+    // A stamp without a readable payload means the cache file vanished or
+    // cannot be read between the two probes: there is nothing to reuse
+    // either way, and the safest answer is the empty cache.
+    let Some(payload) = payload else {
+        return true;
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(payload);
+    crate::recall::hash::hex_lookup(&hasher.finalize()) != stamp.payload_sha256
+}
+
 /// Read the previous cache. A file from the previous layout contributes its rows
 /// and no session block (the upgrade round recomputes every fingerprint); a file
 /// from another generation contributes nothing.
@@ -701,13 +919,7 @@ fn load_previous(bytes: Option<&[u8]>, plan: &EmbeddingPlan) -> PreviousCache {
                 .by_input
                 .entry(input_sha256.clone())
                 .or_insert_with(|| row.clone());
-            cache.rows.insert(
-                doc_key,
-                StoredRow {
-                    input_sha256,
-                    row,
-                },
-            );
+            cache.rows.insert(doc_key, StoredRow { input_sha256, row });
         }
         Ok(())
     })();
@@ -749,11 +961,7 @@ fn serialize(
 }
 
 fn hex_from_bytes(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
+    crate::recall::hash::hex_lookup(bytes)
 }
 
 fn decode_hex(hex: &str) -> Option<Vec<u8>> {
@@ -767,6 +975,17 @@ fn decode_hex(hex: &str) -> Option<Vec<u8>> {
         out.push(((high << 4) | low) as u8);
     }
     Some(out)
+}
+
+#[cfg(test)]
+pub(crate) fn empty_bytes_for_test(plan: &EmbeddingPlan) -> Vec<u8> {
+    serialize(
+        &live_generation_key(plan),
+        plan.spec.dimension as usize,
+        &BTreeMap::new(),
+        &[],
+    )
+    .expect("empty vector cache must serialize")
 }
 
 /// Build (or refresh) one source's vector cache from its full-text index.
@@ -789,7 +1008,12 @@ fn decode_hex(hex: &str) -> Option<Vec<u8>> {
 ///    not a unit.
 /// 4. Embed only inputs that no cached row covers (content-addressed by the input
 ///    hash, across sessions).
-pub fn build(config: &RecallConfig, source: &SourceConfig, plan: &EmbeddingPlan) -> VectorReport {
+pub fn build(
+    config: &RecallConfig,
+    source: &SourceConfig,
+    plan: &EmbeddingPlan,
+    full_text_unchanged: bool,
+) -> VectorReport {
     let started = Instant::now();
     let Ok(cache_root) = super::configured_cache_root(config) else {
         return VectorReport::degraded("cache_root_missing".to_string(), plan);
@@ -798,21 +1022,48 @@ pub fn build(config: &RecallConfig, source: &SourceConfig, plan: &EmbeddingPlan)
     if state != super::IndexState::Ready {
         return VectorReport::degraded("index_not_ready".to_string(), plan);
     }
+    // `IDX-04` unchanged skip: the full-text round changed nothing, the cache
+    // file exists and its header, byte size and trailing row still describe the
+    // current narrow tables — skip reading, re-fingerprinting and re-serializing
+    // the whole cache. A file of another generation, a truncated or damaged
+    // file, or a mismatched count fails one of the checks and falls through to
+    // the full pass below (which rebuilds).
+    let vectors_file = super::vectors_path(&cache_root, &source.source_id);
+    let stamp_file = super::vectors_stamp_path(&cache_root, &source.source_id);
+    if full_text_unchanged && vectors_file.is_file() && stamp_file.is_file() {
+        if let Some(report) =
+            vectors_unchanged_report(&conn, &vectors_file, &stamp_file, plan, started)
+        {
+            crate::cost::counter("vectors.unchanged_skip", 1);
+            return report;
+        }
+    }
     // One read snapshot for both passes: the metadata pass and the body pass
     // must describe the same index even if a concurrent `index` run commits in
     // between (it waits for this read transaction).
     let snapshot = conn.unchecked_transaction().ok();
     let units = match conversation_metadata(&conn) {
         Ok(units) => units,
-        Err(error) => {
-            return VectorReport::degraded(format!("index_query_failed: {error}"), plan)
-        }
+        Err(error) => return VectorReport::degraded(format!("index_query_failed: {error}"), plan),
     };
     let mut groups = session_groups(&units);
 
     let path = super::vectors_path(&cache_root, &source.source_id);
     let previous_bytes = std::fs::read(&path).ok();
-    let mut previous = load_previous(previous_bytes.as_deref(), plan);
+    // `W1-F5` / `FIN-F13`: when the sidecar stamp names a payload digest that
+    // the file on disk does not match, `vectors.bin` is damaged — parseable
+    // rows from it are still wrong rows. The previous cache is discarded
+    // wholesale, so zero rows are reused and no fresh stamp is published for
+    // damaged bytes; the build re-embeds everything the stamp claimed.
+    let stamp_failed_digest = stamp_declared_digest_failed(&stamp_file, previous_bytes.as_deref());
+    if stamp_failed_digest {
+        crate::cost::counter("vectors.cache_digest_mismatch_discarded", 1);
+    }
+    let mut previous = if stamp_failed_digest {
+        PreviousCache::default()
+    } else {
+        load_previous(previous_bytes.as_deref(), plan)
+    };
     let previous_compatible = previous.compatible;
 
     // Decide the grain before reading anything: a session is reusable when the
@@ -859,10 +1110,8 @@ pub fn build(config: &RecallConfig, source: &SourceConfig, plan: &EmbeddingPlan)
         }
         units_read += bodies.len() as u64;
         let mut preceding_user: Option<String> = None;
-        for (offset, (unit, (doc_key, body))) in units[group.start..group.end]
-            .iter()
-            .zip(bodies)
-            .enumerate()
+        for (offset, (unit, (doc_key, body))) in
+            units[group.start..group.end].iter().zip(bodies).enumerate()
         {
             debug_assert_eq!(doc_key, unit.doc_key, "body rows stay in metadata order");
             let input = embedding_input(
@@ -997,13 +1246,42 @@ pub fn build(config: &RecallConfig, source: &SourceConfig, plan: &EmbeddingPlan)
         }
     };
     let unchanged = previous_bytes.as_deref() == Some(encoded.as_slice());
+    let directory = super::sanitize_source_id(&source.source_id);
     if !unchanged {
         // The write goes through `cache_store`, the only writer outside
         // `src/recall` that a cache build is allowed to use.
-        let directory = super::sanitize_source_id(&source.source_id);
         let components = [super::LIVE_DIR, directory.as_str(), super::VECTORS_FILENAME];
         if let Err(error) = crate::cache_store::write_atomic(&cache_root, &components, &encoded) {
             return VectorReport::degraded(format!("vectors_write_failed: {error}"), plan);
+        }
+    }
+    // Persist the sidecar digest only after a clean, non-degraded publish so
+    // the unchanged fast path validates both input generation and full payload
+    // bytes (`W1-F5`).
+    let stamp = VectorsStamp {
+        generation_key: live_generation_key(plan),
+        projector_version: super::EMBEDDING_PROJECTOR_VERSION.to_string(),
+        dimension: plan.spec.dimension,
+        count: rows.len() as u64,
+        sessions: sessions.len() as u64,
+        bytes: encoded.len() as u64,
+        inputs_sha256: inputs_digest_from_units(&units),
+        payload_sha256: sha256_hex(&encoded),
+    };
+    let stamp_needs_write = !unchanged
+        || std::fs::read(&stamp_file)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<VectorsStamp>(&bytes).ok())
+            .as_ref()
+            != Some(&stamp);
+    if stamp_needs_write {
+        if let Ok(stamp_bytes) = serde_json::to_vec(&stamp) {
+            let stamp_components = [
+                super::LIVE_DIR,
+                directory.as_str(),
+                super::VECTORS_STAMP_FILENAME,
+            ];
+            let _ = crate::cache_store::write_atomic(&cache_root, &stamp_components, &stamp_bytes);
         }
     }
 
@@ -1035,14 +1313,14 @@ mod tests {
 
     #[test]
     fn embedding_input_carries_title_and_the_preceding_user_turn() {
-        let user = embedding_input(ROLE_USER, "会话标题", Some("ignored for users"), "本单元正文");
-        assert_eq!(user, "会话标题\n本单元正文");
-        let assistant = embedding_input(
-            ROLE_ASSISTANT,
+        let user = embedding_input(
+            ROLE_USER,
             "会话标题",
-            Some("第一问"),
+            Some("ignored for users"),
             "本单元正文",
         );
+        assert_eq!(user, "会话标题\n本单元正文");
+        let assistant = embedding_input(ROLE_ASSISTANT, "会话标题", Some("第一问"), "本单元正文");
         assert_eq!(assistant, "会话标题\n第一问\n本单元正文");
         // No preceding user turn yet: title + body, never a dangling separator.
         let orphan = embedding_input(ROLE_ASSISTANT, "会话标题", None, "本单元正文");
@@ -1066,9 +1344,11 @@ mod tests {
         let input = embedding_input(ROLE_ASSISTANT, "标题", Some("问"), &body);
         assert_eq!(input.chars().count(), EMBED_INPUT_MAX_CHARS);
         assert!(input.len() <= 65_536);
-        assert!(input.starts_with("标题
+        assert!(input.starts_with(
+            "标题
 问
-长"));
+长"
+        ));
     }
 
     #[test]

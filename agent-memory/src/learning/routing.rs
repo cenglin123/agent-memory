@@ -160,6 +160,13 @@ fn gate_item<'a>(
     list: &str,
     index: usize,
 ) -> Option<&'a super::gate::GateItem> {
+    // `GateReport::items` is emitted in list order (all `evidence`, then all
+    // `contradicting_evidence`), so the per-item lookup is a direct index on
+    // the hot evidence path instead of an O(E) scan. The `list` guard keeps
+    // the result identical even if that emission order ever changes.
+    if list == super::gate::LIST_EVIDENCE {
+        return gate.items.get(index).filter(|item| item.list == list);
+    }
     gate.items
         .iter()
         .find(|item| item.list == list && item.index == index)
@@ -615,7 +622,10 @@ pub fn evaluate_with_qualification(
         match qualification.state.as_str() {
             super::qualify::STATE_REJECTED => {
                 verdict = VERDICT_REJECTED;
-                if !blocking.iter().any(|code| code == BLOCKED_QUALIFICATION_REJECTED) {
+                if !blocking
+                    .iter()
+                    .any(|code| code == BLOCKED_QUALIFICATION_REJECTED)
+                {
                     blocking.insert(0, BLOCKED_QUALIFICATION_REJECTED.to_string());
                 }
                 requirements.insert(
@@ -637,7 +647,10 @@ pub fn evaluate_with_qualification(
             }
             super::qualify::STATE_DEFERRED => {
                 verdict = VERDICT_DEFERRED;
-                if !blocking.iter().any(|code| code == BLOCKED_QUALIFICATION_DEFERRED) {
+                if !blocking
+                    .iter()
+                    .any(|code| code == BLOCKED_QUALIFICATION_DEFERRED)
+                {
                     blocking.insert(0, BLOCKED_QUALIFICATION_DEFERRED.to_string());
                 }
                 requirements.insert(

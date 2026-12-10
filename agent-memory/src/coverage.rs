@@ -264,8 +264,33 @@ impl Archive {
         // Attachment lifetime counters, derived from the committed manifests.
         let mut attachment_by_source: BTreeMap<String, (String, AttachmentCounts, u64, u64)> =
             BTreeMap::new();
+        // Per-source capture summaries, built in the same single pass (COV-01):
+        // `source_captures` used to re-list and re-scan the whole manifest set
+        // per source (O(S × M)); one pass makes it O(S + M).
+        let mut captures_by_source: BTreeMap<String, Vec<CaptureSummary>> = BTreeMap::new();
+        // Object sha -> decoded byte size, for the storage projection (COV-01):
+        // reused below instead of a second manifest walk inside
+        // `storage_stats`.
+        let mut referenced: BTreeMap<String, u64> = BTreeMap::new();
         for manifest in manifests.iter() {
+            // The storage projection counts every committed object reference,
+            // attachment carriers included (same set `storage_stats` walked).
+            for obj in &manifest.objects {
+                referenced.entry(obj.sha256.clone()).or_insert(obj.bytes);
+            }
             if manifest.source.kind != ATTACHMENT_SOURCE_KIND {
+                captures_by_source
+                    .entry(manifest.source.path.clone())
+                    .or_default()
+                    .push(CaptureSummary {
+                        capture_id: manifest.capture_id.clone(),
+                        captured_at_ms: manifest.captured_at_ms,
+                        capture_reason: manifest.source.capture_reason.clone(),
+                        generation: manifest.source.generation,
+                        range_start: manifest.source.range_start,
+                        records: manifest.records.len() as u64,
+                        bytes: manifest.objects.iter().map(|o| o.bytes).sum(),
+                    });
                 continue;
             }
             let slot = attachment_by_source
@@ -313,13 +338,12 @@ impl Archive {
         let mut anomalies = Vec::new();
         let mut ok = true;
 
-        let mut keys: std::collections::BTreeSet<String> =
-            state.sources.keys().cloned().collect();
+        let mut keys: std::collections::BTreeSet<String> = state.sources.keys().cloned().collect();
         keys.extend(attachment_by_source.keys().cloned());
 
         for path in keys {
             let entry = state.sources.get(&path).cloned().unwrap_or_default();
-            let captures = self.source_captures(&path)?;
+            let captures = captures_by_source.remove(&path).unwrap_or_default();
             let watermark = entry.watermark.as_ref();
             let watermark_len = watermark.map(|w| w.len).unwrap_or(0);
             let observed_len = entry
@@ -393,9 +417,8 @@ impl Archive {
                     }
                 };
                 totals.attachments.add(total);
-                totals.attachment_bytes_total = totals
-                    .attachment_bytes_total
-                    .saturating_add(*bytes);
+                totals.attachment_bytes_total =
+                    totals.attachment_bytes_total.saturating_add(*bytes);
                 if last.last_run.rejected() > 0 || !last.anomalies.is_empty() {
                     // Current-view health: only the most recent attachment run.
                     ok = false;
@@ -437,9 +460,7 @@ impl Archive {
             }
             if attachments
                 .as_ref()
-                .map(|coverage| {
-                    coverage.total.missing > 0 || coverage.total.source_missing > 0
-                })
+                .map(|coverage| coverage.total.missing > 0 || coverage.total.source_missing > 0)
                 .unwrap_or(false)
             {
                 categories.push(CATEGORY_ATTACHMENT_MISSING.to_string());
@@ -469,12 +490,12 @@ impl Archive {
                     excluded_tables: sqlite
                         .excluded_tables
                         .iter()
-                        .map(|(table, row_count)| {
-                            crate::capture_sqlite::SqliteExcludedTable {
+                        .map(
+                            |(table, row_count)| crate::capture_sqlite::SqliteExcludedTable {
                                 table: table.clone(),
                                 row_count: *row_count,
-                            }
-                        })
+                            },
+                        )
                         .collect(),
                     unfiltered_tables: sqlite.unfiltered_tables.clone(),
                     last_verify_at_ms: sqlite.last_verify_at_ms,
@@ -503,20 +524,18 @@ impl Archive {
                         .to_string(),
                 }
             });
-            let observation = if watermark.is_some() || entry.sqlite.is_some() || !captures.is_empty()
-            {
-                Some(observation_window(&entry, &captures))
-            } else {
-                None
-            };
+            let observation =
+                if watermark.is_some() || entry.sqlite.is_some() || !captures.is_empty() {
+                    Some(observation_window(&entry, &captures))
+                } else {
+                    None
+                };
             sources.push(SourceCoverage {
                 source: path.clone(),
                 provider,
                 status,
                 change: entry.change.clone(),
-                generation: watermark
-                    .map(|w| w.generation)
-                    .unwrap_or(entry.generation),
+                generation: watermark.map(|w| w.generation).unwrap_or(entry.generation),
                 offset: watermark.map(|w| w.offset).unwrap_or(0),
                 line: watermark.map(|w| w.line).unwrap_or(0),
                 records_committed: watermark.map(|w| w.records).unwrap_or(0),
@@ -550,7 +569,7 @@ impl Archive {
             scrub: None,
             derived: None,
             derived_identity: Some(crate::replay::ReplayIdentity::current()),
-            storage: self.storage_stats()?,
+            storage: self.storage_stats_with(&referenced)?,
         })
     }
 }

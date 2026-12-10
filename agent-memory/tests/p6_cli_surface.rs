@@ -68,13 +68,21 @@ fn bare_invocation_stays_a_usage_error() {
     let out = cli().output().unwrap();
     assert_eq!(out.status.code(), Some(2), "usage errors keep exit code 2");
     let stderr = String::from_utf8(out.stderr).unwrap();
-    assert!(stderr.contains("\"ok\":false"), "usage error is JSON on stderr: {stderr}");
-    assert!(out.stdout.is_empty(), "usage error writes nothing to stdout");
+    assert!(
+        stderr.contains("\"ok\":false"),
+        "usage error is JSON on stderr: {stderr}"
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "usage error writes nothing to stdout"
+    );
 }
 
 #[test]
 fn unknown_command_stays_a_usage_error() {
     let out = cli().arg("no-such-command").output().unwrap();
     assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8(out.stderr).unwrap().contains("usage: agent-memory"));
+    assert!(String::from_utf8(out.stderr)
+        .unwrap()
+        .contains("usage: agent-memory"));
 }

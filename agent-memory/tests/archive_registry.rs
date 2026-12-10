@@ -95,7 +95,8 @@ fn dsh_header(id: &str) -> String {
 }
 
 fn dsh_event(kind: &str, seq: u64, data: Value) -> String {
-    json!({"type": kind, "seq": seq, "time": 1_782_000_000_000i64 + seq as i64, "data": data}).to_string()
+    json!({"type": kind, "seq": seq, "time": 1_782_000_000_000i64 + seq as i64, "data": data})
+        .to_string()
 }
 
 struct World {
@@ -129,11 +130,14 @@ fn build_world(name: &str) -> World {
         &claude_zero,
         &[
             json!({"type": "mode", "mode": "plan",
-                   "sessionId": "00000000-1111-4111-8111-111111111111"}).to_string(),
+                   "sessionId": "00000000-1111-4111-8111-111111111111"})
+            .to_string(),
             json!({"type": "permission-mode", "permissionMode": "accept",
-                   "sessionId": "00000000-1111-4111-8111-111111111111"}).to_string(),
+                   "sessionId": "00000000-1111-4111-8111-111111111111"})
+            .to_string(),
             json!({"type": "system", "subtype": "init",
-                   "sessionId": "00000000-1111-4111-8111-111111111111"}).to_string(),
+                   "sessionId": "00000000-1111-4111-8111-111111111111"})
+            .to_string(),
         ],
     );
     let claude_content = project.join("00000000-2222-4222-8222-222222222222.jsonl");
@@ -184,7 +188,9 @@ fn build_world(name: &str) -> World {
             dsh_event("agent-preset/selected", 2, json!({"preset": "default"})),
         ],
     );
-    let dsh_content = dsh_project.join("session-content").join("session.jsonl.zstd");
+    let dsh_content = dsh_project
+        .join("session-content")
+        .join("session.jsonl.zstd");
     write_dsh_log(
         &dsh_content,
         &[
@@ -293,7 +299,10 @@ impl World {
     }
 
     fn index_db(&self, source_id: &str) -> PathBuf {
-        self.cache_root.join("live").join(source_id).join("fts.sqlite")
+        self.cache_root
+            .join("live")
+            .join(source_id)
+            .join("fts.sqlite")
     }
 
     fn registry(&self, source_id: &str) -> Vec<RegistryRow> {
@@ -402,11 +411,14 @@ fn zero_row_sessions_are_registered_and_skipped_on_the_next_run() {
         assert_eq!(archive_of(report)["status"], "ok", "{source_id}");
         assert_eq!(archive_of(report)["added"], 2, "{source_id}: {report}");
         assert_eq!(
-            archive_of(report)["skipped_registered_empty"], 0,
+            archive_of(report)["skipped_registered_empty"],
+            0,
             "{source_id}"
         );
         assert!(
-            World::phases(report).iter().any(|phase| phase == "archive_carrier_rebuild"),
+            World::phases(report)
+                .iter()
+                .any(|phase| phase == "archive_carrier_rebuild"),
             "{source_id} rebuilt a carrier: {report}"
         );
     }
@@ -423,7 +435,8 @@ fn zero_row_sessions_are_registered_and_skipped_on_the_next_run() {
         let report = world.report(&reports, source_id);
         assert_eq!(archive_of(report)["added"], 0, "{source_id}: {report}");
         assert_eq!(
-            archive_of(report)["skipped_registered_empty"], 1,
+            archive_of(report)["skipped_registered_empty"],
+            1,
             "{source_id}: {report}"
         );
         assert!(
@@ -433,7 +446,11 @@ fn zero_row_sessions_are_registered_and_skipped_on_the_next_run() {
             "{source_id} must not re-decompress the carrier: {report}"
         );
         let entry = world.registry_row(source_id, zero_session);
-        assert_eq!(entry.rule_version.as_deref(), Some("fallback-1"), "{source_id}");
+        assert_eq!(
+            entry.rule_version.as_deref(),
+            Some("fallback-1"),
+            "{source_id}"
+        );
         assert_eq!(
             entry.projected_units,
             Some(0),
@@ -454,13 +471,19 @@ fn zero_row_sessions_are_registered_and_skipped_on_the_next_run() {
         // The report counts the empty carrier by reason and keeps the
         // duplicate-origin invariant at zero.
         assert_eq!(archive_of(report)["status"], "ok", "{source_id}");
-        assert_eq!(archive_of(report)["empty_carriers"], 1, "{source_id}: {report}");
         assert_eq!(
-            archive_of(report)["unretrievable"]["empty_carrier"], 1,
+            archive_of(report)["empty_carriers"],
+            1,
             "{source_id}: {report}"
         );
         assert_eq!(
-            archive_of(report)["duplicate_sessions"], 0,
+            archive_of(report)["unretrievable"]["empty_carrier"],
+            1,
+            "{source_id}: {report}"
+        );
+        assert_eq!(
+            archive_of(report)["duplicate_sessions"],
+            0,
             "{source_id}: {report}"
         );
     }
@@ -478,14 +501,15 @@ fn lost_archive_rows_are_rebuilt_while_empty_sessions_stay_skipped() {
     world.remove_content_sessions();
     world.index(&config, None, false);
 
-    world.drop_archive_rows(
-        "claude_code",
-        "00000000-2222-4222-8222-222222222222",
-    );
+    world.drop_archive_rows("claude_code", "00000000-2222-4222-8222-222222222222");
     let reports = world.index(&config, Some("claude_code"), false);
     let report = world.report(&reports, "claude_code");
     assert_eq!(archive_of(report)["added"], 1, "{report}");
-    assert_eq!(archive_of(report)["skipped_registered_empty"], 1, "{report}");
+    assert_eq!(
+        archive_of(report)["skipped_registered_empty"],
+        1,
+        "{report}"
+    );
     assert!(
         World::phases(report)
             .iter()
@@ -535,7 +559,11 @@ fn legacy_registration_rows_are_processed_once_and_completed() {
     // Only the session whose registration is NULL is re-projected; the other
     // (current version, rows present) is left alone.
     assert_eq!(archive_of(report)["added"], 1, "{report}");
-    assert_eq!(archive_of(report)["skipped_registered_empty"], 0, "{report}");
+    assert_eq!(
+        archive_of(report)["skipped_registered_empty"],
+        0,
+        "{report}"
+    );
 
     let zero = world.registry_row("codex", "zero-codex");
     assert_eq!(zero.rule_version.as_deref(), Some("fallback-1"), "{zero:?}");
@@ -551,7 +579,11 @@ fn legacy_registration_rows_are_processed_once_and_completed() {
     let reports = world.index(&config, Some("codex"), false);
     let report = world.report(&reports, "codex");
     assert_eq!(archive_of(report)["added"], 0, "{report}");
-    assert_eq!(archive_of(report)["skipped_registered_empty"], 1, "{report}");
+    assert_eq!(
+        archive_of(report)["skipped_registered_empty"],
+        1,
+        "{report}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -575,7 +607,11 @@ fn a_full_rebuild_processes_empty_sessions_once_more() {
     let reports = world.index(&config, Some("dsh"), false);
     let report = world.report(&reports, "dsh");
     assert_eq!(archive_of(report)["added"], 0, "{report}");
-    assert_eq!(archive_of(report)["skipped_registered_empty"], 1, "{report}");
+    assert_eq!(
+        archive_of(report)["skipped_registered_empty"],
+        1,
+        "{report}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -612,7 +648,8 @@ fn a_new_claude_carrier_version_rebuilds_the_empty_registration() {
             .join("00000000-1111-4111-8111-111111111111.jsonl"),
         &[
             json!({"type": "mode", "mode": "plan",
-                   "sessionId": "00000000-1111-4111-8111-111111111111"}).to_string(),
+                   "sessionId": "00000000-1111-4111-8111-111111111111"})
+            .to_string(),
             claude_line(
                 "00000000-1111-4111-8111-111111111111",
                 "u-late",
@@ -669,7 +706,11 @@ fn a_new_opencode_carrier_version_rebuilds_the_empty_registration() {
     let reports = world.index(&config, Some("opencode"), false);
     let report = world.report(&reports, "opencode");
     assert_eq!(archive_of(report)["archive_only_sessions"], 1, "{report}");
-    assert_eq!(archive_of(report)["skipped_registered_empty"], 0, "{report}");
+    assert_eq!(
+        archive_of(report)["skipped_registered_empty"],
+        0,
+        "{report}"
+    );
     let before = world.registry_row("opencode", "zero-oc");
     assert_eq!(before.projected_units, Some(0), "{before:?}");
 
@@ -686,17 +727,18 @@ fn a_new_opencode_carrier_version_rebuilds_the_empty_registration() {
         conn.execute(
             "INSERT INTO session_message (id, session_id, seq, type, time_created, data) \
              VALUES ('sm-late', 'zero-oc', 1, 'user', 5, ?1)",
-            rusqlite::params![
-                json!({"text": "late opencode needle carrier"}).to_string()
-            ],
+            rusqlite::params![json!({"text": "late opencode needle carrier"}).to_string()],
         )
         .expect("insert message");
     }
     world.capture(&config);
     {
         let conn = rusqlite::Connection::open(&world.opencode_db).expect("opencode db");
-        conn.execute("DELETE FROM session_message WHERE session_id = 'zero-oc'", [])
-            .expect("delete live message");
+        conn.execute(
+            "DELETE FROM session_message WHERE session_id = 'zero-oc'",
+            [],
+        )
+        .expect("delete live message");
         conn.execute("DELETE FROM session_v2 WHERE id = 'zero-oc'", [])
             .expect("delete live session");
     }
@@ -799,7 +841,10 @@ fn live_sessions_with_content_are_never_registered_as_archive_only() {
         assert_eq!(archive_of(report)["added"], 1, "{report}");
         let registry = world.registry(source_id);
         assert_eq!(registry.len(), 1, "{source_id}: {registry:?}");
-        assert_eq!(registry[0].session_id, zero_session, "{source_id}: {registry:?}");
+        assert_eq!(
+            registry[0].session_id, zero_session,
+            "{source_id}: {registry:?}"
+        );
         assert_eq!(
             registry[0].projected_units,
             Some(0),
@@ -812,7 +857,8 @@ fn live_sessions_with_content_are_never_registered_as_archive_only() {
         let report = world.report(&reports, source_id);
         assert_eq!(archive_of(report)["added"], 0, "{report}");
         assert_eq!(
-            archive_of(report)["skipped_registered_empty"], 1,
+            archive_of(report)["skipped_registered_empty"],
+            1,
             "{report}"
         );
     }
@@ -1063,10 +1109,15 @@ fn repeated_archive_projection_never_duplicates_rows() {
         for source_id in ["claude_code", "codex", "dsh", "opencode"] {
             let report = world.report(&reports, source_id);
             assert_eq!(
-                archive_of(report)["duplicate_sessions"], 0,
+                archive_of(report)["duplicate_sessions"],
+                0,
                 "{source_id} round {round}: {report}"
             );
-            assert_eq!(archive_of(report)["status"], "ok", "{source_id} round {round}");
+            assert_eq!(
+                archive_of(report)["status"],
+                "ok",
+                "{source_id} round {round}"
+            );
         }
     }
 
@@ -1191,8 +1242,9 @@ fn archive_sessions_gains_the_reason_column_in_place() {
         Some("empty_carrier"),
         "a zero-row legacy registration is labelled by the in-place migration"
     );
-    assert_eq!(reason("s-real"), None, "a non-empty registration stays unlabelled");
+    assert_eq!(
+        reason("s-real"),
+        None,
+        "a non-empty registration stays unlabelled"
+    );
 }
-
-
-

@@ -106,10 +106,11 @@
 `agent-memory surface --json` 为准，不要手写。三层名字不同：MCP 线上名是
 裸名 `memory_recent`（`tools/list` 的 `name`，`tools/call` 直接用它；
 `mcp__agent-memory__memory_recent` 会返回 `-32601`）、宿主注册名是
-`mcp__agent-memory__memory_recent`（Hermes/Claude 的注册形式）、宿主代码
-执行是 `tools["agent-memory"].memory_recent`；裸 `tools.memory_recent` 是
-宿主层错误，不会发到服务端。`memory_read` 只接受 `ref`；把 `session_id` 当
-`ref` 会被拒绝并提示先用 `memory_search` / `memory_recent` 取 ref。
+`mcp__agent-memory__memory_recent`（Hermes/Claude 的注册形式）；宿主代码的
+正确执行是 `tools["agent-memory"].memory_recent`。
+[WRONG] 裸 `tools.memory_recent` 是宿主层错误，不会发到服务端。
+`memory_read` 只接受 `ref`。
+把 `session_id` 当 `ref` 会被拒绝并提示先用 `memory_search` / `memory_recent` 取 ref。
 `INDEX_REQUIRED` 会给出 `agent-memory index --config <recall.json>
 --source <id>` 的三种形式：`command_args`（argv 数组，直接 exec）、
 `command_ps`（PowerShell 单引号，ASCII `'` 与弯单引号 `‘’` 双写，

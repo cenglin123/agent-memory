@@ -1,7 +1,9 @@
 //! SQLite V1 (`session` / `message` / `part`) reader.
 
 use crate::recall::contract::SCHEMA_SQLITE_V1;
-use crate::recall::port::model::{map_sqlite_error, Health, PartData, PartRecord, PortError, SessionMeta};
+use crate::recall::port::model::{
+    map_sqlite_error, Health, PartData, PartRecord, PortError, SessionMeta,
+};
 use crate::recall::port::probe::{open_readonly, require_v1};
 use crate::recall::refs::Locator;
 use rusqlite::types::ValueRef;
@@ -17,18 +19,21 @@ impl V1Reader {
     pub fn open(path: &Path, db_rel_path: &str) -> Result<Self, PortError> {
         let conn = open_readonly(path)?;
         require_v1(&conn)?;
-        Ok(V1Reader {
+        Ok(Self::from_connection(conn, db_rel_path))
+    }
+
+    /// Build from an already-opened, already-probed connection.
+    pub fn from_connection(conn: Connection, db_rel_path: &str) -> Self {
+        V1Reader {
             conn,
             db_rel_path: db_rel_path.to_string(),
-        })
+        }
     }
 
     pub fn sessions(&self) -> Result<Vec<SessionMeta>, PortError> {
         let mut statement = self
             .conn
-            .prepare(
-                "SELECT id, title, parent_id, time_created, time_updated FROM session",
-            )
+            .prepare("SELECT id, title, parent_id, time_created, time_updated FROM session")
             .map_err(map_sqlite_error)?;
         let rows = statement
             .query_map([], |row| {
@@ -64,10 +69,34 @@ impl V1Reader {
         max_object_bytes: u64,
         health: &mut Health,
     ) -> Result<Vec<PartRecord>, PortError> {
+        Self::parts_for_session_on(
+            &self.conn,
+            &self.db_rel_path,
+            session_id,
+            max_object_bytes,
+            health,
+        )
+    }
+
+    /// [`V1Reader::parts_for_session`] over a caller-owned connection: the
+    /// shared single-connection path of `index_v1_session_rows` (`FIN-F06`)
+    /// reads the part rows through the same connection — and therefore the
+    /// same read transaction — as the session info and the message roles.
+    pub fn parts_for_session_on(
+        conn: &Connection,
+        db_rel_path: &str,
+        session_id: &str,
+        max_object_bytes: u64,
+        health: &mut Health,
+    ) -> Result<Vec<PartRecord>, PortError> {
+        // The byte budget feeds SQLite `length(data) > ?` comparisons, which
+        // are `i64`: a `u64` ceiling past `i64::MAX` would wrap negative and
+        // read as "everything is oversize". Clamp instead of wrapping
+        // (`FIN-F16`).
+        let max_object_bytes = i64::try_from(max_object_bytes).unwrap_or(i64::MAX);
         // Count oversize parts without fetching their `data` column, then read
         // only the parts that fit the byte budget.
-        let oversize: i64 = self
-            .conn
+        let oversize: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM part WHERE session_id = ?1 \
                  AND data IS NOT NULL AND length(data) > ?2",
@@ -79,8 +108,7 @@ impl V1Reader {
             health.note_oversize();
         }
 
-        let mut statement = self
-            .conn
+        let mut statement = conn
             .prepare(
                 "SELECT p.id, p.message_id, p.session_id, p.time_created, p.data, m.data \
                  FROM part p LEFT JOIN message m ON m.id = p.message_id \
@@ -123,7 +151,7 @@ impl V1Reader {
                     health.record(raw_len);
                     parts.push(PartRecord {
                         locator: Locator::v1(session_id, &message_id, &part_id),
-                        rel_path: self.db_rel_path.clone(),
+                        rel_path: db_rel_path.to_string(),
                         schema_gen: SCHEMA_SQLITE_V1,
                         data: PartData::Block(value),
                         message_type: message_type.clone(),
@@ -169,10 +197,9 @@ impl V1Reader {
             ))),
             Some(row) => {
                 let (time_created, bytes) = row.map_err(map_sqlite_error)?;
-                let value: serde_json::Value =
-                    serde_json::from_slice(&bytes).map_err(|err| {
-                        PortError::Corrupt(format!("part {part_id} data is not JSON: {err}"))
-                    })?;
+                let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|err| {
+                    PortError::Corrupt(format!("part {part_id} data is not JSON: {err}"))
+                })?;
                 Ok(PartRecord {
                     locator: Locator::v1(session_id, message_id, part_id),
                     rel_path: self.db_rel_path.clone(),
@@ -196,4 +223,3 @@ fn raw_bytes(value: ValueRef<'_>) -> &[u8] {
         _ => &[],
     }
 }
-

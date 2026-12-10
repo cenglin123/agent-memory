@@ -264,24 +264,23 @@ fn a_record_that_only_lives_in_the_journal_passes_the_gate() {
     fixture.capture_claude(&[PLAIN_USER, PLAIN_SECOND_USER]);
     let sha = hex_sha256(PLAIN_SECOND_USER.as_bytes());
 
-    let canonical = std::fs::read_to_string(
-        fixture.temp.path().join("state").join("records.json"),
-    )
-    .expect("canonical ledger");
+    let canonical = std::fs::read_to_string(fixture.temp.path().join("state").join("records.json"))
+        .expect("canonical ledger");
     assert!(
         !canonical.contains(&sha),
         "the fixture record must live in the journal only"
     );
-    let journal = std::fs::read_to_string(
-        fixture.temp.path().join("state").join("records.jsonl"),
-    )
-    .expect("journal");
+    let journal = std::fs::read_to_string(fixture.temp.path().join("state").join("records.jsonl"))
+        .expect("journal");
     assert!(journal.contains(&sha), "the record is in the journal");
 
     let report = run_gate(&fixture, vec![evidence(&sha, OWNER_STATEMENT)], Vec::new());
     assert!(report.ok, "report: {report:?}");
     assert_eq!(report.counts.passed, 1);
-    assert_eq!(report.items[0].facts.provider.as_deref(), Some(CLAUDE_PROVIDER));
+    assert_eq!(
+        report.items[0].facts.provider.as_deref(),
+        Some(CLAUDE_PROVIDER)
+    );
     assert_eq!(report.items[0].facts.record_type.as_deref(), Some("user"));
 }
 

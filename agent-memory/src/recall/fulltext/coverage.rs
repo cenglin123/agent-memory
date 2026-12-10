@@ -14,9 +14,7 @@
 //! is read, and every failure only omits the block — coverage never changes a
 //! query's status or exit code.
 
-use super::{
-    file_stamp, index_path, rfc3339, sanitize_source_id, IndexMeta, LIVE_DIR, VECTORS_FILENAME,
-};
+use super::{file_stamp, rfc3339, sanitize_source_id, IndexMeta, LIVE_DIR, VECTORS_FILENAME};
 use crate::recall::config::{RecallConfig, SourceConfig, SourceKind};
 use crate::recall::semantic::embed::EmbeddingPlan;
 use rusqlite::Connection;
@@ -30,36 +28,41 @@ use std::path::{Path, PathBuf};
 /// a stale index still has useful coverage numbers, and the source status
 /// already names the stale reason.
 pub fn source_coverage(config: &RecallConfig, source: &SourceConfig) -> Option<Value> {
-    let cache_root = super::configured_cache_root(config).ok()?;
-    let path = index_path(&cache_root, &source.source_id);
-    let conn = open_index(&path)?;
-    let meta = IndexMeta::load(&conn).ok().flatten()?;
+    let opened = super::open_for_query_handle(config, source).ok()?;
+    let plan = EmbeddingPlan::from_config(config);
+    source_coverage_with_open(source, &opened, plan.as_ref())
+}
+
+/// [`source_coverage`] for a query that already holds the index handle. The
+/// identity check matches the historical one (schema/projector staleness still
+/// gets coverage); `plan` is the already-resolved embedding plan.
+pub fn source_coverage_with_open(
+    source: &SourceConfig,
+    opened: &super::OpenedIndex,
+    plan: Option<&EmbeddingPlan>,
+) -> Option<Value> {
+    let meta = &opened.meta;
     if meta.source_id != source.source_id || meta.source_root != source.root {
         return None;
     }
     if meta.source_kind != source.kind.as_str() {
         return None;
     }
-    Some(coverage_block(config, &cache_root, source, &conn, &meta))
-}
-
-fn open_index(path: &Path) -> Option<Connection> {
-    if !path.is_file() {
-        return None;
-    }
-    let flags =
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    #[cfg(feature = "test-hooks")]
-    crate::recall::test_hooks::increment("cache_open");
-    Connection::open_with_flags(path, flags).ok()
+    Some(coverage_block(
+        &opened.cache_root,
+        source,
+        &opened.conn,
+        meta,
+        plan,
+    ))
 }
 
 fn coverage_block(
-    config: &RecallConfig,
     cache_root: &Path,
     source: &SourceConfig,
     conn: &Connection,
     meta: &IndexMeta,
+    plan: Option<&EmbeddingPlan>,
 ) -> Value {
     let mut block = Map::new();
     if let Some(indexed_at) = rfc3339(meta.built_at_ms) {
@@ -80,12 +83,12 @@ fn coverage_block(
         )
         .unwrap_or(0);
     block.insert("sessions".into(), json!(sessions));
-    let vectors = EmbeddingPlan::from_config(config).and_then(|plan| {
+    let vectors = plan.and_then(|plan| {
         let path = cache_root
             .join(LIVE_DIR)
             .join(sanitize_source_id(&source.source_id))
             .join(VECTORS_FILENAME);
-        super::vectors::cached_units(&path, &plan)
+        super::vectors::cached_units(&path, plan)
     });
     block.insert(
         "vectors".into(),
@@ -179,9 +182,11 @@ fn jsonl_stale_since(source: &SourceConfig, meta: &IndexMeta) -> Option<i64> {
         }
     };
     let mut newest: Option<i64> = None;
-    let mut seen: Vec<String> = Vec::new();
+    let mut matched_recorded: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for (rel_path, path) in &files {
-        seen.push(rel_path.clone());
+        if watermark.files.contains_key(rel_path) {
+            matched_recorded.insert(rel_path.as_str());
+        }
         let Some((size, mtime_ns)) = file_stamp(path) else {
             continue;
         };
@@ -195,7 +200,7 @@ fn jsonl_stale_since(source: &SourceConfig, meta: &IndexMeta) -> Option<i64> {
     }
     // A file that disappeared makes the index stale too, but it has no mtime:
     // the index itself is the newest evidence of that state.
-    let deleted = watermark.files.keys().any(|rel| !seen.contains(rel));
+    let deleted = matched_recorded.len() < watermark.files.len();
     if deleted {
         newest = Some(newest.unwrap_or(0).max(meta.built_at_ms));
     }
@@ -209,9 +214,11 @@ fn dsh_stale_since(source: &SourceConfig, meta: &IndexMeta) -> Option<i64> {
         serde_json::from_value::<super::watermark::DshWatermark>(meta.watermark.clone()).ok()?;
     let inventory = crate::recall::providers::dsh::inventory(Path::new(&source.root)).ok()?;
     let mut newest: Option<i64> = None;
-    let mut seen: Vec<String> = Vec::new();
+    let mut matched_recorded: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for session in &inventory.sessions {
-        seen.push(session.rel_dir.clone());
+        if watermark.files.contains_key(&session.rel_dir) {
+            matched_recorded.insert(session.rel_dir.as_str());
+        }
         let Some((size, mtime_ns)) = file_stamp(&session.path) else {
             continue;
         };
@@ -225,7 +232,7 @@ fn dsh_stale_since(source: &SourceConfig, meta: &IndexMeta) -> Option<i64> {
             newest = Some(newest.unwrap_or(0).max(ms_from_ns(mtime_ns)));
         }
     }
-    let deleted = watermark.files.keys().any(|rel| !seen.contains(rel));
+    let deleted = matched_recorded.len() < watermark.files.len();
     if deleted {
         newest = Some(newest.unwrap_or(0).max(meta.built_at_ms));
     }
@@ -246,7 +253,7 @@ fn files_stale_since(source: &SourceConfig, meta: &IndexMeta) -> Option<i64> {
     let root = Path::new(&source.root);
     let entries = std::fs::read_dir(root).ok()?;
     let mut newest: Option<i64> = None;
-    let mut seen: Vec<String> = Vec::new();
+    let mut matched_recorded: std::collections::HashSet<String> = std::collections::HashSet::new();
     for entry in entries.flatten() {
         let Ok(file_type) = entry.file_type() else {
             continue;
@@ -260,7 +267,9 @@ fn files_stale_since(source: &SourceConfig, meta: &IndexMeta) -> Option<i64> {
         if name.starts_with('.') || !super::build::device_pattern().is_match(&name) {
             continue;
         }
-        seen.push(name.clone());
+        if watermark.files.contains_key(&name) {
+            matched_recorded.insert(name.clone());
+        }
         let Some((size, mtime_ns)) = file_stamp(&entry.path()) else {
             continue;
         };
@@ -272,7 +281,7 @@ fn files_stale_since(source: &SourceConfig, meta: &IndexMeta) -> Option<i64> {
             newest = Some(newest.unwrap_or(0).max(ms_from_ns(mtime_ns)));
         }
     }
-    let deleted = watermark.files.keys().any(|name| !seen.contains(name));
+    let deleted = matched_recorded.len() < watermark.files.len();
     if deleted {
         newest = Some(newest.unwrap_or(0).max(meta.built_at_ms));
     }

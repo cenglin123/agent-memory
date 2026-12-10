@@ -43,9 +43,7 @@
 //! and decoy counterparts.
 
 pub mod archive;
-mod path_spelling;
 pub mod attachment;
-pub mod evidence;
 pub mod audit_scan;
 pub mod cache_store;
 pub mod call_surface;
@@ -54,27 +52,32 @@ pub mod capture_all;
 pub mod capture_dsh;
 pub mod capture_jsonl;
 pub mod capture_sqlite;
-pub mod config;
-pub mod cost;
-pub mod coverage;
 pub mod codex_rollout_file;
 pub(crate) mod codex_state_db;
 pub mod compact;
+pub mod config;
+pub mod cost;
+pub mod coverage;
 pub mod error;
 pub mod eval_pause;
+pub mod evidence;
 pub mod gate;
 pub mod grounding;
+mod index_lock;
 pub mod learning;
 pub mod mcp;
+pub mod mcp_runtime;
 pub mod model;
+pub(crate) mod parallel;
+mod path_spelling;
 pub mod providers;
 pub mod recall;
 pub mod replay;
 pub mod report;
 pub mod scrub;
 pub mod session_export;
-mod index_lock;
 pub mod tasks;
+pub(crate) mod zstd_pool;
 
 #[cfg(any(test, feature = "test-hooks"))]
 pub(crate) mod test_support;

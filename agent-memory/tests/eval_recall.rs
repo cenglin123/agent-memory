@@ -27,7 +27,11 @@ struct Run {
 }
 
 fn run_eval(args: &[&str]) -> Run {
-    let output = cli().arg("eval-recall").args(args).output().expect("run eval");
+    let output = cli()
+        .arg("eval-recall")
+        .args(args)
+        .output()
+        .expect("run eval");
     let stdout_text = String::from_utf8_lossy(&output.stdout).to_string();
     let stdout = serde_json::from_str(&stdout_text).unwrap_or_else(|error| {
         panic!(
@@ -167,13 +171,7 @@ impl Fixture {
         write(&root.join(".meta/scripts/ask.py"), SHARED_STUB);
     }
 
-    fn config(
-        &self,
-        name: &str,
-        sources: Vec<Value>,
-        order: Vec<&str>,
-        stub: &str,
-    ) -> PathBuf {
+    fn config(&self, name: &str, sources: Vec<Value>, order: Vec<&str>, stub: &str) -> PathBuf {
         self.env.write_json(
             &format!("{name}.json"),
             &json!({
@@ -198,7 +196,8 @@ impl Fixture {
     }
 
     fn write_queries(&self, name: &str, lines: &[&str]) -> PathBuf {
-        self.env.write(&format!("{name}.jsonl"), lines.join("\n").as_bytes())
+        self.env
+            .write(&format!("{name}.jsonl"), lines.join("\n").as_bytes())
     }
 }
 
@@ -297,7 +296,10 @@ fn invalid_question_sets_are_rejected_line_by_line_without_running() {
         .map(|entry| entry["line"].as_u64().expect("line"))
         .collect();
     for line in [2, 3, 4, 5, 6, 7] {
-        assert!(lines.contains(&line), "line {line} must be reported: {lines:?}");
+        assert!(
+            lines.contains(&line),
+            "line {line} must be reported: {lines:?}"
+        );
     }
     assert!(!lines.contains(&1), "the valid line is not an error");
 }
@@ -360,7 +362,8 @@ fn an_empty_question_set_is_a_usage_error() {
 
 #[test]
 fn the_shipped_sample_question_set_parses() {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/eval/queries.sample.jsonl");
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/eval/queries.sample.jsonl");
     let text = fs::read_to_string(&path).expect("sample queries");
     let queries = parse_queries(&text).expect("sample parses");
     assert_eq!(queries.len(), 5);
@@ -382,12 +385,18 @@ fn ranked_fixture(env: &Fixture) -> (PathBuf, PathBuf) {
     let mut behavior = serde_json::Map::new();
     let docs = ["a", "b", "c", "d", "e"];
     for doc in docs {
-        write(&kb.join(format!("notes/{doc}.md")), &format!("marker-{doc}"));
+        write(
+            &kb.join(format!("notes/{doc}.md")),
+            &format!("marker-{doc}"),
+        );
     }
     let row = |doc: &str| json!({"path": format!("notes/{doc}.md"), "chunk_text": format!("marker-{doc}")});
     behavior.insert("rank-one".into(), json!([row("a")]));
     behavior.insert("rank-two".into(), json!([row("a"), row("b")]));
-    behavior.insert("rank-four".into(), json!([row("a"), row("b"), row("c"), row("d")]));
+    behavior.insert(
+        "rank-four".into(),
+        json!([row("a"), row("b"), row("c"), row("d")]),
+    );
     behavior.insert(
         "rank-miss".into(),
         json!([row("a"), row("b"), row("c"), row("d"), row("e")]),
@@ -465,9 +474,8 @@ fn hit_at_k_and_mrr_match_the_hand_computation() {
     let group = &run.stdout["groups"][0];
     assert_eq!(group["group"], "kb");
     let metrics = &group["metrics"];
-    let close = |actual: &Value, expected: f64| {
-        (actual.as_f64().expect("number") - expected).abs() < 1e-9
-    };
+    let close =
+        |actual: &Value, expected: f64| (actual.as_f64().expect("number") - expected).abs() < 1e-9;
     assert!(close(&metrics["hit_at_1"], 0.25), "{metrics}");
     assert!(close(&metrics["hit_at_5"], 0.75), "{metrics}");
     assert!(close(&metrics["hit_at_10"], 0.75), "{metrics}");
@@ -482,7 +490,10 @@ fn hit_at_k_and_mrr_match_the_hand_computation() {
         .iter()
         .map(|entry| entry["rank"].clone())
         .collect();
-    assert_eq!(ranks, vec![json!(1), json!(2), json!(4), Value::Null, Value::Null]);
+    assert_eq!(
+        ranks,
+        vec![json!(1), json!(2), json!(4), Value::Null, Value::Null]
+    );
 }
 
 #[test]
@@ -605,7 +616,8 @@ fn the_three_source_groups_form_a_difference_table() {
             .clone()
     };
     assert_eq!(
-        by_name("sessions")["metrics"]["hit_at_1"], 0.5,
+        by_name("sessions")["metrics"]["hit_at_1"],
+        0.5,
         "sessions: {}",
         run.stdout
     );
@@ -620,7 +632,9 @@ fn the_three_source_groups_form_a_difference_table() {
     // Per-kind rows show which question class gains from the knowledge base.
     let kinds = comparison["by_kind"].as_array().expect("by_kind");
     assert!(kinds.iter().any(|kind| kind["kind"] == "kb_multi_doc"));
-    assert!(kinds.iter().any(|kind| kind["kind"] == "single_session_quote"));
+    assert!(kinds
+        .iter()
+        .any(|kind| kind["kind"] == "single_session_quote"));
 }
 
 #[test]
@@ -629,14 +643,7 @@ fn only_the_requested_groups_run() {
     let case = two_sources(&fixture);
     let config = case.config.to_string_lossy().to_string();
     let queries = case.queries.to_string_lossy().to_string();
-    let run = run_eval(&[
-        "--config",
-        &config,
-        "--queries",
-        &queries,
-        "--groups",
-        "kb",
-    ]);
+    let run = run_eval(&["--config", &config, "--queries", &queries, "--groups", "kb"]);
     assert_eq!(run.code, 0, "stderr: {}", run.stderr);
     let groups = run.stdout["groups"].as_array().unwrap();
     assert_eq!(groups.len(), 1);
@@ -725,15 +732,12 @@ fn the_frozen_decay_belongs_to_the_eval_path_only() {
     // `--decay 1.0,1.0,1.0`; branch `decay-absent` fails if it did.
     let fixture = Fixture::new();
     let (config, queries) = shared_stub_fixture(&fixture, "decay-frozen", "decay-frozen");
-    let run = run_eval(&[
-        "--config",
-        &config,
-        "--queries",
-        &queries,
-        "--groups",
-        "kb",
-    ]);
-    assert_eq!(run.code, 0, "eval must send the frozen decay: {}", run.stderr);
+    let run = run_eval(&["--config", &config, "--queries", &queries, "--groups", "kb"]);
+    assert_eq!(
+        run.code, 0,
+        "eval must send the frozen decay: {}",
+        run.stderr
+    );
     assert_eq!(run.stdout["groups"].as_array().unwrap().len(), 1);
     assert_eq!(
         run.stdout["groups"][0]["queries"][0]["hit"], true,
@@ -766,14 +770,7 @@ fn the_frozen_decay_belongs_to_the_eval_path_only() {
     ]);
     assert_eq!(code, 0, "stderr: {stderr}");
     assert_eq!(search["results"].as_array().unwrap().len(), 1, "{search}");
-    let run = run_eval(&[
-        "--config",
-        &config,
-        "--queries",
-        &queries,
-        "--groups",
-        "kb",
-    ]);
+    let run = run_eval(&["--config", &config, "--queries", &queries, "--groups", "kb"]);
     assert_eq!(run.code, 0, "stderr: {}", run.stderr);
     assert_eq!(run.stdout["groups"][0]["queries"][0]["hit"], false);
     assert_eq!(run.stdout["groups"][0]["metrics"]["errors"], 1);
@@ -843,7 +840,10 @@ fn repeat_two_agrees_on_the_order_and_reports_a_forced_mismatch() {
     // A nondeterministic order is reported, not fatal.
     assert_eq!(run.code, 0, "stderr: {}", run.stderr);
     assert_eq!(run.stdout["nondeterministic"], 1);
-    assert_eq!(run.stdout["groups"][0]["queries"][0]["nondeterministic"], true);
+    assert_eq!(
+        run.stdout["groups"][0]["queries"][0]["nondeterministic"],
+        true
+    );
     let differences = run.stdout["groups"][0]["queries"][0]["differences"]
         .as_array()
         .expect("differences");
@@ -867,11 +867,7 @@ fn indexed_session_fixture(fixture: &Fixture, name: &str) -> (String, String, Pa
         vec!["sessions"],
         "ok",
     );
-    let (code, value, stderr) = run_cli(&[
-        "index",
-        "--config",
-        &config.to_string_lossy(),
-    ]);
+    let (code, value, stderr) = run_cli(&["index", "--config", &config.to_string_lossy()]);
     assert_eq!(code, 0, "index: {value} {stderr}");
     let queries = fixture.write_queries(
         name,
@@ -944,12 +940,7 @@ fn against_reports_new_hits_misses_and_rank_changes() {
     let kb = fixture.kb_root("kb-against");
     write(&kb.join("notes/a.md"), "marker-a");
     write(&kb.join("notes/b.md"), "marker-b");
-    let behavior = |value: Value| {
-        write(
-            &kb.join(".meta/behavior.json"),
-            &value.to_string(),
-        )
-    };
+    let behavior = |value: Value| write(&kb.join(".meta/behavior.json"), &value.to_string());
     behavior(serde_json::json!({
         "rank-up": [
             {"path": "notes/a.md", "chunk_text": "marker-a"},
@@ -1063,7 +1054,10 @@ fn against_reports_new_hits_misses_and_rank_changes() {
 fn the_report_never_copies_retrieved_text() {
     let fixture = Fixture::new();
     let kb = fixture.kb_root("kb-bodies");
-    write(&kb.join("notes/secret.md"), "body-marker-xyz secret body text");
+    write(
+        &kb.join("notes/secret.md"),
+        "body-marker-xyz secret body text",
+    );
     write(
         &kb.join(".meta/behavior.json"),
         &serde_json::json!({
@@ -1339,19 +1333,44 @@ fn a_stale_pause_marker_is_ignored_and_disclosed() {
 }
 
 #[test]
+fn an_unreadable_pause_marker_skips_indexing_fail_closed() {
+    let fixture = Fixture::new();
+    let (config, _queries, _home) = indexed_session_fixture(&fixture, "pause-unreadable");
+    let path = marker_path(&fixture);
+    let _ = fs::remove_file(&path);
+    fs::create_dir_all(&path).expect("marker path as directory");
+    let before = support::tree_state(&fixture.cache);
+
+    let (code, report, stderr) = run_cli(&["index", "--config", &config]);
+    assert_eq!(code, 0, "a fail-closed skip is not an error: {stderr}");
+    assert_eq!(report["eval_pause"]["status"], "unreadable");
+    assert_eq!(report["eval_pause"]["reason"], "eval_pause_unreadable");
+    assert!(report["warnings"]
+        .as_array()
+        .expect("warnings")
+        .iter()
+        .any(|warning| warning == "eval_pause_unreadable"));
+    for source in report["sources"].as_array().expect("sources") {
+        assert_eq!(source["status"], "skipped_eval_in_progress");
+        assert_eq!(source["detail"]["skipped"], "eval_pause_unreadable");
+    }
+    assert_eq!(
+        support::tree_state(&fixture.cache),
+        before,
+        "a fail-closed skip writes no index bytes"
+    );
+    assert!(path.is_dir(), "index never deletes or replaces the marker");
+}
+
+#[test]
 fn a_second_eval_is_refused_with_eval_in_progress() {
     let fixture = Fixture::new();
     let case = two_sources(&fixture);
     write_marker(&fixture, now_unix_ms());
     let config = case.config.to_string_lossy().to_string();
     let queries = case.queries.to_string_lossy().to_string();
-    let (code, stdout, stderr) = run_cli(&[
-        "eval-recall",
-        "--config",
-        &config,
-        "--queries",
-        &queries,
-    ]);
+    let (code, stdout, stderr) =
+        run_cli(&["eval-recall", "--config", &config, "--queries", &queries]);
     assert_eq!(code, 2, "stderr: {stderr}");
     assert_eq!(stdout, Value::Null, "nothing may run");
     let error: Value = serde_json::from_str(stderr.trim()).expect("error JSON");
@@ -1365,7 +1384,10 @@ fn the_pause_marker_is_removed_on_success_and_on_error() {
     let (config, queries, _home) = indexed_session_fixture(&fixture, "pause-cleanup");
     let run = run_eval(&eval_args(&config, &queries));
     assert_eq!(run.code, 0, "stderr: {}", run.stderr);
-    assert!(!marker_path(&fixture).exists(), "a clean run removes its marker");
+    assert!(
+        !marker_path(&fixture).exists(),
+        "a clean run removes its marker"
+    );
 
     // A runtime error after the marker was acquired must clean it up too.
     let missing = fixture.env.root("reports").join("missing-prior.json");
@@ -1463,8 +1485,6 @@ fn an_index_started_during_an_eval_run_is_skipped() {
     assert!(!marker_path(&fixture).exists());
 }
 
-
-
 #[test]
 fn usage_errors_are_exit_two_and_named() {
     let fixture = Fixture::new();
@@ -1532,8 +1552,7 @@ fn usage_errors_are_exit_two_and_named() {
 #[test]
 fn the_sample_fixture_runs_end_to_end() {
     let fixture = Fixture::new();
-    let source_root =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/eval");
+    let source_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/eval");
     let codex = fixture.env.root("sample-codex");
     copy_tree(&source_root.join("codex"), &codex);
     let kb = fixture.env.root("sample-kb");
@@ -1596,8 +1615,5 @@ fn the_fixture_configuration_loads_through_the_real_loader() {
     );
     let loaded = load_config(&config).expect("config loads");
     assert_eq!(loaded.enabled_sources(), vec!["kb".to_string()]);
-    assert!(matches!(
-        parse_queries(""),
-        Err(EvalError::Queries(_))
-    ));
+    assert!(matches!(parse_queries(""), Err(EvalError::Queries(_))));
 }

@@ -121,7 +121,10 @@ fn compressing_a_rollout_keeps_the_same_rows_and_hit_ids() {
     assert_eq!(after[0].rows, plain_rows, "same rows after compression");
     let detail = after[0].detail.as_ref().unwrap();
     assert_eq!(detail["compressed_carriers"], json!(1), "{detail}");
-    assert!(detail["compressed_rows"].as_u64().unwrap_or(0) >= 1, "{detail}");
+    assert!(
+        detail["compressed_rows"].as_u64().unwrap_or(0) >= 1,
+        "{detail}"
+    );
 
     let zst_hits = search(
         &config_path,
@@ -132,7 +135,10 @@ fn compressing_a_rollout_keeps_the_same_rows_and_hit_ids() {
         zst_hits.results[0].reference.locator.session_id.as_deref(),
         Some(SESSION)
     );
-    assert_eq!(zst_hits.results[0].hit_id, plain_hit_id, "hit ids survive compression");
+    assert_eq!(
+        zst_hits.results[0].hit_id, plain_hit_id,
+        "hit ids survive compression"
+    );
 }
 
 #[test]
@@ -149,20 +155,30 @@ fn when_both_forms_exist_only_the_plain_file_is_indexed() {
 
     let config_path = config(
         &env,
-        vec![source("cx-both", &both_root), source("cx-plain", &plain_root)],
+        vec![
+            source("cx-both", &both_root),
+            source("cx-plain", &plain_root),
+        ],
         vec!["cx-both", "cx-plain"],
         &cache,
     );
     let loaded = load_config(&config_path).unwrap();
     let reports = index_all(&loaded, None, false).unwrap();
-    assert_eq!(reports[0].rows, reports[1].rows, "siblings must not duplicate rows");
+    assert_eq!(
+        reports[0].rows, reports[1].rows,
+        "siblings must not duplicate rows"
+    );
     let carriers = reports[0]
         .detail
         .as_ref()
         .and_then(|detail| detail.get("compressed_carriers"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    assert_eq!(carriers, 0, "the zst sibling is deduped away: {:?}", reports[0].detail);
+    assert_eq!(
+        carriers, 0,
+        "the zst sibling is deduped away: {:?}",
+        reports[0].detail
+    );
 }
 
 #[test]
@@ -171,14 +187,22 @@ fn a_rebuilt_archive_is_rescanned_whole() {
     let cache = env.root("cache");
     let root = env.root("codex-zst");
     let rel = rollout_rel(SESSION, 6);
-    write_zst(&root, &rel, &rollout_text(SESSION, "PrependPath=1 first-marker"));
+    write_zst(
+        &root,
+        &rel,
+        &rollout_text(SESSION, "PrependPath=1 first-marker"),
+    );
     let config_path = config(&env, vec![source("cx", &root)], vec!["cx"], &cache);
     let loaded = load_config(&config_path).unwrap();
     index_all(&loaded, None, false).unwrap();
 
     // Recompress with one more record: a different size, so the plan is a full
     // re-read (a compressed carrier never appends in place).
-    write_zst(&root, &rel, &rollout_text(SESSION, "PrependPath=1 second-marker"));
+    write_zst(
+        &root,
+        &rel,
+        &rollout_text(SESSION, "PrependPath=1 second-marker"),
+    );
     let again = index_all(&loaded, None, false).unwrap();
     assert_eq!(again[0].status, "updated", "{:?}", again[0]);
     assert!(again[0].added >= 1, "{:?}", again[0]);
@@ -195,7 +219,11 @@ fn a_corrupt_archive_is_isolated_and_counted() {
     let env = support::TestEnv::new();
     let cache = env.root("cache");
     let root = env.root("codex-zst");
-    write_zst(&root, &rollout_rel(SESSION, 6), &rollout_text(SESSION, "PrependPath=1 good-marker"));
+    write_zst(
+        &root,
+        &rollout_rel(SESSION, 6),
+        &rollout_text(SESSION, "PrependPath=1 good-marker"),
+    );
     let broken = root.join(format!("{}.zst", rollout_rel(SECOND_SESSION, 7)));
     std::fs::create_dir_all(broken.parent().unwrap()).unwrap();
     std::fs::write(&broken, b"not a zstd frame").unwrap();
@@ -205,7 +233,10 @@ fn a_corrupt_archive_is_isolated_and_counted() {
     let reports = index_all(&loaded, None, false).unwrap();
     let report = &reports[0];
     assert_eq!(report.status, "built", "{report:?}");
-    assert!(report.rows > 0, "the healthy carrier still indexes: {report:?}");
+    assert!(
+        report.rows > 0,
+        "the healthy carrier still indexes: {report:?}"
+    );
     let detail = report.detail.as_ref().unwrap();
     assert_eq!(detail["compressed_carriers"], json!(2), "{detail}");
     assert_eq!(detail["compressed_errors"], json!(1), "{detail}");
@@ -222,7 +253,11 @@ fn an_unchanged_archive_is_not_rescanned() {
     let env = support::TestEnv::new();
     let cache = env.root("cache");
     let root = env.root("codex-zst");
-    write_zst(&root, &rollout_rel(SESSION, 6), &rollout_text(SESSION, "PrependPath=1 stable-marker"));
+    write_zst(
+        &root,
+        &rollout_rel(SESSION, 6),
+        &rollout_text(SESSION, "PrependPath=1 stable-marker"),
+    );
     let config_path = config(&env, vec![source("cx", &root)], vec!["cx"], &cache);
     let loaded = load_config(&config_path).unwrap();
     let first = index_all(&loaded, None, false).unwrap();

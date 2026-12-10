@@ -104,7 +104,8 @@ pub fn load_thread_titles_from_config_dir(config_dir: &Path) -> HashMap<String, 
 pub(crate) fn load_thread_titles_from_paths(
     session_index_path: &Path,
     db_paths: &[PathBuf],
-) -> HashMap<String, String> {    let mut titles = load_thread_titles_from_session_index(session_index_path);
+) -> HashMap<String, String> {
+    let mut titles = load_thread_titles_from_session_index(session_index_path);
     for db_path in db_paths {
         titles.extend(load_thread_titles_from_db(db_path));
     }

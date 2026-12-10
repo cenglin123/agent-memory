@@ -42,6 +42,7 @@ use sha2::{Digest, Sha256};
 use crate::config::atomic_write;
 use crate::error::AppError;
 use crate::model::ContentRef;
+use crate::zstd_pool;
 
 mod snapshot;
 
@@ -69,9 +70,26 @@ pub const OBJECT_CHUNK_BYTES: usize = 64 * 1024;
 /// follow the manifest count, never `carriers x manifests`.
 static MANIFEST_PARSES: AtomicU64 = AtomicU64::new(0);
 
+thread_local! {
+    static THREAD_MANIFEST_PARSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn record_manifest_parse() {
+    MANIFEST_PARSES.fetch_add(1, Ordering::Relaxed);
+    let _ = THREAD_MANIFEST_PARSES.try_with(|count| count.set(count.get().saturating_add(1)));
+}
+
 /// Process-wide count of parsed manifest files (see [`MANIFEST_PARSES`]).
 pub fn manifest_parse_count() -> u64 {
     MANIFEST_PARSES.load(Ordering::Relaxed)
+}
+
+/// Current-thread count of parsed manifest files so parallel workers attribute
+/// only their own parses without cross-thread contamination.
+pub fn thread_manifest_parse_count() -> u64 {
+    THREAD_MANIFEST_PARSES
+        .try_with(std::cell::Cell::get)
+        .unwrap_or(0)
 }
 
 // -- object storage encoding (stage-2 S2.5) --------------------------------
@@ -231,8 +249,12 @@ impl AttachmentCounts {
             ATTACHMENT_STATUS_PATH_TRAVERSAL => {
                 self.path_traversal = self.path_traversal.saturating_add(1)
             }
-            ATTACHMENT_STATUS_OUT_OF_BOUNDS => self.out_of_bounds = self.out_of_bounds.saturating_add(1),
-            ATTACHMENT_STATUS_UNAUTHORIZED => self.unauthorized = self.unauthorized.saturating_add(1),
+            ATTACHMENT_STATUS_OUT_OF_BOUNDS => {
+                self.out_of_bounds = self.out_of_bounds.saturating_add(1)
+            }
+            ATTACHMENT_STATUS_UNAUTHORIZED => {
+                self.unauthorized = self.unauthorized.saturating_add(1)
+            }
             ATTACHMENT_STATUS_OVER_LIMIT => self.over_limit = self.over_limit.saturating_add(1),
             ATTACHMENT_STATUS_EXTERNAL_REFERENCE => {
                 self.external_reference = self.external_reference.saturating_add(1)
@@ -708,6 +730,10 @@ pub struct SqliteState {
     /// `session_id` column were captured in full, out of the session scope (N3).
     #[serde(default)]
     pub unfiltered_tables: Vec<String>,
+    /// Tables that crossed the watermark candidate ceiling on the last full
+    /// scan and fell back to full-table scan.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub oversize_full_scan_tables: Vec<String>,
     /// Schema fingerprint of the current baseline generation.
     #[serde(default)]
     pub schema_fingerprint: String,
@@ -764,6 +790,15 @@ pub struct SqliteState {
     /// Runtime-root-relative path of the compressed observation state file.
     #[serde(default)]
     pub observation_file: String,
+    /// Byte-level commit stamp of the source at the observation this state
+    /// describes (SQL-01). When the next capture reads the identical stamp, no
+    /// transaction can have committed in between and the idle fast path skips
+    /// the database entirely. `None` when the stamp could not be vouched for
+    /// (pre-stamp state, a source modified during capture, or an unreadable
+    /// `-shm` next to a live WAL — the V-11 guard). Absent on state written
+    /// before stamps existed; additive and backwards-compatible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_stamp: Option<crate::capture_sqlite::SqliteCommitStamp>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -946,10 +981,16 @@ impl std::fmt::Display for ArchiveError {
             Self::Integrity(m) => write!(f, "integrity check failed: {m}"),
             Self::Corrupt(m) => write!(f, "corrupt archive state: {m}"),
             Self::LimitExceeded(limit) => {
-                write!(f, "object exceeds the {limit}-byte limit; nothing was archived")
+                write!(
+                    f,
+                    "object exceeds the {limit}-byte limit; nothing was archived"
+                )
             }
             Self::Embedding(message) => {
-                write!(f, "embedding unavailable (lexical path continues): {message}")
+                write!(
+                    f,
+                    "embedding unavailable (lexical path continues): {message}"
+                )
             }
         }
     }
@@ -964,6 +1005,73 @@ impl From<AppError> for ArchiveError {
 }
 
 // ---------------------------------------------------------------------------
+// Batched, content-verified authorization (`W1-F27`)
+// ---------------------------------------------------------------------------
+
+/// Upper bound on the units of one [`Archive::authorize_units`] chunk.
+///
+/// A batch re-reads and re-hashes the **union** of the manifest files that
+/// decide its units, so the cost of one call is bounded by that union. The
+/// bound keeps the worst case predictable: 256 units of a production store
+/// decide (typically) 256 manifests of ≈40 KB each — ≈10 MB of re-read and
+/// re-hash — instead of the whole ≈5 300-manifest set. A caller holding more
+/// units than this pays one listing per chunk, never one per unit.
+pub const AUTHORIZE_BATCH_MAX: usize = 256;
+
+/// One unit of a batched, content-verified access decision: the carrier object
+/// plus the record a caller intends to project out of it (`W1-F27`).
+#[derive(Debug, Clone, Copy)]
+pub struct AccessUnit<'a> {
+    /// Content address of the carrier object the bytes would be read from.
+    pub object: &'a str,
+    /// Content address of the record.
+    pub record: &'a str,
+    /// Capture that committed the record reference ([`RecordRef::capture_id`]).
+    pub capture_id: &'a str,
+    /// The record's manifest locator inside `object`.
+    pub offset: u64,
+    pub len: u64,
+}
+
+/// One half of a batched authorization: `Ok(true)` allowed, `Ok(false)` denied
+/// (fail-closed — the caller read no byte), `Err` a store failure that must
+/// never be reported as a denial.
+fn allow(result: Result<(), ArchiveError>) -> Result<bool, ArchiveError> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(ArchiveError::AccessDenied(_)) => Ok(false),
+        Err(other) => Err(other),
+    }
+}
+
+/// The decision of one batched unit against one verified snapshot: the carrier
+/// object **and** the record must both be visible to `domain` (strictest
+/// intersection over every committed reference, empty mapping denies). The
+/// record half reuses [`ManifestSnapshot::check_record`] with the unit's own
+/// committed reference, so a batched decision is the one
+/// [`ReadHandle::read_record`] takes.
+fn decide_unit(
+    snapshot: &ManifestSnapshot,
+    unit: &AccessUnit<'_>,
+    domain: &str,
+) -> Result<bool, ArchiveError> {
+    if !allow(snapshot.check_object(unit.object, domain))? {
+        return Ok(false);
+    }
+    let reference = RecordRef {
+        object: unit.object.to_string(),
+        offset: unit.offset,
+        len: unit.len,
+        capture_id: unit.capture_id.to_string(),
+    };
+    allow(
+        snapshot
+            .check_record(unit.record, &reference, domain)
+            .map(|_batch_compressed| ()),
+    )
+}
+
+// ---------------------------------------------------------------------------
 // Archive
 // ---------------------------------------------------------------------------
 
@@ -975,19 +1083,56 @@ pub struct Archive {
     /// Record ledger and source state, loaded at most once per change. A
     /// capture-all round stages both and writes them once at the end.
     ledger: Mutex<LedgerCache>,
+    /// Named locks this instance currently holds, with nesting depth and the
+    /// live round generation. A capture-all round holds `capture.lock` for the
+    /// whole round while every per-file capture unit still takes it; the
+    /// per-instance registry turns those inner acquisitions into nested
+    /// guards, so the file is removed exactly once when the outermost guard
+    /// drops. A *different* instance in the same process is a different
+    /// logical writer and stays refused.
+    locks_held: Arc<Mutex<LockRegistryState>>,
+    /// Highest manifest sequence observed/committed under the current outer
+    /// `capture.lock` acquisition, serialized by a mutex so two threads can
+    /// never allocate the same sequence and every fresh outer lock acquisition
+    /// refreshes the maximum from disk (`W1-F8`).
+    manifest_seq_lock: Mutex<Option<u64>>,
 }
 
-/// On-disk identity of one state file (size + modification time in ms); the
-/// same stamp keys the manifest listing (see `snapshot::FileStamp`).
+/// On-disk identity of one state or manifest file (size, sub-ms mtime, and
+/// platform file identity; see `snapshot::FileStamp`).
 fn stamp_of(meta: &fs::Metadata) -> FileStamp {
+    let dur = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+    let mtime_ms = dur
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0);
+    let mtime_ns = dur.map(|d| d.subsec_nanos()).unwrap_or(0);
+    #[cfg(windows)]
+    let creation_time_100ns = {
+        use std::os::windows::fs::MetadataExt;
+        meta.creation_time()
+    };
+    #[cfg(unix)]
+    let (dev, ino, ctime_sec, ctime_nsec) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+    };
     FileStamp {
         len: meta.len(),
-        mtime_ms: meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .and_then(|d| i64::try_from(d.as_millis()).ok())
-            .unwrap_or(0),
+        mtime_ms,
+        mtime_ns,
+        #[cfg(windows)]
+        creation_time_100ns,
+        #[cfg(unix)]
+        dev,
+        #[cfg(unix)]
+        ino,
+        #[cfg(unix)]
+        ctime_sec,
+        #[cfg(unix)]
+        ctime_nsec,
     }
 }
 
@@ -1336,6 +1481,8 @@ impl Archive {
             root: root.to_path_buf(),
             snapshot: Mutex::new(None),
             ledger: Mutex::new(LedgerCache::default()),
+            locks_held: Arc::new(Mutex::new(LockRegistryState::default())),
+            manifest_seq_lock: Mutex::new(None),
         })
     }
 
@@ -1415,19 +1562,138 @@ impl Archive {
         self.acquire_named_lock("derived.lock")
     }
 
+    /// Nesting depth of one named lock held by this instance.
+    #[cfg(test)]
+    fn lock_depth(&self, name: &str) -> u64 {
+        self.locks_held
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .depths
+            .get(name)
+            .map(|held| held.depth)
+            .unwrap_or(0)
+    }
+
     fn acquire_named_lock(&self, name: &str) -> Result<LockGuard, ArchiveError> {
         let path = self.root.join("locks").join(name);
-        match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut f) => {
-                use std::io::Write;
-                let _ = writeln!(f, "pid={} acquired_at_unix_ms={}", std::process::id(), now_ms());
-                let _ = f.sync_all();
-                Ok(LockGuard { path })
+        // Windows: a `create_new` on a lock file that a same-process guard is
+        // releasing (or another thread is deleting) surfaces as
+        // `ERROR_ACCESS_DENIED` / `STATUS_DELETE_PENDING`, not "already
+        // exists". A brief bounded retry turns that transient window into a
+        // normal acquire or a clean `LockHeld`, without changing the reported
+        // error class.
+        const DELETE_PENDING_RETRIES: usize = 5;
+        const DELETE_PENDING_BACKOFF: std::time::Duration = std::time::Duration::from_millis(5);
+        let mut created = false;
+        let mut last_transient = None;
+        for _ in 0..DELETE_PENDING_RETRIES {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut f) => {
+                    use std::io::Write;
+                    let _ = writeln!(
+                        f,
+                        "pid={} acquired_at_unix_ms={}",
+                        std::process::id(),
+                        now_ms()
+                    );
+                    let _ = f.sync_all();
+                    created = true;
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    // Reentrancy is reserved for the round lock, and only
+                    // while this instance's capture-all round is actually
+                    // open (`begin_capture_session`): the per-file capture
+                    // units then re-enter the round's `capture.lock` instead
+                    // of churning a new lock file each. Outside an open round
+                    // — including this same instance holding it directly — an
+                    // existing lock is the single-writer conflict and is
+                    // refused exactly as before; a different instance is a
+                    // different logical writer and is always refused.
+                    //
+                    // The depth check, the round check and the increment all
+                    // happen inside ONE registry critical section. Checking
+                    // and registering in two separate sections let a thread
+                    // pass the reentrancy test, watch the outer guard release
+                    // and delete the lock file, and then register with
+                    // `or_insert(0)` — a guard that never owned the disk lock
+                    // and whose drop deleted the file the next instance had
+                    // legitimately acquired.
+                    let current_thread = std::thread::current().id();
+                    let mut state = self
+                        .locks_held
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let nested = name == "capture.lock"
+                        && state.capture_round_owner == Some(current_thread)
+                        && state
+                            .depths
+                            .get(name)
+                            .map(|held| held.depth > 0 && held.owner == Some(current_thread))
+                            .unwrap_or(false);
+                    if nested {
+                        let generation = if let Some(held) = state.depths.get_mut(name) {
+                            held.depth += 1;
+                            held.generation
+                        } else {
+                            unreachable!("nested requires a live depth entry");
+                        };
+                        return Ok(LockGuard {
+                            path,
+                            registry: Arc::clone(&self.locks_held),
+                            name: name.to_string(),
+                            generation,
+                        });
+                    }
+                    drop(state);
+                    return Err(ArchiveError::LockHeld(path));
+                }
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                    last_transient = Some(e);
+                    std::thread::sleep(DELETE_PENDING_BACKOFF);
+                }
+                Err(e) => return Err(ArchiveError::Io(AppError::io(&path, e))),
             }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                Err(ArchiveError::LockHeld(path))
+        }
+        if !created {
+            if let Some(error) = last_transient {
+                return Err(ArchiveError::Io(AppError::io(&path, error)));
             }
-            Err(e) => Err(ArchiveError::Io(AppError::io(&path, e))),
+            return Err(ArchiveError::LockHeld(path));
+        }
+        if name == "capture.lock" {
+            // A fresh outer capture lock invalidates any cached sequence from a
+            // previous round so commits by another writer in between are seen.
+            *self
+                .manifest_seq_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        }
+        {
+            let mut state = self
+                .locks_held
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // A fresh (create_new) acquire opens a new round: allocate the
+            // generation from the registry's persistent counter — removing the
+            // entry must never reset the sequence — and start the depth at
+            // one, so no stale guard can ever carry this round's identity.
+            state.next_generation = state.next_generation.wrapping_add(1);
+            let generation = state.next_generation;
+            let held = state.depths.entry(name.to_string()).or_default();
+            held.generation = generation;
+            held.owner = Some(std::thread::current().id());
+            held.depth += 1;
+            Ok(LockGuard {
+                path,
+                registry: Arc::clone(&self.locks_held),
+                name: name.to_string(),
+                generation,
+            })
         }
     }
 
@@ -1453,9 +1719,7 @@ impl Archive {
                     if !matches!(error, ArchiveError::LockHeld(_) | ArchiveError::Io(_)) {
                         return Err(error);
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(
-                        RECORDS_TAIL_LOCK_POLL_MS,
-                    ));
+                    std::thread::sleep(std::time::Duration::from_millis(RECORDS_TAIL_LOCK_POLL_MS));
                 }
                 Err(error) => return Err(error),
             }
@@ -1658,6 +1922,17 @@ impl Archive {
                 referenced.entry(obj.sha256.clone()).or_insert(obj.bytes);
             }
         }
+        self.storage_stats_with(&referenced)
+    }
+
+    /// [`Archive::storage_stats`] over a caller-built reference map, so a
+    /// caller that already walked the manifest set (coverage) pays one walk,
+    /// not two. The map carries every committed object sha and its decoded
+    /// byte size; identical rules, identical numbers.
+    pub(crate) fn storage_stats_with(
+        &self,
+        referenced: &BTreeMap<String, u64>,
+    ) -> Result<StorageStats, ArchiveError> {
         let mut stats = StorageStats::default();
         for entry in self.object_files()? {
             let (objects, original, stored) = match entry.encoding {
@@ -1721,7 +1996,7 @@ impl Archive {
         let encoding = match hint {
             StorageHint::Raw => ObjectEncoding::Plain,
             StorageHint::Compressible => {
-                let compressed = zstd::stream::encode_all(bytes, ZSTD_COMPRESSION_LEVEL)
+                let compressed = zstd_pool::compress_all(bytes, ZSTD_COMPRESSION_LEVEL)
                     .map_err(|e| ArchiveError::Corrupt(format!("object compression: {e}")))?;
                 if worth_compressing(bytes.len() as u64, compressed.len() as u64) {
                     // Compress → staging file → decode-readback verify → rename.
@@ -1744,7 +2019,12 @@ impl Archive {
                         let _ = fs::remove_file(&staging);
                         return Err(e);
                     }
-                    return self.finalize_staged_object(staging, sha, bytes.len() as u64, ObjectEncoding::Zstd);
+                    return self.finalize_staged_object(
+                        staging,
+                        sha,
+                        bytes.len() as u64,
+                        ObjectEncoding::Zstd,
+                    );
                 }
                 ObjectEncoding::Plain
             }
@@ -1757,16 +2037,19 @@ impl Archive {
                     .create_new(true)
                     .open(&staging)
                     .map_err(|e| AppError::io(&staging, e))?;
-                let written = file
-                    .write_all(bytes)
-                    .and_then(|_| file.sync_all());
+                let written = file.write_all(bytes).and_then(|_| file.sync_all());
                 if let Err(e) = written {
                     drop(file);
                     let _ = fs::remove_file(&staging);
                     return Err(AppError::io(&staging, e).into());
                 }
             }
-            return self.finalize_staged_object(staging, sha, bytes.len() as u64, ObjectEncoding::Plain);
+            return self.finalize_staged_object(
+                staging,
+                sha,
+                bytes.len() as u64,
+                ObjectEncoding::Plain,
+            );
         }
         unreachable!("compressible branch returns early")
     }
@@ -1858,41 +2141,44 @@ impl Archive {
                         .create_new(true)
                         .open(&staging)
                         .map_err(|e| AppError::io(&staging, e))?;
-                    let mut encoder = zstd::stream::write::Encoder::new(file, ZSTD_COMPRESSION_LEVEL)
-                        .map_err(|e| ArchiveError::Corrupt(format!("object compression: {e}")))?;
-                    let mut buffer = vec![0u8; OBJECT_CHUNK_BYTES];
-                    loop {
-                        let read = reader.read(&mut buffer).map_err(|e| {
-                            let _ = fs::remove_file(&staging);
-                            AppError::io(&staging, e)
+                    // The encoder owns the staging handle; the reusable
+                    // thread-local `CCtx` produces the same frame bytes as the
+                    // one-shot `Encoder::new`.
+                    let outcome =
+                        zstd_pool::with_encoder(ZSTD_COMPRESSION_LEVEL, file, |encoder| {
+                            let mut buffer = vec![0u8; OBJECT_CHUNK_BYTES];
+                            loop {
+                                let read = reader.read(&mut buffer)?;
+                                if read == 0 {
+                                    break;
+                                }
+                                raw_total = raw_total.saturating_add(read as u64);
+                                if raw_total > max_bytes {
+                                    limit = Some(max_bytes);
+                                    break;
+                                }
+                                raw_hasher.update(&buffer[..read]);
+                                encoder.write_all(&buffer[..read])?;
+                            }
+                            Ok(())
                         });
-                        let read = match read {
-                            Ok(read) => read,
-                            Err(e) => return Err(e.into()),
-                        };
-                        if read == 0 {
-                            break;
-                        }
-                        raw_total = raw_total.saturating_add(read as u64);
-                        if raw_total > max_bytes {
-                            limit = Some(max_bytes);
-                            break;
-                        }
-                        raw_hasher.update(&buffer[..read]);
-                        if let Err(e) = encoder.write_all(&buffer[..read]) {
-                            let _ = fs::remove_file(&staging);
-                            return Err(AppError::io(&staging, e).into());
-                        }
-                    }
-                    match encoder.finish() {
-                        Ok(file) => {
+                    match outcome {
+                        Ok((file, ())) => {
                             if limit.is_none() {
                                 file.sync_all().map_err(|e| AppError::io(&staging, e))?;
                             }
                         }
                         Err(e) => {
+                            // Windows cannot unlink a file that still has an
+                            // open handle: `with_encoder` dropped the encoder
+                            // (and its handle) before returning.
                             let _ = fs::remove_file(&staging);
-                            return Err(ArchiveError::Corrupt(format!("object compression: {e}")));
+                            if e.kind() == io::ErrorKind::InvalidData {
+                                return Err(ArchiveError::Corrupt(format!(
+                                    "object compression: {e}"
+                                )));
+                            }
+                            return Err(AppError::io(&staging, e).into());
                         }
                     }
                 }
@@ -1925,9 +2211,7 @@ impl Archive {
         }
         // Plain path: the compressing first pass consumed the reader, so rewind
         // it and reuse the single-pass plain writer.
-        reader
-            .reset()
-            .map_err(|e| AppError::io(&staging, e))?;
+        reader.reset().map_err(|e| AppError::io(&staging, e))?;
         self.put_object_stream(reader, max_bytes)
             .map(|(sha, bytes, is_new)| (sha, bytes, is_new, ObjectEncoding::Plain))
     }
@@ -1952,18 +2236,8 @@ impl Archive {
             fs::create_dir_all(parent).map_err(|e| AppError::io(parent, e))?;
         }
         // Windows AV/indexer may briefly hold the staging file open; retry.
-        let mut last_err = None;
-        for _ in 0..20 {
-            match fs::rename(&staging, &final_path) {
-                Ok(()) => return Ok((sha, bytes, true, encoding)),
-                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                    last_err = Some(e);
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                Err(e) => return Err(AppError::io(&final_path, e).into()),
-            }
-        }
-        Err(AppError::io(&final_path, last_err.expect("retry loop ran")).into())
+        rename_with_share_retry(&staging, &final_path).map_err(|e| AppError::io(&final_path, e))?;
+        Ok((sha, bytes, true, encoding))
     }
 
     /// S2.5 (`compact`): move a verified staging file into its encoded object
@@ -1986,18 +2260,8 @@ impl Archive {
             let _ = fs::remove_file(&staging);
             return Ok(false);
         }
-        let mut last_err = None;
-        for _ in 0..20 {
-            match fs::rename(&staging, &final_path) {
-                Ok(()) => return Ok(true),
-                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                    last_err = Some(e);
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                Err(e) => return Err(AppError::io(&final_path, e).into()),
-            }
-        }
-        Err(AppError::io(&final_path, last_err.expect("retry loop ran")).into())
+        rename_with_share_retry(&staging, &final_path).map_err(|e| AppError::io(&final_path, e))?;
+        Ok(true)
     }
 
     /// P4: re-read an object in bounded chunks and verify its content address
@@ -2021,20 +2285,21 @@ impl Archive {
         let mut hasher = Sha256::new();
         let mut buffer = vec![0u8; OBJECT_CHUNK_BYTES];
         let mut total = 0u64;
-        let mut reader: Box<dyn Read> = match encoding {
-            ObjectEncoding::Plain => Box::new(file),
-            ObjectEncoding::Zstd => Box::new(
-                zstd::stream::read::Decoder::new(file)
-                    .map_err(|e| ArchiveError::Integrity(format!("object {sha256} is not valid zstd: {e}")))?,
-            ),
-        };
-        loop {
-            let read = reader.read(&mut buffer).map_err(|e| AppError::io(&path, e))?;
-            if read == 0 {
-                break;
+        match encoding {
+            ObjectEncoding::Plain => {
+                let mut file = file;
+                drain_decoded(&mut file, &path, &mut buffer, &mut hasher, &mut total)?;
             }
-            total = total.saturating_add(read as u64);
-            hasher.update(&buffer[..read]);
+            ObjectEncoding::Zstd => {
+                zstd_pool::with_decoder(io::BufReader::new(file), |decoder| {
+                    drain_decoded(decoder, &path, &mut buffer, &mut hasher, &mut total).map_err(
+                        |error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()),
+                    )
+                })
+                .map_err(|e| {
+                    ArchiveError::Integrity(format!("object {sha256} is not valid zstd: {e}"))
+                })?;
+            }
         }
         let actual = hex_lower(&hasher.finalize());
         if actual != sha256 {
@@ -2052,10 +2317,12 @@ impl Archive {
             .unwrap_or_default()
             .as_nanos();
         let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.root
-            .join("archive")
-            .join("staging")
-            .join(format!("obj.{}.{}.{}", std::process::id(), ts, n))
+        self.root.join("archive").join("staging").join(format!(
+            "obj.{}.{}.{}",
+            std::process::id(),
+            ts,
+            n
+        ))
     }
 
     /// Read an object's decoded bytes and verify against its content address.
@@ -2063,6 +2330,17 @@ impl Archive {
     /// [`Archive::object_encoding`]); this is the single decode point every
     /// reader goes through.
     pub fn read_object_bytes(&self, sha256: &str) -> Result<Vec<u8>, ArchiveError> {
+        self.read_object_bytes_bounded(sha256, None)
+    }
+
+    /// Read and decode one archive object with an optional hard decoded-byte
+    /// ceiling (`W1-F15`), preventing an unexpectedly large or bomb-compressed
+    /// frame from allocating unbounded memory before budget enforcement.
+    pub fn read_object_bytes_bounded(
+        &self,
+        sha256: &str,
+        max_decoded_bytes: Option<u64>,
+    ) -> Result<Vec<u8>, ArchiveError> {
         if !is_valid_sha256(sha256) {
             // A malformed address is "not found", never a panic or a path escape.
             return Err(ArchiveError::NotFound(format!("object {sha256}")));
@@ -2071,15 +2349,64 @@ impl Archive {
             .object_encoding(sha256)
             .ok_or_else(|| ArchiveError::NotFound(format!("object {sha256}")))?;
         let path = self.object_path_for(sha256, encoding);
-        let mut data = Vec::new();
-        fs::File::open(&path)
-            .and_then(|mut f| f.read_to_end(&mut data))
-            .map_err(|e| AppError::io(&path, e))?;
         let decoded = match encoding {
-            ObjectEncoding::Plain => data,
-            ObjectEncoding::Zstd => zstd::stream::decode_all(data.as_slice()).map_err(|e| {
-                ArchiveError::Integrity(format!("object {sha256} is not valid zstd: {e}"))
-            })?,
+            ObjectEncoding::Plain => {
+                let meta = fs::metadata(&path).map_err(|e| AppError::io(&path, e))?;
+                if let Some(limit) = max_decoded_bytes {
+                    if meta.len() > limit {
+                        return Err(ArchiveError::Integrity(format!(
+                            "object {sha256} exceeds decode limit ({} > {limit} bytes)",
+                            meta.len()
+                        )));
+                    }
+                }
+                let mut data = Vec::new();
+                let mut file = fs::File::open(&path).map_err(|e| AppError::io(&path, e))?;
+                if let Some(limit) = max_decoded_bytes {
+                    file.take(limit.saturating_add(1))
+                        .read_to_end(&mut data)
+                        .map_err(|e| AppError::io(&path, e))?;
+                    if data.len() as u64 > limit {
+                        return Err(ArchiveError::Integrity(format!(
+                            "object {sha256} exceeds decode limit (> {limit} bytes)"
+                        )));
+                    }
+                } else {
+                    file.read_to_end(&mut data)
+                        .map_err(|e| AppError::io(&path, e))?;
+                }
+                data
+            }
+            ObjectEncoding::Zstd => {
+                let file = fs::File::open(&path).map_err(|e| AppError::io(&path, e))?;
+                let reader = io::BufReader::new(file);
+                if let Some(limit) = max_decoded_bytes {
+                    zstd_pool::with_decoder(reader, |decoder| {
+                        let mut out = Vec::new();
+                        let mut limited = decoder.take(limit.saturating_add(1));
+                        limited.read_to_end(&mut out)?;
+                        if out.len() as u64 > limit {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("decoded object exceeds limit ({limit} bytes)"),
+                            ));
+                        }
+                        Ok(out)
+                    })
+                    .map_err(|e| {
+                        ArchiveError::Integrity(format!("object {sha256} is not valid zstd: {e}"))
+                    })?
+                } else {
+                    zstd_pool::with_decoder(reader, |decoder| {
+                        let mut out = Vec::new();
+                        decoder.read_to_end(&mut out)?;
+                        Ok(out)
+                    })
+                    .map_err(|e| {
+                        ArchiveError::Integrity(format!("object {sha256} is not valid zstd: {e}"))
+                    })?
+                }
+            }
         };
         let actual = hex_sha256(&decoded);
         if actual != sha256 {
@@ -2100,23 +2427,31 @@ impl Archive {
                 manifest.schema
             )));
         }
-        let seq = self.next_manifest_seq()?;
-        let name = format!("{:08}-{}.json", seq, manifest.capture_id);
-        let path = self.root.join("archive").join("manifests").join(&name);
         let data = serde_json::to_string_pretty(manifest)
             .map_err(|e| ArchiveError::Corrupt(e.to_string()))?;
-        atomic_write(&path, data.as_bytes())?;
-        Ok(path)
-    }
-
-    fn next_manifest_seq(&self) -> Result<u64, ArchiveError> {
-        let mut max_seq = 0u64;
-        for (name, _) in self.list_manifest_files()? {
-            if let Some(seq) = name.split('-').next().and_then(|s| s.parse::<u64>().ok()) {
-                max_seq = max_seq.max(seq);
+        let mut seq_guard = self
+            .manifest_seq_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let seq = match *seq_guard {
+            Some(cached) => cached + 1,
+            None => {
+                let mut max_seq = 0u64;
+                for (name, _) in self.list_manifest_files()? {
+                    if let Some(seq) = name.split('-').next().and_then(|s| s.parse::<u64>().ok()) {
+                        max_seq = max_seq.max(seq);
+                    }
+                }
+                max_seq + 1
             }
-        }
-        Ok(max_seq + 1)
+        };
+        let name = format!("{:08}-{}.json", seq, manifest.capture_id);
+        let path = self.root.join("archive").join("manifests").join(&name);
+        atomic_write(&path, data.as_bytes())?;
+        // The commit point: advance the cached sequence only after the atomic
+        // rename succeeded, while still holding the allocation mutex.
+        *seq_guard = Some(seq);
+        Ok(path)
     }
 
     /// The manifest directory listing with each file's `(size, mtime)`: the
@@ -2162,6 +2497,11 @@ impl Archive {
             .collect())
     }
 
+    /// Sorted manifest file names and paths from the manifest directory.
+    pub fn manifest_entries(&self) -> Result<Vec<(String, PathBuf)>, ArchiveError> {
+        self.list_manifest_files()
+    }
+
     /// Sorted manifest file names (a directory listing - bodies are never
     /// read). Names embed the unique capture id and are append-only, so the
     /// sorted name set identifies the committed evidence set; used for
@@ -2183,19 +2523,36 @@ impl Archive {
     /// `&manifests[..]` keep working.
     pub fn manifests(&self) -> Result<Arc<ManifestSnapshot>, ArchiveError> {
         let files = self.manifest_files()?;
+        self.snapshot_for(&files)
+    }
+
+    /// The snapshot for an already-listed manifest set: the caching and
+    /// invalidation half of [`manifests`], so a caller that also needs the
+    /// listing itself (the content-verified access paths, `W1-F27`) lists once
+    /// instead of twice.
+    fn snapshot_for(&self, files: &[ManifestFile]) -> Result<Arc<ManifestSnapshot>, ArchiveError> {
         note_list();
         crate::cost::counter("manifest_snapshot.lists", 1);
-        let mut guard = self
-            .snapshot
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(snapshot) = guard.as_ref() {
-            if snapshot.matches(&files) {
-                return Ok(Arc::clone(snapshot));
+        let previous = {
+            let mut guard = self
+                .snapshot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(snapshot) = guard.as_ref() {
+                if snapshot.matches(files) {
+                    return Ok(Arc::clone(snapshot));
+                }
             }
-        }
-        let snapshot = match guard.take() {
-            Some(previous) => match previous.appended_after(&files).map(<[ManifestFile]>::to_vec) {
+            guard.take()
+        };
+        // The reads and parses below run WITHOUT the snapshot mutex held: the
+        // slot was emptied above, so a concurrent refresh parses its own copy
+        // instead of blocking on this one. Both snapshots describe the same
+        // committed manifest set, so whichever stores last is a valid cache
+        // entry; the directory listing stays the invalidation authority on
+        // every call (INV-R4).
+        let snapshot = match previous {
+            Some(previous) => match previous.appended_after(files).map(<[ManifestFile]>::to_vec) {
                 // Append-only change: parse just the new manifests. The in-place
                 // extension needs the only handle; when a caller still holds the
                 // previous snapshot the same work is done on a copy (no
@@ -2213,12 +2570,42 @@ impl Archive {
                         copy
                     }
                 },
-                None => ManifestSnapshot::parse(&files)?,
+                None => ManifestSnapshot::parse(files)?,
             },
-            None => ManifestSnapshot::parse(&files)?,
+            None => ManifestSnapshot::parse(files)?,
         };
         let snapshot = Arc::new(snapshot);
-        *guard = Some(Arc::clone(&snapshot));
+        *self
+            .snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&snapshot));
+        Ok(snapshot)
+    }
+
+    /// Manifest snapshot with cryptographic per-file SHA-256 verification
+    /// against disk: catches even same-name, same-size, same-timestamp in-place
+    /// manifest replacements (`W1-F27`).
+    pub fn manifests_verified_content(&self) -> Result<Arc<ManifestSnapshot>, ArchiveError> {
+        let files = self.manifest_files()?;
+        note_list();
+        crate::cost::counter("manifest_snapshot.lists", 1);
+        let candidate = {
+            let guard = self
+                .snapshot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.as_ref().map(Arc::clone)
+        };
+        if let Some(snapshot) = candidate {
+            if snapshot.matches_verified_content(&files) {
+                return Ok(snapshot);
+            }
+        }
+        let snapshot = Arc::new(ManifestSnapshot::parse(&files)?);
+        *self
+            .snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&snapshot));
         Ok(snapshot)
     }
 
@@ -2359,6 +2746,51 @@ impl Archive {
         self.flush_sources()
     }
 
+    /// One source entry, without cloning the whole map: a capture-all round
+    /// used to pay a full `BTreeMap<String, SourceState>` clone on every
+    /// unit's load and again on its save. The per-file units only ever read
+    /// and write their own key, so the entry-level access is exactly what they
+    /// observed.
+    pub fn get_source_state(&self, source_key: &str) -> Result<Option<SourceState>, ArchiveError> {
+        Ok(self.sources_snapshot()?.sources.get(source_key).cloned())
+    }
+
+    /// Insert or update one source entry in place under the ledger lock, then
+    /// flush per [`Archive::save_sources`] (a no-op inside a capture-all
+    /// round, one write otherwise). `provider` seeds a newly created entry,
+    /// exactly like the capture units' `entry_for`.
+    pub fn upsert_source_state(
+        &self,
+        source_key: &str,
+        provider: &str,
+        apply: impl FnOnce(&mut SourceState),
+    ) -> Result<(), ArchiveError> {
+        {
+            let mut cache = self
+                .ledger
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let sources = cache.sources.get_or_insert_with(|| {
+                Arc::new(SourcesFile {
+                    schema: STATE_SCHEMA.to_string(),
+                    sources: BTreeMap::new(),
+                })
+            });
+            let sources = Arc::make_mut(sources);
+            let entry = sources
+                .sources
+                .entry(source_key.to_string())
+                .or_insert_with(|| SourceState {
+                    provider: provider.to_string(),
+                    ..SourceState::default()
+                });
+            entry.provider = provider.to_string();
+            apply(entry);
+            cache.sources_dirty = true;
+        }
+        self.flush_sources()
+    }
+
     /// Write the staged source state, unless a capture-all round defers it.
     pub fn flush_sources(&self) -> Result<(), ArchiveError> {
         let mut cache = self
@@ -2417,9 +2849,17 @@ impl Archive {
             .ledger
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let stamp = LedgerStamp::of(&canonical, &tail);
+        // A dirty (or round-deferred) ledger is served from the cache without
+        // the stamp probe: during a capture that stages thousands of records
+        // per file, `LedgerStamp::of` costs two `stat` calls per lookup, and
+        // dirty implies "the cache is the authority" regardless of the disk.
+        if cache.records_dirty || cache.deferred {
+            if let Some(records) = cache.records.as_ref() {
+                return Ok(Arc::clone(records));
+            }
+        }
         if let Some(records) = cache.records.as_ref() {
-            if cache.records_dirty || cache.records_stamp == Some(stamp) {
+            if cache.records_stamp == Some(LedgerStamp::of(&canonical, &tail)) {
                 return Ok(Arc::clone(records));
             }
         }
@@ -2432,10 +2872,7 @@ impl Archive {
         );
         crate::cost::counter("records_tail.bytes", read.tail_bytes);
         crate::cost::counter("records_tail.lines", read.tail_lines);
-        crate::cost::counter(
-            "records_tail.incomplete_lines",
-            read.tail_incomplete_lines,
-        );
+        crate::cost::counter("records_tail.incomplete_lines", read.tail_incomplete_lines);
         crate::cost::counter("records_tail.duplicate_lines", read.tail_duplicate_lines);
         cache.records = Some(Arc::new(ledger));
         cache.records_stamp = Some(stamp);
@@ -2496,6 +2933,57 @@ impl Archive {
         Ok(true)
     }
 
+    /// Ledger membership for a whole capture unit in one ledger lock: the
+    /// per-record `records_contains` lock acquisition (one `stat` pair each in
+    /// the undirty case) dominated capture units that stage thousands of
+    /// records. The snapshot is read once, so every answer describes the same
+    /// ledger state — for a capture loop that is exactly what the per-record
+    /// calls observed, because nothing writes the ledger between them.
+    pub fn records_contains_batch(
+        &self,
+        record_shas: &[String],
+    ) -> Result<Vec<bool>, ArchiveError> {
+        let snapshot = self.records_snapshot()?;
+        Ok(record_shas
+            .iter()
+            .map(|sha| snapshot.records.contains_key(sha))
+            .collect())
+    }
+
+    /// Stage a whole capture unit's record references under one ledger lock.
+    /// Same first-writer rule as [`Archive::stage_record_ref`], applied in
+    /// order: the first reference of a sha wins, later duplicates in the same
+    /// batch (or already-committed entries) are skipped. Returns the number of
+    /// newly staged entries.
+    pub fn stage_record_refs_batch(
+        &self,
+        entries: &[(String, RecordRef)],
+    ) -> Result<usize, ArchiveError> {
+        self.records_snapshot()?;
+        let mut cache = self
+            .ledger
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut staged = 0usize;
+        for (record_sha, reference) in entries {
+            let records = cache.records.as_mut().expect("loaded above");
+            if records.records.contains_key(record_sha) {
+                // First writer wins: a re-captured record never rewrites its
+                // mapping.
+                continue;
+            }
+            Arc::make_mut(records)
+                .records
+                .insert(record_sha.clone(), reference.clone());
+            cache
+                .records_staged
+                .push((record_sha.clone(), reference.clone()));
+            cache.records_dirty = true;
+            staged += 1;
+        }
+        Ok(staged)
+    }
+
     /// Write the ledger if this archive staged changes. Inside a capture-all
     /// round the write is deferred to [`CaptureSession::finish`].
     ///
@@ -2533,25 +3021,32 @@ impl Archive {
         }
         let canonical_path = self.records_canonical_path();
         let tail_path = self.records_tail_path();
+        // Probe the volatile on-disk state *before* the staged entries leave
+        // the cache: a fallible read after `mem::take` used to drop the staged
+        // records for good when it failed (`?` skipped every restore path).
+        let tail_was_stale = file_stamp(&tail_path)
+            .map(|stamp| now_ms().saturating_sub(stamp.mtime_ms) >= RECORDS_TAIL_COMPACT_MAX_AGE_MS)
+            .unwrap_or(false);
+        let stamp_now = LedgerStamp::of(&canonical_path, &tail_path);
+        let mut reloaded: Option<(RecordsFile, LedgerStamp)> =
+            // Skip the read when nothing is staged: the empty early-return
+            // below must stay as cheap as it was before the probe moved here.
+            if !cache.records_staged.is_empty() && cache.records_stamp != Some(stamp_now) {
+                let (fresh, stamp, _read) = read_ledger(&self.root)?;
+                Some((fresh, stamp))
+            } else {
+                None
+            };
         let mut staged = std::mem::take(&mut cache.records_staged);
         if staged.is_empty() {
             cache.records_dirty = false;
             return Ok(());
         }
-        // A concurrent writer (another process that ignores the single-writer
-        // lock, or a CLI compaction) can move either stamp. When it did, our
-        // in-memory view may be stale: reload, keep the on-disk mapping for any
-        // sha the disk already holds (first writer wins) and append only what is
-        // still missing. The common single-writer case costs two `stat`s.
-        // The journal's age is measured **before** this round's append (after it,
-        // the mtime is always "now"), so an idle journal is compacted by the next
-        // round that appends to it.
-        let tail_was_stale = file_stamp(&tail_path)
-            .map(|stamp| now_ms().saturating_sub(stamp.mtime_ms) >= RECORDS_TAIL_COMPACT_MAX_AGE_MS)
-            .unwrap_or(false);
-        let stamp_now = LedgerStamp::of(&canonical_path, &tail_path);
-        if cache.records_stamp != Some(stamp_now) {
-            let (mut fresh, stamp, _read) = read_ledger(&self.root)?;
+        if let Some((mut fresh, stamp)) = reloaded.take() {
+            // A concurrent writer (another process that ignores the single-writer
+            // lock, or a CLI compaction) moved the stamp. Our in-memory view may
+            // be stale: keep the on-disk mapping for any sha the disk already
+            // holds (first writer wins) and append only what is still missing.
             let mut keep: Vec<(String, RecordRef)> = Vec::with_capacity(staged.len());
             for (sha, reference) in staged {
                 if fresh.records.contains_key(&sha) {
@@ -2578,7 +3073,16 @@ impl Archive {
         // process, on the first flush that stages records.
         let mut resolved_mappings = 0u64;
         {
-            let snapshot = self.manifests()?;
+            // Fallible read while the staged entries are already taken out of
+            // the cache: restore them on failure so the next flush retries
+            // instead of silently losing the round's records.
+            let snapshot = match self.manifests() {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    cache.records_staged = staged;
+                    return Err(error);
+                }
+            };
             for (sha, reference) in staged.iter_mut() {
                 let Some(committed) = snapshot.earliest_record_ref(sha) else {
                     continue;
@@ -2813,9 +3317,8 @@ impl Archive {
         let Some(tail_stamp) = file_stamp(&tail) else {
             return Ok(());
         };
-        let due = !canonical.exists()
-            || tail_stamp.len > RECORDS_TAIL_COMPACT_BYTES
-            || tail_was_stale;
+        let due =
+            !canonical.exists() || tail_stamp.len > RECORDS_TAIL_COMPACT_BYTES || tail_was_stale;
         if !due {
             return Ok(());
         }
@@ -2949,8 +3452,8 @@ impl Archive {
             ledger.schema = RECORDS_SCHEMA.to_string();
         }
         let records_after = ledger.records.len() as u64;
-        let data =
-            serde_json::to_string_pretty(&ledger).map_err(|e| ArchiveError::Corrupt(e.to_string()))?;
+        let data = serde_json::to_string_pretty(&ledger)
+            .map_err(|e| ArchiveError::Corrupt(e.to_string()))?;
         let _phase = crate::cost::phase("records_compact");
         // Canonical first. Only once it is on disk may the journal go away.
         atomic_write(&canonical, data.as_bytes())?;
@@ -2965,6 +3468,13 @@ impl Archive {
         let mut tail_removed = false;
         let mut tail_kept_because_changed = false;
         let mut tail_kept_because_locked = false;
+        // The stamp the cache may publish, taken while the tail lock still
+        // proves the journal is gone and no new one exists. Computing it after
+        // the lock dropped let a concurrent appender create a fresh journal,
+        // and the cached merged ledger would then sit under a stamp that
+        // matched canonical + *new* journal — hiding the appended lines until
+        // the stamp moved again.
+        let mut removed_stamp: Option<LedgerStamp> = None;
         match self.acquire_lock_wait(RECORDS_TAIL_LOCK, RECORDS_TAIL_TRIM_WAIT_MS) {
             Ok(_journal) => {
                 let tail_after = file_stamp(&tail);
@@ -2973,8 +3483,8 @@ impl Archive {
                 // refilled to the same length in the same millisecond has the
                 // same stamp. The digest is over the exact bytes merged above, so
                 // "unchanged" is a content claim and not a size claim.
-                let unchanged = tail_after == stamp.tail
-                    && self.journal_is_the_one_merged(&tail, &read)?;
+                let unchanged =
+                    tail_after == stamp.tail && self.journal_is_the_one_merged(&tail, &read)?;
                 if unchanged {
                     // Test-only interleaving point: the exact window between the
                     // stamp check and the removal.
@@ -2982,6 +3492,10 @@ impl Archive {
                     ledger_probe::enter(ledger_probe::Point::CompactionTrimWindow, &self.root);
                     records::remove_tail(&tail)?;
                     tail_removed = true;
+                    // Still under the tail lock: the journal is deleted and no
+                    // legitimate appender can create a new one, so the stamp
+                    // below can only describe the canonical this run wrote.
+                    removed_stamp = Some(LedgerStamp::of(&canonical, &tail));
                 } else {
                     // A writer appended between our read and now. The canonical
                     // we just wrote covers everything we read; the journal stays,
@@ -3010,15 +3524,34 @@ impl Archive {
             }
             Err(error) => return Err(error),
         }
+        // Test-only interleaving point: the tail lock has been released but the
+        // cache is not published yet. A hook may run another writer here; the
+        // pre-computed stamp below must keep the appended lines visible.
+        #[cfg(test)]
+        ledger_probe::enter(ledger_probe::Point::CompactionCacheWindow, &self.root);
         {
             let mut cache = self
                 .ledger
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            cache.records = Some(Arc::new(ledger));
+            if tail_removed {
+                // The journal was gone under the tail lock and the stamp was
+                // taken there: cache the merged ledger under that stamp.
+                cache.records = Some(Arc::new(ledger));
+                cache.records_stamp = removed_stamp;
+            } else {
+                // Journal kept (`tail_kept_because_changed` or
+                // `tail_kept_because_locked`): lines appended after this
+                // compaction's read live in the journal only. Pinning the
+                // merged ledger under the *current* stamp would hide them
+                // until the stamp moves again — cache poisoning that loses
+                // records. Drop the cache so the next read reloads from
+                // canonical + journal.
+                cache.records = None;
+                cache.records_stamp = None;
+            }
             cache.records_staged.clear();
             cache.records_dirty = false;
-            cache.records_stamp = Some(LedgerStamp::of(&canonical, &tail));
             cache.records_compactions += 1;
             cache.records_compact_bytes = cache
                 .records_compact_bytes
@@ -3134,14 +3667,8 @@ impl Archive {
             .filter(|sha| !pending_set.contains(sha.as_str()))
             .cloned()
             .collect();
-        let missing_objects: Vec<String> = referenced
-            .difference(&on_disk)
-            .cloned()
-            .collect();
-        let dual_encoding: Vec<String> = plain_shas
-            .intersection(&zstd_shas)
-            .cloned()
-            .collect();
+        let missing_objects: Vec<String> = referenced.difference(&on_disk).cloned().collect();
+        let dual_encoding: Vec<String> = plain_shas.intersection(&zstd_shas).cloned().collect();
         let mut staging_residue = Vec::new();
         for entry in read_dir_sorted(&self.root.join("archive").join("staging"))? {
             staging_residue.push(entry.file_name().to_string_lossy().to_string());
@@ -3191,12 +3718,44 @@ impl Archive {
     /// flush leaves committed manifests with no ledger entry and no advanced
     /// watermark, so the next run re-captures the same bytes instead of
     /// skipping them.
+    ///
+    /// The round flag lives in the lock registry (see
+    /// [`LockRegistryState`]) and is set before the ledger staging begins, so
+    /// the reentrancy check never observes a round half-open.
     pub fn begin_capture_session(&self) -> CaptureSession<'_> {
+        let current_thread = std::thread::current().id();
         {
+            let mut state = self
+                .locks_held
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.capture_round_owner = Some(current_thread);
+        }
+        {
+            let canonical = self.records_canonical_path();
+            let tail = self.records_tail_path();
+            let sources_path = self.root.join("state").join("sources.json");
             let mut cache = self
                 .ledger
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Revalidate clean caches against disk at the start of an outer
+            // round so commits made by another writer between rounds are never
+            // masked by `deferred = true`.
+            if !cache.records_dirty
+                && cache.records.is_some()
+                && cache.records_stamp != Some(LedgerStamp::of(&canonical, &tail))
+            {
+                cache.records = None;
+                cache.records_stamp = None;
+            }
+            if !cache.sources_dirty
+                && cache.sources.is_some()
+                && cache.sources_stamp != file_stamp(&sources_path)
+            {
+                cache.sources = None;
+                cache.sources_stamp = None;
+            }
             cache.deferred = true;
         }
         CaptureSession { archive: self }
@@ -3218,21 +3777,124 @@ impl Archive {
     /// Access decision for one object sha: allowed iff `domain` appears in the
     /// access tags of EVERY committed manifest reference to it (strictest
     /// intersection). Unknown or unmapped (empty tags) references deny.
+    ///
+    /// The decision is content-verified (`W1-F27`): the snapshot is keyed on a
+    /// metadata stamp, and every stamp field — size, mtime, creation time, NTFS
+    /// change time, file index — can be restored by anyone who can write the
+    /// manifest, so the manifests that actually decide this answer are re-read
+    /// and re-hashed before the tags are trusted.
     fn object_accessible(&self, sha256: &str, domain: &str) -> Result<(), ArchiveError> {
-        self.manifests()?.check_object(sha256, domain)
+        let files = self.manifest_files()?;
+        let snapshot = self.snapshot_for(&files)?;
+        let deciding = snapshot.object_manifest_indices(sha256);
+        if snapshot.verify_manifest_content(&files, &deciding) {
+            return snapshot.check_object(sha256, domain);
+        }
+        // A deciding manifest changed under an unchanged stamp: rebuild with
+        // per-file content verification and decide from that snapshot.
+        self.manifests_verified_content()?
+            .check_object(sha256, domain)
+    }
+
+    /// Content-verified access decision for one object sha, **without** reading
+    /// a single object byte (`W1-F27`).
+    ///
+    /// A caller that already holds a snapshot (and derived its own access map
+    /// from it) can only pre-filter with that snapshot: it is keyed on a
+    /// metadata stamp, and every stamp field can be restored by anyone who can
+    /// write a manifest. Before such a caller reads bytes it must replace the
+    /// snapshot's verdict with this one, which re-reads and re-hashes exactly
+    /// the manifests that decide the answer ([`object_accessible`]).
+    pub fn authorize_object(&self, sha256: &str, domain: &str) -> Result<(), ArchiveError> {
+        self.object_accessible(sha256, domain)
+    }
+
+    /// Content-verified access decisions for a batch of units, **without**
+    /// reading a single object byte (`W1-F27`).
+    ///
+    /// The per-unit path ([`object_accessible`]) lists the manifest directory
+    /// once per unit; a search that scans thousands of distinct objects paid
+    /// thousands of listings. This entry point lists **once per chunk of at
+    /// most [`AUTHORIZE_BATCH_MAX`] units**, takes the cached snapshot for that
+    /// one listing, and re-reads + re-hashes the **union** of every manifest
+    /// that decides any unit of the chunk. The union is a superset of each
+    /// unit's own deciding set, so the batch is at least as strong as the
+    /// per-unit verification; both halves of the decision —
+    /// [`ManifestSnapshot::check_object`] and [`ManifestSnapshot::check_record`]
+    /// — are then evaluated against that same snapshot. When the union fails
+    /// verification (a deciding manifest changed under an unchanged stamp) the
+    /// whole chunk falls back to [`manifests_verified_content`], exactly like
+    /// the per-unit path.
+    ///
+    /// `Ok(decision)` entries are decisions: `false` is a denial and read no
+    /// byte. The `Err` of the call itself is a **store failure** (unreadable
+    /// manifest directory, corrupt manifest) and must never be reported as a
+    /// domain denial.
+    pub fn authorize_units(
+        &self,
+        units: &[AccessUnit<'_>],
+        domain: &str,
+    ) -> Result<Vec<bool>, ArchiveError> {
+        let mut decisions = Vec::with_capacity(units.len());
+        for chunk in units.chunks(AUTHORIZE_BATCH_MAX) {
+            decisions.extend(self.authorize_chunk(chunk, domain)?);
+        }
+        Ok(decisions)
+    }
+
+    /// One bounded chunk of [`authorize_units`](Self::authorize_units): one
+    /// listing, one snapshot, one union verification, one decision per unit.
+    fn authorize_chunk(
+        &self,
+        units: &[AccessUnit<'_>],
+        domain: &str,
+    ) -> Result<Vec<bool>, ArchiveError> {
+        if units.is_empty() {
+            return Ok(Vec::new());
+        }
+        let files = self.manifest_files()?;
+        let snapshot = self.snapshot_for(&files)?;
+        let mut deciding: Vec<u32> = Vec::with_capacity(units.len().saturating_mul(2));
+        for unit in units {
+            deciding.extend(snapshot.object_manifest_indices(unit.object));
+            deciding.extend(snapshot.record_manifest_indices(unit.record));
+        }
+        deciding.sort_unstable();
+        deciding.dedup();
+        let snapshot = if snapshot.verify_manifest_content(&files, &deciding) {
+            snapshot
+        } else {
+            // A deciding manifest changed under an unchanged stamp: rebuild with
+            // per-file content verification and decide the whole chunk from it.
+            self.manifests_verified_content()?
+        };
+        let mut decisions = Vec::with_capacity(units.len());
+        for unit in units {
+            decisions.push(decide_unit(&snapshot, unit, domain)?);
+        }
+        Ok(decisions)
     }
 
     /// Access decision for one record; `Ok(true)` when the record's carrier
     /// object is an application-level compressed SQLite batch whose manifest
     /// offsets address the decompressed payload, `Ok(false)` when the decoded
     /// object bytes can be sliced directly (every non-SQLite capture).
+    ///
+    /// Content-verified for the same reason as [`object_accessible`] (`W1-F27`).
     fn record_accessible(
         &self,
         record_sha: &str,
         rec: &RecordRef,
         domain: &str,
     ) -> Result<bool, ArchiveError> {
-        self.manifests()?.check_record(record_sha, rec, domain)
+        let files = self.manifest_files()?;
+        let snapshot = self.snapshot_for(&files)?;
+        let deciding = snapshot.record_manifest_indices(record_sha);
+        if snapshot.verify_manifest_content(&files, &deciding) {
+            return snapshot.check_record(record_sha, rec, domain);
+        }
+        self.manifests_verified_content()?
+            .check_record(record_sha, rec, domain)
     }
 }
 
@@ -3244,6 +3906,20 @@ pub struct ReadHandle<'a> {
 impl<'a> ReadHandle<'a> {
     pub fn domain(&self) -> &str {
         &self.domain
+    }
+
+    /// Verify current manifest access for a resolved record against
+    /// cryptographically verified on-disk manifest content (catching even
+    /// same-size, same-timestamp in-place manifest rewrites; `W1-F27`).
+    pub(crate) fn authorize_record(
+        &self,
+        record_sha: &str,
+        rec: &RecordRef,
+    ) -> Result<(), ArchiveError> {
+        self.archive
+            .manifests_verified_content()?
+            .check_record(record_sha, rec, &self.domain)
+            .map(|_| ())
     }
 
     /// Read a whole object by sha256 with access check + hash verification.
@@ -3264,10 +3940,12 @@ impl<'a> ReadHandle<'a> {
         // One ledger lookup (the ledger is loaded at most once per change), one
         // access decision against the shared manifest snapshot.
         let rec = self.archive.record_ref(record_sha)?;
-        let batch_compressed = self.archive.record_accessible(record_sha, &rec, &self.domain)?;
+        let batch_compressed = self
+            .archive
+            .record_accessible(record_sha, &rec, &self.domain)?;
         let object = self.archive.read_object_bytes(&rec.object)?;
         let payload = if batch_compressed {
-            zstd::stream::decode_all(object.as_slice()).map_err(|e| {
+            zstd_pool::decompress_all(object.as_slice()).map_err(|e| {
                 ArchiveError::Integrity(format!(
                     "record {record_sha} batch object {} is not valid zstd: {e}",
                     rec.object
@@ -3369,9 +4047,17 @@ impl CaptureSession<'_> {
     /// Write the staged ledgers (records first, then source state) and close
     /// the round.
     pub fn finish(self) -> Result<(), ArchiveError> {
+        let archive = self.archive;
         let result = self.flush();
         // The drop flush must not run a second time after an explicit finish.
         std::mem::forget(self);
+        // `mem::forget` skips `Drop`, so the round flag closes here: nested
+        // re-entry is only legal while a round is genuinely open.
+        let mut state = archive
+            .locks_held
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.capture_round_owner = None;
         result
     }
 
@@ -3393,16 +4079,210 @@ impl CaptureSession<'_> {
 impl Drop for CaptureSession<'_> {
     fn drop(&mut self) {
         let _ = self.flush();
+        // The round flag closes only after the flush: re-entrant capture units
+        // racing the flush still see an open round and are refused (or nested)
+        // against the real disk lock, never against a half-closed round.
+        let mut state = self
+            .archive
+            .locks_held
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.capture_round_owner = None;
     }
 }
 
+/// One named lock's live state inside one [`Archive`] instance.
+#[derive(Debug, Default, Clone, Copy)]
+struct LockHeld {
+    /// Live guards (outer + nested) for this lock name. Zero means the
+    /// instance holds nothing and the lock file must not exist.
+    depth: u64,
+    /// The generation this entry belongs to, allocated from the registry's
+    /// persistent counter on every fresh (`create_new`) acquire. Guards carry
+    /// the generation they belong to, so a guard can only release a round it
+    /// was created in.
+    generation: u64,
+    /// Thread owning the active outer lock acquisition; nested capture-round
+    /// re-entry is permitted only on this thread (`W1-F8`).
+    owner: Option<std::thread::ThreadId>,
+}
+
+/// Nesting registry shared by one [`Archive`] instance's named locks: name →
+/// live depth + generation, plus the capture-round owner thread the reentrancy
+/// check consults.
+#[derive(Debug, Default)]
+struct LockRegistryState {
+    depths: BTreeMap<String, LockHeld>,
+    /// Thread currently running an open capture-all round (`begin_capture_session`).
+    capture_round_owner: Option<std::thread::ThreadId>,
+    /// Persistent, monotonic generation allocator. It lives OUTSIDE `depths`
+    /// on purpose: removing a name's entry must never reset the sequence, or
+    /// the next acquire of the same name would be assigned a generation a
+    /// stale guard could still carry — and that stale guard could then
+    /// release (and delete the lock file of) a round it never owned.
+    next_generation: u64,
+}
+
+type LockRegistry = Arc<Mutex<LockRegistryState>>;
+
 pub struct LockGuard {
     path: PathBuf,
+    /// The owning instance's registry; dropping decrements the depth and the
+    /// outermost guard removes the lock file.
+    registry: LockRegistry,
+    name: String,
+    /// The round generation this guard belongs to. A guard never releases a
+    /// different generation.
+    generation: u64,
 }
 
 impl Drop for LockGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        let outer = {
+            let mut state = self
+                .registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut release = false;
+            if let Some(held) = state.depths.get_mut(&self.name) {
+                // Only the live entry of THIS generation may unwind: a guard
+                // whose entry is gone, or whose generation was superseded by
+                // a fresh acquire of the same name, is strictly inert — the
+                // current registration and the disk lock belong to someone
+                // else and must survive this drop untouched.
+                if held.generation == self.generation {
+                    if held.depth == 1 {
+                        release = true;
+                    } else {
+                        held.depth -= 1;
+                    }
+                }
+            }
+            if release {
+                state.depths.remove(&self.name);
+            }
+            release
+        };
+        if outer {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod lock_generation_tests {
+    use super::*;
+
+    /// The generation sequence is persistent, not per-entry: releasing a name
+    /// removes its entry, and the next acquire of the same name must still get
+    /// a generation no previous guard ever carried.
+    #[test]
+    fn a_released_lock_name_never_reuses_a_generation() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let archive = Archive::init(dir.path()).expect("init");
+        let first = archive
+            .acquire_named_lock("derived.lock")
+            .expect("first acquire");
+        let first_generation = first.generation;
+        drop(first);
+        let second = archive
+            .acquire_named_lock("derived.lock")
+            .expect("second acquire");
+        assert_ne!(
+            second.generation, first_generation,
+            "a released name must never be re-armed with a reused generation"
+        );
+        assert_eq!(
+            second.generation,
+            first_generation.wrapping_add(1),
+            "generations increase monotonically across releases"
+        );
+    }
+
+    /// A guard whose generation was superseded (or whose entry is gone) must
+    /// drop with strictly zero side effects: the live registration and the
+    /// disk lock file belong to the current round and must survive.
+    #[test]
+    fn a_stale_guard_drop_never_touches_the_live_registration_or_disk_lock() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let archive = Archive::init(dir.path()).expect("init");
+        let live = archive
+            .acquire_named_lock("derived.lock")
+            .expect("live acquire");
+        let live_path = live.path.clone();
+        let stale = LockGuard {
+            path: live_path.clone(),
+            registry: Arc::clone(&archive.locks_held),
+            name: "derived.lock".to_string(),
+            generation: live.generation.wrapping_add(1000),
+        };
+        drop(stale);
+        assert!(
+            live_path.is_file(),
+            "the disk lock must survive a stale drop"
+        );
+        {
+            let state = archive
+                .locks_held
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let held = state
+                .depths
+                .get("derived.lock")
+                .expect("the live registration must survive a stale drop");
+            assert_eq!(held.depth, 1);
+            assert_eq!(held.generation, live.generation);
+        }
+        // The legitimate owner still releases cleanly afterwards.
+        drop(live);
+        assert!(
+            !live_path.exists(),
+            "the legitimate release still removes the lock file"
+        );
+    }
+
+    /// The exact stale-guard shape the old Drop mis-handled: a guard created
+    /// for round N drops AFTER round N was released and round N+1 acquired.
+    /// The old catch-all deleted round N+1's registration and disk lock, so
+    /// an independent acquirer could enter while the lock was still held.
+    #[test]
+    fn a_guard_from_a_released_round_never_deletes_the_next_rounds_lock() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let archive = Archive::init(dir.path()).expect("init");
+        let first = archive
+            .acquire_named_lock("derived.lock")
+            .expect("round one");
+        let path = first.path.clone();
+        let stale = LockGuard {
+            path: path.clone(),
+            registry: Arc::clone(&archive.locks_held),
+            name: "derived.lock".to_string(),
+            generation: first.generation,
+        };
+        drop(first);
+        assert!(!path.exists(), "round one released");
+        let second = archive
+            .acquire_named_lock("derived.lock")
+            .expect("round two acquires the freed name");
+        drop(stale);
+        assert!(
+            path.is_file(),
+            "the stale round-one guard must not delete round two's lock file"
+        );
+        {
+            let state = archive
+                .locks_held
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let held = state
+                .depths
+                .get("derived.lock")
+                .expect("round two's registration must survive the stale drop");
+            assert_eq!(held.generation, second.generation);
+            assert_eq!(held.depth, 1);
+        }
+        drop(second);
+        assert!(!path.exists(), "round two releases its own lock normally");
     }
 }
 
@@ -3410,13 +4290,38 @@ impl Drop for LockGuard {
 // object encoding helpers (stage-2 S2.5)
 // ---------------------------------------------------------------------------
 
+/// Windows transient rename errors: the destination file is briefly held open
+/// by another process (`ERROR_ACCESS_DENIED`, `ERROR_SHARING_VIOLATION`,
+/// `ERROR_LOCK_VIOLATION`).
+fn is_transient_share_error(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(5) | Some(32) | Some(33))
+}
+
+/// Rename `staging` onto `path` with a bounded retry for the Windows transient
+/// sharing errors above (an indexer/antivirus holding the destination for a few
+/// milliseconds must not fail an object write). Budget: 5 tries × 10 ms.
+fn rename_with_share_retry(staging: &Path, path: &Path) -> std::io::Result<()> {
+    const RETRIES: usize = 5;
+    const BACKOFF: std::time::Duration = std::time::Duration::from_millis(10);
+    let mut last = None;
+    for _ in 0..RETRIES {
+        match fs::rename(staging, path) {
+            Ok(()) => return Ok(()),
+            Err(error) if is_transient_share_error(&error) => {
+                last = Some(error);
+                std::thread::sleep(BACKOFF);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last.unwrap_or_else(std::io::Error::last_os_error))
+}
+
 /// Worth-compression test: the encoded form must be strictly smaller than
 /// [`ZSTD_WORTH_PERCENT`] percent of the raw size. Already-compressed content
 /// fails this and keeps the plain encoding.
 pub fn worth_compressing(raw_len: u64, compressed_len: u64) -> bool {
-    compressed_len
-        .saturating_mul(100)
-        < raw_len.saturating_mul(ZSTD_WORTH_PERCENT)
+    compressed_len.saturating_mul(100) < raw_len.saturating_mul(ZSTD_WORTH_PERCENT)
 }
 
 /// Verify a staged zstd object file: stream-decode it from disk (memory bounded
@@ -3429,21 +4334,14 @@ pub(crate) fn verify_staged_zstd(
     expected_len: u64,
 ) -> Result<(), ArchiveError> {
     let file = fs::File::open(staging).map_err(|e| AppError::io(staging, e))?;
-    let mut decoder = zstd::stream::read::Decoder::new(file)
-        .map_err(|e| ArchiveError::Integrity(format!("object {sha256} is not valid zstd: {e}")))?;
     let mut hasher = Sha256::new();
-    let mut total = 0u64;
     let mut buffer = vec![0u8; OBJECT_CHUNK_BYTES];
-    loop {
-        let read = decoder
-            .read(&mut buffer)
-            .map_err(|e| ArchiveError::Integrity(format!("object {sha256} is not valid zstd: {e}")))?;
-        if read == 0 {
-            break;
-        }
-        total = total.saturating_add(read as u64);
-        hasher.update(&buffer[..read]);
-    }
+    let mut total = 0u64;
+    zstd_pool::with_decoder(io::BufReader::new(file), |decoder| {
+        drain_decoded(decoder, staging, &mut buffer, &mut hasher, &mut total)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))
+    })
+    .map_err(|e| ArchiveError::Integrity(format!("object {sha256} is not valid zstd: {e}")))?;
     let actual = hex_lower(&hasher.finalize());
     if actual != sha256 || total != expected_len {
         return Err(ArchiveError::Integrity(format!(
@@ -3453,22 +4351,41 @@ pub(crate) fn verify_staged_zstd(
     Ok(())
 }
 
+/// Read a decoded stream into `hasher`, accumulating its length. Shared by the
+/// object verifier, the staged-frame verifier and the orphan-size probe so the
+/// three paths read through the same thread-local decoder.
+fn drain_decoded(
+    reader: &mut dyn Read,
+    path: &Path,
+    buffer: &mut [u8],
+    hasher: &mut Sha256,
+    total: &mut u64,
+) -> Result<(), ArchiveError> {
+    loop {
+        let read = reader.read(buffer).map_err(|e| AppError::io(path, e))?;
+        if read == 0 {
+            return Ok(());
+        }
+        *total = total.saturating_add(read as u64);
+        hasher.update(&buffer[..read]);
+    }
+}
+
 /// Decoded byte length of a zstd object file, streamed (memory bounded); used
 /// only for objects no committed manifest references.
 fn decoded_len_of(path: &Path) -> Result<u64, ArchiveError> {
     let file = fs::File::open(path).map_err(|e| AppError::io(path, e))?;
-    let mut decoder = zstd::stream::read::Decoder::new(file)
-        .map_err(|e| ArchiveError::Integrity(format!("{} is not valid zstd: {e}", path.display())))?;
     let mut total = 0u64;
-    let mut buffer = vec![0u8; OBJECT_CHUNK_BYTES];
-    loop {
-        let read = decoder
-            .read(&mut buffer)
-            .map_err(|e| AppError::io(path, e))?;
-        if read == 0 {
-            break;
-        }
-        total = total.saturating_add(read as u64);
+    {
+        let mut buffer = vec![0u8; OBJECT_CHUNK_BYTES];
+        let mut sink = Sha256::new();
+        zstd_pool::with_decoder(io::BufReader::new(file), |decoder| {
+            drain_decoded(decoder, path, &mut buffer, &mut sink, &mut total)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))
+        })
+        .map_err(|e| {
+            ArchiveError::Integrity(format!("{} is not valid zstd: {e}", path.display()))
+        })?;
     }
     Ok(total)
 }
@@ -3547,7 +4464,12 @@ pub fn new_id(prefix: &str) -> String {
     seed.extend_from_slice(ts.to_string().as_bytes());
     seed.extend_from_slice(std::process::id().to_string().as_bytes());
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    seed.extend_from_slice(COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed).to_string().as_bytes());
+    seed.extend_from_slice(
+        COUNTER
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .to_string()
+            .as_bytes(),
+    );
     format!("{}-{}", prefix, hex_sha256(&seed)[..24].to_string())
 }
 
@@ -3589,6 +4511,10 @@ mod ledger_probe {
         /// Inside the journal lock, after the journal stamp check and before the
         /// `remove_file` of a compaction.
         CompactionTrimWindow,
+        /// After a compaction released the journal lock but before its ledger
+        /// cache was published. A hook that appends here used to land between
+        /// the stamp sample and the cache update.
+        CompactionCacheWindow,
     }
 
     /// The hook receives the runtime root of the archive that reached the
@@ -3642,10 +4568,7 @@ mod p4_object_stream_tests {
             if self.pos >= self.data.len() {
                 return Ok(0);
             }
-            let take = self
-                .step
-                .min(buf.len())
-                .min(self.data.len() - self.pos);
+            let take = self.step.min(buf.len()).min(self.data.len() - self.pos);
             buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
             self.pos += take;
             Ok(take)
@@ -3749,7 +4672,10 @@ mod s25_object_encoding_tests {
         assert!(!archive.object_path(&sha).exists());
         // Readback is byte-exact through the single decode point.
         assert_eq!(archive.read_object_bytes(&sha).unwrap(), raw);
-        assert_eq!(archive.verify_object_stream(&sha).unwrap(), raw.len() as u64);
+        assert_eq!(
+            archive.verify_object_stream(&sha).unwrap(),
+            raw.len() as u64
+        );
     }
 
     #[test]
@@ -3760,9 +4686,7 @@ mod s25_object_encoding_tests {
         for _ in 0..1000 {
             raw.extend_from_slice(b"{\"a\":1}\n");
         }
-        let (sha, _, _, encoding) = archive
-            .put_object_encoded(&raw, StorageHint::Raw)
-            .unwrap();
+        let (sha, _, _, encoding) = archive.put_object_encoded(&raw, StorageHint::Raw).unwrap();
         assert_eq!(encoding, ObjectEncoding::Plain);
         assert_eq!(archive.object_encoding(&sha), Some(ObjectEncoding::Plain));
         assert_eq!(archive.read_object_bytes(&sha).unwrap(), raw);
@@ -3791,9 +4715,7 @@ mod s25_object_encoding_tests {
         // the explicit encoding (file name) decides, never content sniffing.
         let mut raw = vec![0x28, 0xB5, 0x2F, 0xFD];
         raw.extend_from_slice(b"not actually a zstd frame, but stored verbatim\n");
-        let (sha, _, _, encoding) = archive
-            .put_object_encoded(&raw, StorageHint::Raw)
-            .unwrap();
+        let (sha, _, _, encoding) = archive.put_object_encoded(&raw, StorageHint::Raw).unwrap();
         assert_eq!(encoding, ObjectEncoding::Plain);
         assert_eq!(archive.object_encoding(&sha), Some(ObjectEncoding::Plain));
         assert_eq!(archive.read_object_bytes(&sha).unwrap(), raw);
@@ -3817,9 +4739,8 @@ mod s25_object_encoding_tests {
             .unwrap();
         assert!(is_new);
         // Same bytes with the opposite hint dedupe against the zstd object.
-        let (sha2, _, is_new2, encoding2) = archive
-            .put_object_encoded(&raw, StorageHint::Raw)
-            .unwrap();
+        let (sha2, _, is_new2, encoding2) =
+            archive.put_object_encoded(&raw, StorageHint::Raw).unwrap();
         assert_eq!(sha2, sha);
         assert!(!is_new2);
         assert_eq!(encoding2, ObjectEncoding::Zstd);
@@ -4432,7 +5353,11 @@ mod journal_concurrency_tests {
             .expect("open")
             .save_records(&replacement)
             .expect("the retry replaces the ledger");
-        assert_eq!(journal_lines(&root), 0, "the journal is gone after the retry");
+        assert_eq!(
+            journal_lines(&root),
+            0,
+            "the journal is gone after the retry"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -4813,5 +5738,224 @@ mod journal_concurrency_tests {
                 .and_then(|entry| entry.watermark.as_ref().map(|watermark| watermark.len)),
             Some(4096)
         );
+    }
+
+    /// The compactor's cached stamp must be sampled while it still holds the
+    /// journal lock. Sampled after the lock dropped (the old behavior), an
+    /// appender in that window created a fresh journal whose stamp the cache
+    /// then adopted — and the cached merged ledger, which does not contain the
+    /// new line, matched the files on disk. Every later read served the stale
+    /// ledger and the appended record was invisible.
+    #[test]
+    fn the_compaction_cache_stamp_is_taken_while_the_journal_lock_is_held() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = root_of(&dir);
+        let compactor = StdArc::new(Archive::open(&root).expect("open"));
+        {
+            let setup = Archive::open(&root).expect("open");
+            append_one(&setup, 1).expect("canonical record");
+            append_one(&setup, 2).expect("journal record");
+        }
+        assert_eq!(
+            journal_lines(&root),
+            1,
+            "one journal line before compaction"
+        );
+
+        let _probe = ProbeGuard::new();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let fired = StdArc::new(AtomicBool::new(false));
+        let append_root = root.clone();
+        let own_root = root.clone();
+        ledger_probe::set(StdArc::new(move |point, hook_root| {
+            if point != ledger_probe::Point::CompactionCacheWindow
+                || hook_root != own_root
+                || fired.swap(true, Ordering::SeqCst)
+            {
+                return;
+            }
+            // Another writer appends in the exact window between the journal
+            // lock release and the cache publication. The append must take the
+            // (now free) journal lock, so this runs to completion right here.
+            let other = Archive::open(&append_root).expect("appender archive");
+            append_one(&other, 3).expect("append inside the cache window");
+            entered_tx.send(()).ok();
+        }));
+
+        let run_compaction = StdArc::clone(&compactor);
+        let report = thread::spawn(move || run_compaction.compact_records(false))
+            .join()
+            .expect("compaction thread")
+            .expect("compaction runs");
+        assert!(report.performed && report.tail_removed, "{report:?}");
+        entered_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the cache-window hook appended");
+
+        // The decisive read uses the *compacting* instance: its cached view
+        // must not hide the line appended after its lock was released.
+        let ledger = compactor.load_records().expect("merged ledger");
+        assert_eq!(
+            ledger.records.len(),
+            3,
+            "a record appended during the cache window must stay visible: {:?}",
+            ledger.records.keys().collect::<Vec<_>>()
+        );
+        for index in 1..=3u64 {
+            assert_mapping(&ledger, index);
+        }
+    }
+
+    /// A re-entry attempt must refuse when the round's disk lock is already
+    /// gone — even while the capture round still reports itself open. The old
+    /// check-and-register-in-two-sections code passed the depth test here and
+    /// then registered with `or_insert(0)`, producing a guard that never owned
+    /// the lock file and whose drop deleted the file the next instance had
+    /// legitimately acquired.
+    #[test]
+    fn a_reentry_attempt_never_registers_when_the_round_lock_is_gone() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = root_of(&dir);
+        let archive = Archive::open(&root).expect("open");
+        let lock_path = root.join("locks").join("capture.lock");
+
+        let session = archive.begin_capture_session();
+        let outer = archive.acquire_lock().expect("round lock");
+        assert!(lock_path.is_file(), "the outer guard owns the file");
+        assert_eq!(archive.lock_depth("capture.lock"), 1);
+        let nested = archive.acquire_lock().expect("re-entry inside the round");
+        assert_eq!(archive.lock_depth("capture.lock"), 2);
+        drop(outer);
+        assert_eq!(archive.lock_depth("capture.lock"), 1);
+        assert!(
+            lock_path.is_file(),
+            "a live nested guard keeps the disk lock"
+        );
+        drop(nested);
+        assert_eq!(archive.lock_depth("capture.lock"), 0);
+        assert!(!lock_path.exists(), "the last guard releases the file");
+
+        // Another instance takes the disk lock while this instance's round
+        // flag is still open but its registry depth is zero.
+        let other = Archive::open(&root).expect("other instance");
+        let other_guard = other.acquire_lock().expect("the free lock");
+        let attempt = archive.acquire_lock();
+        assert!(
+            matches!(attempt, Err(ArchiveError::LockHeld(_))),
+            "a re-entry without a live depth must refuse"
+        );
+        drop(other_guard);
+        assert!(
+            !lock_path.exists(),
+            "the refused attempt must never delete another instance's lock"
+        );
+        drop(session);
+    }
+
+    /// Concurrency soak: a re-entrant guard's lifetime interval must never
+    /// overlap a lock interval another *instance* owns. Overlap is exactly the
+    /// old two-section race (a guard registered while the disk lock belonged
+    /// to someone else); the single-critical-section registry makes it
+    /// impossible.
+    #[test]
+    fn a_nested_guard_never_overlaps_another_instances_disk_lock() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = root_of(&dir);
+        let shared = StdArc::new(Archive::open(&root).expect("shared archive"));
+        let shared_session = shared.begin_capture_session();
+        let other = StdArc::new(Archive::open(&root).expect("other archive"));
+
+        type Span = (std::time::Instant, std::time::Instant);
+        let nested_spans: StdArc<Mutex<Vec<Span>>> = StdArc::new(Mutex::new(Vec::new()));
+        let owner_spans: StdArc<Mutex<Vec<Span>>> = StdArc::new(Mutex::new(Vec::new()));
+
+        let mut handles = Vec::new();
+        // Round driver: holds the round's outer lock in short intervals.
+        {
+            let shared = StdArc::clone(&shared);
+            handles.push(thread::spawn(move || {
+                let deadline = std::time::Instant::now() + Duration::from_millis(900);
+                while std::time::Instant::now() < deadline {
+                    if let Ok(guard) = shared.acquire_lock() {
+                        thread::sleep(Duration::from_millis(1));
+                        drop(guard);
+                    }
+                }
+            }));
+        }
+        // Nested hammer: re-enters the round while it is open.
+        {
+            let shared = StdArc::clone(&shared);
+            let spans = StdArc::clone(&nested_spans);
+            handles.push(thread::spawn(move || {
+                let deadline = std::time::Instant::now() + Duration::from_millis(900);
+                while std::time::Instant::now() < deadline {
+                    if let Ok(guard) = shared.acquire_lock() {
+                        let started = std::time::Instant::now();
+                        thread::sleep(Duration::from_micros(300));
+                        {
+                            let mut spans = spans
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            spans.push((started, std::time::Instant::now()));
+                        }
+                        drop(guard);
+                    } else {
+                        thread::sleep(Duration::from_micros(200));
+                    }
+                }
+            }));
+        }
+        // Independent instance: every success owns the real disk lock.
+        {
+            let other = StdArc::clone(&other);
+            let spans = StdArc::clone(&owner_spans);
+            handles.push(thread::spawn(move || {
+                let deadline = std::time::Instant::now() + Duration::from_millis(900);
+                while std::time::Instant::now() < deadline {
+                    if let Ok(guard) = other.acquire_lock() {
+                        let started = std::time::Instant::now();
+                        thread::sleep(Duration::from_micros(300));
+                        {
+                            let mut spans = spans
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            spans.push((started, std::time::Instant::now()));
+                        }
+                        drop(guard);
+                    } else {
+                        thread::sleep(Duration::from_micros(200));
+                    }
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("soak thread");
+        }
+        drop(shared_session);
+
+        let nested = nested_spans
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let owner = owner_spans
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        assert!(!nested.is_empty(), "the soak must have exercised re-entry");
+        assert!(
+            !owner.is_empty(),
+            "the soak must have exercised the other instance"
+        );
+        for (nested_start, nested_end) in &nested {
+            for (owner_start, owner_end) in &owner {
+                let overlap = nested_start < owner_end && owner_start < nested_end;
+                assert!(
+                    !overlap,
+                    "a nested guard lived while another instance owned the disk lock \
+                     (nested {nested_start:?}..{nested_end:?}, owner {owner_start:?}..{owner_end:?})"
+                );
+            }
+        }
     }
 }

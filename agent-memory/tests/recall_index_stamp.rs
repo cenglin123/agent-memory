@@ -21,7 +21,9 @@ fn probes_cover_the_head_and_the_window_ending_at_the_offset() {
     let dir = tempfile::tempdir().expect("temporary root");
     let path = dir.path().join("carrier.jsonl");
     // A non-uniform body: otherwise both windows would hash the same bytes.
-    let body: String = (0..20_000).map(|i| if i % 7 == 0 { 'b' } else { 'a' }).collect();
+    let body: String = (0..20_000)
+        .map(|i| if i % 7 == 0 { 'b' } else { 'a' })
+        .collect();
     write(&path, body.as_bytes());
 
     let (head, anchor) = probes(&path, 20_000).expect("probes");
@@ -120,4 +122,34 @@ fn a_watermark_without_the_new_fields_deserializes_with_empty_probes() {
     // A round writes the canonical shape back.
     let encoded = serde_json::to_string(&entry).expect("encode");
     assert!(encoded.contains("\"head_probe\""), "{encoded}");
+}
+
+#[test]
+fn file_stamp_identity_matches_file_stamp_and_detects_rewrite() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let path = dir.path().join("carrier.jsonl");
+    write(&path, b"alpha beta gamma\n");
+
+    let expected_stamp = agent_memory::recall::fulltext::file_stamp(&path).expect("file_stamp");
+    let (combined_stamp, identity) =
+        agent_memory::recall::fulltext::stamp::file_stamp_identity(&path)
+            .expect("file_stamp_identity");
+    assert_eq!(
+        combined_stamp, expected_stamp,
+        "combined stamp must match file_stamp bit-for-bit"
+    );
+    assert_eq!(identity, file_identity(&path));
+
+    // Same-size rewrite after mtime ticks forward must produce a different mtime_ns.
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    write(&path, b"ALPHA BETA GAMMA\n");
+    let (updated_stamp, _) =
+        agent_memory::recall::fulltext::stamp::file_stamp_identity(&path).expect("updated stamp");
+    assert_eq!(updated_stamp.0, combined_stamp.0);
+    assert!(
+        updated_stamp.1 > combined_stamp.1,
+        "mtime_ns must advance: before={} after={}",
+        combined_stamp.1,
+        updated_stamp.1
+    );
 }

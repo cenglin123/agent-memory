@@ -14,9 +14,7 @@ use agent_memory::recall::read::{memory_read, ReadRequest, ReadResponse};
 use agent_memory::recall::search::{memory_search, SearchRequest, SearchResponse};
 use agent_memory::recall::semantic::embed::EmbeddingPlan;
 use agent_memory::recall::semantic::index::quantized_row_bytes;
-use agent_memory::recall::semantic::model::{
-    EmbeddingBackend, EmbeddingModelSpec, Normalization,
-};
+use agent_memory::recall::semantic::model::{EmbeddingBackend, EmbeddingModelSpec, Normalization};
 use agent_memory::replay::{replay, replay_with_plan, ReplayIdentity};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -208,10 +206,15 @@ fn vectors_are_written_into_the_derived_generation_with_identity_and_access() {
     );
     let units = agent_memory::recall::semantic::index::decode_unit_table(&units_bytes).unwrap();
     assert_eq!(units.len() as u64, vectors.count);
-    assert!(units.iter().all(|unit| unit.access == vec!["default".to_string()]));
+    assert!(units
+        .iter()
+        .all(|unit| unit.access == vec!["default".to_string()]));
     assert!(units.iter().all(|unit| {
         unit.record_sha256.len() == 64
-            && unit.record_sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && unit
+                .record_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
     }));
     assert!(units.iter().any(|unit| unit.unit_type == "message:user"));
     assert!(units.iter().any(|unit| unit.unit_type == "tool_call"));
@@ -240,14 +243,27 @@ fn vectors_are_written_into_the_derived_generation_with_identity_and_access() {
         Some(embedding_value(&spec)),
     );
     let response = search(&config, json!({"query": NEEDLE}));
-    assert!(!response.results.is_empty(), "{}", serde_json::to_string(&response).unwrap());
+    assert!(
+        !response.results.is_empty(),
+        "{}",
+        serde_json::to_string(&response).unwrap()
+    );
     assert_eq!(response.results[0].title, "codex rollout-p3.jsonl line 2");
-    assert_eq!(response.results[0].rank_basis, "semantic_cosine_lexical_bonus");
-    assert_eq!(response.results[0].score_kind, "semantic_plus_lexical_bonus");
+    assert_eq!(
+        response.results[0].rank_basis,
+        "semantic_cosine_lexical_bonus"
+    );
+    assert_eq!(
+        response.results[0].score_kind,
+        "semantic_plus_lexical_bonus"
+    );
     let detail = semantic_detail(&response, "ar");
     assert_eq!(detail["status"], json!("available"));
     assert_eq!(detail["fusion"], json!("semantic_cosine_lexical_bonus"));
-    assert_eq!(detail["scoreFusion"], json!("semantic_cosine_lexical_bonus"));
+    assert_eq!(
+        detail["scoreFusion"],
+        json!("semantic_cosine_lexical_bonus")
+    );
     assert_eq!(detail["lexicalBonus"], json!(0.0));
     assert_eq!(detail["generation"], json!(1));
     let back = read(&config, json!({"ref": response.results[0].reference}));
@@ -262,10 +278,11 @@ fn vectors_are_written_into_the_derived_generation_with_identity_and_access() {
 #[test]
 fn changing_the_model_allocates_a_new_generation_and_keeps_the_old_one() {
     let fixture = fixture();
-    let path = write_jsonl(&fixture, "rollout-model.jsonl", &[
-        support::codex_meta("s-model"),
-        support::codex_user(NEEDLE),
-    ]);
+    let path = write_jsonl(
+        &fixture,
+        "rollout-model.jsonl",
+        &[support::codex_meta("s-model"), support::codex_user(NEEDLE)],
+    );
     capture(&fixture, &path, "default");
     let identity = ReplayIdentity::current();
 
@@ -280,9 +297,12 @@ fn changing_the_model_allocates_a_new_generation_and_keeps_the_old_one() {
     let first_entry = first.retrieval.clone().unwrap();
     let first_index = first_entry.path.clone();
     let first_vectors = first_entry.vectors.clone().unwrap().path;
-    let first_index_bytes =
-        std::fs::read(fixture.root.join(first_index.replace('/', std::path::MAIN_SEPARATOR_STR)))
-            .unwrap();
+    let first_index_bytes = std::fs::read(
+        fixture
+            .root
+            .join(first_index.replace('/', std::path::MAIN_SEPARATOR_STR)),
+    )
+    .unwrap();
     let first_vector_bytes = std::fs::read(
         fixture
             .root
@@ -299,7 +319,9 @@ fn changing_the_model_allocates_a_new_generation_and_keeps_the_old_one() {
     .unwrap();
     assert_eq!(second.generation, 2, "a new model gets a new generation");
     let second_entry = second.retrieval.clone().unwrap();
-    assert!(second_entry.path.starts_with("derived/generations/g2/retrieval/"));
+    assert!(second_entry
+        .path
+        .starts_with("derived/generations/g2/retrieval/"));
     assert_eq!(
         second_entry.generation_key,
         "embed-v1;model=fake-hash-v2;dim=48;norm=l2;backend=fake"
@@ -308,8 +330,12 @@ fn changing_the_model_allocates_a_new_generation_and_keeps_the_old_one() {
     // with their own dimension.
     assert_eq!(
         first_index_bytes,
-        std::fs::read(fixture.root.join(first_index.replace('/', std::path::MAIN_SEPARATOR_STR)))
-            .unwrap()
+        std::fs::read(
+            fixture
+                .root
+                .join(first_index.replace('/', std::path::MAIN_SEPARATOR_STR))
+        )
+        .unwrap()
     );
     assert_eq!(
         first_vector_bytes.len(),
@@ -318,9 +344,11 @@ fn changing_the_model_allocates_a_new_generation_and_keeps_the_old_one() {
     let second_vectors = second_entry.vectors.as_ref().unwrap();
     assert_eq!(
         std::fs::read(
-            fixture
-                .root
-                .join(second_vectors.path.replace('/', std::path::MAIN_SEPARATOR_STR))
+            fixture.root.join(
+                second_vectors
+                    .path
+                    .replace('/', std::path::MAIN_SEPARATOR_STR)
+            )
         )
         .unwrap()
         .len() as u64,
@@ -359,10 +387,11 @@ fn changing_the_model_allocates_a_new_generation_and_keeps_the_old_one() {
 #[test]
 fn quantization_change_allocates_a_new_generation_instead_of_reusing_int8() {
     let fixture = fixture();
-    let path = write_jsonl(&fixture, "rollout-quant.jsonl", &[
-        support::codex_meta("s-quant"),
-        support::codex_user(NEEDLE),
-    ]);
+    let path = write_jsonl(
+        &fixture,
+        "rollout-quant.jsonl",
+        &[support::codex_meta("s-quant"), support::codex_user(NEEDLE)],
+    );
     capture(&fixture, &path, "default");
     let identity = ReplayIdentity::current();
     let plan = fake_plan("fake-hash-v1", 32);
@@ -370,7 +399,14 @@ fn quantization_change_allocates_a_new_generation_instead_of_reusing_int8() {
     let first = replay_with_plan(&fixture.archive, &identity, "default", &plan).unwrap();
     assert_eq!(first.generation, 1);
     assert_eq!(
-        first.retrieval.as_ref().unwrap().vectors.as_ref().unwrap().quantization,
+        first
+            .retrieval
+            .as_ref()
+            .unwrap()
+            .vectors
+            .as_ref()
+            .unwrap()
+            .quantization,
         "int4"
     );
 
@@ -387,7 +423,14 @@ fn quantization_change_allocates_a_new_generation_instead_of_reusing_int8() {
         "a quantization change must allocate a full new generation"
     );
     assert_eq!(
-        second.retrieval.as_ref().unwrap().vectors.as_ref().unwrap().quantization,
+        second
+            .retrieval
+            .as_ref()
+            .unwrap()
+            .vectors
+            .as_ref()
+            .unwrap()
+            .quantization,
         "int4"
     );
 
@@ -411,15 +454,21 @@ fn quantization_change_allocates_a_new_generation_instead_of_reusing_int8() {
 #[test]
 fn int8_generation_metadata_is_reported_as_a_generation_mismatch() {
     let fixture = fixture();
-    let path = write_jsonl(&fixture, "rollout-int8.jsonl", &[
-        support::codex_meta("s-int8"),
-        support::codex_user(NEEDLE),
-    ]);
+    let path = write_jsonl(
+        &fixture,
+        "rollout-int8.jsonl",
+        &[support::codex_meta("s-int8"), support::codex_user(NEEDLE)],
+    );
     capture(&fixture, &path, "default");
     let identity = ReplayIdentity::current();
     let spec = fake_spec("fake-hash-v1", 32);
-    let first = replay_with_plan(&fixture.archive, &identity, "default", &fake_plan("fake-hash-v1", 32))
-        .unwrap();
+    let first = replay_with_plan(
+        &fixture.archive,
+        &identity,
+        "default",
+        &fake_plan("fake-hash-v1", 32),
+    )
+    .unwrap();
     let entry = first.retrieval.clone().unwrap();
 
     // Rewrite the generation document as the previous int8 build would have
@@ -457,11 +506,15 @@ fn int8_generation_metadata_is_reported_as_a_generation_mismatch() {
 #[test]
 fn deleting_the_derived_tree_rebuilds_identical_vectors() {
     let fixture = fixture();
-    let path = write_jsonl(&fixture, "rollout-rebuild.jsonl", &[
-        support::codex_meta("s-rebuild"),
-        support::codex_user("缓存失效策略"),
-        support::codex_assistant("部署流水线并行执行"),
-    ]);
+    let path = write_jsonl(
+        &fixture,
+        "rollout-rebuild.jsonl",
+        &[
+            support::codex_meta("s-rebuild"),
+            support::codex_user("缓存失效策略"),
+            support::codex_assistant("部署流水线并行执行"),
+        ],
+    );
     capture(&fixture, &path, "default");
     let identity = ReplayIdentity::current();
     let plan = fake_plan("fake-hash-v1", 32);
@@ -543,7 +596,11 @@ fn denied_units_never_reach_the_vector_candidate_list() {
     // The query shares every character of the target unit but no CJK bigram, so
     // only the vector path can find it.
     let baseline = search(&config, json!({"query": "甲丙乙丁"}));
-    assert!(!baseline.results.is_empty(), "{}", serde_json::to_string(&baseline).unwrap());
+    assert!(
+        !baseline.results.is_empty(),
+        "{}",
+        serde_json::to_string(&baseline).unwrap()
+    );
     assert_eq!(baseline.results[0].title, "codex rollout-perm.jsonl line 2");
     let hit_id = baseline.results[0].hit_id.clone();
     assert!(
@@ -565,7 +622,8 @@ fn denied_units_never_reach_the_vector_candidate_list() {
         if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
             continue;
         }
-        let mut manifest: Manifest = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let mut manifest: Manifest =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         for record in &mut manifest.records {
             let (_, object) = support::read_object_file(&fixture.root, &record.object);
             let slice = &object[record.offset as usize..(record.offset + record.len) as usize];
@@ -585,24 +643,18 @@ fn denied_units_never_reach_the_vector_candidate_list() {
         serde_json::to_string(&denied).unwrap()
     );
     assert!(
-        !denied
-            .results
-            .iter()
-            .any(|result| result.hit_id == hit_id),
+        !denied.results.iter().any(|result| result.hit_id == hit_id),
         "the denied hit id must never appear"
     );
     let detail = semantic_detail(&denied, "ar");
     assert_eq!(detail["status"], json!("available"));
-    let archive_detail = denied.source_status[0]
-        .detail
-        .as_ref()
-        .unwrap()["archive"]
-        .clone();
+    let archive_detail = denied.source_status[0].detail.as_ref().unwrap()["archive"].clone();
     // A non-default label under an implicit default is "unreachable" (P1
     // semantics); an explicit default request would call it "denied". Either way
     // the unit was rejected before candidate generation.
     assert_eq!(
-        archive_detail["denied"].as_u64().unwrap() + archive_detail["unreachable"].as_u64().unwrap(),
+        archive_detail["denied"].as_u64().unwrap()
+            + archive_detail["unreachable"].as_u64().unwrap(),
         1
     );
 }
@@ -614,11 +666,15 @@ fn denied_units_never_reach_the_vector_candidate_list() {
 #[test]
 fn missing_model_degrades_and_lexical_results_match_the_lexical_baseline() {
     let fixture = fixture();
-    let path = write_jsonl(&fixture, "rollout-degrade.jsonl", &[
-        support::codex_meta("s-degrade"),
-        support::codex_user(NEEDLE),
-        support::codex_assistant(&format!("{NEEDLE} answer")),
-    ]);
+    let path = write_jsonl(
+        &fixture,
+        "rollout-degrade.jsonl",
+        &[
+            support::codex_meta("s-degrade"),
+            support::codex_user(NEEDLE),
+            support::codex_assistant(&format!("{NEEDLE} answer")),
+        ],
+    );
     capture(&fixture, &path, "default");
     let identity = ReplayIdentity::current();
 
@@ -649,8 +705,16 @@ fn missing_model_degrades_and_lexical_results_match_the_lexical_baseline() {
     let baseline = search(&lexical, json!({"query": NEEDLE}));
     let degraded = search(&degraded_config, json!({"query": NEEDLE}));
     assert_eq!(degraded.exit_code, 0);
-    let baseline_ids: Vec<&str> = baseline.results.iter().map(|hit| hit.hit_id.as_str()).collect();
-    let degraded_ids: Vec<&str> = degraded.results.iter().map(|hit| hit.hit_id.as_str()).collect();
+    let baseline_ids: Vec<&str> = baseline
+        .results
+        .iter()
+        .map(|hit| hit.hit_id.as_str())
+        .collect();
+    let degraded_ids: Vec<&str> = degraded
+        .results
+        .iter()
+        .map(|hit| hit.hit_id.as_str())
+        .collect();
     assert_eq!(baseline_ids, degraded_ids, "lexical hits must not move");
     assert_eq!(degraded.results[0].rank_basis, "lexical_window");
     let detail = semantic_detail(&degraded, "ar");
@@ -674,7 +738,11 @@ fn missing_model_degrades_and_lexical_results_match_the_lexical_baseline() {
     let healed = replay(&fixture.archive, &identity, "default").unwrap();
     assert!(healed.ok);
     let after = search(&degraded_config, json!({"query": NEEDLE}));
-    let after_ids: Vec<&str> = after.results.iter().map(|hit| hit.hit_id.as_str()).collect();
+    let after_ids: Vec<&str> = after
+        .results
+        .iter()
+        .map(|hit| hit.hit_id.as_str())
+        .collect();
     assert_eq!(baseline_ids, after_ids);
 }
 
@@ -685,11 +753,15 @@ fn missing_model_degrades_and_lexical_results_match_the_lexical_baseline() {
 #[test]
 fn semantic_hits_fuse_with_lexical_ranks_and_read_back() {
     let fixture = fixture();
-    let path = write_jsonl(&fixture, "rollout-fuse.jsonl", &[
-        support::codex_meta("s-fuse"),
-        support::codex_user("甲乙丙丁"),
-        support::codex_assistant("缓存失效策略"),
-    ]);
+    let path = write_jsonl(
+        &fixture,
+        "rollout-fuse.jsonl",
+        &[
+            support::codex_meta("s-fuse"),
+            support::codex_user("甲乙丙丁"),
+            support::codex_assistant("缓存失效策略"),
+        ],
+    );
     capture(&fixture, &path, "default");
     replay_with_plan(
         &fixture.archive,
@@ -728,8 +800,14 @@ fn semantic_hits_fuse_with_lexical_ranks_and_read_back() {
     // Only the vector path finds this one (shared characters, no shared bigram).
     let semantic_only = search(&config, json!({"query": "甲丙乙丁"}));
     assert!(!semantic_only.results.is_empty());
-    assert_eq!(semantic_only.results[0].title, "codex rollout-fuse.jsonl line 2");
-    assert_eq!(semantic_only.results[0].rank_basis, "semantic_cosine_lexical_bonus");
+    assert_eq!(
+        semantic_only.results[0].title,
+        "codex rollout-fuse.jsonl line 2"
+    );
+    assert_eq!(
+        semantic_only.results[0].rank_basis,
+        "semantic_cosine_lexical_bonus"
+    );
     assert!(
         semantic_only.results[0].score.unwrap() > 0.0,
         "{:?}",
@@ -747,10 +825,11 @@ fn semantic_hits_fuse_with_lexical_ranks_and_read_back() {
 #[test]
 fn session_mapping_and_vectors_require_index_identity_and_access() {
     let fixture = fixture();
-    let path = write_jsonl(&fixture, "rollout-n4.jsonl", &[
-        support::codex_meta("s-n4"),
-        support::codex_user(NEEDLE),
-    ]);
+    let path = write_jsonl(
+        &fixture,
+        "rollout-n4.jsonl",
+        &[support::codex_meta("s-n4"), support::codex_user(NEEDLE)],
+    );
     capture(&fixture, &path, "default");
     let report = replay_with_plan(
         &fixture.archive,
@@ -759,9 +838,13 @@ fn session_mapping_and_vectors_require_index_identity_and_access() {
         &fake_plan("fake-hash-v1", 32),
     )
     .unwrap();
-    let index_path = fixture
-        .root
-        .join(report.retrieval.unwrap().path.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let index_path = fixture.root.join(
+        report
+            .retrieval
+            .unwrap()
+            .path
+            .replace('/', std::path::MAIN_SEPARATOR_STR),
+    );
     let original: Value = serde_json::from_slice(&std::fs::read(&index_path).unwrap()).unwrap();
     let env = support::TestEnv::new();
     let config = v2_config(
@@ -807,7 +890,12 @@ fn session_mapping_and_vectors_require_index_identity_and_access() {
     // mismatch, not a permanently unusable source).
     std::fs::write(&index_path, serde_json::to_vec(&original).unwrap()).unwrap();
     let ok = search(&config, json!({"query": NEEDLE}));
-    assert_eq!(ok.results.len(), 1, "{}", serde_json::to_string(&ok).unwrap());
+    assert_eq!(
+        ok.results.len(),
+        1,
+        "{}",
+        serde_json::to_string(&ok).unwrap()
+    );
     assert_eq!(ok.source_status[0].status, status::OK);
     assert_eq!(semantic_detail(&ok, "ar")["status"], json!("available"));
     assert_ne!(ok.source_status[0].code, Some(codes::DOMAIN_DENIED));
@@ -820,11 +908,15 @@ fn session_mapping_and_vectors_require_index_identity_and_access() {
 #[test]
 fn unrelated_queries_return_empty_and_one_incidental_bigram_is_not_a_hit() {
     let fixture = fixture();
-    let path = write_jsonl(&fixture, "rollout-unrelated.jsonl", &[
-        support::codex_meta("s-unrelated"),
-        support::codex_user("怎么排查缓存命中率"),
-        support::codex_assistant("先看缓存键的粒度和失效策略，再检查命中率。"),
-    ]);
+    let path = write_jsonl(
+        &fixture,
+        "rollout-unrelated.jsonl",
+        &[
+            support::codex_meta("s-unrelated"),
+            support::codex_user("怎么排查缓存命中率"),
+            support::codex_assistant("先看缓存键的粒度和失效策略，再检查命中率。"),
+        ],
+    );
     capture(&fixture, &path, "default");
     replay_with_plan(
         &fixture.archive,
@@ -855,7 +947,8 @@ fn unrelated_queries_return_empty_and_one_incidental_bigram_is_not_a_hit() {
     // With the semantic path available, unrelated topics are gated out; with the
     // path unavailable (--mode none / degraded) lexical behavior is exactly P1,
     // including the incidental-bigram hit.
-    for query in ["明天北京天气怎么样", "怎么申请年假", "打印机驱动安装失败"] {
+    for query in ["明天北京天气怎么样", "怎么申请年假", "打印机驱动安装失败"]
+    {
         let response = search(&semantic, json!({"query": query}));
         assert!(
             response.results.is_empty(),
@@ -865,10 +958,7 @@ fn unrelated_queries_return_empty_and_one_incidental_bigram_is_not_a_hit() {
         assert_eq!(response.exit_code, 0, "{query}");
         assert_eq!(response.source_status[0].status, status::EMPTY);
         assert!(
-            response.source_status[0]
-                .detail
-                .as_ref()
-                .unwrap()["archive"]["gated_out"]
+            response.source_status[0].detail.as_ref().unwrap()["archive"]["gated_out"]
                 .as_u64()
                 .unwrap_or(0)
                 >= 1,
@@ -877,31 +967,42 @@ fn unrelated_queries_return_empty_and_one_incidental_bigram_is_not_a_hit() {
     }
     // P1 lexical behavior without the gate (degraded semantic path).
     let p1_hit = search(&lexical, json!({"query": "怎么申请年假"}));
-    assert_eq!(p1_hit.results.len(), 1, "{}", serde_json::to_string(&p1_hit).unwrap());
+    assert_eq!(
+        p1_hit.results.len(),
+        1,
+        "{}",
+        serde_json::to_string(&p1_hit).unwrap()
+    );
     assert_eq!(p1_hit.exit_code, 0);
     assert_eq!(
-        p1_hit.source_status[0]
-            .detail
-            .as_ref()
-            .unwrap()["archive"]["thresholdsVersion"],
+        p1_hit.source_status[0].detail.as_ref().unwrap()["archive"]["thresholdsVersion"],
         json!(agent_memory::recall::semantic::ARCHIVE_RELEVANCE_VERSION)
     );
 
     // A genuinely relevant query still works in both modes.
     for config in [&lexical, &semantic] {
         let response = search(config, json!({"query": "缓存命中率"}));
-        assert!(!response.results.is_empty(), "{}", serde_json::to_string(&response).unwrap());
+        assert!(
+            !response.results.is_empty(),
+            "{}",
+            serde_json::to_string(&response).unwrap()
+        );
         assert_eq!(response.exit_code, 0);
         assert!(response
             .results
             .iter()
-            .all(|hit| hit.rank_basis == "semantic_cosine_lexical_bonus" || hit.rank_basis == "lexical_window"));
+            .all(|hit| hit.rank_basis == "semantic_cosine_lexical_bonus"
+                || hit.rank_basis == "lexical_window"));
     }
     // The gate is applied before pagination and preserves the retained order.
     let all = search(&semantic, json!({"query": "缓存命中率", "limit": 10}));
     let page = search(&semantic, json!({"query": "缓存命中率", "limit": 2}));
-    let all_ids: Vec<&str> = all.results.iter().take(page.results.len())
-        .map(|hit| hit.hit_id.as_str()).collect();
+    let all_ids: Vec<&str> = all
+        .results
+        .iter()
+        .take(page.results.len())
+        .map(|hit| hit.hit_id.as_str())
+        .collect();
     let page_ids: Vec<&str> = page.results.iter().map(|hit| hit.hit_id.as_str()).collect();
     assert_eq!(all_ids, page_ids);
 }
@@ -913,12 +1014,16 @@ fn unrelated_queries_return_empty_and_one_incidental_bigram_is_not_a_hit() {
 #[test]
 fn semantic_target_stays_above_a_high_coverage_lexical_neighbour() {
     let fixture = fixture();
-    let path = write_jsonl(&fixture, "rollout-strong.jsonl", &[
-        support::codex_meta("s-strong"),
-        support::codex_user("缓存失效策略"),
-        support::codex_assistant("缓存失效策略：按记录键缓存并用版本号标记。"),
-        support::codex_user("缓存失效"),
-    ]);
+    let path = write_jsonl(
+        &fixture,
+        "rollout-strong.jsonl",
+        &[
+            support::codex_meta("s-strong"),
+            support::codex_user("缓存失效策略"),
+            support::codex_assistant("缓存失效策略：按记录键缓存并用版本号标记。"),
+            support::codex_user("缓存失效"),
+        ],
+    );
     capture(&fixture, &path, "default");
     replay_with_plan(
         &fixture.archive,
@@ -960,12 +1065,14 @@ fn high_coverage_lexical_candidate_wins_a_semantic_tie() {
     let lines = vec![
         json!({"type":"user","message":{"role":"user","content":"帮我看看缓存"}}).to_string(),
         json!({"type":"assistant","message":{"role":"assistant","content":[
-            {"type":"text","text":"缓存失效策略"}]}}).to_string(),
+            {"type":"text","text":"缓存失效策略"}]}})
+        .to_string(),
         // Same text unit (as a tool result) plus one extra query term: the
         // semantic cosine is identical, coverage is higher.
         json!({"type":"assistant","message":{"role":"assistant","content":[
             {"type":"tool_result","content":"缓存失效策略"},
-            {"type":"text","text":"版本号"}]}}).to_string(),
+            {"type":"text","text":"版本号"}]}})
+        .to_string(),
     ];
     let path = write_jsonl(&fixture, "rollout-tie.jsonl", &lines);
     let report = capture_source(&fixture.archive, &path, "claude", "default", None).unwrap();
@@ -988,7 +1095,11 @@ fn high_coverage_lexical_candidate_wins_a_semantic_tie() {
     );
 
     let response = search(&config, json!({"query": "缓存失效策略 版本号"}));
-    assert!(response.results.len() >= 2, "{}", serde_json::to_string(&response).unwrap());
+    assert!(
+        response.results.len() >= 2,
+        "{}",
+        serde_json::to_string(&response).unwrap()
+    );
     assert_eq!(response.results[0].title, "claude rollout-tie.jsonl line 3");
     assert_eq!(
         response.results[0].rank_basis,
@@ -1006,12 +1117,16 @@ fn high_coverage_lexical_candidate_wins_a_semantic_tie() {
 #[test]
 fn turn_aggregation_lifts_a_multi_unit_turn_and_returns_a_readable_ref() {
     let fixture = fixture();
-    let path = write_jsonl(&fixture, "rollout-turn.jsonl", &[
-        support::codex_meta("s-turn"),
-        support::codex_user("needlealpha one"),
-        support::codex_assistant("needlealpha two"),
-        support::codex_user("needlealpha three"),
-    ]);
+    let path = write_jsonl(
+        &fixture,
+        "rollout-turn.jsonl",
+        &[
+            support::codex_meta("s-turn"),
+            support::codex_user("needlealpha one"),
+            support::codex_assistant("needlealpha two"),
+            support::codex_user("needlealpha three"),
+        ],
+    );
     capture(&fixture, &path, "default");
     let report = replay_with_plan(
         &fixture.archive,
@@ -1030,7 +1145,11 @@ fn turn_aggregation_lifts_a_multi_unit_turn_and_returns_a_readable_ref() {
         Some(embedding_value(&fake_spec("fake-hash-v1", 32))),
     );
     let response = search(&config, json!({"query": "needlealpha"}));
-    assert!(response.results.len() >= 2, "{}", serde_json::to_string(&response).unwrap());
+    assert!(
+        response.results.len() >= 2,
+        "{}",
+        serde_json::to_string(&response).unwrap()
+    );
     // Turn 1 contains two matched records; its representative must come first and
     // its score carries the aggregation bonus.
     let top = &response.results[0];
@@ -1050,6 +1169,11 @@ fn turn_aggregation_lifts_a_multi_unit_turn_and_returns_a_readable_ref() {
         detail["thresholdsVersion"],
         json!(agent_memory::recall::semantic::ARCHIVE_RELEVANCE_VERSION)
     );
-    assert!(detail["thresholds"]["semanticAcceptSimilarity"].as_f64().unwrap() > 0.6);
+    assert!(
+        detail["thresholds"]["semanticAcceptSimilarity"]
+            .as_f64()
+            .unwrap()
+            > 0.6
+    );
     assert!(report.retrieval.unwrap().thresholds_version.is_empty() == false);
 }

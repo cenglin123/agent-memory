@@ -142,7 +142,9 @@ impl LegacyReader {
                         if id.is_empty()
                             || id != stem
                             || owner != message_id
-                            || owner_session.map(|owner| owner != session_id).unwrap_or(false)
+                            || owner_session
+                                .map(|owner| owner != session_id)
+                                .unwrap_or(false)
                         {
                             health.skip(bytes.len() as u64);
                             continue;
@@ -332,7 +334,9 @@ fn slashify(value: &str) -> String {
 }
 
 fn file_stem(path: &Path) -> &str {
-    path.file_stem().and_then(|stem| stem.to_str()).unwrap_or("")
+    path.file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("")
 }
 
 fn list_json_files(dir: &Path) -> Result<Vec<PathBuf>, PortError> {
@@ -393,8 +397,14 @@ mod tests {
 
     #[test]
     fn timestamps_accept_ms_and_rfc3339() {
-        assert_eq!(timestamp_value(&serde_json::json!(1730000000000i64)), 1730000000000);
-        assert_eq!(timestamp_value(&serde_json::json!("1730000000")), 1730000000);
+        assert_eq!(
+            timestamp_value(&serde_json::json!(1730000000000i64)),
+            1730000000000
+        );
+        assert_eq!(
+            timestamp_value(&serde_json::json!("1730000000")),
+            1730000000
+        );
         assert_eq!(
             timestamp_value(&serde_json::json!("2026-10-25T12:00:00Z")),
             1792929600000

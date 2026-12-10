@@ -76,7 +76,8 @@ pub type BTreeMapLabeled = std::collections::BTreeMap<String, String>;
 
 impl GateObservation {
     fn label(&mut self, signal: &str, method: &str) {
-        self.detection.insert(signal.to_string(), method.to_string());
+        self.detection
+            .insert(signal.to_string(), method.to_string());
     }
 }
 
@@ -601,8 +602,8 @@ fn current_ticks() -> u32 {
     0
 }
 
-/// Idle milliseconds from one resolved `GetLastInputInfo` answer.
-fn idle_ms_with(probes: &GuiProbes, ticks: u32) -> Result<u64, String> {
+/// Read `dwTime` from one resolved `GetLastInputInfo` answer.
+fn last_input_tick(probes: &GuiProbes) -> Result<u32, String> {
     let mut info = LastInputInfo {
         cb_size: std::mem::size_of::<LastInputInfo>() as u32,
         dw_time: 0,
@@ -613,9 +614,28 @@ fn idle_ms_with(probes: &GuiProbes, ticks: u32) -> Result<u64, String> {
     if ok == 0 {
         return Err("GetLastInputInfo failed".to_string());
     }
-    // Both values are 32-bit millisecond counters: wrapping subtraction gives
-    // the idle time across the 49.7-day wrap, capped at 49 days.
-    Ok(u64::from(ticks.wrapping_sub(info.dw_time)))
+    Ok(info.dw_time)
+}
+
+/// Idle milliseconds from a last-input tick and the current tick, sampled
+/// **after** it: `dwTime` is the past, the sampled tick is the present, so a
+/// keystroke that lands between the two reads can only shrink the idle
+/// window — never wrap the subtraction around into a fake ~49.7-day idle.
+/// Both values are 32-bit millisecond counters, so wrapping subtraction
+/// remains correct across the 49.7-day counter wrap itself.
+fn idle_ms_from(last_input: u32, ticks_now: u32) -> u64 {
+    u64::from(ticks_now.wrapping_sub(last_input))
+}
+
+fn idle_ms() -> Result<u64, String> {
+    let probes = gui_probes()?;
+    // Order matters: the last-input tick is read first, the current tick
+    // second. Sampling `GetTickCount` before `GetLastInputInfo` lets an input
+    // arriving between the two calls produce `dwTime > ticks`, and a plain
+    // subtraction then underflows to ~49.7 days of "idle".
+    let last_input = last_input_tick(&probes)?;
+    let ticks_now = current_ticks();
+    Ok(idle_ms_from(last_input, ticks_now))
 }
 
 /// The notification state from one resolved `SHQueryUserNotificationState`.
@@ -628,11 +648,6 @@ fn notification_state_with(probes: &GuiProbes) -> Result<i32, String> {
         return Err("SHQueryUserNotificationState failed".to_string());
     }
     Ok(state)
-}
-
-fn idle_ms() -> Result<u64, String> {
-    let probes = gui_probes()?;
-    idle_ms_with(&probes, current_ticks())
 }
 
 fn notification_state() -> Result<i32, String> {
@@ -663,25 +678,23 @@ fn ac_power() -> Result<bool, String> {
 /// Environment variable that replaces the three platform probes with fixed
 /// values: `{"idle_ms": 700000, "fullscreen": false, "on_ac_power": true}`.
 ///
-/// **Test seam only.** Every report produced under it labels the affected
+/// **Test seam only**, compiled only under `--features test-hooks`: the
+/// release build has no hooks and never reads an environment variable (the
+/// crate-wide rule). Every report produced under it labels the affected
 /// signals `test_override: AM_GATE_TEST_OBSERVATION`, so a probe that did not
 /// run can never be mistaken for a real measurement. Unset in production; a
 /// malformed value is ignored (the real probes run).
+#[cfg(feature = "test-hooks")]
 pub const TEST_OBSERVATION_ENV: &str = "AM_GATE_TEST_OBSERVATION";
 
+#[cfg(feature = "test-hooks")]
 fn test_observation() -> Option<GateObservation> {
     let raw = std::env::var(TEST_OBSERVATION_ENV).ok()?;
     let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
     let mut observation = GateObservation {
-        idle_ms: parsed
-            .get("idle_ms")
-            .and_then(|value| value.as_u64()),
-        fullscreen: parsed
-            .get("fullscreen")
-            .and_then(|value| value.as_bool()),
-        on_ac_power: parsed
-            .get("on_ac_power")
-            .and_then(|value| value.as_bool()),
+        idle_ms: parsed.get("idle_ms").and_then(|value| value.as_u64()),
+        fullscreen: parsed.get("fullscreen").and_then(|value| value.as_bool()),
+        on_ac_power: parsed.get("on_ac_power").and_then(|value| value.as_bool()),
         notification_state: parsed
             .get("notification_state")
             .and_then(|value| value.as_i64())
@@ -697,6 +710,7 @@ fn test_observation() -> Option<GateObservation> {
 /// Read the three signals from the host. Never fails: an unavailable probe is
 /// `None` plus a `detection` label naming why.
 pub fn observe() -> GateObservation {
+    #[cfg(feature = "test-hooks")]
     if let Some(observation) = test_observation() {
         return observation;
     }
@@ -759,7 +773,11 @@ pub fn now() -> i64 {
 mod tests {
     use super::*;
 
-    fn observation(idle_ms: Option<u64>, fullscreen: Option<bool>, ac: Option<bool>) -> GateObservation {
+    fn observation(
+        idle_ms: Option<u64>,
+        fullscreen: Option<bool>,
+        ac: Option<bool>,
+    ) -> GateObservation {
         let mut observation = GateObservation {
             idle_ms,
             fullscreen,
@@ -782,14 +800,29 @@ mod tests {
         let cases: Vec<Case> = vec![
             // idle (>= 10 min), no full screen, on AC: the only "run" case.
             (Some(IDLE_MIN_MS), Some(false), Some(true), GateAction::Run),
-            (Some(IDLE_MIN_MS + 1), Some(false), Some(true), GateAction::Run),
+            (
+                Some(IDLE_MIN_MS + 1),
+                Some(false),
+                Some(true),
+                GateAction::Run,
+            ),
             // too recent input
-            (Some(IDLE_MIN_MS - 1), Some(false), Some(true), GateAction::Defer),
+            (
+                Some(IDLE_MIN_MS - 1),
+                Some(false),
+                Some(true),
+                GateAction::Defer,
+            ),
             (Some(0), Some(false), Some(true), GateAction::Defer),
             // a full-screen application blocks even when idle and on AC
             (Some(IDLE_MIN_MS), Some(true), Some(true), GateAction::Defer),
             // battery blocks even when idle and no full screen
-            (Some(IDLE_MIN_MS), Some(false), Some(false), GateAction::Defer),
+            (
+                Some(IDLE_MIN_MS),
+                Some(false),
+                Some(false),
+                GateAction::Defer,
+            ),
             // every blocker at once
             (Some(1), Some(true), Some(false), GateAction::Defer),
             // unknown probes never block (disclosed instead)
@@ -804,7 +837,11 @@ mod tests {
                 decision.action, expected,
                 "idle={idle:?} fullscreen={fullscreen:?} ac={ac:?}: {decision:?}"
             );
-            assert_eq!(decision.blocked, expected == GateAction::Defer, "{decision:?}");
+            assert_eq!(
+                decision.blocked,
+                expected == GateAction::Defer,
+                "{decision:?}"
+            );
         }
     }
 
@@ -825,7 +862,10 @@ mod tests {
             .reasons
             .iter()
             .any(|reason| reason.starts_with("power_undisclosed")));
-        assert_eq!(decision.detection.get("idle").map(String::as_str), Some("test"));
+        assert_eq!(
+            decision.detection.get("idle").map(String::as_str),
+            Some("test")
+        );
     }
 
     #[test]
@@ -906,9 +946,14 @@ mod tests {
     #[test]
     fn notification_states_name_full_screen_only() {
         assert!(notification_state_is_fullscreen(QUNS_BUSY));
-        assert!(notification_state_is_fullscreen(QUNS_RUNNING_D3D_FULL_SCREEN));
+        assert!(notification_state_is_fullscreen(
+            QUNS_RUNNING_D3D_FULL_SCREEN
+        ));
         assert!(notification_state_is_fullscreen(QUNS_PRESENTATION_MODE));
-        assert!(!notification_state_is_fullscreen(5), "QUNS_ACCEPTS_NOTIFICATIONS");
+        assert!(
+            !notification_state_is_fullscreen(5),
+            "QUNS_ACCEPTS_NOTIFICATIONS"
+        );
         assert!(!notification_state_is_fullscreen(7), "QUNS_APP");
     }
 
@@ -1015,10 +1060,38 @@ mod tests {
         let probes =
             resolve_gui_probes(&FakeLoader::complete()).expect("both libraries and symbols");
         // "Resolved" only means something if the addresses are the calls the
-        // probes make: the stand-ins answer with fixed values.
-        assert_eq!(idle_ms_with(&probes, 5_000), Ok(5_000 - 4_242));
+        // probes make: the stand-ins answer with fixed values. The fake
+        // `GetLastInputInfo` reports dw_time 4_242.
+        assert_eq!(last_input_tick(&probes), Ok(4_242));
+        assert_eq!(idle_ms_from(4_242, 5_000), 5_000 - 4_242);
         assert_eq!(notification_state_with(&probes), Ok(QUNS_PRESENTATION_MODE));
         assert!(notification_state_is_fullscreen(QUNS_PRESENTATION_MODE));
+    }
+
+    /// The 49.7-day counter wrap is measured across, not into: a last input
+    /// just before the wrap reads as a short idle, never as days of inactivity.
+    #[test]
+    fn idle_subtraction_wraps_across_the_tick_counter() {
+        assert_eq!(idle_ms_from(4_294_967_000, 5_000), 5_296);
+        // An input exactly at the sample instant is zero idle.
+        assert_eq!(idle_ms_from(5_000, 5_000), 0);
+    }
+
+    /// An active user is never reported as idle: `dwTime` is sampled first
+    /// and the current tick second, so a keystroke landing between the two
+    /// reads only ever *reduces* the idle window (the old order inverted this
+    /// into a ~49.7-day wrapping underflow).
+    #[test]
+    fn an_input_between_the_two_reads_cannot_underflow_into_fake_idle() {
+        // last input at t=10_000; the current tick sampled afterwards reads
+        // exactly 10_000 (input landed between the reads): zero idle.
+        assert_eq!(idle_ms_from(10_000, 10_000), 0);
+        // One tick later: one millisecond of idle.
+        assert_eq!(idle_ms_from(10_000, 10_001), 1);
+        // The counter wraps between the reads: still a small, correct value —
+        // and never the ~4.29e9 ms "49.7 days idle" a raw subtraction would
+        // produce for an *earlier*-sampled tick.
+        assert_eq!(idle_ms_from(4_294_967_295, 2_000), 2_001);
     }
 
     /// The report path of an unresolvable signal: `null` plus an
@@ -1102,6 +1175,6 @@ mod tests {
         // fatal, so only the resolution is asserted here.
         let probes = resolve_gui_probes(&win::System).expect("user32/shell32 export both calls");
         let _ = notification_state_with(&probes);
-        let _ = idle_ms_with(&probes, current_ticks());
+        let _ = last_input_tick(&probes);
     }
 }

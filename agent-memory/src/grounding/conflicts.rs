@@ -227,107 +227,278 @@ struct Occurrence {
 }
 
 /// Scan every configured live-session source. Strictly read-only.
+///
+/// Each source is scanned independently (in its own thread when more than one
+/// is enabled) and the partial results are merged in configuration order, so
+/// the report is identical to a sequential scan.
 pub fn scan_conflicts(
     config: &RecallConfig,
     since_ms: Option<i64>,
     limit: Option<usize>,
 ) -> ConflictScan {
+    let sources: Vec<&SourceConfig> = config
+        .sources
+        .iter()
+        .filter(|source| source.enabled && is_session_source(source))
+        .collect();
+
+    let mut results: Vec<(usize, SourceScan)> = Vec::with_capacity(sources.len());
+    if sources.len() > 1 {
+        std::thread::scope(|scope| {
+            let mut pending = Vec::with_capacity(sources.len());
+            for (position, source) in sources.iter().enumerate() {
+                pending.push((
+                    position,
+                    scope.spawn(move || scan_one_source(config, source, since_ms)),
+                ));
+            }
+            for (position, handle) in pending {
+                match handle.join() {
+                    Ok(result) => results.push((position, result)),
+                    // A panicking source must not poison the whole audit: it
+                    // degrades to an unreadable index for that one source.
+                    Err(_) => results.push((
+                        position,
+                        SourceScan::unreadable_for(sources[position], "index_unreadable"),
+                    )),
+                }
+            }
+        });
+    } else {
+        for (position, source) in sources.iter().enumerate() {
+            results.push((position, scan_one_source(config, source, since_ms)));
+        }
+    }
+    results.sort_by_key(|(position, _)| *position);
+
     let mut scan = ConflictScan::default();
     let mut occurrences: Vec<Occurrence> = Vec::new();
+    for (_, source_scan) in results {
+        scan.sources.push(source_scan.status);
+        occurrences.extend(source_scan.occurrences);
+        for (code, count) in source_scan.excluded {
+            *scan.excluded.entry(code).or_insert(0) += count;
+        }
+    }
+    scan.pairs = pair_occurrences(occurrences, limit);
+    scan
+}
 
-    for source in config.sources.iter().filter(|source| source.enabled) {
-        if !is_session_source(source) {
-            continue;
-        }
-        let (conn, _path, state) = fulltext::open_for_query(config, source);
-        if state != IndexState::Ready {
-            scan.sources.push(ConflictSource {
+/// The partial result of one configured source.
+struct SourceScan {
+    status: ConflictSource,
+    occurrences: Vec<Occurrence>,
+    excluded: BTreeMap<&'static str, usize>,
+}
+
+impl SourceScan {
+    fn unreadable_for(source: &SourceConfig, status: &'static str) -> Self {
+        Self {
+            status: ConflictSource {
                 source_id: source.source_id.clone(),
-                status: state
-                    .reason()
-                    .unwrap_or("index_unavailable")
-                    .to_string(),
+                status: status.to_string(),
                 rows_examined: 0,
                 truncated: false,
-            });
-            continue;
+            },
+            occurrences: Vec::new(),
+            excluded: BTreeMap::new(),
         }
-        let sql = format!(
+    }
+}
+
+fn source_status(source: &SourceConfig, status: &str) -> ConflictSource {
+    ConflictSource {
+        source_id: source.source_id.clone(),
+        status: status.to_string(),
+        rows_examined: 0,
+        truncated: false,
+    }
+}
+
+fn table_exists(conn: &rusqlite::Connection, table: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        [table],
+        |_row| Ok(()),
+    )
+    .is_ok()
+}
+
+fn scan_one_source(
+    config: &RecallConfig,
+    source: &SourceConfig,
+    since_ms: Option<i64>,
+) -> SourceScan {
+    let mut scan = SourceScan {
+        status: source_status(source, "index_unavailable"),
+        occurrences: Vec::new(),
+        excluded: BTreeMap::new(),
+    };
+    let opened = fulltext::open_for_query_handle(config, source);
+    let (conn, state) = match opened {
+        Ok(index) => (index.conn, index.state),
+        Err(state) => {
+            scan.status.status = state.reason().unwrap_or("index_unavailable").to_string();
+            return scan;
+        }
+    };
+    if state != IndexState::Ready {
+        scan.status.status = state.reason().unwrap_or("index_unavailable").to_string();
+        return scan;
+    }
+
+    let interactive = crate::recall::contract::SESSION_KIND_INTERACTIVE;
+    // The owned user-text subset (`conversation_units`) is a narrow, indexed
+    // projection: driving the scan from it never touches the FTS5 body of
+    // assistant/tool rows. An older index without the table falls back to the
+    // original `units` scan.
+    // Read both the count and the candidate rows inside ONE `BEGIN DEFERRED`
+    // read snapshot so they always observe the same index generation (`W1-F22`).
+    let snapshot = match conn.unchecked_transaction() {
+        Ok(tx) => tx,
+        Err(_) => {
+            scan.status.status = "index_unreadable".to_string();
+            return scan;
+        }
+    };
+    let has_conversation_units = table_exists(&snapshot, "conversation_units");
+    let (mut rows_examined, mut truncated) = if has_conversation_units {
+        // Count at most one row past the cap: that is all `truncated` needs,
+        // and it is bit-exact with the sequential counter.
+        let total: i64 = match snapshot.query_row(
+            "SELECT COUNT(*) FROM (SELECT rowid FROM conversation_units \
+             WHERE role = 'user' AND session_kind = ?1 LIMIT ?2)",
+            rusqlite::params![interactive, (MAX_UNITS_PER_SOURCE + 1) as i64],
+            |row| row.get(0),
+        ) {
+            Ok(total) => total,
+            Err(_) => {
+                scan.status.status = "index_unreadable".to_string();
+                return scan;
+            }
+        };
+        let total = total.max(0) as usize;
+        (
+            total.min(MAX_UNITS_PER_SOURCE),
+            total > MAX_UNITS_PER_SOURCE,
+        )
+    } else {
+        (0, false)
+    };
+
+    let sql = if has_conversation_units {
+        // Use `?1` (not `?2`) when `since_ms` is present (`W1-F21`).
+        let since_clause = if since_ms.is_some() {
+            "AND ts >= ?1"
+        } else {
+            ""
+        };
+        format!(
+            "SELECT {ROW_COLUMNS} FROM units WHERE rowid IN (\
+                 SELECT rowid FROM conversation_units \
+                 WHERE role = 'user' AND session_kind = '{interactive}' {since_clause} \
+                 ORDER BY ts DESC, rowid DESC LIMIT {}) \
+             ORDER BY ts DESC, rowid DESC",
+            MAX_UNITS_PER_SOURCE + 1
+        )
+    } else {
+        format!(
             "SELECT {ROW_COLUMNS} FROM units WHERE role = 'user' AND kind = 'text' \
-             AND session_kind = '{}' ORDER BY ts DESC, rowid DESC",
-            crate::recall::contract::SESSION_KIND_INTERACTIVE
-        );
-        let Ok(mut statement) = conn.prepare(&sql) else {
-            scan.sources.push(ConflictSource {
-                source_id: source.source_id.clone(),
-                status: "index_unreadable".to_string(),
-                rows_examined: 0,
-                truncated: false,
-            });
-            continue;
+             AND session_kind = '{interactive}' ORDER BY ts DESC, rowid DESC \
+             LIMIT {}",
+            MAX_UNITS_PER_SOURCE + 1
+        )
+    };
+    let mut narrow_examined = 0usize;
+    let mut fallback_examined = 0usize;
+    let mut fallback_truncated = false;
+    let query_ok = {
+        let Ok(mut statement) = snapshot.prepare(&sql) else {
+            scan.status.status = "index_unreadable".to_string();
+            return scan;
         };
-        let Ok(rows) = statement.query_map([], Row::from_query_row) else {
-            scan.sources.push(ConflictSource {
-                source_id: source.source_id.clone(),
-                status: "index_unreadable".to_string(),
-                rows_examined: 0,
-                truncated: false,
-            });
-            continue;
+        // Bind `since_ms` ONLY on the narrow branch that includes `?1` (`W1-F21`).
+        let rows = if has_conversation_units {
+            match since_ms {
+                Some(since) => statement.query_map(rusqlite::params![since], Row::from_query_row),
+                None => statement.query_map([], Row::from_query_row),
+            }
+        } else {
+            statement.query_map([], Row::from_query_row)
         };
-        let mut examined = 0usize;
-        let mut truncated = false;
+        let Ok(rows) = rows else {
+            scan.status.status = "index_unreadable".to_string();
+            return scan;
+        };
+
         for row in rows {
             let Ok(row) = row else {
                 continue;
             };
-            if examined >= MAX_UNITS_PER_SOURCE {
-                truncated = true;
-                break;
-            }
-            examined += 1;
-            if row.origin == "archive" && !archive_source_configured(config) {
-                // An archive-fallback row is readable through the live source
-                // when the source still answers; a ref that cannot be read back
-                // is not a conflict anchor.
-                continue;
-            }
-            if let Some(since) = since_ms {
-                if row.ts < since {
+            if has_conversation_units {
+                // Row `MAX_UNITS_PER_SOURCE + 1` is fetched strictly to detect
+                // truncation and must never emit occurrences past the cap (`W1-F22`).
+                if narrow_examined >= MAX_UNITS_PER_SOURCE {
+                    truncated = true;
+                    break;
+                }
+                narrow_examined += 1;
+                if since_ms.is_some_and(|since| row.ts < since) {
                     continue;
                 }
+            } else {
+                if fallback_examined >= MAX_UNITS_PER_SOURCE {
+                    fallback_truncated = true;
+                    break;
+                }
+                fallback_examined += 1;
+                if since_ms.is_some_and(|since| row.ts < since) {
+                    continue;
+                }
+            }
+            if row.origin == "archive" && !archive_source_configured(config) {
+                // An archive-fallback row is readable through the live source when
+                // the source still answers; a ref that cannot be read back is not a
+                // conflict anchor.
+                continue;
             }
             let text = row.text.as_str();
             if text.trim().is_empty() {
                 continue;
             }
-            let reference = row.build_ref(source);
-            let hit = crate::recall::refs::hit_id(&reference);
-            for (segment, exclusion) in classify_unit(text, &mut scan.excluded) {
+            // Lazily built PER ROW (inside the row loop so rows never inherit a
+            // previous row's `HitRef` or `hit_id`; `W1-F23`).
+            let mut reference: Option<(crate::recall::refs::HitRef, String)> = None;
+            for (segment, anchors, exclusion) in classify_segments(text, &mut scan.excluded) {
                 if exclusion.is_some() {
                     continue;
                 }
-                for anchor in anchors_of(segment.text) {
+                for anchor in anchors {
                     if anchor_quoted(segment.text, anchor.offset) {
-                        *scan
-                            .excluded
-                            .entry(EXCLUSION_QUOTATION)
-                            .or_insert(0) += 1;
+                        *scan.excluded.entry(EXCLUSION_QUOTATION).or_insert(0) += 1;
                         continue;
                     }
                     let Some(polarity) = adjacency_polarity(segment.text, anchor.offset) else {
                         continue;
                     };
-                    let (snippet, _) =
-                        crate::recall::text::snippet(text, segment.offset + anchor.offset, anchor.len, 200);
-                    let key = normalize(&anchor.text);
-                    if key.is_empty() {
+                    let (snippet, _) = crate::recall::text::snippet(
+                        text,
+                        segment.offset + anchor.offset,
+                        anchor.len,
+                        200,
+                    );
+                    if anchor.normalized.is_empty() {
                         continue;
                     }
-                    occurrences.push(Occurrence {
+                    let (reference, hit) = reference.get_or_insert_with(|| {
+                        let reference = row.build_ref(source);
+                        let hit = crate::recall::refs::hit_id(&reference);
+                        (reference, hit)
+                    });
+                    scan.occurrences.push(Occurrence {
                         polarity,
-                        display: anchor.text.clone(),
-                        anchor: key,
+                        display: anchor.text,
+                        anchor: anchor.normalized,
                         reference: reference.clone(),
                         hit_id: hit.clone(),
                         snippet,
@@ -343,15 +514,23 @@ pub fn scan_conflicts(
                 }
             }
         }
-        scan.sources.push(ConflictSource {
-            source_id: source.source_id.clone(),
-            status: "scanned".to_string(),
-            rows_examined: examined,
-            truncated,
-        });
+        true
+    };
+    let _ = query_ok;
+    drop(snapshot);
+    if !has_conversation_units {
+        rows_examined = fallback_examined.min(MAX_UNITS_PER_SOURCE);
     }
-
-    scan.pairs = pair_occurrences(occurrences, limit);
+    scan.status = ConflictSource {
+        source_id: source.source_id.clone(),
+        status: "scanned".to_string(),
+        rows_examined,
+        truncated: if has_conversation_units {
+            truncated
+        } else {
+            fallback_truncated
+        },
+    };
     scan
 }
 
@@ -389,21 +568,39 @@ fn rfc3339_ms(ts: i64) -> Option<String> {
 
 /// Split one unit into sentence-like segments and classify the exclusion.
 /// The returned iterator yields every segment; `Some(code)` means excluded.
+#[cfg(test)]
 fn classify_unit<'a>(
     text: &'a str,
     excluded: &mut BTreeMap<&'static str, usize>,
 ) -> Vec<(Segment<'a>, Option<&'static str>)> {
+    classify_segments(text, excluded)
+        .into_iter()
+        .map(|(segment, _, exclusion)| (segment, exclusion))
+        .collect()
+}
+
+/// One classified segment: the anchors are computed exactly once and reused by
+/// the caller. A segment with no anchor is dropped immediately (it can neither
+/// contribute an occurrence nor count as a screened exclusion).
+fn classify_segments<'a>(
+    text: &'a str,
+    excluded: &mut BTreeMap<&'static str, usize>,
+) -> Vec<(Segment<'a>, Vec<Anchor>, Option<&'static str>)> {
     let mut out = Vec::new();
     for segment in split_segments(text) {
+        let anchors = anchors_of(segment.text);
+        if anchors.is_empty() {
+            // ~90% of segments: no anchor means no occurrence and no exclusion
+            // count, so the 41-pattern exclusion scan is skipped entirely.
+            continue;
+        }
         let exclusion = exclusion_of(text, &segment);
         if let Some(code) = exclusion {
-            // Count only exclusions that actually suppressed an identifier
-            // occurrence: a question without an anchor is not a screening event.
-            if !anchors_of(segment.text).is_empty() {
-                *excluded.entry(code).or_insert(0) += 1;
-            }
+            *excluded.entry(code).or_insert(0) += 1;
+            out.push((segment, Vec::new(), Some(code)));
+        } else {
+            out.push((segment, anchors, None));
         }
-        out.push((segment, exclusion));
     }
     out
 }
@@ -506,11 +703,16 @@ fn contains_marker(haystack: &str, needle: &str) -> bool {
 }
 
 fn is_blockquote(text: &str, segment: &Segment<'_>) -> bool {
-    let line_start = text[..segment.offset].rfind('\n').map(|index| index + 1).unwrap_or(0);
+    let line_start = text[..segment.offset]
+        .rfind('\n')
+        .map(|index| index + 1)
+        .unwrap_or(0);
     if line_start == segment.offset {
         return segment.text.trim_start().starts_with('>');
     }
-    text[line_start..segment.offset].trim_start().starts_with('>')
+    text[line_start..segment.offset]
+        .trim_start()
+        .starts_with('>')
 }
 
 /// A segment whose non-space content is one quoted span.
@@ -554,7 +756,10 @@ fn is_name_prefix(prefix: &str) -> bool {
     {
         return false;
     }
-    if prefix.chars().any(|ch| matches!(ch, '不' | '别' | '没' | '勿' | '未')) {
+    if prefix
+        .chars()
+        .any(|ch| matches!(ch, '不' | '别' | '没' | '勿' | '未'))
+    {
         return false;
     }
     // The speaker recounting their own words ("我刚才说", "我之前说") is not a
@@ -576,13 +781,16 @@ fn adjacency_polarity(segment: &str, anchor_offset: usize) -> Option<&'static st
     if prefix.is_empty() {
         return None;
     }
+    // One ASCII lower-case copy of the trailing window, shared by all 20
+    // marker probes (the previous code lowercased it once per marker).
+    let lowered = prefix.to_ascii_lowercase();
     for marker in NEGATIVE_MARKERS {
-        if marker_ends_within(prefix, marker) {
+        if marker_ends_within_prepared(&lowered, marker) {
             return Some(POLARITY_NEGATIVE);
         }
     }
     for marker in AFFIRMATIVE_MARKERS {
-        if marker_ends_within(prefix, marker) {
+        if marker_ends_within_prepared(&lowered, marker) {
             return Some(POLARITY_AFFIRMATIVE);
         }
     }
@@ -603,17 +811,26 @@ fn clause_start(segment: &str, offset: usize) -> usize {
     start
 }
 
+#[cfg(test)]
 fn marker_ends_within(prefix: &str, marker: &str) -> bool {
-    // English markers match case-insensitively ("Use", "Stop using"); ASCII
-    // lowercasing is a 1:1 byte mapping, so offsets stay valid in `prefix`.
-    let haystack = prefix.to_ascii_lowercase();
-    let needle = marker.to_ascii_lowercase();
+    // Kept as the test-facing entry point: lower-case once and delegate.
+    let lowered = prefix.to_ascii_lowercase();
+    marker_ends_within_prepared(&lowered, marker)
+}
+
+/// `marker_ends_within` on an already lower-cased haystack. Every marker
+/// constant is ASCII lowercase or CJK, so the needle needs no case folding.
+fn marker_ends_within_prepared(lowered: &str, marker: &str) -> bool {
+    debug_assert!(
+        !marker.bytes().any(|byte| byte.is_ascii_uppercase()),
+        "marker constants must be written lower-case"
+    );
     let mut offset = 0usize;
-    while let Some(found) = haystack[offset..].find(&needle) {
+    while let Some(found) = lowered[offset..].find(marker) {
         let start = offset + found;
-        let end = start + needle.len();
-        let gap = haystack[end..].chars().count();
-        if gap <= MAX_VERB_GAP && ascii_marker_boundary(&haystack, start, marker) {
+        let end = start + marker.len();
+        let gap = lowered[end..].chars().count();
+        if gap <= MAX_VERB_GAP && ascii_marker_boundary(lowered, start, marker) {
             return true;
         }
         offset = end;
@@ -637,6 +854,9 @@ fn ascii_marker_boundary(prefix: &str, start: usize, marker: &str) -> bool {
 
 struct Anchor {
     text: String,
+    /// The normalization key, computed once here (used for both the intra-
+    /// segment dedup and the occurrence's grouping key).
+    normalized: String,
     offset: usize,
     len: usize,
 }
@@ -658,12 +878,13 @@ fn anchors_of(segment: &str) -> Vec<Anchor> {
         let normalized = normalize(value);
         if anchors
             .iter()
-            .any(|existing| normalize(&existing.text) == normalized)
+            .any(|existing| existing.normalized == normalized)
         {
             continue;
         }
         anchors.push(Anchor {
             text: value.to_string(),
+            normalized,
             offset: found.start(),
             len: value.len(),
         });
@@ -675,24 +896,28 @@ fn anchors_of(segment: &str) -> Vec<Anchor> {
 /// present. Plain words (`Glob`, `Read`, `Users`, `Only`, `API`), all-uppercase
 /// abbreviations (`SDS`, `UNCERTAIN`) and file names (`*.py`, `*.md`) are not.
 fn is_anchor(value: &str) -> bool {
-    let chars: Vec<char> = value.chars().collect();
-    if chars.len() < 3 || !chars.iter().any(|ch| ch.is_ascii_alphabetic()) {
+    if value.chars().count() < 3 || !value.bytes().any(|byte| byte.is_ascii_alphabetic()) {
         return false;
     }
-    let concrete = chars.iter().any(|ch| ch.is_ascii_digit()) || value.contains(':') || value.contains('@');
+    let concrete = value.bytes().any(|byte| byte.is_ascii_digit())
+        || value.contains(':')
+        || value.contains('@');
     if !concrete {
         return false;
     }
-    let lowered = value.to_ascii_lowercase();
-    if FILENAME_EXTENSIONS
-        .iter()
-        .any(|extension| lowered.ends_with(&format!(".{extension}")))
-    {
-        return false;
+    if let Some((_, extension)) = value.rsplit_once('.') {
+        if FILENAME_EXTENSIONS
+            .iter()
+            .any(|known| extension.eq_ignore_ascii_case(known))
+        {
+            return false;
+        }
     }
     // All-uppercase abbreviations are labels, not concrete objects (a model id
     // such as `GLM-5.3` is deliberately not a conflict anchor).
-    if !chars.iter().any(|ch| ch.is_ascii_lowercase()) && !value.contains(':') && !value.contains('@')
+    if !value.bytes().any(|byte| byte.is_ascii_lowercase())
+        && !value.contains(':')
+        && !value.contains('@')
     {
         return false;
     }
@@ -802,14 +1027,8 @@ fn pair_occurrences(mut occurrences: Vec<Occurrence>, limit: Option<usize>) -> V
     }
 
     pairs.sort_by(|left, right| {
-        let left_time = left
-            .affirmative
-            .time_ms
-            .max(left.negative.time_ms);
-        let right_time = right
-            .affirmative
-            .time_ms
-            .max(right.negative.time_ms);
+        let left_time = left.affirmative.time_ms.max(left.negative.time_ms);
+        let right_time = right.affirmative.time_ms.max(right.negative.time_ms);
         right_time
             .cmp(&left_time)
             .then_with(|| left.anchor.cmp(&right.anchor))
@@ -875,7 +1094,10 @@ mod tests {
         assert_eq!(polarity("改用 qwen3.5:9b"), Some(POLARITY_AFFIRMATIVE));
         assert_eq!(polarity("换成 qwen3.5:9b"), Some(POLARITY_AFFIRMATIVE));
         assert_eq!(polarity("用一下 qwen3.5:9b"), Some(POLARITY_AFFIRMATIVE));
-        assert_eq!(polarity("please use qwen3.5:9b"), Some(POLARITY_AFFIRMATIVE));
+        assert_eq!(
+            polarity("please use qwen3.5:9b"),
+            Some(POLARITY_AFFIRMATIVE)
+        );
         // Non-usage verbs carry no polarity.
         assert_eq!(polarity("不要改 qwen3.5:9b"), None);
         assert_eq!(polarity("不要读 qwen3.5:9b"), None);
@@ -907,10 +1129,7 @@ mod tests {
         );
         assert_eq!(exclusion("用 qwen3.5:9b"), None);
         // example
-        assert_eq!(
-            exclusion("比如用 qwen3.5:9b"),
-            Some(EXCLUSION_EXAMPLE)
-        );
+        assert_eq!(exclusion("比如用 qwen3.5:9b"), Some(EXCLUSION_EXAMPLE));
         assert_eq!(exclusion("用 qwen3.5:9b"), None);
         // quotation
         assert_eq!(
@@ -924,7 +1143,10 @@ mod tests {
             exclusion("他说不要用 qwen3.5:9b"),
             Some(EXCLUSION_THIRD_PARTY)
         );
-        assert_eq!(exclusion("某某：不要用 qwen3.5:9b"), Some(EXCLUSION_THIRD_PARTY));
+        assert_eq!(
+            exclusion("某某：不要用 qwen3.5:9b"),
+            Some(EXCLUSION_THIRD_PARTY)
+        );
         assert_eq!(exclusion("不要用 qwen3.5:9b"), None);
     }
 
@@ -1032,7 +1254,10 @@ mod case_and_first_person_tests {
         assert!(marker_ends_within("Use ", "use"));
         assert!(marker_ends_within("Stop using ", "stop using"));
         assert!(marker_ends_within("Switch to ", "switch to"));
-        assert!(!marker_ends_within("Reuse ", "use"), "word boundary still applies");
+        assert!(
+            !marker_ends_within("Reuse ", "use"),
+            "word boundary still applies"
+        );
     }
 
     #[test]
@@ -1040,5 +1265,76 @@ mod case_and_first_person_tests {
         assert!(!is_third_party("我刚才说不要用 qwen3.5:9b"));
         assert!(!is_third_party("我之前说：默认用 qwen3.5:9b"));
         assert!(is_third_party("张三说不要用 qwen3.5:9b"));
+    }
+}
+
+#[cfg(test)]
+mod differential_tests {
+    use super::*;
+
+    /// The pre-refactor order: classify the exclusion first (calling
+    /// `anchors_of` a second time only to decide whether to count it).
+    fn exclusion_first(
+        text: &str,
+        excluded: &mut BTreeMap<&'static str, usize>,
+    ) -> Vec<(String, Option<&'static str>, Vec<String>)> {
+        let mut out = Vec::new();
+        for segment in split_segments(text) {
+            let exclusion = exclusion_of(text, &segment);
+            if let Some(code) = exclusion {
+                if !anchors_of(segment.text).is_empty() {
+                    *excluded.entry(code).or_insert(0) += 1;
+                }
+            }
+            let anchors: Vec<String> = anchors_of(segment.text)
+                .into_iter()
+                .map(|anchor| anchor.normalized)
+                .collect();
+            if !anchors.is_empty() {
+                out.push((segment.text.to_string(), exclusion, anchors));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn anchors_first_classification_matches_the_exclusion_first_reference() {
+        let samples = [
+            "默认用 qwen3.5:9b 跑嵌入",
+            "要不要用 qwen3.5:9b？",
+            "不要用 qwen3.5:9b",
+            "用 Glob 搜一下",
+            "如果要用 qwen3.5:9b 就先测",
+            "他说不要用 qwen3.5:9b",
+            "「不要用 qwen3.5:9b」",
+            "用 qwen3.5:9b 和 deepseek-v4-flash。下一句 memory_recent 42",
+            "比如用 qwen3.5:9b",
+            "> 不要用 qwen3.5:9b",
+            "",
+        ];
+        for text in samples {
+            let mut fast_excluded = BTreeMap::new();
+            let fast = classify_segments(text, &mut fast_excluded);
+            let mut reference_excluded = BTreeMap::new();
+            let reference = exclusion_first(text, &mut reference_excluded);
+
+            assert_eq!(fast_excluded, reference_excluded, "{text:?}");
+            assert_eq!(fast.len(), reference.len(), "{text:?}");
+            for (
+                (segment, anchors, exclusion),
+                (expected_text, expected_exclusion, expected_anchors),
+            ) in fast.iter().zip(reference.iter())
+            {
+                assert_eq!(&segment.text.to_string(), expected_text, "{text:?}");
+                assert_eq!(exclusion, expected_exclusion, "{text:?}");
+                if exclusion.is_none() {
+                    let normalized: Vec<String> = anchors
+                        .iter()
+                        .map(|anchor| anchor.normalized.clone())
+                        .collect();
+                    assert_eq!(&normalized, expected_anchors, "{text:?}");
+                }
+            }
+        }
     }
 }

@@ -169,6 +169,22 @@ fn artifact_path(root: &Path, generation: u64, source: &str) -> PathBuf {
         .join(format!("{}.json", replay::source_key(source)))
 }
 
+/// The artifact path a completed replay actually committed for `source` (the
+/// storage directory is revisioned, so this must come from the report, not
+/// from the logical generation number).
+fn run_artifact_path(root: &Path, run: &replay::ReplayReport, source: &str) -> PathBuf {
+    let entry = run
+        .sources
+        .iter()
+        .find(|entry| entry.source == source)
+        .unwrap_or_else(|| panic!("no source report for {source}"));
+    let artifact = entry
+        .artifact
+        .as_ref()
+        .unwrap_or_else(|| panic!("source {source} has no artifact"));
+    root.join(artifact.replace('/', std::path::MAIN_SEPARATOR_STR))
+}
+
 fn state_path(root: &Path) -> PathBuf {
     root.join("derived").join("state.json")
 }
@@ -199,8 +215,16 @@ fn codex_index_and_directory_baselines_report_mismatch_explicitly() {
     fs::create_dir_all(&dir).unwrap();
     let first = dir.join("rollout-11111111-1111-4111-8111-111111111111.jsonl");
     let second = dir.join("rollout-22222222-2222-4222-8222-222222222222.jsonl");
-    write_codex(&first, "11111111-1111-4111-8111-111111111111", &[("user", "hello")]);
-    write_codex(&second, "22222222-2222-4222-8222-222222222222", &[("user", "world")]);
+    write_codex(
+        &first,
+        "11111111-1111-4111-8111-111111111111",
+        &[("user", "hello")],
+    );
+    write_codex(
+        &second,
+        "22222222-2222-4222-8222-222222222222",
+        &[("user", "world")],
+    );
     assert_eq!(capture(&archive, &first).status, "captured");
     assert_eq!(capture(&archive, &second).status, "captured");
 
@@ -250,12 +274,18 @@ fn codex_index_and_directory_baselines_report_mismatch_explicitly() {
         "44444444-4444-4444-8444-444444444444",
         &[("user", "uncovered")],
     );
-    let mut directory_decl = declared("codex-dir", "codex", &dir, true, Some(BaselineSpec {
-        kind: "directory_enumeration".to_string(),
-        path: Some(dir.to_string_lossy().to_string()),
-        pattern: Some("rollout-*.jsonl".to_string()),
-        recursive: true,
-    }));
+    let mut directory_decl = declared(
+        "codex-dir",
+        "codex",
+        &dir,
+        true,
+        Some(BaselineSpec {
+            kind: "directory_enumeration".to_string(),
+            path: Some(dir.to_string_lossy().to_string()),
+            pattern: Some("rollout-*.jsonl".to_string()),
+            recursive: true,
+        }),
+    );
     directory_decl.format_generation = Some("rollout-jsonl".to_string());
     let config = report_config(vec![directory_decl]);
     let report = archive.coverage_with(&config).unwrap();
@@ -283,7 +313,10 @@ fn codex_index_and_directory_baselines_report_mismatch_explicitly() {
     assert_eq!(output.status.code(), Some(8));
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["ok"], false);
-    assert_eq!(value["reconciliation"]["baselines"][0]["status"], "mismatch");
+    assert_eq!(
+        value["reconciliation"]["baselines"][0]["status"],
+        "mismatch"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -337,7 +370,12 @@ fn opencode_table_baseline_is_compared_with_the_archived_observation() {
     let db = temp.path().join("opencode.db");
     build_opencode_db(&db);
     let captured = capture_source(&archive, &db, "opencode", DOMAIN, None).unwrap();
-    assert_eq!(captured.status, "captured", "{}", captured.error.unwrap_or_default());
+    assert_eq!(
+        captured.status,
+        "captured",
+        "{}",
+        captured.error.unwrap_or_default()
+    );
 
     let spec = BaselineSpec {
         kind: "opencode_session_table".to_string(),
@@ -345,7 +383,13 @@ fn opencode_table_baseline_is_compared_with_the_archived_observation() {
         pattern: None,
         recursive: true,
     };
-    let config = report_config(vec![declared("oc", "opencode", &db, true, Some(spec.clone()))]);
+    let config = report_config(vec![declared(
+        "oc",
+        "opencode",
+        &db,
+        true,
+        Some(spec.clone()),
+    )]);
     let report = archive.coverage_with(&config).unwrap();
     let baseline = &report.reconciliation.baselines[0];
     assert_eq!(baseline.status, "ok", "{:?}", baseline.anomalies);
@@ -384,12 +428,18 @@ fn unsupported_and_disabled_declarations_are_explicit() {
     let dir = temp.path().join("codex");
     fs::create_dir_all(&dir).unwrap();
     let source = dir.join("rollout-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.jsonl");
-    write_codex(&source, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", &[("user", "hi")]);
+    write_codex(
+        &source,
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        &[("user", "hi")],
+    );
     capture(&archive, &source);
 
     let mut unknown = declared("unknown-gen", "codex", &dir, true, None);
     unknown.format_generation = Some("rollout-jsonl@v99".to_string());
-    let report = archive.coverage_with(&report_config(vec![unknown])).unwrap();
+    let report = archive
+        .coverage_with(&report_config(vec![unknown]))
+        .unwrap();
     let row = row_for(&report, &report.sources[0].source);
     assert!(has_category(row, CATEGORY_UNSUPPORTED));
     assert_eq!(row.category, CATEGORY_UNSUPPORTED);
@@ -403,7 +453,9 @@ fn unsupported_and_disabled_declarations_are_explicit() {
     // A provider outside the first-batch matrix is unsupported too (explicit),
     // even without a declared format generation.
     let unknown_provider = declared("pi", "pi", &dir, true, None);
-    let report = archive.coverage_with(&report_config(vec![unknown_provider])).unwrap();
+    let report = archive
+        .coverage_with(&report_config(vec![unknown_provider]))
+        .unwrap();
     assert!(!report.ok);
     assert_eq!(report.categories.unsupported, 1);
     assert!(report
@@ -413,7 +465,9 @@ fn unsupported_and_disabled_declarations_are_explicit() {
 
     // Disabled: explicitly visible, not an anomaly, evidence still counted.
     let disabled = declared("disabled", "codex", &dir, false, None);
-    let report = archive.coverage_with(&report_config(vec![disabled])).unwrap();
+    let report = archive
+        .coverage_with(&report_config(vec![disabled]))
+        .unwrap();
     let row = row_for(&report, &report.sources[0].source);
     assert!(has_category(row, CATEGORY_DISABLED));
     assert_eq!(row.status, "disabled");
@@ -452,8 +506,14 @@ fn read_failed_and_missing_attachment_are_categorized() {
         .all(|row| has_category(row, CATEGORY_READ_FAILED)));
 
     // A missing attachment is recorded in the manifest and categorized.
-    let source = temp.path().join("rollout-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb.jsonl");
-    write_codex(&source, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", &[("user", "att")]);
+    let source = temp
+        .path()
+        .join("rollout-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb.jsonl");
+    write_codex(
+        &source,
+        "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        &[("user", "att")],
+    );
     capture(&archive, &source);
     let request = AttachmentRequest {
         provider: "codex".to_string(),
@@ -561,12 +621,24 @@ fn replay_generations_checkpoints_and_rebuild_are_consistent() {
     fs::create_dir_all(&dir).unwrap();
     let first = dir.join("rollout-10101010-1010-4010-8010-101010101010.jsonl");
     let second = dir.join("rollout-20202020-2020-4020-8020-202020202020.jsonl");
-    write_codex(&first, "10101010-1010-4010-8010-101010101010", &[("user", "one")]);
-    write_codex(&second, "20202020-2020-4020-8020-202020202020", &[("user", "two")]);
+    write_codex(
+        &first,
+        "10101010-1010-4010-8010-101010101010",
+        &[("user", "one")],
+    );
+    write_codex(
+        &second,
+        "20202020-2020-4020-8020-202020202020",
+        &[("user", "two")],
+    );
     capture(&archive, &first);
     capture(&archive, &second);
     let manifests_before = archive.manifests().unwrap();
-    let manifest_digest_before = hex_sha256(serde_json::to_vec(manifests_before.as_slice()).unwrap().as_slice());
+    let manifest_digest_before = hex_sha256(
+        serde_json::to_vec(manifests_before.as_slice())
+            .unwrap()
+            .as_slice(),
+    );
 
     let v1 = ReplayIdentity {
         parser_version: "v1".to_string(),
@@ -580,17 +652,29 @@ fn replay_generations_checkpoints_and_rebuild_are_consistent() {
     assert_eq!(first_run.replayed_sources, 2);
     assert_eq!(first_run.reused_sources, 0);
     assert!(first_run.messages >= 2);
-    assert_eq!(first_run.manifest_digest_before, first_run.manifest_digest_after);
+    assert_eq!(
+        first_run.manifest_digest_before,
+        first_run.manifest_digest_after
+    );
     assert_eq!(
         manifest_digest_before,
-        hex_sha256(serde_json::to_vec(archive.manifests().unwrap().as_slice()).unwrap().as_slice()),
+        hex_sha256(
+            serde_json::to_vec(archive.manifests().unwrap().as_slice())
+                .unwrap()
+                .as_slice()
+        ),
         "replay must not rewrite capture facts"
     );
     let entry = first_run
         .sources
         .iter()
         .find(|entry| entry.source == first.to_string_lossy().replace('\\', "/"))
-        .or_else(|| first_run.sources.iter().find(|entry| entry.source.contains("1010")))
+        .or_else(|| {
+            first_run
+                .sources
+                .iter()
+                .find(|entry| entry.source.contains("1010"))
+        })
         .expect("first source report");
     assert_eq!(entry.status, "replayed");
     assert!(entry.records_replayed > 0);
@@ -613,8 +697,21 @@ fn replay_generations_checkpoints_and_rebuild_are_consistent() {
     assert_eq!(second_run.mode, "resumed");
     assert_eq!(second_run.reused_sources, 2);
     assert_eq!(second_run.replayed_sources, 0);
-    assert!(second_run.sources.iter().all(|entry| entry.checkpoint_reused));
+    assert!(second_run
+        .sources
+        .iter()
+        .all(|entry| entry.checkpoint_reused));
     assert_eq!(second_run.messages, first_run.messages);
+    // The rebuild committed an immutable `g1-r2` revision and kept the
+    // immediately superseded `g1` as a 1-revision grace window for in-flight
+    // readers.
+    let current_artifact = run_artifact_path(temp.path(), &second_run, &entry.source);
+    assert!(
+        artifact_a.exists(),
+        "the immediately superseded revision stays for in-flight readers"
+    );
+    assert!(current_artifact.exists());
+    assert_ne!(current_artifact, artifact_a);
 
     // Append to only one source: that source is replayed, the other reused.
     append_codex(
@@ -636,9 +733,17 @@ fn replay_generations_checkpoints_and_rebuild_are_consistent() {
         .sources
         .iter()
         .any(|entry| entry.status == "replayed" && entry.records_replayed > 0));
+    // The third replay rebuilt into `g1-r3`, keeping `g1-r2` as the grace
+    // window and sweeping the older `g1` revision.
+    let current_artifact = run_artifact_path(temp.path(), &third_run, &entry_source(&third_run));
+    assert!(current_artifact.exists());
+    assert!(
+        !artifact_a.exists(),
+        "revisions older than the 1-revision grace window are removed"
+    );
 
-    // A new parser version gets a new generation; the old generation and its
-    // artifacts are left untouched.
+    // A new parser version gets a new generation; the previous logical
+    // generation (and its current revision) is left untouched.
     let v2 = ReplayIdentity {
         parser_version: "v2".to_string(),
         ..v1.clone()
@@ -648,7 +753,10 @@ fn replay_generations_checkpoints_and_rebuild_are_consistent() {
     assert_eq!(v2_run.generation, 2);
     assert_eq!(v2_run.replayed_sources, 2);
     assert_eq!(v2_run.reused_sources, 0);
-    assert!(artifact_a.exists(), "old derived generation stays on disk");
+    assert!(
+        current_artifact.exists(),
+        "the previous logical generation stays on disk"
+    );
     let state = read_state(temp.path());
     assert_eq!(state["generations"].as_array().unwrap().len(), 2);
 
@@ -672,9 +780,14 @@ fn replay_generations_checkpoints_and_rebuild_are_consistent() {
         .anomalies
         .iter()
         .any(|line| line.contains("checkpoint did not match")));
-    let rebuilt: Value = serde_json::from_slice(&fs::read(&v2_artifact).unwrap()).unwrap();
+    let repaired_artifact = run_artifact_path(temp.path(), &repaired, &v2_entry.source);
+    assert_ne!(
+        repaired_artifact, v2_artifact,
+        "repair commits a fresh immutable revision"
+    );
+    let rebuilt: Value = serde_json::from_slice(&fs::read(&repaired_artifact).unwrap()).unwrap();
     assert!(!rebuilt["sessions"].as_array().unwrap().is_empty());
-    let expected_bytes = fs::read(&v2_artifact).unwrap();
+    let expected_bytes = fs::read(&repaired_artifact).unwrap();
 
     // Delete the whole derived layer: the same parser rebuilds byte-identical
     // artifacts from the archive alone.
@@ -698,8 +811,14 @@ fn entry_source(run: &replay::ReplayReport) -> String {
 #[test]
 fn derived_read_is_fail_closed_on_missing_access_and_rebuilding() {
     let (temp, archive) = make_root();
-    let source = temp.path().join("rollout-dddddddd-dddd-4ddd-8ddd-dddddddddddd.jsonl");
-    write_codex(&source, "dddddddd-dddd-4ddd-8ddd-dddddddddddd", &[("user", "one")]);
+    let source = temp
+        .path()
+        .join("rollout-dddddddd-dddd-4ddd-8ddd-dddddddddddd.jsonl");
+    write_codex(
+        &source,
+        "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+        &[("user", "one")],
+    );
     capture(&archive, &source);
     let identity = ReplayIdentity::current();
     let run = replay::replay(&archive, &identity, DOMAIN).unwrap();
@@ -789,8 +908,14 @@ fn opencode_derived_replay_comes_from_the_archived_observation() {
 #[test]
 fn scrub_detects_tampering_and_coverage_reports_the_damage() {
     let (temp, archive) = make_root();
-    let source = temp.path().join("rollout-eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee.jsonl");
-    write_codex(&source, "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee", &[("user", "one")]);
+    let source = temp
+        .path()
+        .join("rollout-eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee.jsonl");
+    write_codex(
+        &source,
+        "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+        &[("user", "one")],
+    );
     capture(&archive, &source);
 
     let clean = scrub::scrub(&archive, false).unwrap();
@@ -804,7 +929,10 @@ fn scrub_detects_tampering_and_coverage_reports_the_damage() {
     assert_eq!(report.categories.corruption, 0);
 
     // A staging file is an in-flight write, explicitly skipped, not corruption.
-    write(&temp.path().join("archive/staging/pending-object"), b"in flight");
+    write(
+        &temp.path().join("archive/staging/pending-object"),
+        b"in flight",
+    );
     let staged = scrub::scrub(&archive, false).unwrap();
     assert!(staged.ok);
     assert_eq!(staged.staging_skipped.len(), 1);
@@ -858,8 +986,14 @@ fn scrub_detects_tampering_and_coverage_reports_the_damage() {
 #[test]
 fn scrub_refuses_a_concurrent_writer_unless_explicitly_skipping() {
     let (temp, archive) = make_root();
-    let source = temp.path().join("rollout-ffffffff-ffff-4fff-8fff-ffffffffffff.jsonl");
-    write_codex(&source, "ffffffff-ffff-4fff-8fff-ffffffffffff", &[("user", "one")]);
+    let source = temp
+        .path()
+        .join("rollout-ffffffff-ffff-4fff-8fff-ffffffffffff.jsonl");
+    write_codex(
+        &source,
+        "ffffffff-ffff-4fff-8fff-ffffffffffff",
+        &[("user", "one")],
+    );
     capture(&archive, &source);
 
     let lock = temp.path().join("locks/capture.lock");
@@ -898,8 +1032,14 @@ fn scrub_refuses_a_concurrent_writer_unless_explicitly_skipping() {
 #[test]
 fn corrupt_manifest_is_an_error_not_an_empty_report() {
     let (temp, archive) = make_root();
-    let source = temp.path().join("rollout-99999999-9999-4999-8999-999999999999.jsonl");
-    write_codex(&source, "99999999-9999-4999-8999-999999999999", &[("user", "one")]);
+    let source = temp
+        .path()
+        .join("rollout-99999999-9999-4999-8999-999999999999.jsonl");
+    write_codex(
+        &source,
+        "99999999-9999-4999-8999-999999999999",
+        &[("user", "one")],
+    );
     capture(&archive, &source);
     write(
         &temp
@@ -937,8 +1077,14 @@ fn corrupt_manifest_is_an_error_not_an_empty_report() {
 #[test]
 fn cli_json_exit_codes_and_reference_readback_are_stable() {
     let (temp, archive) = make_root();
-    let source = temp.path().join("rollout-77777777-7777-4777-8777-777777777777.jsonl");
-    write_codex(&source, "77777777-7777-4777-8777-777777777777", &[("user", "cli")]);
+    let source = temp
+        .path()
+        .join("rollout-77777777-7777-4777-8777-777777777777.jsonl");
+    write_codex(
+        &source,
+        "77777777-7777-4777-8777-777777777777",
+        &[("user", "cli")],
+    );
     let captured = capture(&archive, &source);
     assert_eq!(captured.records_new, 2);
     append_codex(
@@ -972,9 +1118,13 @@ fn cli_json_exit_codes_and_reference_readback_are_stable() {
     assert_eq!(coverage["ok"], true);
     assert!(coverage["categories"]["derivedLag"].as_u64().unwrap() >= 1);
     assert_eq!(coverage["sources"][0]["observation"]["kind"], "records");
-    assert!(coverage["providers"].as_array().unwrap().iter().any(|provider| {
-        provider["provider"] == "codex" && provider["archivedSources"].as_u64().unwrap() >= 1
-    }));
+    assert!(coverage["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|provider| {
+            provider["provider"] == "codex" && provider["archivedSources"].as_u64().unwrap() >= 1
+        }));
 
     // Record readback: the returned reference is the record sha256.
     let raw = fs::read(&source).unwrap();
@@ -1073,11 +1223,10 @@ fn compressed_codex_rollout_replays_from_the_decoded_archive_object() {
     write(&path, &compressed);
     let captured = capture_source(&archive, &path, "codex", DOMAIN, None).unwrap();
     assert_eq!(captured.status, "captured");
-    assert!(archive
-        .manifests()
-        .unwrap()
+    assert!(archive.manifests().unwrap().iter().any(|manifest| manifest
+        .objects
         .iter()
-        .any(|manifest| manifest.objects.iter().any(|object| object.role == "decoded")));
+        .any(|object| object.role == "decoded")));
 
     let identity = ReplayIdentity {
         parser_version: "v1".to_string(),
@@ -1095,8 +1244,14 @@ fn compressed_codex_rollout_replays_from_the_decoded_archive_object() {
 #[test]
 fn corrupt_derived_index_and_scrub_ledger_are_reported_without_hiding_coverage() {
     let (temp, archive) = make_root();
-    let source = temp.path().join("rollout-13131313-1313-4313-8313-131313131313.jsonl");
-    write_codex(&source, "13131313-1313-4313-8313-131313131313", &[("user", "one")]);
+    let source = temp
+        .path()
+        .join("rollout-13131313-1313-4313-8313-131313131313.jsonl");
+    write_codex(
+        &source,
+        "13131313-1313-4313-8313-131313131313",
+        &[("user", "one")],
+    );
     capture(&archive, &source);
     let identity = ReplayIdentity::current();
     replay::replay(&archive, &identity, DOMAIN).unwrap();
@@ -1113,7 +1268,23 @@ fn corrupt_derived_index_and_scrub_ledger_are_reported_without_hiding_coverage()
         .any(|line| line.contains("derived artifact") && line.contains("missing")));
     let repaired = replay::replay(&archive, &identity, DOMAIN).unwrap();
     assert_eq!(repaired.replayed_sources, 1);
-    assert!(artifact.exists());
+    assert!(
+        !artifact.exists(),
+        "the deleted revision is not resurrected; the rebuild writes a new one"
+    );
+    let repaired_entry = repaired
+        .sources
+        .iter()
+        .find(|entry| entry.artifact.is_some())
+        .expect("repaired artifact entry");
+    let repaired_artifact = temp.path().join(
+        repaired_entry
+            .artifact
+            .as_ref()
+            .unwrap()
+            .replace('/', std::path::MAIN_SEPARATOR_STR),
+    );
+    assert!(repaired_artifact.exists());
 
     // Corrupt derived index: coverage still reports raw capture evidence, with
     // an explicit derived anomaly and `ok=false`; replay itself fails closed.
@@ -1143,8 +1314,14 @@ fn corrupt_derived_index_and_scrub_ledger_are_reported_without_hiding_coverage()
 #[test]
 fn report_replay_and_scrub_leave_the_source_untouched() {
     let (temp, archive) = make_root();
-    let source = temp.path().join("rollout-88888888-8888-4888-8888-888888888888.jsonl");
-    write_codex(&source, "88888888-8888-4888-8888-888888888888", &[("user", "ro")]);
+    let source = temp
+        .path()
+        .join("rollout-88888888-8888-4888-8888-888888888888.jsonl");
+    write_codex(
+        &source,
+        "88888888-8888-4888-8888-888888888888",
+        &[("user", "ro")],
+    );
     capture(&archive, &source);
     let before = tree_state(temp.path());
     let _ = archive.coverage_with(&ReportConfig::default()).unwrap();
@@ -1172,5 +1349,3 @@ fn report_replay_and_scrub_leave_the_source_untouched() {
         .collect();
     assert_eq!(source_before, source_after);
 }
-
-

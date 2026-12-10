@@ -53,9 +53,9 @@
 +    let _ = detect_relabels;
 +    let mut select = conn.prepare("SELECT rowid, ts, title FROM units")?;
 +    let mut rows = select.query([])?;
-+    let mut update_ts = conn.prepare("UPDATE doc_keys SET ts = ?2 WHERE rowid = ?1")?;
++    let mut update_ts = conn.prepare("UPDATE doc_keys SET ts = ?2 WHERE rowid + 0 = ?1")?;
 +    let mut update_title =
-+        conn.prepare("UPDATE conversation_units SET title = ?2 WHERE rowid = ?1")?;
++        conn.prepare("UPDATE conversation_units SET title = ?2 WHERE rowid + 0 = ?1")?;
 +    let mut filled = 0u64;
 +    while let Some(row) = rows.next()? {
 +        let rowid: i64 = row.get(0)?;

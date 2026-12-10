@@ -85,8 +85,6 @@ fn hit_ids(response: &Value) -> Vec<String> {
         .collect()
 }
 
-
-
 // ---------------------------------------------------------------------------
 // Fixtures
 // ---------------------------------------------------------------------------
@@ -295,16 +293,14 @@ fn build_claude(env: &support::TestEnv) -> ClaudeFixture {
     let sub_dir = project.join(session).join("subagents");
     std::fs::create_dir_all(&sub_dir).unwrap();
     let sub = sub_dir.join("agent-abc.jsonl");
-    let sub_lines = vec![
-        claude_line(
-            session,
-            "s1",
-            "2026-10-25T13:25:30Z",
-            "user",
-            json!("PrependPath=1 sidechain worker echo"),
-            true,
-        ),
-    ];
+    let sub_lines = vec![claude_line(
+        session,
+        "s1",
+        "2026-10-25T13:25:30Z",
+        "user",
+        json!("PrependPath=1 sidechain worker echo"),
+        true,
+    )];
     std::fs::write(&sub, sub_lines.join("\n") + "\n").unwrap();
     ClaudeFixture { root, main, sub }
 }
@@ -374,7 +370,10 @@ fn build_device(env: &support::TestEnv) -> PathBuf {
     root
 }
 
-fn all_fixture(env: &support::TestEnv, cache: Option<&Path>) -> (PathBuf, OpenCodeFixture, ClaudeFixture, PathBuf, PathBuf) {
+fn all_fixture(
+    env: &support::TestEnv,
+    cache: Option<&Path>,
+) -> (PathBuf, OpenCodeFixture, ClaudeFixture, PathBuf, PathBuf) {
     let opencode = build_opencode(env);
     let claude = build_claude(env);
     let codex = build_codex(env);
@@ -446,10 +445,16 @@ fn exact_mode_matches_identifiers_and_reports_hit_metadata() {
     assert_eq!(first["role"], json!("user"));
     assert_eq!(first["kind"], json!("text"));
     assert_eq!(first["session_kind"], json!("interactive"));
-    assert!(first["timestamp"].as_str().unwrap().starts_with("2023-11-14"));
+    assert!(first["timestamp"]
+        .as_str()
+        .unwrap()
+        .starts_with("2023-11-14"));
     assert!(first["snippet"].as_str().unwrap().contains("PrependPath=1"));
     assert_eq!(first["ref"]["schema_gen"], json!("sqlite-v2"));
-    assert_eq!(response["source_status"][0]["detail"]["exact"]["mode"], json!("index"));
+    assert_eq!(
+        response["source_status"][0]["detail"]["exact"]["mode"],
+        json!("index")
+    );
 }
 
 #[test]
@@ -461,10 +466,16 @@ fn exact_terms_are_anded_and_phrases_stay_contiguous() {
     index_all(&config, None, false).unwrap();
 
     // Both terms occur in sm-1 and sm-2.
-    let both = search_request(&config_path, exact_request("PrependPath Python", vec!["oc"]));
+    let both = search_request(
+        &config_path,
+        exact_request("PrependPath Python", vec!["oc"]),
+    );
     assert!(both["results"] == json!([]) || !both["results"].as_array().unwrap().is_empty());
     // A phrase that never appears contiguously returns nothing.
-    let phrase = search_request(&config_path, exact_request("\"PrependPath Python313\"", vec!["oc"]));
+    let phrase = search_request(
+        &config_path,
+        exact_request("\"PrependPath Python313\"", vec!["oc"]),
+    );
     assert!(phrase["results"].as_array().unwrap().is_empty(), "{phrase}");
 
     // AND: "PrependPath" and "interpreter.kb" never occur in the same unit.
@@ -472,7 +483,10 @@ fn exact_terms_are_anded_and_phrases_stay_contiguous() {
         &config_path,
         exact_request("PrependPath interpreter.kb", vec!["oc"]),
     );
-    assert!(impossible["results"].as_array().unwrap().is_empty(), "{impossible}");
+    assert!(
+        impossible["results"].as_array().unwrap().is_empty(),
+        "{impossible}"
+    );
     // ...while each alone does.
     let alone = search_request(&config_path, exact_request("interpreter.kb", vec!["oc"]));
     assert!(!alone["results"].as_array().unwrap().is_empty(), "{alone}");
@@ -605,10 +619,7 @@ fn opencode_incremental_add_update_and_delete() {
     // The watermark is stored and describes the tail, not a row count.
     let detail = fourth[0].detail.as_ref().unwrap();
     assert_eq!(detail["ts_column"], json!("time_updated"));
-    assert!(
-        detail["max_rowid"].as_i64().unwrap_or(0) > 0,
-        "{detail}"
-    );
+    assert!(detail["max_rowid"].as_i64().unwrap_or(0) > 0, "{detail}");
     assert_eq!(detail["opencode"]["mode"], json!("incremental"), "{detail}");
     assert!(fourth[0].rows > 0);
 }
@@ -621,10 +632,8 @@ fn opencode_schema_change_triggers_a_full_rebuild() {
     // Build with the `time_created` fallback (no `time_updated` column).
     {
         let conn = rusqlite::Connection::open(&opencode.db).unwrap();
-        conn.execute_batch(
-            "ALTER TABLE session_message DROP COLUMN time_updated;",
-        )
-        .unwrap();
+        conn.execute_batch("ALTER TABLE session_message DROP COLUMN time_updated;")
+            .unwrap();
     }
     let config = env.write_json(
         "oc-schema.json",
@@ -636,7 +645,10 @@ fn opencode_schema_change_triggers_a_full_rebuild() {
     );
     let parsed = load_config(&config).unwrap();
     let first = index_all(&parsed, None, false).unwrap();
-    assert_eq!(first[0].detail.as_ref().unwrap()["ts_column"], json!("time_created"));
+    assert_eq!(
+        first[0].detail.as_ref().unwrap()["ts_column"],
+        json!("time_created")
+    );
 
     // Re-adding the column changes the detected schema: rebuild.
     {
@@ -646,7 +658,10 @@ fn opencode_schema_change_triggers_a_full_rebuild() {
     }
     let second = index_all(&parsed, None, false).unwrap();
     assert!(second[0].rebuilt, "{:?}", second[0]);
-    assert_eq!(second[0].detail.as_ref().unwrap()["ts_column"], json!("time_updated"));
+    assert_eq!(
+        second[0].detail.as_ref().unwrap()["ts_column"],
+        json!("time_updated")
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -673,23 +688,24 @@ fn jsonl_append_change_shrink_and_delete() {
     // Append one record.
     {
         let mut text = std::fs::read_to_string(&claude.main).unwrap();
-        text.push_str(
-            &claude_line(
-                "11111111-1111-4111-8111-111111111111",
-                "u3",
-                "2026-10-25T13:29:00Z",
-                "user",
-                json!("appended record marker"),
-                false,
-            ),
-        );
+        text.push_str(&claude_line(
+            "11111111-1111-4111-8111-111111111111",
+            "u3",
+            "2026-10-25T13:29:00Z",
+            "user",
+            json!("appended record marker"),
+            false,
+        ));
         text.push('\n');
         std::fs::write(&claude.main, text).unwrap();
     }
     let second = index_all(&parsed, None, false).unwrap();
     assert_eq!(second[0].status, "updated", "{:?}", second[0]);
     let appended = search_request(&config, exact_request("appended record marker", vec!["cc"]));
-    assert!(!appended["results"].as_array().unwrap().is_empty(), "{appended}");
+    assert!(
+        !appended["results"].as_array().unwrap().is_empty(),
+        "{appended}"
+    );
 
     // Rewrite the file with the same size but different content: rebuild the
     // file (mtime changed, size equal).
@@ -754,7 +770,10 @@ fn device_file_change_and_delete_update_the_index() {
     let second = index_all(&parsed, None, false).unwrap();
     assert_eq!(second[0].status, "updated", "{:?}", second[0]);
     let changed = search_request(&config, exact_request("changedmark", vec!["dev"]));
-    assert!(!changed["results"].as_array().unwrap().is_empty(), "{changed}");
+    assert!(
+        !changed["results"].as_array().unwrap().is_empty(),
+        "{changed}"
+    );
     assert_eq!(changed["results"][0]["session_kind"], json!("unknown"));
     assert_eq!(changed["results"][0]["ref"]["schema_gen"], json!("md-v1"));
 
@@ -812,8 +831,14 @@ fn short_terms_fall_back_and_long_terms_are_verified_on_candidates() {
         json!({"query": "Py 31", "mode": "exact", "sources": ["oc"]}),
     );
     assert_eq!(status_of(&short, "oc"), "ok", "{short}");
-    assert_eq!(detail_of(&short, "oc")["reason"], json!("short_terms_fallback"));
-    assert_eq!(detail_of(&short, "oc")["exact"]["mode"], json!("scan_fallback"));
+    assert_eq!(
+        detail_of(&short, "oc")["reason"],
+        json!("short_terms_fallback")
+    );
+    assert_eq!(
+        detail_of(&short, "oc")["exact"]["mode"],
+        json!("scan_fallback")
+    );
     assert!(!short["results"].as_array().unwrap().is_empty(), "{short}");
 
     // A mix: the long term narrows with MATCH, the short term is verified as a
@@ -856,7 +881,10 @@ fn exact_filters_cover_time_role_kind_session_kind_and_session_id() {
         .iter()
         .map(|hit| hit["session_kind"].as_str().unwrap())
         .collect();
-    assert!(kinds.iter().all(|kind| *kind == "interactive"), "{interactive}");
+    assert!(
+        kinds.iter().all(|kind| *kind == "interactive"),
+        "{interactive}"
+    );
     assert_eq!(interactive["results"].as_array().unwrap().len(), 1);
 
     let mut worker = base.clone();
@@ -896,7 +924,10 @@ fn exact_filters_cover_time_role_kind_session_kind_and_session_id() {
     session["session_id"] = json!("s-sub");
     let one = search_request(&config_path, session);
     assert_eq!(one["results"].as_array().unwrap().len(), 1, "{one}");
-    assert_eq!(one["results"][0]["ref"]["locator"]["session_id"], json!("s-sub"));
+    assert_eq!(
+        one["results"][0]["ref"]["locator"]["session_id"],
+        json!("s-sub")
+    );
 
     // L5b rework 2: the default mode accepts filters (it resolves per source),
     // so the rejection is only about the explicit scan mode.
@@ -935,7 +966,8 @@ fn orders_are_newest_oldest_and_bm25_relevance() {
     oldest_ids.reverse();
     assert_eq!(newest_ids, oldest_ids, "the same set in the opposite order");
     assert_eq!(
-        newest["results"][0]["timestamp"], json!("2023-11-14T22:13:25Z"),
+        newest["results"][0]["timestamp"],
+        json!("2023-11-14T22:13:25Z"),
         "newest first: {newest}"
     );
 
@@ -990,7 +1022,11 @@ fn group_by_session_keeps_one_hit_per_session_with_counts() {
     let mut unique = sessions.clone();
     unique.sort_unstable();
     unique.dedup();
-    assert_eq!(sessions.len(), unique.len(), "one hit per session: {grouped}");
+    assert_eq!(
+        sessions.len(),
+        unique.len(),
+        "one hit per session: {grouped}"
+    );
 
     let counts: Vec<u64> = grouped["results"]
         .as_array()
@@ -999,7 +1035,10 @@ fn group_by_session_keeps_one_hit_per_session_with_counts() {
         .map(|hit| hit["session_hits"].as_u64().unwrap())
         .collect();
     assert!(counts.iter().all(|count| *count >= 1), "{grouped}");
-    assert!(counts.iter().any(|count| *count > 1), "a session repeats: {grouped}");
+    assert!(
+        counts.iter().any(|count| *count > 1),
+        "a session repeats: {grouped}"
+    );
 }
 
 #[test]
@@ -1010,7 +1049,10 @@ fn session_kind_is_derived_for_all_three_sources() {
     let parsed = load_config(&config_path).unwrap();
     index_all(&parsed, None, false).unwrap();
 
-    let response = search_request(&config_path, exact_request("PrependPath=1", vec!["cc", "cx", "oc"]));
+    let response = search_request(
+        &config_path,
+        exact_request("PrependPath=1", vec!["cc", "cx", "oc"]),
+    );
     let results = response["results"].as_array().unwrap();
     let of = |kind: &str| -> Vec<(String, String)> {
         results
@@ -1026,11 +1068,18 @@ fn session_kind_is_derived_for_all_three_sources() {
     };
 
     let claude = of("claude_code");
-    assert!(claude.iter().any(|(kind, path)| kind == "interactive" && path.ends_with(".jsonl") && !path.contains("subagents")));
-    assert!(claude.iter().any(|(kind, path)| kind == "worker" && path.contains("subagents")));
+    assert!(claude.iter().any(|(kind, path)| kind == "interactive"
+        && path.ends_with(".jsonl")
+        && !path.contains("subagents")));
+    assert!(claude
+        .iter()
+        .any(|(kind, path)| kind == "worker" && path.contains("subagents")));
 
     let codex = of("codex");
-    assert!(codex.iter().any(|(kind, _)| kind == "interactive"), "{codex:?}");
+    assert!(
+        codex.iter().any(|(kind, _)| kind == "interactive"),
+        "{codex:?}"
+    );
     assert!(codex.iter().any(|(kind, _)| kind == "worker"), "{codex:?}");
 
     let opencode = of("opencode");
@@ -1056,7 +1105,10 @@ fn missing_stale_and_corrupt_indexes_degrade_explicitly() {
     let missing = search_request(&config_path, exact_request("PrependPath=1", vec!["oc"]));
     assert_eq!(status_of(&missing, "oc"), "degraded", "{missing}");
     assert_eq!(detail_of(&missing, "oc")["reason"], json!("INDEX_MISSING"));
-    assert_eq!(detail_of(&missing, "oc")["exact"]["mode"], json!("scan_fallback"));
+    assert_eq!(
+        detail_of(&missing, "oc")["exact"]["mode"],
+        json!("scan_fallback")
+    );
     assert!(!missing["results"].as_array().unwrap().is_empty());
     // ...and the exit code is non-zero because a source is degraded.
     let (code, _) = search(&config_path, exact_request("PrependPath=1", vec!["oc"]));
@@ -1098,7 +1150,10 @@ fn exact_hits_read_back_through_memory_read() {
     index_all(&parsed, None, false).unwrap();
 
     for source_id in ["oc", "cx", "cc", "dev"] {
-        let response = search_request(&config_path, exact_request("PrependPath=1", vec![source_id]));
+        let response = search_request(
+            &config_path,
+            exact_request("PrependPath=1", vec![source_id]),
+        );
         let hit = response["results"]
             .as_array()
             .unwrap()
@@ -1109,7 +1164,11 @@ fn exact_hits_read_back_through_memory_read() {
         let request = agent_memory::recall::read::ReadRequest::parse(&read_request)
             .unwrap_or_else(|error| panic!("{source_id}: ref does not parse: {error:?}"));
         let read = agent_memory::recall::read::memory_read(&parsed, &request);
-        assert!(read.ok, "{source_id}: read failed: {:?}", serde_json::to_value(&read).unwrap());
+        assert!(
+            read.ok,
+            "{source_id}: read failed: {:?}",
+            serde_json::to_value(&read).unwrap()
+        );
         let text = serde_json::to_value(&read).unwrap();
         assert!(
             text["text"]
@@ -1138,11 +1197,21 @@ fn auto_mode_uses_hybrid_only_after_an_index_exists_and_rejects_exact_keys() {
     let before = serialized_search(&parsed, &request);
     // No index yet: auto is the legacy scan, and an explicit `legacy` matches it
     // byte for byte.
-    let explicit_legacy = serialized_search(&parsed, &json!({
-        "query": "PrependPath", "sources": ["oc", "cc"], "limit": 5, "mode": "legacy"
-    }));
+    let explicit_legacy = serialized_search(
+        &parsed,
+        &json!({
+            "query": "PrependPath", "sources": ["oc", "cc"], "limit": 5, "mode": "legacy"
+        }),
+    );
     assert_eq!(before, explicit_legacy);
-    for forbidden in ["\"exact\"", "\"hybrid\"", "\"session_kind\"", "\"kind\"", "\"timestamp\"", "\"channels\""] {
+    for forbidden in [
+        "\"exact\"",
+        "\"hybrid\"",
+        "\"session_kind\"",
+        "\"kind\"",
+        "\"timestamp\"",
+        "\"channels\"",
+    ] {
         assert!(!before.contains(forbidden), "{forbidden} leaked: {before}");
     }
 
@@ -1152,17 +1221,26 @@ fn auto_mode_uses_hybrid_only_after_an_index_exists_and_rejects_exact_keys() {
         before, after,
         "with a readable index the default path is hybrid"
     );
-    assert!(after.contains("\"hybrid\""), "missing hybrid detail: {after}");
+    assert!(
+        after.contains("\"hybrid\""),
+        "missing hybrid detail: {after}"
+    );
     assert!(after.contains("\"channels\""), "missing channels: {after}");
     // The explicit legacy path is still exactly the pre-index response.
-    let legacy_after = serialized_search(&parsed, &json!({
-        "query": "PrependPath", "sources": ["oc", "cc"], "limit": 5, "mode": "legacy"
-    }));
+    let legacy_after = serialized_search(
+        &parsed,
+        &json!({
+            "query": "PrependPath", "sources": ["oc", "cc"], "limit": 5, "mode": "legacy"
+        }),
+    );
     assert_eq!(before, legacy_after);
     // `auto` and an omitted mode are the same request.
-    let explicit_auto = serialized_search(&parsed, &json!({
-        "query": "PrependPath", "sources": ["oc", "cc"], "limit": 5, "mode": "auto"
-    }));
+    let explicit_auto = serialized_search(
+        &parsed,
+        &json!({
+            "query": "PrependPath", "sources": ["oc", "cc"], "limit": 5, "mode": "auto"
+        }),
+    );
     assert_eq!(after, explicit_auto);
 
     // L5b rework 2: the default mode accepts filters and ordering hints (they
@@ -1215,7 +1293,12 @@ fn cli_index_builds_and_mcp_never_writes_the_cache() {
         .arg(&config_path)
         .output()
         .expect("run index");
-    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stdout));
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["ok"], json!(true));
     assert_eq!(report["sources"].as_array().unwrap().len(), 4);
@@ -1256,13 +1339,18 @@ fn cli_index_builds_and_mcp_never_writes_the_cache() {
         response["result"]["structuredContent"]["results"]
             .as_array()
             .unwrap()
-            .len() > 0,
+            .len()
+            > 0,
         true,
         "{response}"
     );
     let _ = child.kill();
     let _ = child.wait();
-    assert_eq!(before, support::tree_state(&cache), "MCP must not write the cache");
+    assert_eq!(
+        before,
+        support::tree_state(&cache),
+        "MCP must not write the cache"
+    );
 }
 
 #[test]
@@ -1271,7 +1359,11 @@ fn index_without_cache_root_is_an_explicit_error() {
     let opencode = build_opencode(&env);
     let config = env.write_json(
         "no-cache.json",
-        &v2_config(vec![source("oc", "opencode", &opencode.root)], vec!["oc"], None),
+        &v2_config(
+            vec![source("oc", "opencode", &opencode.root)],
+            vec!["oc"],
+            None,
+        ),
     );
     let output = std::process::Command::new(bin())
         .arg("index")
@@ -1534,11 +1626,14 @@ fn a_truncated_tool_output_reads_back_over_its_full_range() {
     let value = serde_json::to_value(&read).unwrap();
     assert!(read.ok, "{value}");
     let text = value["text"].as_str().expect("full text");
-    assert!(text.contains("longoutput"), "{}", &text[..40.min(text.len())]);
+    assert!(
+        text.contains("longoutput"),
+        "{}",
+        &text[..40.min(text.len())]
+    );
     assert!(text.contains("TAILMARK"), "the tail must be reachable");
     assert_eq!(
-        value["range_sha256"],
-        hit["ref"]["fingerprint"]["range_sha256"],
+        value["range_sha256"], hit["ref"]["fingerprint"]["range_sha256"],
         "readback must verify the range the index recorded"
     );
     assert_eq!(value["truncated"], json!(false));
@@ -1699,7 +1794,11 @@ fn large_fixture_exact_query_latency() {
     std::fs::write(&path, out).unwrap();
     let config = env.write_json(
         "big-config.json",
-        &v2_config(vec![source("big", "claude_code", &root)], vec!["big"], Some(&cache)),
+        &v2_config(
+            vec![source("big", "claude_code", &root)],
+            vec!["big"],
+            Some(&cache),
+        ),
     );
     let parsed = load_config(&config).unwrap();
     let started = Instant::now();
@@ -1794,7 +1893,11 @@ fn build_title_fixture(env: &support::TestEnv, cache: &Path) -> PathBuf {
     drop(conn);
     env.write_json(
         "title-config.json",
-        &v2_config(vec![source("oc", "opencode", &root)], vec!["oc"], Some(cache)),
+        &v2_config(
+            vec![source("oc", "opencode", &root)],
+            vec!["oc"],
+            Some(cache),
+        ),
     )
 }
 
@@ -1837,18 +1940,29 @@ fn exact_finds_a_session_by_its_title_without_flooding_it() {
     sorted.sort();
     assert_eq!(
         sorted,
-        vec!["s-body".to_string(), "s-both".to_string(), "s-title".to_string()],
+        vec![
+            "s-body".to_string(),
+            "s-both".to_string(),
+            "s-title".to_string()
+        ],
         "{response}"
     );
     // `newest` (the default exact order) is a time order by contract: the label
     // hit takes its representative's timestamp, exactly like a body hit.
     assert_eq!(
         sessions,
-        vec!["s-both".to_string(), "s-title".to_string(), "s-body".to_string()],
+        vec![
+            "s-both".to_string(),
+            "s-title".to_string(),
+            "s-body".to_string()
+        ],
         "newest = representative timestamps: {response}"
     );
     assert_eq!(
-        sessions.iter().filter(|session| *session == "s-title").count(),
+        sessions
+            .iter()
+            .filter(|session| *session == "s-title")
+            .count(),
         1,
         "one row for the 30-unit session: {response}"
     );
@@ -1873,7 +1987,11 @@ fn exact_finds_a_session_by_its_title_without_flooding_it() {
     // sessions carry the marker in their label, and only the one the body
     // channel did not already answer is appended.
     let detail = detail_of(&response, "oc");
-    assert_eq!(detail["exact"]["title_sessions_scanned"], json!(2), "{detail}");
+    assert_eq!(
+        detail["exact"]["title_sessions_scanned"],
+        json!(2),
+        "{detail}"
+    );
     assert_eq!(detail["exact"]["title_sessions"], json!(2), "{detail}");
     assert_eq!(detail["exact"]["title_hits"], json!(1), "{detail}");
 }
@@ -1898,10 +2016,9 @@ fn a_title_only_hit_reads_back_through_memory_read() {
         .iter()
         .find(|hit| hit["ref"]["locator"]["session_id"] == json!("s-title"))
         .expect("title hit");
-    let request = agent_memory::recall::read::ReadRequest::parse(
-        &json!({"ref": title_hit["ref"].clone()}),
-    )
-    .expect("ref parses");
+    let request =
+        agent_memory::recall::read::ReadRequest::parse(&json!({"ref": title_hit["ref"].clone()}))
+            .expect("ref parses");
     let read = agent_memory::recall::read::memory_read(&config, &request);
     assert!(read.ok, "{:?}", serde_json::to_value(&read).unwrap());
     let value = serde_json::to_value(&read).unwrap();
@@ -1983,7 +2100,10 @@ fn a_body_score_does_not_depend_on_its_session_title_length() {
     conn.execute_batch(OPENCODE_SCHEMA).unwrap();
     for (id, title) in [
         ("s-short", "tiny"),
-        ("s-long", "a very long session label that has nothing to do with the body"),
+        (
+            "s-long",
+            "a very long session label that has nothing to do with the body",
+        ),
     ] {
         conn.execute(
             "INSERT INTO session_v2(id, title, directory, time_created, time_updated, parent_id) \
@@ -2007,7 +2127,11 @@ fn a_body_score_does_not_depend_on_its_session_title_length() {
     drop(conn);
     let config_path = env.write_json(
         "title-len.json",
-        &v2_config(vec![source("oc", "opencode", &root)], vec!["oc"], Some(&cache)),
+        &v2_config(
+            vec![source("oc", "opencode", &root)],
+            vec!["oc"],
+            Some(&cache),
+        ),
     );
     let config = load_config(&config_path).unwrap();
     index_all(&config, None, false).unwrap();
@@ -2139,4 +2263,388 @@ fn an_index_from_the_previous_layout_is_stale_and_rebuilt() {
     );
 }
 
+#[test]
+fn unchanged_round_performs_zero_writes_and_respects_v6_freshness_guard() {
+    let env = support::TestEnv::new();
+    let cache = cache_of(&env);
+    let opencode = build_opencode(&env);
+    let claude = build_claude(&env);
+    let config = env.write_json(
+        "zero-write-config.json",
+        &v2_config(
+            vec![
+                source("oc", "opencode", &opencode.root),
+                source("cc", "claude_code", &claude.root),
+            ],
+            vec!["oc", "cc"],
+            Some(&cache),
+        ),
+    );
+    let parsed = load_config(&config).unwrap();
+    let first = index_all(&parsed, None, false).unwrap();
+    assert_eq!(first[0].status, "built");
+    assert_eq!(first[1].status, "built");
 
+    // Capture SQLite change counter (bytes 24..28) and file stamp before the idle round.
+    let oc_idx = index_path(&cache, "oc");
+    let cc_idx = index_path(&cache, "cc");
+    let read_change_counter = |p: &std::path::Path| -> u32 {
+        let bytes = std::fs::read(p).unwrap();
+        u32::from_be_bytes([bytes[24], bytes[25], bytes[26], bytes[27]])
+    };
+    let oc_cc_before = read_change_counter(&oc_idx);
+    let cc_cc_before = read_change_counter(&cc_idx);
+    let oc_stamp_before = agent_memory::recall::fulltext::file_stamp(&oc_idx).unwrap();
+    let cc_stamp_before = agent_memory::recall::fulltext::file_stamp(&cc_idx).unwrap();
+
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    let idle = index_all(&parsed, None, false).unwrap();
+    assert_eq!(idle[0].status, "unchanged", "{:?}", idle[0]);
+    assert_eq!(idle[1].status, "unchanged", "{:?}", idle[1]);
+    assert_eq!(
+        read_change_counter(&oc_idx),
+        oc_cc_before,
+        "unchanged opencode round must perform zero writes"
+    );
+    assert_eq!(
+        read_change_counter(&cc_idx),
+        cc_cc_before,
+        "unchanged jsonl round must perform zero writes"
+    );
+    assert_eq!(
+        agent_memory::recall::fulltext::file_stamp(&oc_idx).unwrap(),
+        oc_stamp_before
+    );
+    assert_eq!(
+        agent_memory::recall::fulltext::file_stamp(&cc_idx).unwrap(),
+        cc_stamp_before
+    );
+
+    // V-6 freshness guard: aging `built_at_ms` past 24h forces the regular freshness
+    // re-probe (writing fresh `built_at_ms` to meta) even when the host DB is unchanged.
+    {
+        let conn = rusqlite::Connection::open(&oc_idx).unwrap();
+        conn.execute(
+            "UPDATE meta SET value = '1000' WHERE key = 'built_at_ms'",
+            [],
+        )
+        .unwrap();
+    }
+    let cc_after_age = read_change_counter(&oc_idx);
+    let aged = index_all(&parsed, Some("oc"), false).unwrap();
+    assert_eq!(aged[0].status, "unchanged", "{:?}", aged[0]);
+    assert!(
+        read_change_counter(&oc_idx) > cc_after_age,
+        "V-6 guard must fall through to fresh probe when snapshot is >24h old"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// V-10: generation-versioned rebuild under a persistent reader
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_rebuild_publishes_a_generation_while_a_reader_holds_the_legacy_index() {
+    let env = support::TestEnv::new();
+    let cache = cache_of(&env);
+    let docs = env.root("generation-docs");
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::write(docs.join("note.md"), "# Note\nneedle generation body\n").unwrap();
+    let config_path = env.write_json(
+        "generation.json",
+        &v2_config(
+            vec![source("docs", "docs", &docs)],
+            vec!["docs"],
+            Some(&cache),
+        ),
+    );
+    let config = load_config(&config_path).unwrap();
+    let first = index_all(&config, None, false).unwrap();
+    assert_eq!(first[0].status, "built", "{first:?}");
+
+    let source_dir = cache.join("live").join("docs");
+    let legacy = index_path(&cache, "docs");
+    assert!(legacy.is_file());
+
+    // Exactly what a warm MCP query holds: a read-only connection on the
+    // current file for the whole rebuild.
+    let reader =
+        rusqlite::Connection::open_with_flags(&legacy, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    assert_eq!(
+        reader
+            .query_row("SELECT COUNT(*) FROM doc_keys", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap()
+            > 0,
+        true
+    );
+
+    let rebuilt = index_all(&config, None, true).unwrap();
+    assert_eq!(rebuilt[0].status, "built", "{rebuilt:?}");
+
+    let generation = source_dir.join("fts-g2.sqlite");
+    let pointer = source_dir.join("current.json");
+    assert!(
+        generation.is_file(),
+        "the rebuild must publish an immutable generation, got {rebuilt:?}"
+    );
+    assert!(pointer.is_file(), "the generation pointer must exist");
+    let resolved = agent_memory::recall::fulltext::active_index_path(&cache, "docs");
+    assert_eq!(resolved, generation);
+
+    // A new reader opens the rebuilt generation immediately.
+    let conn = rusqlite::Connection::open(&generation).unwrap();
+    let rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM doc_keys", [], |row| row.get(0))
+        .unwrap();
+    assert!(rows > 0, "the rebuilt generation must carry rows");
+    drop(conn);
+    drop(reader);
+
+    // Once the superseded generation is unlocked, the next rebuild sweeps it.
+    let rebuilt_again = index_all(&config, None, true).unwrap();
+    assert_eq!(rebuilt_again[0].status, "built", "{rebuilt_again:?}");
+    assert!(
+        !generation.is_file(),
+        "an unlocked superseded generation is swept"
+    );
+    let next = source_dir.join("fts-g3.sqlite");
+    assert!(next.is_file(), "the next rebuild publishes generation 3");
+}
+
+#[test]
+fn a_corrupt_generation_pointer_fails_closed() {
+    let env = support::TestEnv::new();
+    let cache = cache_of(&env);
+    let docs = env.root("pointer-docs");
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::write(docs.join("note.md"), "needle pointer body\n").unwrap();
+    let config_path = env.write_json(
+        "pointer.json",
+        &v2_config(
+            vec![source("docs", "docs", &docs)],
+            vec!["docs"],
+            Some(&cache),
+        ),
+    );
+    let config = load_config(&config_path).unwrap();
+    index_all(&config, None, false).unwrap();
+    let pointer = cache.join("live").join("docs").join("current.json");
+    std::fs::write(&pointer, b"{ not json").unwrap();
+    let response = search_request(
+        &config_path,
+        json!({"query": "needle", "mode": "exact", "sources": ["docs"], "limit": 5}),
+    );
+    // A corrupt pointer is reported as an unreadable index, never silently
+    // answered from the legacy file behind the reader's back.
+    let text = serde_json::to_string(&response).unwrap();
+    assert!(
+        text.contains("INDEX_CORRUPT") || text.contains("index_pointer_corrupt"),
+        "{text}"
+    );
+}
+
+#[test]
+fn snapshot_watcher_reuses_an_unchanged_tree_and_fails_closed_on_known_paths() {
+    use agent_memory::recall::contract::KNOWN_AB_PATHS;
+    use agent_memory::recall::snapshot::{classify_changes, SnapshotWatcher};
+    use std::time::Duration;
+
+    let root = std::env::temp_dir().join(format!("am-snapshot-watch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("note.md"), b"initial").unwrap();
+
+    let mut watcher = SnapshotWatcher::new(&root);
+    let first = watcher.current();
+    assert!(first.contains_key("note.md"));
+    // No event: the identical cached snapshot is returned (no re-walk).
+    let second = watcher.current();
+    assert_eq!(first.rel_paths(), second.rel_paths());
+
+    // A new file invalidates the watcher and a fresh capture sees it.
+    std::thread::sleep(Duration::from_millis(50));
+    std::fs::write(root.join("added.md"), b"added").unwrap();
+    let mut after_add = watcher.current();
+    for _ in 0..50 {
+        if after_add.contains_key("added.md") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        after_add = watcher.current();
+    }
+    assert!(after_add.contains_key("added.md"));
+
+    // A known A/B telemetry path is detected as a violation: any event is
+    // fail-closed to a full capture, so `INV-R2` cannot be bypassed.
+    let known = KNOWN_AB_PATHS[0];
+    let known_path = root.join(known);
+    if let Some(parent) = known_path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(&known_path, b"touched").unwrap();
+    let mut after_known = watcher.current();
+    for _ in 0..50 {
+        let changes = after_add.diff(&after_known);
+        let (_, violations) = classify_changes(&changes);
+        if violations.iter().any(|path| path == known) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        after_known = watcher.current();
+    }
+    let changes = after_add.diff(&after_known);
+    let (_, violations) = classify_changes(&changes);
+    assert!(
+        violations.iter().any(|path| path == known),
+        "known A/B path change must be a violation, got {violations:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn replacing_watched_root_directory_invalidates_cached_snapshot() {
+    use agent_memory::recall::snapshot::SnapshotWatcher;
+
+    let base = std::env::temp_dir().join(format!("am-snap-replace-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let root = base.join("vault");
+    let old = base.join("vault-old");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("before.md"), b"before").unwrap();
+
+    let mut watcher = SnapshotWatcher::new(&root);
+    let first = watcher.current();
+    assert!(first.contains_key("before.md"));
+
+    std::fs::rename(&root, &old).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("after.md"), b"after").unwrap();
+
+    let refreshed = watcher.current();
+    assert!(!refreshed.contains_key("before.md"));
+    assert!(refreshed.contains_key("after.md"));
+    let after = watcher.observe_after();
+    assert!(after.contains_key("after.md"));
+
+    drop(watcher);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// `FIN-F06` (W1 batch-5): one connection and one read transaction pin the V1
+/// mirror projection. Between the session-info read and the part read a
+/// writer commits a different generation into the live mirror (WAL append);
+/// the pinned transaction must still see the generation it started with,
+/// while a fresh connection sees the replacement.
+#[test]
+fn a_single_read_transaction_pins_the_v1_mirror_projection() {
+    use agent_memory::recall::fulltext::fallback::MirrorReader;
+    use agent_memory::recall::port::probe::{open_readonly, require_v1};
+    use agent_memory::recall::port::sqlite_v1::V1Reader;
+
+    let base = std::env::temp_dir().join(format!(
+        "am-v1-pin-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let mirror = base.join("mirror.sqlite");
+
+    // Generation A, WAL mode; the writer stays open so `-shm` exists and the
+    // read-only connection can join the WAL snapshot protocol.
+    let rw = rusqlite::Connection::open(&mirror).unwrap();
+    rw.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, parent_id TEXT,
+             time_created INTEGER, time_updated INTEGER, deleted_at_ms INTEGER NOT NULL DEFAULT 0);
+         CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT,
+             time_created INTEGER, time_updated INTEGER, data TEXT);
+         CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT,
+             time_created INTEGER, time_updated INTEGER, data BLOB);",
+    )
+    .unwrap();
+    rw.execute(
+        "INSERT INTO session (id, title, parent_id, time_created, time_updated, deleted_at_ms)
+         VALUES ('s1', 'generation-a', NULL, 1, 1, 0)",
+        [],
+    )
+    .unwrap();
+    rw.execute(
+        "INSERT INTO message (id, session_id, time_created, time_updated, data)
+         VALUES ('m1', 's1', 1, 1, '{\"role\":\"user\"}')",
+        [],
+    )
+    .unwrap();
+    rw.execute(
+        "INSERT INTO part (id, message_id, session_id, time_created, time_updated, data)
+         VALUES ('p1', 'm1', 's1', 1, 1, '{\"type\":\"text\",\"text\":\"generation-a body\"}')",
+        [],
+    )
+    .unwrap();
+
+    let conn = open_readonly(&mirror).unwrap();
+    require_v1(&conn).unwrap();
+    conn.execute_batch("BEGIN DEFERRED").unwrap();
+
+    let (title, _, _) = {
+        let info = MirrorReader::v1_session_info(&conn, "s1")
+            .unwrap_or_else(|error| panic!("v1_session_info failed: {error}"))
+            .expect("session row");
+        (info.title, info.parent_id, info.deleted_at_ms)
+    };
+    assert_eq!(title, "generation-a");
+
+    // Controlled replacement between the reads: the writer commits a new
+    // generation into the live mirror while the read transaction holds.
+    rw.execute(
+        "UPDATE session SET title = 'generation-b' WHERE id = 's1'",
+        [],
+    )
+    .unwrap();
+    rw.execute(
+        "UPDATE part SET data = '{\"type\":\"text\",\"text\":\"generation-b body\"}'
+         WHERE id = 'p1'",
+        [],
+    )
+    .unwrap();
+
+    // The pinned transaction still projects generation A: the session info
+    // re-read and the part read both come from the snapshot taken at BEGIN.
+    let info = MirrorReader::v1_session_info(&conn, "s1")
+        .unwrap()
+        .expect("session row");
+    assert_eq!(info.title, "generation-a");
+    let mut health = agent_memory::recall::port::Health::default();
+    let parts = V1Reader::parts_for_session_on(&conn, "mirror.sqlite", "s1", u64::MAX, &mut health)
+        .unwrap();
+    assert_eq!(parts.len(), 1, "one part from the pinned generation");
+    let body = match &parts[0].data {
+        agent_memory::recall::port::PartData::Block(value) => value
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        other => panic!("expected a block part, got {other:?}"),
+    };
+    assert_eq!(body, "generation-a body");
+    conn.execute_batch("ROLLBACK").unwrap();
+
+    // A fresh connection sees the replacement: the swap really happened and
+    // only the pinned transaction was immune.
+    let fresh = open_readonly(&mirror).unwrap();
+    let info = MirrorReader::v1_session_info(&fresh, "s1")
+        .unwrap()
+        .expect("session row");
+    assert_eq!(info.title, "generation-b");
+    drop(fresh);
+
+    drop(conn);
+    drop(rw);
+    let _ = std::fs::remove_dir_all(&base);
+}

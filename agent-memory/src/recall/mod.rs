@@ -17,20 +17,20 @@
 //! configuration value, and `port/` only contains pure primitives
 //! (`port` never references `providers`).
 
-pub mod budget;
 pub mod brief;
+pub mod budget;
 pub mod carrier;
 pub mod config;
+pub mod contract;
 pub mod device_meta;
 pub mod docs;
-pub mod memfiles;
-pub mod contract;
 pub mod domain;
 pub mod eval;
 pub mod fulltext;
 pub mod graph;
 pub mod hash;
 pub mod host_instr;
+pub mod memfiles;
 pub mod ops;
 pub mod pointer;
 pub mod port;
@@ -43,9 +43,9 @@ pub mod search;
 pub mod semantic;
 pub mod snapshot;
 pub mod telemetry;
-pub mod text;
 #[cfg(feature = "test-hooks")]
 pub mod test_hooks;
+pub mod text;
 
 pub use budget::Budget;
 pub use config::{
@@ -56,7 +56,5 @@ pub use domain::{classify_access, AccessDecision, DEFAULT_DOMAIN};
 pub use ops::{execute, ExecutionOptions, Op};
 pub use read::{memory_read, memory_read_with, ReadOptions, ReadRequest, ReadResponse};
 pub use recent::{memory_recent, memory_recent_with, RecentOptions, RecentRequest, RecentResponse};
-pub use search::{
-    memory_search, memory_search_with, SearchOptions, SearchRequest, SearchResponse,
-};
+pub use search::{memory_search, memory_search_with, SearchOptions, SearchRequest, SearchResponse};
 pub use telemetry::{EventsResponse, TelemetryConfig};

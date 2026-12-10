@@ -60,7 +60,10 @@ fn matrix_marks_current_default_formats_supported() {
     // say so explicitly (none at P0 — every contracted generation is supported).
     for e in &matrix {
         if !e.supported {
-            panic!("generation {} must be reported, not silently parsed", e.generation);
+            panic!(
+                "generation {} must be reported, not silently parsed",
+                e.generation
+            );
         }
     }
 }
@@ -109,7 +112,10 @@ fn claude_injected_and_compact_semantics_hold() {
     });
     std::fs::write(
         &path,
-        format!("{}\n{}\n{}\n", line_user_injected, line_user_mixed, line_compact),
+        format!(
+            "{}\n{}\n{}\n",
+            line_user_injected, line_user_mixed, line_compact
+        ),
     )
     .unwrap();
     let messages = load_messages("claude", path.to_str().unwrap()).unwrap();
@@ -125,12 +131,23 @@ fn claude_injected_and_compact_semantics_hold() {
         .iter()
         .find(|m| !m.injected && m.role == "user")
         .expect("mixed record must remain a normal user message");
-    assert_eq!(mixed.content, "real question", "reminder stripped from view");
+    assert_eq!(
+        mixed.content, "real question",
+        "reminder stripped from view"
+    );
     let has_compaction = messages.iter().any(|m| {
-        m.blocks.iter().any(|b| matches!(
-            b,
-            SessionBlock::Event { kind: EventKind::Compaction, .. }
-        ))
+        m.blocks.iter().any(|b| {
+            matches!(
+                b,
+                SessionBlock::Event {
+                    kind: EventKind::Compaction,
+                    ..
+                }
+            )
+        })
     });
-    assert!(has_compaction, "compact boundary must surface as a compaction event");
+    assert!(
+        has_compaction,
+        "compact boundary must surface as a compaction event"
+    );
 }

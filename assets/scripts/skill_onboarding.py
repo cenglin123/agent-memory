@@ -288,8 +288,6 @@ def host_roots(user_root, local_appdata):
     roots = {}
     for host, rel in CC_HOSTS:
         roots[host] = Path(user_root) / Path(rel)
-    if local_appdata:
-        roots['hermes'] = Path(local_appdata) / 'hermes'
     return roots
 
 
@@ -364,8 +362,6 @@ def managed_roots(user_root, local_appdata=None):
     roots = [Path(user_root) / '.agents', Path(user_root) / '.deepseek']
     for _, rel in CC_HOSTS:
         roots.append(Path(user_root) / Path(rel))
-    if local_appdata:
-        roots.append(Path(local_appdata) / 'hermes')
     return roots
 
 
@@ -522,6 +518,31 @@ def _deploy_deepseek(ctx, user_root, targets, items):
     targets.append(dict(host='deepseek', path=str(target), hash=digest))
 
 
+def _backup_json(path, payload):
+    """Copy a differing existing JSON file to a unique .bak-<ts> sibling.
+
+    Returns the backup path, or None when the file is absent or already holds
+    exactly ``payload`` (an idempotent re-run leaves no backup litter).
+    """
+    path = Path(path)
+    if not path.is_file():
+        return None
+    try:
+        current = json.loads(_text(path))
+    except Exception:
+        current = None
+    if current == payload:
+        return None
+    stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
+    backup = path.with_name(path.name + '.bak-' + stamp)
+    index = 1
+    while backup.exists():
+        backup = path.with_name('%s.bak-%s-%d' % (path.name, stamp, index))
+        index += 1
+    shutil.copy2(path, backup)
+    return backup
+
+
 def onboard(source, user_root, local_appdata=None, register_mcp=False):
     """Deploy the skill; returns report items."""
     ctx = preflight(source, user_root, local_appdata)
@@ -543,10 +564,13 @@ def onboard(source, user_root, local_appdata=None, register_mcp=False):
         items.append(_item('skill-marker', 'PASS',
                            '标记已是最新，未改写：%s' % marker_path(user_root)))
     else:
+        # 写入前备份旧标记（回滚依据），_write_json 本身已是 temp + os.replace 原子写
+        backup = _backup_json(marker_path(user_root), marker)
         _write_json(marker_path(user_root), marker)
+        backup_note = '；旧标记备份 %s' % backup if backup else ''
         items.append(_item('skill-marker', 'PASS',
-                           '已写入 %s（mode=%s，%d 个目标）'
-                           % (marker_path(user_root), mode, len(targets))))
+                           '已写入 %s（mode=%s，%d 个目标%s）'
+                           % (marker_path(user_root), mode, len(targets), backup_note)))
     items.extend(mcp_items(user_root, cc_mode=(mode == 'cc-switch')))
     if register_mcp:
         items.extend(mcp_register(user_root, cc_mode=(mode == 'cc-switch')))
@@ -694,6 +718,8 @@ def check(source, user_root, local_appdata=None):
     else:
         items.append(_item('skill-target:deepseek', 'SKIP',
                            'DeepSeek CLI 技能目录不存在：%s' % skills))
+    items.append(_item('skill-target:hermes', 'SKIP',
+                       'Hermes 属管理体系，技能副本由 Hermes 自行维护；套件不部署、不审计该副本'))
 
     if marker is None:
         items.append(_item('skill-marker', 'WARN',
@@ -736,6 +762,8 @@ def _marker_consistent(marker, source_hash, user_root, local_appdata=None):
         if not isinstance(entry, dict):
             return False
         path = entry.get('path')
+        if entry.get('host') == 'hermes':
+            continue
         if not isinstance(path, str) or not is_managed_target(path, user_root, local_appdata):
             return False
         target = Path(path)
@@ -772,7 +800,7 @@ def remove(user_root, local_appdata=None):
         removed = 0
         kept = 0
         for entry in marker.get('targets') or []:
-            if not isinstance(entry, dict):
+            if not isinstance(entry, dict) or entry.get('host') == 'hermes':
                 continue
             path = entry.get('path')
             if (not isinstance(path, str)

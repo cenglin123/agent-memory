@@ -1,0 +1,24 @@
+Fourth-round audit of the current working tree against `HEAD`. I read source, fixtures, documentation, and Git diffs. I made no file changes and ran no builds, tests, or mutation checks.
+
+1. **CHANGES_REQUIRED — Archive expiry.** The phase-3 entry checks catch expiry during authorization even when every decision is denied. The final clock check also sits immediately before `row.similarity`. The new fixture forces expiry at the authorization seam and asserts both an emitted hit and `BUDGET_TIME`. A remaining gap occurs when the last authorized unit enters phase 3 before the deadline, spends the remaining time in `read_object_bytes_bounded`, and returns `Corrupt`. Its `continue` bypasses the later check, and the end-of-chunk branch only reads `stop`. The scan can finish with the budget stop unset. Phase-3 entry · Decode failure · Scoring guard · Chunk exit · Authorization fixture
+
+2. **CLOSED — AVX2 dispatch observability.** Production dispatch records the branch it takes, and the fixture reads that record after scoring its candidates. Disabling the AVX2 branch on AVX2 hardware would record `reference` and fail the assertion even if the scalar scores were bit-identical. The fixture still pins one near-threshold candidate per threshold and checks that the broader corpus straddles it. Dispatch and recording · Candidate scoring · Backend assertion
+
+3. **CHANGES_REQUIRED — Frozen watermark shape.** The map-based variants preserve path keys, including the literal `file_identity` collision. SQLite still leaks both header fields. `SqliteWatermark` serializes `db_header` and `shm_header` at the root, but the stripper and the absence assertion look for them inside `db_stamp` and `wal_stamp`. The fixture itself supplies both headers at the root, so storing that fixture under schema 5 retains `"db_header":"deadbeef"` and `"shm_header":"cafebabe"`. The full-value equality passes because its expected value calls the same faulty stripper. The schema-6 assertion checks JSON-value equality. Stripper · Header declarations · SQLite fixture · Expected value and structural checks
+
+4. **CHANGES_REQUIRED — TCF window boundaries.** Both consumers exercise the five listed placements, but the fixture omits `7| ms`. Put `7` at byte 16,383 and the space at byte 16,384, with no earlier delimiter in the lookback. The continuation predicate reports a clean edge, so the first window can fabricate bare `7` even when the overlapping window finds `7 ms`. A second gap remains for snapped cuts. Put the comma of `1,234` at byte 15,872, the first byte of the 512-byte lookback. The snap lands after the comma and the stride floor starts the next window at the comma. Neither window contains `1,234` in full. Both consumers use this splitter. Bare-number extraction · Continuation rules · Snap and stride · Boundary fixture
+
+5. **CHANGES_REQUIRED — Documentation reconciliation.** Batch 4 and the KB wait-failure, recovery, and `Drop` comments describe Windows job termination and the accepted Unix descendant survival. The grace-period comment still says tree termination closes inherited pipes. A Unix descendant holding a pipe open after the group is disarmed can keep it open past the grace period. The plan and changelog also overstate the SQLite schema-5 coverage and TCF closure described above. Plan checklist · Batch 4 · Changelog · Grace-period comment · Wait-failure recovery
+
+**Frozen contracts.** `carrier.rs` and `contract.rs` have no diff against `HEAD`. The constants remain `CONTRACT_VERSION=4` and `KB_CONTRACT_VERSION=1`. The archive manifest retains `agent-memory/manifest@1` and its serialized layout. The reviewed host-source opens remain read-only, and restore still guards the physical target before writing. The release script retains static CRT, `/Brepro`, and the second-build SHA-256 comparison. The separate distribution manifest adds `libsqlite3Flags`. The schema-5-and-below watermark contract remains open because of the SQLite header leak. Contract constants · KB version · Archive manifest · Host SQLite open · Restore guard · Release flags · Dual-build comparison
+
+## Overall Audit Verdict
+
+FAIL — BLOCKING ISSUES FOUND
+
+Schema-5 SQLite watermarks still persist two schema-6 fields. The shared TCF splitter can still fabricate or lose a token, and an Archive decode failure on the final unit can leave an expired budget unrecorded. The AVX2 dispatch-observability blind spot is closed.
+
+1. Strip SQLite headers at the watermark root and pin each legacy variant against an independently specified expected JSON value.
+2. Guard the cut before a supported unit space and preserve enough overlap after an early delimiter snap. Cover both cases in both TCF consumers.
+3. Account for expiry after the chunk regardless of the final unit’s exit path. Cover a final decode failure that crosses the deadline.
+4. Reconcile the plan, changelog, and KB grace-period comment with the verified behavior.

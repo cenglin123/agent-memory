@@ -43,7 +43,10 @@ fn claude_root(env: &TestEnv, files: usize) -> PathBuf {
             &root
                 .join("proj")
                 .join(format!("11111111-1111-4111-8111-00000000000{index}.jsonl")),
-            &[claude_line(&format!("s{index}"), &format!("needle {index}"))],
+            &[claude_line(
+                &format!("s{index}"),
+                &format!("needle {index}"),
+            )],
         );
     }
     root
@@ -145,7 +148,9 @@ fn record_readback_reuses_the_ledger_snapshot() {
     Archive::init(&root).expect("init runtime root");
     let archive = Archive::open(&root).expect("archive opens");
     let claude = claude_root(&env, 1);
-    let file = claude.join("proj").join("11111111-1111-4111-8111-000000000000.jsonl");
+    let file = claude
+        .join("proj")
+        .join("11111111-1111-4111-8111-000000000000.jsonl");
     capture_source(&archive, &file, "claude", DOMAIN, None).expect("capture");
 
     let shas: Vec<String> = archive
@@ -173,7 +178,10 @@ fn record_readback_reuses_the_ledger_snapshot() {
     }
     let cost = cost::finish_recording().expect("recording");
     assert_eq!(
-        cost.counters.get("records_read.calls").copied().unwrap_or(0),
+        cost.counters
+            .get("records_read.calls")
+            .copied()
+            .unwrap_or(0),
         0,
         "read_record reuses the loaded ledger: {cost:?}"
     );
@@ -224,8 +232,7 @@ fn one_reconcile_per_capture_all_round() {
         "the counter and the reconcile block are the same number: {report}"
     );
     assert_eq!(
-        report["cost"]["counters"]["reconcile.orphan_objects"],
-        0,
+        report["cost"]["counters"]["reconcile.orphan_objects"], 0,
         "a clean round counts no orphans: {report}"
     );
     assert_eq!(
@@ -259,7 +266,9 @@ fn a_single_source_capture_still_reconciles_and_reports_orphans() {
     Archive::init(&root).expect("init runtime root");
     let archive = Archive::open(&root).expect("archive opens");
     let claude = claude_root(&env, 1);
-    let file = claude.join("proj").join("11111111-1111-4111-8111-000000000000.jsonl");
+    let file = claude
+        .join("proj")
+        .join("11111111-1111-4111-8111-000000000000.jsonl");
     let report = capture_source(&archive, &file, "claude", DOMAIN, None).expect("capture");
     assert!(report.ok, "{report:?}");
     assert!(
@@ -280,8 +289,8 @@ fn multi_table_updates_share_one_delta_batch_read() {
     let archive = Archive::open(&root).expect("archive opens");
     let fixture = support::build_v1(&env);
 
-    let baseline = capture_source(&archive, &fixture.db, "opencode", DOMAIN, None)
-        .expect("baseline capture");
+    let baseline =
+        capture_source(&archive, &fixture.db, "opencode", DOMAIN, None).expect("baseline capture");
     assert!(baseline.ok, "{baseline:?}");
 
     // Change row content in two whitelisted tables: every one of those rows
@@ -327,8 +336,8 @@ fn multi_table_updates_share_one_delta_batch_read() {
         .expect("update part rows again");
     }
     cost::begin_recording();
-    let delta = capture_source(&archive, &fixture.db, "opencode", DOMAIN, None)
-        .expect("delta capture");
+    let delta =
+        capture_source(&archive, &fixture.db, "opencode", DOMAIN, None).expect("delta capture");
     let cost = cost::finish_recording().expect("recording");
     assert!(delta.ok, "{delta:?}");
     let counters = &cost.counters;

@@ -66,7 +66,14 @@ fn build(env: &support::TestEnv) -> Fixture {
     std::fs::create_dir_all(&project).unwrap();
     let main = project.join(format!("{SESSION}.jsonl"));
     let lines = vec![
-        line(SESSION, "u1", "2026-10-25T13:25:00Z", "user", json!("装回 Python 3.13.17 needlecc"), false),
+        line(
+            SESSION,
+            "u1",
+            "2026-10-25T13:25:00Z",
+            "user",
+            json!("装回 Python 3.13.17 needlecc"),
+            false,
+        ),
         line(
             SESSION,
             "a1",
@@ -141,7 +148,14 @@ fn build(env: &support::TestEnv) -> Fixture {
     let subagent = sub_dir.join("agent-abc.jsonl");
     std::fs::write(
         &subagent,
-        line(SESSION, "sc2", "2026-10-25T13:25:30Z", "user", json!("needlecc subagent echo"), true) + "\n",
+        line(
+            SESSION,
+            "sc2",
+            "2026-10-25T13:25:30Z",
+            "user",
+            json!("needlecc subagent echo"),
+            true,
+        ) + "\n",
     )
     .unwrap();
 
@@ -178,9 +192,15 @@ fn lexical_search_projects_text_tool_input_and_tool_result() {
     for hit in results {
         assert_eq!(hit["ref"]["schema_gen"], json!("claude-jsonl-v1"));
         assert_eq!(hit["source_kind"], json!("claude_code"));
-        assert_eq!(hit["ref"]["rel_path"], json!(format!("proj/{SESSION}.jsonl")));
+        assert_eq!(
+            hit["ref"]["rel_path"],
+            json!(format!("proj/{SESSION}.jsonl"))
+        );
         assert!(hit["ref"]["locator"]["record_index"].is_number());
-        assert!(hit["ref"]["locator"]["pointer"].as_str().unwrap().starts_with('/'));
+        assert!(hit["ref"]["locator"]["pointer"]
+            .as_str()
+            .unwrap()
+            .starts_with('/'));
     }
     // The tool result is its own unit under the tool_result pointer.
     assert!(results.iter().any(|hit| {
@@ -195,13 +215,22 @@ fn lexical_search_projects_text_tool_input_and_tool_result() {
     let system = search(&config, json!({"query": "system record"}));
     assert!(system["results"].as_array().unwrap().is_empty(), "{system}");
     let sidechain = search(&config, json!({"query": "sidechain record"}));
-    assert!(sidechain["results"].as_array().unwrap().is_empty(), "{sidechain}");
+    assert!(
+        sidechain["results"].as_array().unwrap().is_empty(),
+        "{sidechain}"
+    );
     let subagent = search(&config, json!({"query": "subagent echo"}));
-    assert!(subagent["results"].as_array().unwrap().is_empty(), "{subagent}");
+    assert!(
+        subagent["results"].as_array().unwrap().is_empty(),
+        "{subagent}"
+    );
 
     // The half-written final line is not a record yet.
     let partial = search(&config, json!({"query": "partial record"}));
-    assert!(partial["results"].as_array().unwrap().is_empty(), "{partial}");
+    assert!(
+        partial["results"].as_array().unwrap().is_empty(),
+        "{partial}"
+    );
     assert_eq!(response["source_status"][0]["status"], json!("partial"));
     assert_eq!(
         response["source_status"][0]["detail"]["ignored_types"]["system"],
@@ -219,13 +248,20 @@ fn session_id_filter_matches_the_filename_and_the_record() {
         &config,
         json!({"query": "needlecc", "session_id": SESSION, "limit": 20}),
     );
-    assert_eq!(filtered["results"].as_array().unwrap().len(), 4, "{filtered}");
+    assert_eq!(
+        filtered["results"].as_array().unwrap().len(),
+        4,
+        "{filtered}"
+    );
     assert_eq!(
         filtered["source_status"][0]["detail"]["coverage"]["session_filter"],
         json!(SESSION)
     );
 
-    let other = search(&config, json!({"query": "needlecc", "session_id": "no-such-session"}));
+    let other = search(
+        &config,
+        json!({"query": "needlecc", "session_id": "no-such-session"}),
+    );
     assert!(other["results"].as_array().unwrap().is_empty(), "{other}");
     assert_eq!(other["source_status"][0]["status"], json!("empty"));
 }
@@ -249,7 +285,10 @@ fn refs_read_back_with_exact_range_and_context() {
     );
     assert_eq!(contextual["ok"], json!(true), "{contextual}");
     assert!(contextual["segments"].as_array().unwrap().len() >= 2);
-    assert!(contextual["text"].is_null(), "multi-segment omits the convenience keys");
+    assert!(
+        contextual["text"].is_null(),
+        "multi-segment omits the convenience keys"
+    );
 
     // A forged range is rejected (fail-closed), never widened. A shrunk span
     // no longer matches the projection coordinates...
@@ -285,8 +324,14 @@ fn missing_root_is_unavailable_and_never_empty() {
     let config = config(&env, &missing);
     let response = search(&config, json!({"query": "needlecc"}));
     assert_eq!(response["source_status"][0]["status"], json!("unavailable"));
-    assert_eq!(response["source_status"][0]["code"], json!("SOURCE_ROOT_INVALID"));
-    assert_eq!(response["source_status"][0]["detail"]["reason"], json!("root_unreadable"));
+    assert_eq!(
+        response["source_status"][0]["code"],
+        json!("SOURCE_ROOT_INVALID")
+    );
+    assert_eq!(
+        response["source_status"][0]["detail"]["reason"],
+        json!("root_unreadable")
+    );
 }
 
 #[test]

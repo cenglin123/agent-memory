@@ -1,12 +1,16 @@
 --- a/agent-memory/src/recall/fulltext/mod.rs
 +++ b/agent-memory/src/recall/fulltext/mod.rs
-@@ -90,11 +90,10 @@
+@@ -130,15 +130,10 @@ pub const EMBEDDING_PROJECTOR_VERSION: &str = "projector-2";
  
  /// Projection-rule generation of one source kind. An index whose stored
  /// `projector_version` differs is stale for that source only.
 -pub fn projector_version(kind: SourceKind) -> &'static str {
 -    match kind {
 -        SourceKind::ClaudeCode => CLAUDE_PROJECTOR_VERSION,
+-        SourceKind::Workbuddy => WORKBUDDY_PROJECTOR_VERSION,
+-        SourceKind::Opencode => OPENCODE_PROJECTOR_VERSION,
+-        SourceKind::Codex => CODEX_PROJECTOR_VERSION,
+-        SourceKind::Device => DEVICE_PROJECTOR_VERSION,
 -        _ => PROJECTOR_VERSION,
 -    }
 +pub fn projector_version(_kind: SourceKind) -> &'static str {

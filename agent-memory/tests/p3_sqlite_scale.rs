@@ -143,10 +143,15 @@ fn build_database(path: &std::path::Path, part_count: usize) {
     }
     drop(inserts);
     drop(messages);
-    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .unwrap();
 }
 
-fn capture(archive: &Archive, db: &std::path::Path, options: CaptureOptions) -> agent_memory::capture::CaptureReport {
+fn capture(
+    archive: &Archive,
+    db: &std::path::Path,
+    options: CaptureOptions,
+) -> agent_memory::capture::CaptureReport {
     capture_source_with_options(archive, db, "opencode", "default", None, options).unwrap()
 }
 
@@ -194,7 +199,9 @@ fn opencode_scale_capture_is_incremental_and_bounded() {
         let sources = archive.load_sources().unwrap();
         sources.sources.keys().next().unwrap().clone()
     };
-    for baseline_projection in agent_memory::capture_sqlite::sqlite_baselines(&archive, &source_key).unwrap() {
+    for baseline_projection in
+        agent_memory::capture_sqlite::sqlite_baselines(&archive, &source_key).unwrap()
+    {
         for chunk in &baseline_projection.chunks {
             assert!(
                 !chunk.min_key.is_empty() || !chunk.max_key.is_empty(),
@@ -315,7 +322,8 @@ fn opencode_scale_capture_is_incremental_and_bounded() {
             [],
         )
         .unwrap();
-        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
     }
     let archive2 = Archive::init(&temp.path().join("evidence2")).unwrap();
     let baseline2 = capture(&archive2, &db2, CaptureOptions::default());

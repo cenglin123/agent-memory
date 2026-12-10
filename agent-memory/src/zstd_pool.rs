@@ -1,0 +1,274 @@
+//! Thread-local reusable zstd contexts.
+//!
+//! Every archive object, SQLite baseline chunk and observation file is stored
+//! as one zstd frame. The one-shot helpers (`zstd::stream::encode_all` /
+//! `decode_all`) create a fresh `ZSTD_CCtx`/`ZSTD_DCtx` per call, which means a
+//! capture of thousands of chunks pays thousands of context allocations and
+//! window-table initialisations. This module keeps one `CCtx` and one `DCtx`
+//! per thread (the archive is single-writer per thread; the read/scan pipelines
+//! fan out over threads, so one context per worker is the natural granularity)
+//! and resets the session between frames.
+//!
+//! # Bit-exactness
+//!
+//! Compression goes through the *streaming* `Encoder::with_context` path, which
+//! is byte-for-byte what `zstd::stream::encode_all` produces for the same input
+//! (same `ZSTD_compressStream2` framing, same level). The content address of an
+//! object is the sha256 of its *decoded* payload, but keeping the stored frame
+//! byte-identical also keeps `object_files()` storage statistics, `compact`
+//! projections and dual-build reproducibility stable. Do **not** swap this for
+//! `zstd::bulk::Compressor`: it uses `ZSTD_compress2` and emits a different
+//! frame header.
+//!
+//! Decompression keeps the exact `decode_all` semantics (all concatenated
+//! frames until EOF) and the same error surface; callers keep their own byte
+//! caps (`LimitExceeded`, sliding match windows).
+
+use std::cell::RefCell;
+use std::io::{self, BufRead, Read, Write};
+
+use zstd::zstd_safe::{CCtx, CParameter, DCtx, ResetDirective};
+
+thread_local! {
+    static COMPRESSOR: RefCell<CCtx<'static>> = RefCell::new(CCtx::create());
+    static DECOMPRESSOR: RefCell<DCtx<'static>> = RefCell::new(DCtx::create());
+}
+
+fn reset_compressor(context: &mut CCtx<'static>, level: i32) -> io::Result<()> {
+    context
+        .reset(ResetDirective::SessionOnly)
+        .map_err(|code| io::Error::other(format!("zstd CCtx reset: {code}")))?;
+    context
+        .set_parameter(CParameter::CompressionLevel(level))
+        .map_err(|code| io::Error::other(format!("zstd compression level: {code}")))?;
+    Ok(())
+}
+
+fn reset_decompressor(context: &mut DCtx<'static>) {
+    // A failed decode may leave a partial frame; the next call must start
+    // from a clean session. Reset failures are not actionable for a decoder
+    // and would otherwise mask the real read error.
+    let _ = context.reset(ResetDirective::SessionOnly);
+}
+
+struct ResetCCtx<'a>(&'a mut CCtx<'static>);
+
+impl Drop for ResetCCtx<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.reset(ResetDirective::SessionOnly);
+    }
+}
+
+struct ResetDCtx<'a>(&'a mut DCtx<'static>);
+
+impl Drop for ResetDCtx<'_> {
+    fn drop(&mut self) {
+        reset_decompressor(self.0);
+    }
+}
+
+fn with_cctx<T>(f: impl FnOnce(&mut CCtx<'static>) -> T) -> T {
+    COMPRESSOR.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut guard) => {
+            let reset = ResetCCtx(&mut *guard);
+            f(reset.0)
+        }
+        Err(_) => {
+            let mut owned = CCtx::create();
+            f(&mut owned)
+        }
+    })
+}
+
+fn with_dctx<T>(f: impl FnOnce(&mut DCtx<'static>) -> T) -> T {
+    DECOMPRESSOR.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut guard) => {
+            reset_decompressor(&mut *guard);
+            let reset = ResetDCtx(&mut *guard);
+            f(reset.0)
+        }
+        Err(_) => {
+            let mut owned = DCtx::create();
+            f(&mut owned)
+        }
+    })
+}
+
+/// Compress `bytes` as one frame at `level`, reusing this thread's `CCtx`.
+///
+/// Byte-identical to `zstd::stream::encode_all(bytes, level)`.
+pub(crate) fn compress_all(bytes: &[u8], level: i32) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    compress_into(bytes, level, &mut out)?;
+    Ok(out)
+}
+
+/// Compress `bytes` as one frame at `level` into `writer`, reusing this
+/// thread's `CCtx`.
+pub(crate) fn compress_into<W: Write>(bytes: &[u8], level: i32, writer: W) -> io::Result<()> {
+    with_cctx(|context| {
+        reset_compressor(context, level)?;
+        let mut encoder = zstd::stream::write::Encoder::with_context(writer, context);
+        encoder.write_all(bytes)?;
+        encoder.finish().map(|_| ())
+    })
+}
+
+/// Run `f` over a streaming encoder that borrows this thread's reusable
+/// `CCtx` and writes into `writer`. Returns the inner writer (after the frame
+/// is finished) and the closure's value.
+pub(crate) fn with_encoder<W: Write, T>(
+    level: i32,
+    writer: W,
+    f: impl FnOnce(&mut dyn Write) -> io::Result<T>,
+) -> io::Result<(W, T)> {
+    with_cctx(|context| {
+        reset_compressor(context, level)?;
+        let mut encoder = zstd::stream::write::Encoder::with_context(writer, context);
+        let value = f(&mut encoder)?;
+        let writer = encoder.finish()?;
+        Ok((writer, value))
+    })
+}
+
+/// Stream-compress `reader` into `writer` at `level`, reusing this thread's
+/// `CCtx`. Returns the number of decoded bytes consumed.
+///
+/// Test-only equivalence helper (`compress_all` covers the archive's own
+/// one-shot objects); it exists to pin that chunked feeding produces the same
+/// frame as a single write.
+#[cfg(test)]
+pub(crate) fn compress_stream<R: Read, W: Write>(
+    reader: &mut R,
+    level: i32,
+    writer: W,
+) -> io::Result<u64> {
+    with_cctx(|context| {
+        reset_compressor(context, level)?;
+        let mut encoder = zstd::stream::write::Encoder::with_context(writer, context);
+        let mut buffer = vec![0u8; crate::archive::OBJECT_CHUNK_BYTES];
+        let mut total = 0u64;
+        loop {
+            let read = reader.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            total = total.saturating_add(read as u64);
+            encoder.write_all(&buffer[..read])?;
+        }
+        encoder.finish()?;
+        Ok(total)
+    })
+}
+
+/// Decode every frame in `data`, reusing this thread's `DCtx`.
+///
+/// Semantics and error surface match `zstd::stream::decode_all`.
+pub(crate) fn decompress_all(data: &[u8]) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    decompress_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Decode every frame in `data` into `writer`, reusing this thread's `DCtx`.
+pub(crate) fn decompress_into<W: Write>(data: &[u8], writer: &mut W) -> io::Result<()> {
+    let mut reader: &[u8] = data;
+    with_decoder(&mut reader, |decoder| io::copy(decoder, writer).map(|_| ()))
+}
+
+/// Run `f` over a streaming decoder that borrows this thread's reusable
+/// `DCtx`. The decoder reads every concatenated frame until EOF.
+///
+/// `reader` must be buffered (`&[u8]`, `BufReader<File>`, `Cursor<Vec<u8>>`);
+/// the decode path itself allocates no per-call context.
+pub(crate) fn with_decoder<R, T>(
+    reader: R,
+    f: impl FnOnce(&mut dyn Read) -> io::Result<T>,
+) -> io::Result<T>
+where
+    R: BufRead,
+{
+    with_dctx(|context| {
+        let mut decoder = zstd::stream::read::Decoder::with_context(reader, context);
+        f(&mut decoder)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn samples() -> Vec<Vec<u8>> {
+        vec![
+            b"hello world".to_vec(),
+            vec![b'a'; 100_000],
+            (0..40_000u32)
+                .flat_map(|index| format!("{index} row {}\n", index * 7).into_bytes())
+                .collect(),
+            (0..3000u32).map(|index| (index % 251) as u8).collect(),
+            Vec::new(),
+        ]
+    }
+
+    #[test]
+    fn pooled_frames_are_byte_identical_to_the_one_shot_helpers() {
+        for (index, sample) in samples().iter().enumerate() {
+            let expected = zstd::stream::encode_all(sample.as_slice(), 3).unwrap();
+            // Repeat so a context reused after a prior frame is covered too.
+            for round in 0..3 {
+                let actual = compress_all(sample, 3).unwrap();
+                assert_eq!(actual, expected, "sample {index} round {round}");
+                assert_eq!(decompress_all(&actual).unwrap(), *sample);
+            }
+        }
+    }
+
+    #[test]
+    fn pooled_streaming_decode_matches_decode_all() {
+        let payload: Vec<u8> = (0..200_000u32)
+            .flat_map(|index| format!("{index},{}\n", index % 97).into_bytes())
+            .collect();
+        let frame = compress_all(&payload, 3).unwrap();
+        let mut streamed = Vec::new();
+        with_decoder(frame.as_slice(), |decoder| {
+            io::copy(decoder, &mut streamed).map(|_| ())
+        })
+        .unwrap();
+        assert_eq!(
+            streamed,
+            zstd::stream::decode_all(frame.as_slice()).unwrap()
+        );
+        assert_eq!(streamed, payload);
+    }
+
+    #[test]
+    fn pooled_streaming_encode_matches_encode_all() {
+        let payload: Vec<u8> = (0..120_000u32)
+            .flat_map(|index| format!("{index}:{}\n", index % 53).into_bytes())
+            .collect();
+        let mut cursor = payload.as_slice();
+        let mut out = Vec::new();
+        let consumed = compress_stream(&mut cursor, 3, &mut out).unwrap();
+        assert_eq!(consumed, payload.len() as u64);
+        assert_eq!(
+            out,
+            zstd::stream::encode_all(payload.as_slice(), 3).unwrap()
+        );
+    }
+
+    #[test]
+    fn decoder_recovers_cleanly_after_a_caught_mid_frame_panic() {
+        let payload = vec![b'z'; 100_000];
+        let frame = compress_all(&payload, 3).unwrap();
+        let caught = std::panic::catch_unwind(|| {
+            let _: io::Result<()> = with_decoder(frame.as_slice(), |decoder| {
+                let mut prefix = [0u8; 64];
+                decoder.read_exact(&mut prefix)?;
+                panic!("simulated mid-frame panic");
+            });
+        });
+        assert!(caught.is_err());
+        let decoded = decompress_all(&frame).expect("next decode must start clean");
+        assert_eq!(decoded, payload);
+    }
+}

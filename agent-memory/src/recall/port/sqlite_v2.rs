@@ -20,6 +20,30 @@ pub(crate) mod session_parts;
 
 use self::session_parts::PartRow;
 
+/// `Write` sink that only counts bytes, for sizing a JSON value without
+/// allocating its serialized form.
+struct ByteCounter(u64);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.0 += buffer.len() as u64;
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Serialized byte length of a JSON value, counted without an intermediate
+/// `Vec<u8>`.
+fn json_len(value: &Value) -> u64 {
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, value)
+        .map(|()| counter.0)
+        .unwrap_or(0)
+}
+
 pub struct V2Reader {
     conn: Connection,
     db_rel_path: String,
@@ -42,6 +66,16 @@ impl V2Reader {
     ) -> Result<Self, PortError> {
         let conn = open_readonly(path)?;
         require_v2(&conn)?;
+        Self::from_connection(conn, db_rel_path, parent_id_available)
+    }
+
+    /// Build from an already-opened, already-probed connection: one open and
+    /// one schema check instead of reopening the same carrier.
+    pub fn from_connection(
+        conn: Connection,
+        db_rel_path: &str,
+        parent_id_available: bool,
+    ) -> Result<Self, PortError> {
         let has_session_parts = session_parts::available(&conn).map_err(map_sqlite_error)?;
         let part_columns = if has_session_parts {
             Some(session_parts::columns(&conn).map_err(map_sqlite_error)?)
@@ -116,7 +150,7 @@ impl V2Reader {
             .query_row(
                 "SELECT COUNT(*) FROM session_message WHERE session_id = ?1 \
                  AND data IS NOT NULL AND length(data) > ?2",
-                rusqlite::params![session_id, MAX_ROW_BYTES],
+                rusqlite::params![session_id, MAX_ROW_BYTES as i64],
                 |row| row.get(0),
             )
             .map_err(map_sqlite_error)?;
@@ -135,7 +169,7 @@ impl V2Reader {
             ))
             .map_err(map_sqlite_error)?;
         let rows = statement
-            .query_map(rusqlite::params![session_id, MAX_ROW_BYTES], |row| {
+            .query_map(rusqlite::params![session_id, MAX_ROW_BYTES as i64], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, Option<i64>>(1)?.unwrap_or(0),
@@ -205,9 +239,7 @@ impl V2Reader {
                         let pointer = format!("/content/{index}");
                         // Oversize is a per-part decision in V2: one huge row
                         // with small parts must not poison those parts.
-                        let part_bytes = serde_json::to_vec(item)
-                            .map(|bytes| bytes.len() as u64)
-                            .unwrap_or(0);
+                        let part_bytes = json_len(item);
                         parts.push(PartRecord {
                             locator: Locator::v2(session_id, &message_id, &pointer),
                             rel_path: self.db_rel_path.clone(),
@@ -227,9 +259,7 @@ impl V2Reader {
                     Some(text) => {
                         let part_bytes = match text {
                             Value::String(text) => text.len() as u64,
-                            other => serde_json::to_vec(other)
-                                .map(|bytes| bytes.len() as u64)
-                                .unwrap_or(0),
+                            other => json_len(other),
                         };
                         parts.push(PartRecord {
                             locator: Locator::v2(session_id, &message_id, "/text"),

@@ -21,7 +21,7 @@
 //! - Single-snapshot read-only anti-rebirth query (`SQLITE_OPEN_READ_ONLY` +
 //!   `PRAGMA query_only=ON` + `BEGIN DEFERRED`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 #[cfg(unix)]
 use std::ffi::CStr;
 use std::ffi::CString;
@@ -70,6 +70,10 @@ pub const ERR_TCF_IDENTITY_MISMATCH: &str = "TCF_IDENTITY_MISMATCH";
 pub const ERR_TCF_DUPLICATE_SECTION: &str = "TCF_DUPLICATE_SECTION";
 pub const ERR_TCF_UNCLOSED_FENCE: &str = "TCF_UNCLOSED_FENCE";
 pub const ERR_LEARNING_DB_ERROR: &str = "LEARNING_DB_ERROR";
+/// A transient `SQLITE_BUSY`/`SQLITE_LOCKED` while reading the learning
+/// database: classified as its own retryable code instead of being folded into
+/// a fatal `LEARNING_DB_ERROR`.
+pub const ERR_LEARNING_LOCKED: &str = "LEARNING_LOCKED";
 pub const ERR_IO_ERROR: &str = "IO_ERROR";
 
 // Fact-level and ref-level error codes (exit 1).
@@ -441,16 +445,19 @@ mod platform {
     use std::os::windows::fs::MetadataExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use std::path::{Path, PathBuf};
+    use std::ptr;
 
     type Handle = isize;
 
     #[repr(C)]
+    #[derive(Default)]
     struct FileTime {
         low: u32,
         high: u32,
     }
 
     #[repr(C)]
+    #[derive(Default)]
     #[allow(dead_code)]
     struct ByHandleFileInformation {
         attributes: u32,
@@ -466,6 +473,10 @@ mod platform {
     }
 
     const FILE_ID_INFO_CLASS: i32 = 18;
+
+    /// At or above this many characters a plain Win32 path stops working, so
+    /// the `\\?\` extended-length prefix must survive any stripping.
+    const MAX_PATH_STRIPPABLE_CHARS: usize = 248;
 
     #[repr(C)]
     struct FileIdInfo {
@@ -608,6 +619,54 @@ mod platform {
         out
     }
 
+    pub(super) struct ShmPinHandle(Handle);
+
+    impl Drop for ShmPinHandle {
+        fn drop(&mut self) {
+            if self.0 != 0 && self.0 != INVALID_HANDLE {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    /// Pin an existing, regular, non-reparse `-shm` file with `OPEN_EXISTING`
+    /// and SQLite's own share mode (`FILE_SHARE_READ | FILE_SHARE_WRITE`,
+    /// omitting `FILE_SHARE_DELETE`). While this handle is held across
+    /// SQLite's `xShmMap`, NTFS forbids deleting or renaming the `-shm` file,
+    /// guaranteeing that SQLite 3.54.1's `winHandleOpen(..., OPEN_ALWAYS)` can
+    /// ONLY open the pre-existing `-shm` read-only and can NEVER create a new
+    /// `-shm` file on disk (`FIN-F14`).
+    pub(super) fn pin_existing_readonly_shm(wide_path: &[u16]) -> Option<ShmPinHandle> {
+        let handle = unsafe {
+            CreateFileW(
+                wide_path.as_ptr(),
+                FILE_GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                ptr::null_mut(),
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                0,
+            )
+        };
+        if handle == 0 || handle == INVALID_HANDLE {
+            return None;
+        }
+        let pin = ShmPinHandle(handle);
+        if unsafe { GetFileType(handle) } != FILE_TYPE_DISK {
+            return None;
+        }
+        let mut info = ByHandleFileInformation::default();
+        if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+            return None;
+        }
+        if info.attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            return None;
+        }
+        Some(pin)
+    }
+
     pub(super) fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
         metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
     }
@@ -699,9 +758,48 @@ mod platform {
         if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
             PathBuf::from(format!(r"\\{unc}"))
         } else if let Some(stripped) = text.strip_prefix(r"\\?\") {
-            PathBuf::from(stripped)
+            // Extended-length form is load-bearing near the MAX_PATH ceiling:
+            // a `learning.db` at 248+ characters cannot be re-opened, stat'ed
+            // or compared once the `\\?\` prefix is gone, so it stays.
+            if stripped.chars().count() >= MAX_PATH_STRIPPABLE_CHARS {
+                raw
+            } else {
+                PathBuf::from(stripped)
+            }
         } else {
             raw
+        }
+    }
+
+    #[cfg(test)]
+    mod verbatim_path_tests {
+        use super::*;
+
+        #[test]
+        fn short_verbatim_paths_are_still_stripped() {
+            assert_eq!(
+                strip_dos_verbatim(PathBuf::from(r"\\?\C:\x\learning.db")),
+                PathBuf::from(r"C:\x\learning.db")
+            );
+            assert_eq!(
+                strip_dos_verbatim(PathBuf::from(r"C:\x\learning.db")),
+                PathBuf::from(r"C:\x\learning.db")
+            );
+        }
+
+        #[test]
+        fn paths_at_the_max_path_ceiling_keep_the_verbatim_prefix() {
+            // Exactly 248 stripped characters: the ceiling where the plain
+            // form stops working.
+            let stripped = format!(r"C:\{}", "segment".repeat(35));
+            assert_eq!(stripped.chars().count(), MAX_PATH_STRIPPABLE_CHARS);
+            let raw = PathBuf::from(format!(r"\\?\{stripped}"));
+            assert_eq!(strip_dos_verbatim(raw.clone()), raw);
+
+            // Well past the ceiling the prefix must survive untouched.
+            let deep = format!(r"C:\{}", "segment".repeat(60));
+            let raw = PathBuf::from(format!(r"\\?\{deep}"));
+            assert_eq!(strip_dos_verbatim(raw.clone()), raw);
         }
     }
 
@@ -2610,12 +2708,21 @@ struct NormChar {
 /// 3. O(N) canonical composition merging `[min(orig_start), max(orig_end)]`.
 struct NfkcProjection {
     text: String,
-    orig_starts: Vec<usize>,
-    orig_ends: Vec<usize>,
+    /// Per-byte original span; `None` means the input was pure ASCII, so the
+    /// projection is the identity and no table has to be built.
+    spans: Option<Vec<(usize, usize)>>,
 }
 
 impl NfkcProjection {
     fn new(original: &str) -> Self {
+        // NFKC is the identity on pure ASCII, and ASCII bytes map 1:1. Skip the
+        // decomposition walk and the per-byte span table entirely.
+        if original.is_ascii() {
+            return Self {
+                text: original.to_string(),
+                spans: None,
+            };
+        }
         // Step 1: O(N) compatibility decomposition (NFKD stage 1).
         let mut decomp: Vec<NormChar> = Vec::with_capacity(original.len());
         for (orig_start, ch) in original.char_indices() {
@@ -2674,20 +2781,31 @@ impl NfkcProjection {
 
         // Step 4: materialize UTF-8 text and per-byte original spans.
         let mut text = String::with_capacity(original.len());
-        let mut orig_starts = Vec::with_capacity(original.len());
-        let mut orig_ends = Vec::with_capacity(original.len());
+        let mut spans: Vec<(usize, usize)> = Vec::with_capacity(original.len());
         let mut utf8_buf = [0u8; 4];
         for item in composed {
             let encoded = item.ch.encode_utf8(&mut utf8_buf);
             text.push_str(encoded);
-            orig_starts.extend(std::iter::repeat_n(item.orig_start, encoded.len()));
-            orig_ends.extend(std::iter::repeat_n(item.orig_end, encoded.len()));
+            spans.extend(std::iter::repeat_n(
+                (item.orig_start, item.orig_end),
+                encoded.len(),
+            ));
         }
 
         Self {
             text,
-            orig_starts,
-            orig_ends,
+            spans: Some(spans),
+        }
+    }
+
+    /// The original byte offset of one normalized byte.
+    fn original_start(&self, normalized_byte: usize) -> usize {
+        match self.spans.as_deref() {
+            None => normalized_byte.min(self.text.len()),
+            Some(spans) => spans
+                .get(normalized_byte)
+                .map(|(start, _)| *start)
+                .unwrap_or(normalized_byte),
         }
     }
 
@@ -2695,8 +2813,15 @@ impl NfkcProjection {
         if start >= end || end > self.text.len() {
             return "";
         }
-        let orig_s = self.orig_starts.get(start).copied();
-        let orig_e = self.orig_ends.get(end - 1).copied();
+        let Some(spans) = self.spans.as_deref() else {
+            // Identity projection.
+            if original.is_char_boundary(start) && original.is_char_boundary(end) {
+                return &original[start..end];
+            }
+            return &self.text[start..end];
+        };
+        let orig_s = spans.get(start).map(|(value, _)| *value);
+        let orig_e = spans.get(end - 1).map(|(_, value)| *value);
         if let (Some(s), Some(e)) = (orig_s, orig_e) {
             if s < e && original.is_char_boundary(s) && original.is_char_boundary(e) {
                 let slice = &original[s..e];
@@ -2753,7 +2878,10 @@ fn starts_with_supported_unit_or_quantifier(rest: &str) -> bool {
         .count();
     if alpha_len > 0 {
         let word = &after_space[..alpha_len];
-        if ASCII_UNITS.contains(&word.to_ascii_lowercase().as_str()) {
+        if ASCII_UNITS
+            .iter()
+            .any(|unit| unit.eq_ignore_ascii_case(word))
+        {
             let right = next_char(after_space, alpha_len);
             if !is_ident_boundary_forbidden(right) {
                 return true;
@@ -2767,24 +2895,101 @@ fn is_ident_boundary_forbidden(ch: Option<char>) -> bool {
     matches!(ch, Some(c) if c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn date_ymd_anchored_regex() -> &'static Regex {
-    static REGEX: OnceLock<Regex> = OnceLock::new();
-    REGEX.get_or_init(|| {
-        Regex::new(r"^([0-9]{4})[-/.]([0-9]{1,2})[-/.]([0-9]{1,2})")
-            .expect("anchored date ymd regex")
-    })
+/// Read exactly count ASCII digits at start; None if any byte is not a
+/// digit or the slice is short.
+fn parse_fixed_digits(bytes: &[u8], start: usize, count: usize) -> Option<u32> {
+    let end = start.checked_add(count)?;
+    let slice = bytes.get(start..end)?;
+    let mut value = 0u32;
+    for byte in slice {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value = value * 10 + u32::from(byte - b'0');
+    }
+    Some(value)
 }
 
-fn date_cjk_ymd_anchored_regex() -> &'static Regex {
-    static REGEX: OnceLock<Regex> = OnceLock::new();
-    REGEX.get_or_init(|| {
-        Regex::new(r"^([0-9]{4})年([0-9]{1,2})月([0-9]{1,2})日").expect("anchored date cjk regex")
-    })
+/// Read one or two ASCII digits (greedy: two when available).
+fn parse_short_digits(bytes: &[u8], start: usize) -> Option<(u32, usize)> {
+    let first = *bytes.get(start)?;
+    if !first.is_ascii_digit() {
+        return None;
+    }
+    let mut value = u32::from(first - b'0');
+    let mut length = 1usize;
+    if let Some(second) = bytes.get(start + 1) {
+        if second.is_ascii_digit() {
+            value = value * 10 + u32::from(second - b'0');
+            length = 2;
+        }
+    }
+    Some((value, length))
 }
 
-fn date_md_anchored_regex() -> &'static Regex {
-    static REGEX: OnceLock<Regex> = OnceLock::new();
-    REGEX.get_or_init(|| Regex::new(r"^([0-9]{1,2})月([0-9]{1,2})日").expect("anchored md regex"))
+fn bytes_at(bytes: &[u8], start: usize, needle: &[u8]) -> bool {
+    bytes
+        .get(start..start.saturating_add(needle.len()))
+        .is_some_and(|slice| slice == needle)
+}
+
+const YEAR_SEPARATORS: [u8; 3] = *b"-/.";
+const CJK_NEN: &[u8] = "年".as_bytes();
+const CJK_GATSU: &[u8] = "月".as_bytes();
+const CJK_NICHI: &[u8] = "日".as_bytes();
+
+/// YYYY[-/.]M[-/.]D, returning (end, year, month, day).
+fn parse_date_ymd_bytes(bytes: &[u8], start: usize) -> Option<(usize, u32, u32, u32)> {
+    let year = parse_fixed_digits(bytes, start, 4)?;
+    let separator = *bytes.get(start + 4)?;
+    if !YEAR_SEPARATORS.contains(&separator) {
+        return None;
+    }
+    let (month, month_len) = parse_short_digits(bytes, start + 5)?;
+    let second = *bytes.get(start + 5 + month_len)?;
+    if !YEAR_SEPARATORS.contains(&second) {
+        return None;
+    }
+    let (day, day_len) = parse_short_digits(bytes, start + 6 + month_len)?;
+    Some((start + 6 + month_len + day_len, year, month, day))
+}
+
+/// YYYY年M月D日, returning (end, year, month, day).
+fn parse_date_cjk_bytes(bytes: &[u8], start: usize) -> Option<(usize, u32, u32, u32)> {
+    let year = parse_fixed_digits(bytes, start, 4)?;
+    let nen = start + 4;
+    if !bytes_at(bytes, nen, CJK_NEN) {
+        return None;
+    }
+    let month_start = nen + CJK_NEN.len();
+    let (month, month_len) = parse_short_digits(bytes, month_start)?;
+    let gatsu = month_start + month_len;
+    if !bytes_at(bytes, gatsu, CJK_GATSU) {
+        return None;
+    }
+    let day_start = gatsu + CJK_GATSU.len();
+    let (day, day_len) = parse_short_digits(bytes, day_start)?;
+    let nichi = day_start + day_len;
+    if !bytes_at(bytes, nichi, CJK_NICHI) {
+        return None;
+    }
+    Some((nichi + CJK_NICHI.len(), year, month, day))
+}
+
+/// M月D日 (no year), returning (end, month, day).
+fn parse_date_md_bytes(bytes: &[u8], start: usize) -> Option<(usize, u32, u32)> {
+    let (month, month_len) = parse_short_digits(bytes, start)?;
+    let gatsu = start + month_len;
+    if !bytes_at(bytes, gatsu, CJK_GATSU) {
+        return None;
+    }
+    let day_start = gatsu + CJK_GATSU.len();
+    let (day, day_len) = parse_short_digits(bytes, day_start)?;
+    let nichi = day_start + day_len;
+    if !bytes_at(bytes, nichi, CJK_NICHI) {
+        return None;
+    }
+    Some((nichi + CJK_NICHI.len(), month, day))
 }
 
 fn version_regex() -> &'static Regex {
@@ -2796,6 +3001,68 @@ fn is_ident_run_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')
 }
 
+/// Every date candidate starting at a digit-run start.
+///
+/// The three formerly anchored regexes (`YYYY[-/.]M[-/.]D`, `YYYY年M月D日`,
+/// `M月D日`) are parsed from bytes with the same greedy 1–2 digit reads, the
+/// same "next byte must not be a digit" guard and the same `NaiveDate`
+/// validity rule.
+fn date_candidates_at(bytes: &[u8], i: usize) -> Vec<CandidateSpan> {
+    let mut out = Vec::new();
+    if let Some((end, year, month, day)) = parse_date_ymd_bytes(bytes, i) {
+        if !bytes.get(end).is_some_and(u8::is_ascii_digit)
+            && NaiveDate::from_ymd_opt(year as i32, month, day).is_some()
+        {
+            out.push(CandidateSpan {
+                start: i,
+                end,
+                priority: 1,
+                kind: "date",
+                key: TcfTokenKey::Date {
+                    year: Some(year),
+                    month: month as u8,
+                    day: day as u8,
+                },
+            });
+        }
+    }
+    if let Some((end, year, month, day)) = parse_date_cjk_bytes(bytes, i) {
+        if !bytes.get(end).is_some_and(u8::is_ascii_digit)
+            && NaiveDate::from_ymd_opt(year as i32, month, day).is_some()
+        {
+            out.push(CandidateSpan {
+                start: i,
+                end,
+                priority: 1,
+                kind: "date",
+                key: TcfTokenKey::Date {
+                    year: Some(year),
+                    month: month as u8,
+                    day: day as u8,
+                },
+            });
+        }
+    }
+    if let Some((end, month, day)) = parse_date_md_bytes(bytes, i) {
+        if !bytes.get(end).is_some_and(u8::is_ascii_digit)
+            && NaiveDate::from_ymd_opt(2024, month, day).is_some()
+        {
+            out.push(CandidateSpan {
+                start: i,
+                end,
+                priority: 1,
+                kind: "date",
+                key: TcfTokenKey::Date {
+                    year: None,
+                    month: month as u8,
+                    day: day as u8,
+                },
+            });
+        }
+    }
+    out
+}
+
 fn number_core_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
     REGEX.get_or_init(|| {
@@ -2804,9 +3071,68 @@ fn number_core_regex() -> &'static Regex {
     })
 }
 
+/// One selected token in normalized-text coordinates.
+struct TokenSpan {
+    start: usize,
+    end: usize,
+    kind: &'static str,
+    key: TcfTokenKey,
+}
+
 fn extract_tcf_tokens(original: &str) -> Vec<ExtractedToken> {
     let proj = NfkcProjection::new(original);
-    let s = proj.text.as_str();
+    extract_tcf_spans(&proj.text)
+        .into_iter()
+        .map(|span| ExtractedToken {
+            kind: span.kind,
+            text: proj
+                .original_slice(original, span.start, span.end)
+                .to_string(),
+            key: span.key,
+        })
+        .collect()
+}
+
+/// The key-only form of [xtract_tcf_tokens] for source files: no
+/// ExtractedToken.text allocation, plus the 1-based line of each token.
+fn extract_tcf_token_keys(original: &str) -> Vec<(TcfTokenKey, u32)> {
+    let proj = NfkcProjection::new(original);
+    // Line boundaries of the original text, ascending.
+    let newlines: Vec<usize> = original
+        .bytes()
+        .enumerate()
+        .filter_map(|(index, byte)| (byte == b'\n').then_some(index))
+        .collect();
+    extract_tcf_spans(&proj.text)
+        .into_iter()
+        .map(|span| {
+            let original_byte = proj.original_start(span.start);
+            let line = newlines.partition_point(|position| *position < original_byte) + 1;
+            (span.key, line as u32)
+        })
+        .collect()
+}
+
+/// Whether a window edge is a synthetic cut whose both sides are token
+/// characters: a token touching that edge may be a prefix or suffix of a real
+/// token that continues outside the window (`W1-F24`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct WindowEdges {
+    start_cut: bool,
+    end_cut: bool,
+}
+
+fn extract_tcf_spans(s: &str) -> Vec<TokenSpan> {
+    extract_tcf_spans_bounded(s, WindowEdges::default())
+}
+
+/// [`extract_tcf_spans`] over a sliding window whose edges may be synthetic.
+/// A token that starts at a synthetic start cut or ends at a synthetic end cut
+/// cannot be proven complete inside the window — e.g. `v1.2.3` cut after `v1.2`
+/// would fabricate a version key that the original text never contains — so it
+/// is refused (`W1-F24`). Real text boundaries (line starts/ends) never carry
+/// the cut flags and keep every token.
+fn extract_tcf_spans_bounded(s: &str, edges: WindowEdges) -> Vec<TokenSpan> {
     let bytes = s.as_bytes();
     let mut candidates: Vec<CandidateSpan> = Vec::new();
 
@@ -2819,58 +3145,10 @@ fn extract_tcf_tokens(original: &str) -> Vec<ExtractedToken> {
         if i > 0 && bytes[i - 1].is_ascii_digit() {
             continue;
         }
-        let tail = &s[i..];
-
-        for regex in [date_ymd_anchored_regex(), date_cjk_ymd_anchored_regex()] {
-            if let Some(caps) = regex.captures(tail) {
-                let m = caps.get(0).expect("group 0");
-                let end = i + m.end();
-                if matches!(next_char(s, end), Some(c) if c.is_ascii_digit()) {
-                    continue;
-                }
-                if let (Ok(year), Ok(month), Ok(day)) = (
-                    caps[1].parse::<u32>(),
-                    caps[2].parse::<u32>(),
-                    caps[3].parse::<u32>(),
-                ) {
-                    if NaiveDate::from_ymd_opt(year as i32, month, day).is_some() {
-                        candidates.push(CandidateSpan {
-                            start: i,
-                            end,
-                            priority: 1,
-                            kind: "date",
-                            key: TcfTokenKey::Date {
-                                year: Some(year),
-                                month: month as u8,
-                                day: day as u8,
-                            },
-                        });
-                    }
-                }
-            }
-        }
-
-        if let Some(caps) = date_md_anchored_regex().captures(tail) {
-            let m = caps.get(0).expect("group 0");
-            let end = i + m.end();
-            if !matches!(next_char(s, end), Some(c) if c.is_ascii_digit()) {
-                if let (Ok(month), Ok(day)) = (caps[1].parse::<u32>(), caps[2].parse::<u32>()) {
-                    if NaiveDate::from_ymd_opt(2024, month, day).is_some() {
-                        candidates.push(CandidateSpan {
-                            start: i,
-                            end,
-                            priority: 1,
-                            kind: "date",
-                            key: TcfTokenKey::Date {
-                                year: None,
-                                month: month as u8,
-                                day: day as u8,
-                            },
-                        });
-                    }
-                }
-            }
-        }
+        // Pure-byte date parsing: the three formerly anchored regexes are
+        // replaced by direct digit/separator reads (same `{1,2}` greediness,
+        // same next-digit guard, same NaiveDate validity rule).
+        candidates.extend(date_candidates_at(bytes, i));
     }
 
     // Priority 2: Version
@@ -2976,7 +3254,13 @@ fn extract_tcf_tokens(original: &str) -> Vec<ExtractedToken> {
     // Priority 3 (NumberWithUnit), Priority 4 (Count), Priority 6 (BareNumber)
     for m in number_core_regex().find_iter(s) {
         let core_raw = m.as_str();
-        let core_clean = core_raw.replace([',', '，'], "");
+        // Thousands separators are the only rewrite; most numbers are already
+        // clean and stay borrowed.
+        let core_clean: std::borrow::Cow<'_, str> = if core_raw.contains([',', '，']) {
+            std::borrow::Cow::Owned(core_raw.replace([',', '，'], ""))
+        } else {
+            std::borrow::Cow::Borrowed(core_raw)
+        };
         let has_dot = core_raw.contains('.');
 
         // Determine optional unary minus.
@@ -3012,7 +3296,7 @@ fn extract_tcf_tokens(original: &str) -> Vec<ExtractedToken> {
                             kind: "number_with_unit",
                             key: TcfTokenKey::NumberWithUnit {
                                 negative,
-                                number: core_clean.clone(),
+                                number: core_clean.as_ref().to_string(),
                                 unit: sym.to_string(),
                             },
                         });
@@ -3032,8 +3316,11 @@ fn extract_tcf_tokens(original: &str) -> Vec<ExtractedToken> {
                     .count();
                 if alpha_len > 0 {
                     let word = &after_space[..alpha_len];
-                    let unit_lower = word.to_ascii_lowercase();
-                    if ASCII_UNITS.contains(&unit_lower.as_str()) {
+                    if ASCII_UNITS
+                        .iter()
+                        .any(|unit| unit.eq_ignore_ascii_case(word))
+                    {
+                        let unit_lower = word.to_ascii_lowercase();
                         let end = m.end() + space_len + alpha_len;
                         let right = next_char(s, end);
                         if !is_ident_boundary_forbidden(right) {
@@ -3044,7 +3331,7 @@ fn extract_tcf_tokens(original: &str) -> Vec<ExtractedToken> {
                                 kind: "number_with_unit",
                                 key: TcfTokenKey::NumberWithUnit {
                                     negative,
-                                    number: core_clean.clone(),
+                                    number: core_clean.as_ref().to_string(),
                                     unit: unit_lower,
                                 },
                             });
@@ -3070,7 +3357,7 @@ fn extract_tcf_tokens(original: &str) -> Vec<ExtractedToken> {
                         priority: 4,
                         kind: "count",
                         key: TcfTokenKey::Count {
-                            number: core_clean.clone(),
+                            number: core_clean.as_ref().to_string(),
                             quantifier: q.to_string(),
                         },
                     });
@@ -3101,7 +3388,7 @@ fn extract_tcf_tokens(original: &str) -> Vec<ExtractedToken> {
                     kind: "bare_number",
                     key: TcfTokenKey::BareNumber {
                         negative,
-                        number: core_clean,
+                        number: core_clean.into_owned(),
                     },
                 });
             }
@@ -3112,6 +3399,34 @@ fn extract_tcf_tokens(original: &str) -> Vec<ExtractedToken> {
     // (a) sorted non-Identifier candidates and (b) disjoint maximal Identifier
     // runs whose start position advances lazily with `cursor`, comparing by
     // (start ASC, len DESC, priority ASC).
+    //
+    // `W1-F24`: candidates touching a synthetic cut edge are dropped BEFORE
+    // resolution — otherwise a long identifier run that reaches the edge would
+    // beat the inner real token (e.g. the run `v1.2.3bbb…` suppressing
+    // `v1.2.3`) and then be discarded, losing both.
+    let touches_cut = |start: usize, end: usize| {
+        if (start == 0 && edges.start_cut) || (end == s.len() && edges.end_cut) {
+            return true;
+        }
+        // `W1-F24` (audit round 2): a digit run that ends right before a
+        // trailing group separator (`1,` at the window tail) or unit space
+        // (`7 ` at the window tail) is the truncated prefix of a token whose
+        // continuation lives in the next window. The edge poison from
+        // `token_may_continue` must reach that fragment even though the
+        // fragment itself does not touch the edge byte.
+        if edges.end_cut && end == s.len() - 1 {
+            let bytes = s.as_bytes();
+            let tail = bytes[end];
+            if (tail == b',' || tail == b' ') && bytes.get(end - 1).is_some_and(u8::is_ascii_digit)
+            {
+                return true;
+            }
+        }
+        false
+    };
+    if edges.start_cut || edges.end_cut {
+        candidates.retain(|cand| !touches_cut(cand.start, cand.end));
+    }
     candidates.sort_by(|left, right| {
         left.start
             .cmp(&right.start)
@@ -3137,6 +3452,20 @@ fn extract_tcf_tokens(original: &str) -> Vec<ExtractedToken> {
                 continue;
             }
             if let Some(span) = next_ident_span_in_run(s, bytes, &mut ident_runs[run_idx], cursor) {
+                if touches_cut(span.0, span.1) {
+                    // `W1-F24`: the run's span reaches a synthetic cut edge,
+                    // so the identifier it would produce is a fragment of a
+                    // token that continues outside the window. Every span of
+                    // this run ends at the run end, so an end-cut abandons the
+                    // whole run; a start-cut only poisons the first start, so
+                    // the scan advances past it and inner starts stay live.
+                    if span.1 == s.len() && edges.end_cut {
+                        run_idx += 1;
+                    } else {
+                        ident_runs[run_idx].next_scan = span.0 + 1;
+                    }
+                    continue;
+                }
                 break Some(span);
             }
             run_idx += 1;
@@ -3147,22 +3476,20 @@ fn extract_tcf_tokens(original: &str) -> Vec<ExtractedToken> {
             (None, None) => break,
             (Some(cand), None) => {
                 cursor = cand.end;
-                let text = proj
-                    .original_slice(original, cand.start, cand.end)
-                    .to_string();
-                selected.push(ExtractedToken {
+                selected.push(TokenSpan {
+                    start: cand.start,
+                    end: cand.end,
                     kind: cand.kind,
-                    text,
                     key: cand.key.clone(),
                 });
                 cand_idx += 1;
             }
             (None, Some((id_start, id_end))) => {
                 cursor = id_end;
-                let text = proj.original_slice(original, id_start, id_end).to_string();
-                selected.push(ExtractedToken {
+                selected.push(TokenSpan {
+                    start: id_start,
+                    end: id_end,
                     kind: "identifier",
-                    text,
                     key: TcfTokenKey::Identifier(s[id_start..id_end].to_ascii_lowercase()),
                 });
                 run_idx += 1;
@@ -3175,21 +3502,19 @@ fn extract_tcf_tokens(original: &str) -> Vec<ExtractedToken> {
                     .then_with(|| cand.priority.cmp(&5u8));
                 if ord.is_le() {
                     cursor = cand.end;
-                    let text = proj
-                        .original_slice(original, cand.start, cand.end)
-                        .to_string();
-                    selected.push(ExtractedToken {
+                    selected.push(TokenSpan {
+                        start: cand.start,
+                        end: cand.end,
                         kind: cand.kind,
-                        text,
                         key: cand.key.clone(),
                     });
                     cand_idx += 1;
                 } else {
                     cursor = id_end;
-                    let text = proj.original_slice(original, id_start, id_end).to_string();
-                    selected.push(ExtractedToken {
+                    selected.push(TokenSpan {
+                        start: id_start,
+                        end: id_end,
                         kind: "identifier",
-                        text,
                         key: TcfTokenKey::Identifier(s[id_start..id_end].to_ascii_lowercase()),
                     });
                     run_idx += 1;
@@ -3200,23 +3525,11 @@ fn extract_tcf_tokens(original: &str) -> Vec<ExtractedToken> {
     selected
 }
 
-fn token_grounded_in_ref(claim_key: &TcfTokenKey, ref_tokens: &HashSet<TcfTokenKey>) -> bool {
-    match claim_key {
-        TcfTokenKey::Count { number, .. } => {
-            ref_tokens.contains(claim_key)
-                || ref_tokens.contains(&TcfTokenKey::BareNumber {
-                    negative: false,
-                    number: number.clone(),
-                })
-        }
-        other => ref_tokens.contains(other),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Source file cache & real-time 64 MiB read budget (§1.3 & §2.2.3)
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 fn split_source_lines(text: &str) -> Vec<&str> {
     if text.is_empty() {
         return Vec::new();
@@ -3245,8 +3558,391 @@ impl SizedRead for File {
     }
 }
 
+/// The parsed source file: its text, its str::lines() line count and the
+/// lazily built token → line index (omitted when building/retaining it would
+/// exceed the cache's token-index memory budget; `W1-F24`).
+struct CachedText {
+    text: String,
+    line_count: usize,
+    tokens: Option<TokenLines>,
+    token_index_skipped: bool,
+}
+
+/// Hard ceiling on total retained + construction memory for `TokenLines`
+/// indexes across one `SourceCache` (`W1-F24`).
+const MAX_TOKEN_INDEX_BYTES: usize = 16 * 1024 * 1024;
+
+fn token_key_heap_bytes(key: &TcfTokenKey) -> usize {
+    match key {
+        TcfTokenKey::Date { .. } => 0,
+        TcfTokenKey::Version(s) | TcfTokenKey::Identifier(s) => s.capacity(),
+        TcfTokenKey::NumberWithUnit { number, unit, .. } => number.capacity() + unit.capacity(),
+        TcfTokenKey::Count { number, quantifier } => number.capacity() + quantifier.capacity(),
+        TcfTokenKey::BareNumber { number, .. } => number.capacity(),
+    }
+}
+
+/// Return the largest UTF-8 char boundary `<= idx` within `s`.
+fn floor_char_boundary_str(s: &str, idx: usize) -> usize {
+    let mut pos = idx.min(s.len());
+    while pos > 0 && !s.is_char_boundary(pos) {
+        pos -= 1;
+    }
+    pos
+}
+
+/// Return the smallest UTF-8 char boundary `>= idx` within `s`.
+fn ceil_char_boundary_str(s: &str, idx: usize) -> usize {
+    let mut pos = idx.min(s.len());
+    while pos < s.len() && !s.is_char_boundary(pos) {
+        pos += 1;
+    }
+    pos
+}
+
+/// Return a valid UTF-8 suffix of `s` of at most `max_bytes` bytes.
+fn tail_overlap_slice(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let start = ceil_char_boundary_str(s, s.len().saturating_sub(max_bytes));
+    &s[start..]
+}
+
+/// Visit `text` in bounded windows of at most `window_bytes` bytes (with
+/// `overlap_bytes` byte overlap across both line and mega-line splits so no
+/// TCF token is ever cut in half and temporary `NfkcProjection` allocations
+/// stay strictly O(`window_bytes`) even on multi-megabyte single lines;
+/// True when a token that ends at byte `pos - 1` could continue past `pos`
+/// per the token grammar: identifier runs (alnum, `.`, `-`, `_`), grouped
+/// numbers (`1,234` — the comma looks like a clean delimiter), or a number
+/// followed by an optional space and a unit or quantifier word (`7 ms` — the
+/// space looks clean too). A window edge with this property cannot prove that
+/// a token touching it is complete, so the bounded extractor refuses such
+/// tokens and the overlapping next window still sees the whole token
+/// (`W1-F24`).
+fn token_may_continue(bytes: &[u8], pos: usize) -> bool {
+    if pos == 0 {
+        return false;
+    }
+    let Some(&last) = bytes.get(pos - 1) else {
+        return false;
+    };
+    let Some(&next) = bytes.get(pos) else {
+        return false;
+    };
+    let ident = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_');
+    if ident(last) && ident(next) {
+        return true;
+    }
+    // `1,|234`: a comma between digits is a grouping separator, not an edge.
+    if last == b',' && next.is_ascii_digit() && pos >= 2 && bytes[pos - 2].is_ascii_digit() {
+        return true;
+    }
+    // `7 |ms`: the unit or quantifier word continues across the space.
+    if last == b' ' && next.is_ascii_alphanumeric() && pos >= 2 && bytes[pos - 2].is_ascii_digit() {
+        return true;
+    }
+    // `1|,234`: the number continues and the grouping comma lives in the
+    // next window (`W1-F24` audit round 3 — the digit at the boundary byte).
+    if last.is_ascii_digit() && next == b',' {
+        return true;
+    }
+    // `7| ms`: the number ends here and the unit (with its leading space)
+    // lives in the next window.
+    if last.is_ascii_digit() && next == b' ' {
+        return true;
+    }
+    false
+}
+
+/// `W1-F24`). `callback` receives `(window_text, first_line_1based, edges)` —
+/// the edges flag synthetic cut boundaries whose both sides are token
+/// characters, so the extractor can refuse tokens that cannot be proven
+/// complete inside the window — and returns `true` to continue or `false` to
+/// stop early.
+fn for_each_bounded_tcf_window(
+    text: &str,
+    start_line: u32,
+    window_bytes: usize,
+    overlap_bytes: usize,
+    mut callback: impl FnMut(&str, u32, WindowEdges) -> bool,
+) {
+    let mut window = String::with_capacity(window_bytes.min(text.len()) + overlap_bytes + 64);
+    let mut window_first_line = start_line;
+    let mut cur_line = start_line;
+    let mut prev_tail = String::new();
+
+    for line in text.split_inclusive('\n') {
+        if line.len() > window_bytes {
+            // Flush any accumulated lines before streaming the oversized line.
+            if !window.is_empty() {
+                if !callback(&window, window_first_line, WindowEdges::default()) {
+                    return;
+                }
+                window.clear();
+            }
+            // Stream the single oversized line in overlapping UTF-8 chunks of
+            // at most `window_bytes` bytes (`W1-F24`), snapping cut boundaries
+            // to non-token delimiters so artificial window edges can never
+            // manufacture a prefix token like `v1.2` out of `v1.2.3`.
+            let is_cut_delimiter = |b: u8| {
+                b.is_ascii_whitespace()
+                    || matches!(
+                        b,
+                        b',' | b';' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'"' | b'\'' | b'|'
+                    )
+            };
+            // The stride floor no longer exists: every pull-back is bounded by
+            // `overlap_bytes` with a one-byte forward-progress floor, so a
+            // delimiter snapped inside a token can never push the next window
+            // past the stranded token (`W1-F41`).
+            let mut pos = 0usize;
+            while pos < line.len() {
+                // A window edge that a token may cross (`W1-F24`): the token
+                // grammar continues across identifier runs, grouped numbers
+                // (`1,234` — the comma looks like a clean delimiter) and
+                // number-with-unit pairs (`7 ms` — the space looks clean
+                // too). Tokens touching such an edge are refused by the
+                // extractor, and the overlapping next window still sees the
+                // complete token.
+                let start_cut = pos > 0 && token_may_continue(line.as_bytes(), pos);
+                let raw_end = floor_char_boundary_str(line, pos.saturating_add(window_bytes));
+                let mut end = if raw_end < line.len() {
+                    // Search backward within `overlap_bytes` for a clean token
+                    // boundary so no identifier/version/date is split in two.
+                    let search_start = raw_end.saturating_sub(overlap_bytes).max(pos);
+                    line.as_bytes()[search_start..raw_end]
+                        .iter()
+                        .rposition(|&b| is_cut_delimiter(b))
+                        .map(|rel| search_start + rel + 1)
+                        .unwrap_or(raw_end)
+                } else {
+                    raw_end
+                };
+                if end <= pos {
+                    end = line[pos..]
+                        .chars()
+                        .next()
+                        .map(|c| pos + c.len_utf8())
+                        .unwrap_or(line.len());
+                }
+                let end_cut = end < line.len() && token_may_continue(line.as_bytes(), end);
+                if !callback(
+                    &line[pos..end],
+                    cur_line,
+                    WindowEdges { start_cut, end_cut },
+                ) {
+                    return;
+                }
+                if end >= line.len() {
+                    break;
+                }
+                let next_pos = if end < raw_end && !token_may_continue(line.as_bytes(), end) {
+                    // Clean delimiter cut with no token continuing across it:
+                    // start the next window right at `end` with zero
+                    // artificial split.
+                    end
+                } else {
+                    // Either the cut is a hard one or the delimiter sits
+                    // inside a token that continues across it (`1,` snapped,
+                    // `7 ` snapped — `W1-F24` audit round 3): the next window
+                    // must carry the overlap so the complete token appears in
+                    // one window instead of being lost between two clean-cut
+                    // halves. The pull-back is bounded by the overlap itself —
+                    // NOT by the stride floor, which would push the next
+                    // window past the stranded token (a comma snapped at the
+                    // first lookback byte would leave the token split between
+                    // the two halves, `W1-F39` audit round 4) — with a
+                    // one-byte floor so the scan always advances.
+                    ceil_char_boundary_str(
+                        line,
+                        end.saturating_sub(overlap_bytes).max(pos.saturating_add(1)),
+                    )
+                };
+                pos = if next_pos > pos { next_pos } else { end };
+            }
+            prev_tail.clear();
+            prev_tail.push_str(tail_overlap_slice(line, overlap_bytes));
+            cur_line = cur_line.saturating_add(1);
+            window_first_line = cur_line;
+            continue;
+        }
+        if !window.is_empty() && window.len() + line.len() > window_bytes {
+            if !callback(&window, window_first_line, WindowEdges::default()) {
+                return;
+            }
+            window.clear();
+            if !prev_tail.is_empty() {
+                window.push_str(&prev_tail);
+                window_first_line = cur_line.saturating_sub(1).max(start_line);
+            } else {
+                window_first_line = cur_line;
+            }
+        }
+        if window.is_empty() {
+            window_first_line = cur_line;
+        }
+        window.push_str(line);
+        prev_tail.clear();
+        prev_tail.push_str(tail_overlap_slice(line, overlap_bytes));
+        cur_line = cur_line.saturating_add(1);
+    }
+    if !window.is_empty() {
+        let _ = callback(&window, window_first_line, WindowEdges::default());
+    }
+}
+
+/// Token → sorted, deduped 1-based line numbers of one source file. Built once
+/// per file (never per #Lstart-Lend slice) while total index memory stays
+/// within `SourceCache::token_index_budget` (`W1-F24`).
+struct TokenLines {
+    lines: HashMap<TcfTokenKey, Vec<u32>>,
+}
+
+impl TokenLines {
+    #[cfg(test)]
+    fn build(text: &str) -> Self {
+        Self::try_build(text, usize::MAX)
+            .expect("unbounded build")
+            .0
+    }
+
+    /// Build the token line index while strictly enforcing `max_bytes` on both
+    /// temporary construction windows (O(16 KiB)) and retained allocations
+    /// (`W1-F24`). Returns `None` if retaining the index would exceed `max_bytes`.
+    fn try_build(text: &str, max_bytes: usize) -> Option<(Self, usize)> {
+        const BUILD_WINDOW_BYTES: usize = 16 * 1024;
+        const BUILD_OVERLAP_BYTES: usize = 512;
+        if max_bytes == 0 {
+            return None;
+        }
+        let mut lines: HashMap<TcfTokenKey, Vec<u32>> = HashMap::new();
+        let entry_overhead = std::mem::size_of::<(TcfTokenKey, Vec<u32>)>() + 32;
+        let mut used_bytes = 0usize;
+        let mut exceeded = false;
+        for_each_bounded_tcf_window(
+            text,
+            1,
+            BUILD_WINDOW_BYTES,
+            BUILD_OVERLAP_BYTES,
+            |chunk, chunk_start_line, edges| {
+                let proj = NfkcProjection::new(chunk);
+                let newlines: Vec<usize> = chunk
+                    .bytes()
+                    .enumerate()
+                    .filter_map(|(index, byte)| (byte == b'\n').then_some(index))
+                    .collect();
+                for span in extract_tcf_spans_bounded(&proj.text, edges) {
+                    let original_byte = proj.original_start(span.start);
+                    let line_offset =
+                        newlines.partition_point(|position| *position < original_byte);
+                    let line = chunk_start_line.saturating_add(line_offset as u32);
+                    let key = span.key;
+                    if let Some(vec) = lines.get_mut(&key) {
+                        if vec.last().copied() == Some(line) {
+                            continue;
+                        }
+                        let old_cap = vec.capacity();
+                        vec.push(line);
+                        let new_cap = vec.capacity();
+                        if new_cap > old_cap {
+                            used_bytes = used_bytes
+                                .saturating_add((new_cap - old_cap) * std::mem::size_of::<u32>());
+                        }
+                    } else {
+                        let key_bytes = entry_overhead + token_key_heap_bytes(&key);
+                        let mut vec = Vec::with_capacity(1);
+                        vec.push(line);
+                        used_bytes = used_bytes
+                            .saturating_add(key_bytes)
+                            .saturating_add(vec.capacity() * std::mem::size_of::<u32>());
+                        lines.insert(key, vec);
+                    }
+                    if used_bytes > max_bytes {
+                        exceeded = true;
+                        return false;
+                    }
+                }
+                true
+            },
+        );
+        if exceeded {
+            return None;
+        }
+        for numbers in lines.values_mut() {
+            if !numbers.is_sorted() {
+                numbers.sort_unstable();
+            }
+            numbers.dedup();
+        }
+        Some((Self { lines }, used_bytes))
+    }
+
+    fn contains(&self, key: &TcfTokenKey) -> bool {
+        self.lines.contains_key(key)
+    }
+
+    /// key occurs on a line in [start, end] (1-based, inclusive).
+    fn contains_in_range(&self, key: &TcfTokenKey, start: u32, end: u32) -> bool {
+        let Some(numbers) = self.lines.get(key) else {
+            return false;
+        };
+        let index = numbers.partition_point(|line| *line < start);
+        numbers.get(index).is_some_and(|line| *line <= end)
+    }
+
+    /// Whole-file grounding of one claim token. A `Count` token is also
+    /// grounded by an unsigned bare number of the same value (the original
+    /// `token_grounded_in_ref` rule: the quantifier word is not evidence by
+    /// itself).
+    fn grounded(&self, key: &TcfTokenKey) -> bool {
+        match key {
+            TcfTokenKey::Count { number, .. } => {
+                self.contains(key)
+                    || self.lines.contains_key(&TcfTokenKey::BareNumber {
+                        negative: false,
+                        number: number.clone(),
+                    })
+            }
+            other => self.contains(other),
+        }
+    }
+
+    /// Line-range form of [`TokenLines::grounded`].
+    fn grounded_in_range(&self, key: &TcfTokenKey, start: u32, end: u32) -> bool {
+        match key {
+            TcfTokenKey::Count { number, .. } => {
+                self.contains_in_range(key, start, end)
+                    || self.contains_in_range(
+                        &TcfTokenKey::BareNumber {
+                            negative: false,
+                            number: number.clone(),
+                        },
+                        start,
+                        end,
+                    )
+            }
+            other => self.contains_in_range(other, start, end),
+        }
+    }
+}
+
+/// str::lines() count of a text (the unit the #Lstart-Lend bounds address).
+fn line_count(text: &str) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    let newlines = text.bytes().filter(|byte| *byte == b'\n').count();
+    if text.ends_with('\n') {
+        newlines
+    } else {
+        newlines + 1
+    }
+}
+
 enum CachedSource {
-    Text(String),
+    Text(Box<CachedText>),
     Failed(&'static str),
 }
 
@@ -3255,6 +3951,8 @@ struct SourceCache {
     total_bytes_read: usize,
     budget_cap: usize,
     single_file_cap: usize,
+    token_index_bytes: usize,
+    token_index_budget: usize,
 }
 
 impl SourceCache {
@@ -3268,6 +3966,8 @@ impl SourceCache {
             total_bytes_read: 0,
             budget_cap,
             single_file_cap,
+            token_index_bytes: 0,
+            token_index_budget: budget_cap.min(MAX_TOKEN_INDEX_BYTES),
         }
     }
 
@@ -3302,9 +4002,17 @@ impl SourceCache {
                     return Err(REASON_REF_TOO_LARGE);
                 }
                 if file_size == 0 && remaining == 0 {
-                    self.files.insert(id, CachedSource::Text(String::new()));
+                    self.files.insert(
+                        id,
+                        CachedSource::Text(Box::new(CachedText {
+                            text: String::new(),
+                            line_count: 0,
+                            tokens: None,
+                            token_index_skipped: false,
+                        })),
+                    );
                     return match self.files.get(&id).expect("cached above") {
-                        CachedSource::Text(text) => Ok(text.as_str()),
+                        CachedSource::Text(text) => Ok(text.text.as_str()),
                         CachedSource::Failed(code) => Err(*code),
                     };
                 }
@@ -3416,22 +4124,30 @@ impl SourceCache {
                     .insert(id, CachedSource::Failed(REASON_REF_BINARY_OR_NON_UTF8));
                 return Err(REASON_REF_BINARY_OR_NON_UTF8);
             };
-            self.files.insert(id, CachedSource::Text(text));
+            self.files.insert(
+                id,
+                CachedSource::Text(Box::new(CachedText {
+                    line_count: line_count(&text),
+                    text,
+                    tokens: None,
+                    token_index_skipped: false,
+                })),
+            );
         }
 
         match self.files.get(&id).expect("cached above") {
-            CachedSource::Text(text) => Ok(text.as_str()),
+            CachedSource::Text(text) => Ok(text.text.as_str()),
             CachedSource::Failed(code) => Err(*code),
         }
     }
 
-    fn load_source_text(
+    fn load_source(
         &mut self,
         workspace: &CanonicalRoot,
         protected_roots: &[PathBuf],
         input_tcf_ids: &BTreeSet<FileIdentity>,
         segments: &[String],
-    ) -> Result<&str, &'static str> {
+    ) -> Result<FileIdentity, &'static str> {
         let mut opened =
             walk_and_open_under_root(workspace, segments).map_err(|error| match error {
                 OpenHandleError::NotFound => REASON_FILE_NOT_FOUND,
@@ -3463,8 +4179,130 @@ impl SourceCache {
         }
         check_evidence_nlink(opened.nlink)?;
 
-        self.read_bounded(opened.identity, &mut opened.file)
+        let identity = opened.identity;
+        self.read_bounded(identity, &mut opened.file)?;
+        Ok(identity)
     }
+
+    /// The line count of a cached source file.
+    fn cached_line_count(&self, id: FileIdentity) -> usize {
+        match self.files.get(&id) {
+            Some(CachedSource::Text(text)) => text.line_count,
+            _ => 0,
+        }
+    }
+
+    /// Check `claim_tokens` against a cached source file (whole file or
+    /// 1-based inclusive `[start, end]` line range). Uses the cached
+    /// `TokenLines` index while total index memory fits inside
+    /// `self.token_index_budget`, and falls back to an exact bounded
+    /// sliding-window scan with O(claim_tokens) memory when exhausted (`W1-F24`).
+    fn ground_tokens(
+        &mut self,
+        id: FileIdentity,
+        range: Option<(u32, u32)>,
+        claim_tokens: &[ExtractedToken],
+        grounded: &mut [bool],
+    ) {
+        let remaining_budget = self
+            .token_index_budget
+            .saturating_sub(self.token_index_bytes);
+        let entry = self.files.get_mut(&id).expect("source was just loaded");
+        let CachedSource::Text(text) = entry else {
+            unreachable!("a failed source never reaches token grounding")
+        };
+        if text.tokens.is_none() && !text.token_index_skipped {
+            if let Some((built, bytes)) = TokenLines::try_build(&text.text, remaining_budget) {
+                text.tokens = Some(built);
+                self.token_index_bytes = self.token_index_bytes.saturating_add(bytes);
+            } else {
+                text.token_index_skipped = true;
+            }
+        }
+        if let Some(tokens) = text.tokens.as_ref() {
+            for (token, is_hit) in claim_tokens.iter().zip(grounded.iter_mut()) {
+                if *is_hit {
+                    continue;
+                }
+                let found = match range {
+                    Some((start, end)) => tokens.grounded_in_range(&token.key, start, end),
+                    None => tokens.grounded(&token.key),
+                };
+                if found {
+                    *is_hit = true;
+                }
+            }
+            return;
+        }
+        // Bounded fallback: scan the target slice in ~64 KiB line-aligned
+        // windows (1-line overlap so multi-line count/unit expressions stay
+        // exact) without retaining any posting map.
+        fallback_ground_tokens(&text.text, range, claim_tokens, grounded);
+    }
+}
+
+fn fallback_ground_tokens(
+    text: &str,
+    range: Option<(u32, u32)>,
+    claim_tokens: &[ExtractedToken],
+    grounded: &mut [bool],
+) {
+    const WINDOW_BYTES: usize = 16 * 1024;
+    const OVERLAP_BYTES: usize = 512;
+    let slice: &str = match range {
+        None => text,
+        Some((start, end)) => {
+            let mut line_no = 1u32;
+            let mut byte_start = None;
+            let mut byte_end = text.len();
+            let mut pos = 0usize;
+            for line in text.split_inclusive('\n') {
+                if line_no == start {
+                    byte_start = Some(pos);
+                }
+                pos += line.len();
+                if line_no == end {
+                    byte_end = pos;
+                    break;
+                }
+                line_no = line_no.saturating_add(1);
+            }
+            match byte_start {
+                Some(s) if s <= byte_end => &text[s..byte_end],
+                _ => return,
+            }
+        }
+    };
+    for_each_bounded_tcf_window(slice, 1, WINDOW_BYTES, OVERLAP_BYTES, |buf, _, edges| {
+        if buf.is_empty() || grounded.iter().all(|hit| *hit) {
+            return false;
+        }
+        let proj = NfkcProjection::new(buf);
+        for span in extract_tcf_spans_bounded(&proj.text, edges) {
+            for (token, is_hit) in claim_tokens.iter().zip(grounded.iter_mut()) {
+                if *is_hit {
+                    continue;
+                }
+                let matched = match &token.key {
+                    TcfTokenKey::Count { number, .. } => {
+                        span.key == token.key
+                            || matches!(
+                                &span.key,
+                                TcfTokenKey::BareNumber {
+                                    negative: false,
+                                    number: n
+                                } if n == number
+                            )
+                    }
+                    other => &span.key == other,
+                };
+                if matched {
+                    *is_hit = true;
+                }
+            }
+        }
+        !grounded.iter().all(|hit| *hit)
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -3915,6 +4753,8 @@ mod sqlite_ro_vfs {
         base: ffi::sqlite3_file,
         inner_methods: *const ffi::sqlite3_io_methods,
         base_vfs: *mut ffi::sqlite3_vfs,
+        #[cfg(windows)]
+        shm_path_wide: *mut Vec<u16>,
     }
 
     const NOCREATE_INNER_OFFSET: usize = (std::mem::size_of::<NoCreateFile>() + 7) & !7;
@@ -3942,6 +4782,13 @@ mod sqlite_ro_vfs {
         } else {
             ffi::SQLITE_OK
         };
+        #[cfg(windows)]
+        {
+            if !(*wrapper).shm_path_wide.is_null() {
+                drop(Box::from_raw((*wrapper).shm_path_wide));
+                (*wrapper).shm_path_wide = ptr::null_mut();
+            }
+        }
         (*wrapper).inner_methods = ptr::null();
         (*wrapper).base_vfs = ptr::null_mut();
         rc
@@ -4078,6 +4925,25 @@ mod sqlite_ro_vfs {
         if b_extend != 0 {
             return ffi::SQLITE_READONLY_CANTINIT;
         }
+        // On Windows, bundled SQLite 3.54.1's `winHandleOpen` passes
+        // `OPEN_ALWAYS` even under `?readonly_shm=1`, which would create an
+        // empty `-shm` file if `-shm` is absent or disappears before
+        // `xShmMap`. Pin the existing `-shm` with `OPEN_EXISTING` and SQLite's
+        // own `FILE_SHARE_READ | FILE_SHARE_WRITE` share mode (no delete
+        // share) across `xShmMap` so NTFS forbids deletion/recreation and a
+        // missing `-shm` fails closed with `SQLITE_READONLY_CANTINIT` (`FIN-F14`).
+        #[cfg(windows)]
+        let _shm_pin = {
+            let wrapper = p_file as *const NoCreateFile;
+            let shm_ptr = (*wrapper).shm_path_wide;
+            if shm_ptr.is_null() {
+                return ffi::SQLITE_READONLY_CANTINIT;
+            }
+            match platform::pin_existing_readonly_shm(&*shm_ptr) {
+                Some(pin) => pin,
+                None => return ffi::SQLITE_READONLY_CANTINIT,
+            }
+        };
         // Delegate directly to SQLite's underlying VFS (which honors
         // `?readonly_shm=1` natively without O_CREAT or any extra probe fd).
         #[cfg(all(unix, test))]
@@ -4175,6 +5041,10 @@ mod sqlite_ro_vfs {
         p_out_flags: *mut c_int,
     ) -> c_int {
         (*p_file).pMethods = ptr::null();
+        #[cfg(windows)]
+        {
+            (*(p_file as *mut NoCreateFile)).shm_path_wide = ptr::null_mut();
+        }
         let base_vfs = (*p_vfs).pAppData as *mut ffi::sqlite3_vfs;
         let Some(base_open) = (*base_vfs).xOpen else {
             return ffi::SQLITE_CANTOPEN;
@@ -4227,6 +5097,22 @@ mod sqlite_ro_vfs {
         let wrapper = p_file as *mut NoCreateFile;
         (*wrapper).inner_methods = inner_methods;
         (*wrapper).base_vfs = base_vfs;
+        #[cfg(windows)]
+        {
+            (*wrapper).shm_path_wide = if flags & ffi::SQLITE_OPEN_MAIN_DB != 0 {
+                std::ffi::CStr::from_ptr(z_name)
+                    .to_str()
+                    .ok()
+                    .map(|path_str| {
+                        let mut wide: Vec<u16> = format!("{path_str}-shm").encode_utf16().collect();
+                        wide.push(0);
+                        Box::into_raw(Box::new(wide))
+                    })
+                    .unwrap_or(ptr::null_mut())
+            } else {
+                ptr::null_mut()
+            };
+        }
         (*wrapper).base.pMethods = if (*inner_methods).iVersion >= 2 {
             &NOCREATE_IO_V2
         } else {
@@ -4502,6 +5388,10 @@ mod sqlite_ro_vfs {
         p_out_flags: *mut c_int,
     ) -> c_int {
         (*p_file).pMethods = ptr::null();
+        #[cfg(windows)]
+        {
+            (*(p_file as *mut NoCreateFile)).shm_path_wide = ptr::null_mut();
+        }
         let base_vfs = (*p_vfs).pAppData as *mut ffi::sqlite3_vfs;
         let Some(base_open) = (*base_vfs).xOpen else {
             return ffi::SQLITE_CANTOPEN;
@@ -5139,6 +6029,9 @@ enum LiveNoCreateOutcome {
     Ok(Vec<ActiveRejectedClaim>),
     NeedsOfflineFallback(TcfError),
     IdentityMismatch(TcfError),
+    /// Transient lock contention (`SQLITE_BUSY`/`SQLITE_LOCKED`,
+    /// `LEARNING_LOCKED`): retryable, never a fatal `LEARNING_DB_ERROR`.
+    Retry(TcfError),
     Fatal(TcfError),
 }
 
@@ -5216,6 +6109,19 @@ where
     let claims = match load_active_rejected_claims(&tx) {
         Ok(claims) => claims,
         Err(error) => {
+            if error.kind == crate::learning::LearningErrorKind::Lock {
+                // A concurrent writer held the database. This is contention,
+                // not corruption: surface `LEARNING_LOCKED` and let the
+                // caller's bounded retry see it instead of swallowing the
+                // lock into a fatal `LEARNING_DB_ERROR`.
+                return LiveNoCreateOutcome::Retry(TcfError::new(
+                    ERR_LEARNING_LOCKED,
+                    format!(
+                        "learning database {} is locked by a concurrent writer: {error}",
+                        display_path.display()
+                    ),
+                ));
+            }
             return LiveNoCreateOutcome::Fatal(TcfError::new(
                 ERR_LEARNING_DB_ERROR,
                 format!("failed to query rejected claims: {error}"),
@@ -5227,6 +6133,16 @@ where
         after_query_before_verify();
         if let Err(err) = verify_live_sqlite_main_handle(&tx, db_path, bound) {
             return LiveNoCreateOutcome::IdentityMismatch(err);
+        }
+        let after_sidecars = sample_sidecar_presence(bound);
+        if after_sidecars.shm_absent && after_sidecars.wal_nonempty {
+            return LiveNoCreateOutcome::Retry(TcfError::new(
+                ERR_LEARNING_DB_ERROR,
+                format!(
+                    "learning database {} has orphan non-empty -wal without -shm",
+                    bound.target_path.display()
+                ),
+            ));
         }
     }
     LiveNoCreateOutcome::Ok(claims)
@@ -5241,6 +6157,20 @@ fn load_rejected_live_nocreate<F>(
 where
     F: FnMut(usize, LoadRaceHookPoint),
 {
+    // Fail closed when a non-empty `-wal` exists with no `-shm`: SQLite 3.54+
+    // `?readonly_shm=1` recovers an orphan `-wal` in RAM instead of failing
+    // with `SQLITE_READONLY_CANTINIT`, so we must reject orphan WALs before
+    // opening the database (and re-verify under the open snapshot transaction).
+    let sidecars = sample_sidecar_presence(bound);
+    if sidecars.shm_absent && sidecars.wal_nonempty {
+        return LiveNoCreateOutcome::Retry(TcfError::new(
+            ERR_LEARNING_DB_ERROR,
+            format!(
+                "learning database {} has orphan non-empty -wal without -shm",
+                bound.target_path.display()
+            ),
+        ));
+    }
     let uri = match sqlite_readonly_shm_file_uri(&bound.target_path) {
         Ok(uri) => uri,
         Err(err) => return LiveNoCreateOutcome::Fatal(err),
@@ -5402,6 +6332,7 @@ where
 
     match query_outcome {
         LiveNoCreateOutcome::Ok(claims) => Step2Outcome::Ok(claims),
+        LiveNoCreateOutcome::Retry(err) => Step2Outcome::Retry(err),
         LiveNoCreateOutcome::NeedsOfflineFallback(err)
         | LiveNoCreateOutcome::IdentityMismatch(err)
         | LiveNoCreateOutcome::Fatal(err) => Step2Outcome::Fatal(err),
@@ -5413,6 +6344,92 @@ enum LoadRaceHookPoint {
     BeforeStep1,
     AfterStep1QueryBeforeVerify,
     AfterStep2Read,
+}
+
+/// Open an external host SQLite database strictly read-only without ever
+/// creating or writing `-wal`, `-shm`, or journal sidecar files (`FIN-F14` /
+/// `INV-R2`).
+///
+/// - Rollback-journal and live WAL databases (where `-shm` already exists) use
+///   `tcf_ro_nocreate` + `?readonly_shm=1` (with our Windows `OPEN_EXISTING`
+///   SHM pin so SQLite 3.54.1's `winHandleOpen` never creates `-shm`).
+/// - Clean offline WAL databases (header bytes 18..20 == `[2, 2]`, `-shm`
+///   absent, `-wal` absent or 0 bytes) use `tcf_ro_locked_immutable` under an
+///   unbroken `SQLITE_LOCK_SHARED` on `MAIN_DB`.
+/// - Orphan non-empty `-wal` without `-shm` fails closed with
+///   `SQLITE_READONLY_CANTINIT` rather than creating `-shm` in the host tree.
+pub(crate) fn open_host_sqlite_readonly(path: &Path) -> rusqlite::Result<Connection> {
+    sqlite_ro_vfs::ensure_registered().map_err(|err| {
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+            Some(err.message),
+        )
+    })?;
+    let target = match fs::canonicalize(path) {
+        Ok(canonical) => canonical,
+        Err(err) => {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
+                Some(format!("cannot open {}: {err}", path.display())),
+            ));
+        }
+    };
+    let mut header = [0u8; 20];
+    let header_len = fs::File::open(&target)
+        .and_then(|mut file| {
+            let mut total = 0usize;
+            while total < header.len() {
+                match file.read(&mut header[total..]) {
+                    Ok(0) => break,
+                    Ok(n) => total += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(total)
+        })
+        .unwrap_or(0);
+    let is_wal = header_len >= 20
+        && &header[..16] == b"SQLite format 3\0"
+        && header[18] == 2
+        && header[19] == 2;
+    if is_wal {
+        let shm_path = path_with_suffix(&target, "-shm");
+        let wal_path = path_with_suffix(&target, "-wal");
+        let shm_exists = fs::symlink_metadata(&shm_path).is_ok();
+        let wal_nonempty = fs::metadata(&wal_path)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
+        if !shm_exists && !wal_nonempty {
+            return Connection::open_with_flags_and_vfs(
+                &target,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                VFS_RO_LOCKED_IMMUTABLE_NAME,
+            );
+        }
+        if !shm_exists && wal_nonempty {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_READONLY_CANTINIT),
+                Some(format!(
+                    "host WAL database {} has non-empty -wal without -shm; refusing to create -shm",
+                    target.display()
+                )),
+            ));
+        }
+    }
+    let uri = sqlite_readonly_shm_file_uri(&target).map_err(|err| {
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
+            Some(err.message),
+        )
+    })?;
+    Connection::open_with_flags_and_vfs(
+        &uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        VFS_RO_NOCREATE_NAME,
+    )
 }
 
 fn load_rejected_index(
@@ -5472,6 +6489,13 @@ where
                 return Ok(index);
             }
             LiveNoCreateOutcome::Fatal(err) => return Err(err),
+            LiveNoCreateOutcome::Retry(err) => {
+                last_err = Some(err);
+                if attempt + 1 < MAX_ATTEMPTS {
+                    bound = resolve_db_target_binding(&db_path)?;
+                }
+                continue;
+            }
             LiveNoCreateOutcome::IdentityMismatch(err) => {
                 last_err = Some(err);
                 if attempt + 1 < MAX_ATTEMPTS {
@@ -5715,8 +6739,8 @@ pub fn audit_tcf(options: &TcfAuditOptions) -> Result<TcfReport, TcfError> {
             let mut failure_reasons: Vec<&'static str> = Vec::new();
             let mut ref_reports: Vec<TcfRefReport> = Vec::with_capacity(fact.raw_inners.len());
 
-            // Extract claim tokens once; evaluate per-ref grounding on the fly
-            // without caching per-slice token sets or cloning HashSets.
+            // Extract claim tokens once; every ref is then checked against the
+            // per-file token line index (built once per file, never per slice).
             let claim_tokens = extract_tcf_tokens(&fact.claim);
             let fact_items_checked = claim_tokens.len();
             items_checked += fact_items_checked;
@@ -5769,50 +6793,34 @@ pub fn audit_tcf(options: &TcfAuditOptions) -> Result<TcfReport, TcfError> {
                                 });
                                 continue;
                             };
-                            match cache.load_source_text(
-                                ws,
-                                &protected_roots,
-                                &input_tcf_ids,
-                                &segments,
-                            ) {
-                                Ok(source_text) => {
-                                    let slice_result: Result<Option<String>, &'static str> =
+                            match cache.load_source(ws, &protected_roots, &input_tcf_ids, &segments)
+                            {
+                                Ok(source_id) => {
+                                    // Validate the declared line range against
+                                    // the file's real str::lines() count
+                                    // before touching the token index.
+                                    let range_result: Result<Option<(u32, u32)>, &'static str> =
                                         match (line_start, line_end) {
                                             (Some(start), Some(end)) => {
-                                                let lines = split_source_lines(source_text);
-                                                if (end as usize) > lines.len() {
+                                                if (end as usize)
+                                                    > cache.cached_line_count(source_id)
+                                                {
                                                     Err(REASON_LINE_RANGE_OUT_OF_BOUNDS)
                                                 } else {
-                                                    Ok(Some(
-                                                        lines[(start as usize - 1)..(end as usize)]
-                                                            .join("\n"),
-                                                    ))
+                                                    Ok(Some((start, end)))
                                                 }
                                             }
                                             _ => Ok(None),
                                         };
-                                    match slice_result {
-                                        Ok(sliced_opt) => {
+                                    match range_result {
+                                        Ok(range) => {
                                             if grounded.iter().any(|hit| !*hit) {
-                                                let target_text =
-                                                    sliced_opt.as_deref().unwrap_or(source_text);
-                                                let ref_tokens: HashSet<TcfTokenKey> =
-                                                    extract_tcf_tokens(target_text)
-                                                        .into_iter()
-                                                        .map(|token| token.key)
-                                                        .collect();
-                                                for (token, is_hit) in
-                                                    claim_tokens.iter().zip(grounded.iter_mut())
-                                                {
-                                                    if !*is_hit
-                                                        && token_grounded_in_ref(
-                                                            &token.key,
-                                                            &ref_tokens,
-                                                        )
-                                                    {
-                                                        *is_hit = true;
-                                                    }
-                                                }
+                                                cache.ground_tokens(
+                                                    source_id,
+                                                    range,
+                                                    &claim_tokens,
+                                                    &mut grounded,
+                                                );
                                             }
                                             ref_reports.push(TcfRefReport {
                                                 raw,
@@ -5983,6 +6991,319 @@ mod tests {
     use super::*;
     use crate::learning::LearningStore;
     use unicode_normalization::UnicodeNormalization;
+
+    /// `W1-F24`: a synthetic window edge whose both sides are token characters
+    /// must not fabricate a fragment key. The oversized line
+    /// `码…码v1.2.3可…可` is streamed in 64-byte windows with no delimiter to
+    /// snap to, so the first window ends right after `v1.2` — the old
+    /// extractor manufactured the version key `v1.2` out of `v1.2.3` (the
+    /// synthetic edge also silenced the boundary check: `next_char` past the
+    /// end is `None`, which is not forbidden); the bounded extractor refuses
+    /// the fragment and the overlapping next window still carries the complete
+    /// `v1.2.3`. The CJK neighbors are deliberate: they are neither
+    /// version-boundary-forbidden nor window-cut delimiters, and they break
+    /// identifier runs so the complete version wins resolution. A real
+    /// boundary (a normal short line) keeps every token.
+    #[test]
+    fn a_token_cut_by_a_synthetic_window_edge_is_refused_not_fabricated() {
+        let line = format!("{}v1.2.3{}", "码".repeat(20), "可".repeat(30));
+        assert!(line.len() > 64, "fixture must be an oversized line");
+        assert_eq!(line.find("v1.2.3"), Some(60), "v must start at byte 60");
+        let mut window_keys: Vec<TcfTokenKey> = Vec::new();
+        for_each_bounded_tcf_window(&line, 1, 64, 32, |chunk, _, edges| {
+            let proj = NfkcProjection::new(chunk);
+            for span in extract_tcf_spans_bounded(&proj.text, edges) {
+                window_keys.push(span.key);
+            }
+            true
+        });
+
+        let versions: Vec<String> = window_keys
+            .iter()
+            .filter_map(|key| match key {
+                TcfTokenKey::Version(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !versions.iter().any(|text| text == "v1.2"),
+            "the synthetic edge must not fabricate the fragment version `v1.2`: {versions:?}"
+        );
+        assert!(
+            versions.iter().any(|text| text == "v1.2.3"),
+            "the complete version must still be grounded by a window that contains it: {versions:?}"
+        );
+
+        // Control: the same token on a real boundary (a short line, no
+        // synthetic edges) is extracted exactly as written.
+        let control = extract_tcf_spans(&NfkcProjection::new("release v1.2.3 ships").text);
+        assert!(
+            control
+                .iter()
+                .any(|span| matches!(&span.key, TcfTokenKey::Version(text) if text == "v1.2.3")),
+            "real-boundary extraction must keep the complete version"
+        );
+    }
+
+    /// Matches a bare-number fragment against a token key. A window-split
+    /// fragment surfaces as a bare `BareNumber` — a complete
+    /// `NumberWithUnit`/`Count` token shares the number with its fragment,
+    /// but it is not a fragment.
+    fn key_matches_text(key: &TcfTokenKey, fragment: &str) -> bool {
+        matches!(
+            key,
+            TcfTokenKey::BareNumber { number, negative: false } if number == fragment
+        )
+    }
+
+    /// Byte-exact prefix: `码` repetitions plus ASCII filler to reach any
+    /// length without splitting a multi-byte character.
+    fn prefix_bytes(total: usize) -> String {
+        let han = total / 3;
+        let mut prefix = "码".repeat(han);
+        let filler = total - han * 3;
+        prefix.push_str(&"x".repeat(filler));
+        prefix
+    }
+
+    /// `W1-F24` (audit round 2, item 6; extended per audit round 3): the
+    /// splitter's clean-cut rule must respect the token grammar — a comma
+    /// between digits (`1,234`) and the optional space of a number-with-unit
+    /// (`7 ms`) look like clean window edges but sit inside one token. The
+    /// cases place the byte-exact audited positions on the 16 KiB window
+    /// boundary of both grounding consumers (`TokenLines::try_build` and
+    /// `fallback_ground_tokens`):
+    /// - separator one byte before the boundary (comma/space tail): the
+    ///   first window ends with the separator, the fragments are refused,
+    ///   and a later window grounds the complete token;
+    /// - digit one byte before the boundary (`1|,234` hard cut): the number
+    ///   continues across the comma, so the cut is poisoned;
+    /// - separator two bytes before the boundary: the backward snap lands
+    ///   just after the separator and the zero-overlap advance must not
+    ///   strand the complete token between two clean-cut halves — the
+    ///   overlap carries the whole token into one window.
+    #[test]
+    fn grouped_numbers_and_spaced_units_are_not_split_by_window_edges() {
+        const WINDOW_BYTES: usize = 16 * 1024;
+        // (prefix length, body, whole key, fragments). Prefix + `!!` puts the
+        // digit two bytes after the prefix end.
+        let cases: Vec<(usize, &str, TcfTokenKey, Vec<&str>, bool)> = vec![
+            // comma/space at WINDOW_BYTES - 1 (the window tail).
+            (
+                16380,
+                "!!1,234!!",
+                TcfTokenKey::BareNumber {
+                    negative: false,
+                    number: "1234".to_string(),
+                },
+                vec!["1", "234"],
+                false,
+            ),
+            (
+                16380,
+                "!!7 ms!!",
+                TcfTokenKey::NumberWithUnit {
+                    negative: false,
+                    number: "7".to_string(),
+                    unit: "ms".to_string(),
+                },
+                vec!["7"],
+                false,
+            ),
+            // digit at WINDOW_BYTES - 1 (`1|,234` hard cut).
+            (
+                16381,
+                "!!1,234!!",
+                TcfTokenKey::BareNumber {
+                    negative: false,
+                    number: "1234".to_string(),
+                },
+                vec!["1"],
+                false,
+            ),
+            // digit at WINDOW_BYTES - 1 with the SPACE in the next window
+            // (`7| ms` — the unit continues across the space, `W1-F39`).
+            (
+                16381,
+                "!!7 ms!!",
+                TcfTokenKey::NumberWithUnit {
+                    negative: false,
+                    number: "7".to_string(),
+                    unit: "ms".to_string(),
+                },
+                vec!["7"],
+                false,
+            ),
+            // comma/space at the FIRST byte of the lookback window (raw_end -
+            // overlap = 16384 - 512 = 15872): the suffix is ASCII so the
+            // rounded `raw_end` is exactly 16384 and the geometry assertion
+            // below pins `separator_offset == rounded_raw_end - overlap`.
+            // The snap lands right after the separator and the stride floor
+            // used to push the next window past the stranded token
+            // (`W1-F39` / `W1-F41`) — restoring it fails the index consumer's
+            // complete-token assertion first (directly observed); the
+            // grounding consumer uses the same splitter, so its failure
+            // follows from the shared advance logic (its assertion runs after
+            // the index assertion and was not separately executed under the
+            // mutation).
+            (
+                15869,
+                "!!1,234!!",
+                TcfTokenKey::BareNumber {
+                    negative: false,
+                    number: "1234".to_string(),
+                },
+                vec!["1", "234"],
+                true,
+            ),
+            (
+                15869,
+                "!!7 ms!!",
+                TcfTokenKey::NumberWithUnit {
+                    negative: false,
+                    number: "7".to_string(),
+                    unit: "ms".to_string(),
+                },
+                vec!["7"],
+                true,
+            ),
+            // comma/space at WINDOW_BYTES - 2 (snap lands right after it).
+            (
+                16379,
+                "!!1,234!!",
+                TcfTokenKey::BareNumber {
+                    negative: false,
+                    number: "1234".to_string(),
+                },
+                vec!["1", "234"],
+                false,
+            ),
+            (
+                16379,
+                "!!7 ms!!",
+                TcfTokenKey::NumberWithUnit {
+                    negative: false,
+                    number: "7".to_string(),
+                    unit: "ms".to_string(),
+                },
+                vec!["7"],
+                false,
+            ),
+        ];
+        for (stated, body, whole_key, fragment_texts, exact_lookback) in cases {
+            let prefix = prefix_bytes(stated);
+            assert_eq!(prefix.len(), stated, "prefix must be byte-exact");
+            // The two first-lookback-byte cases pad the suffix with ASCII so
+            // the window boundary (`floor_char_boundary_str` at `pos +
+            // WINDOW_BYTES`) rounds to exactly `WINDOW_BYTES` and the
+            // separator sits at `rounded_raw_end - overlap` — the exact
+            // audited geometry (audit round 6). The other cases use the
+            // three-byte `码` suffix, whose rounding shifts the boundary and
+            // still exercises the snap inside the lookback.
+            let ascii_suffix = if exact_lookback {
+                WINDOW_BYTES - (stated + body.len())
+            } else {
+                0
+            };
+            let line = if exact_lookback {
+                format!("{prefix}{body}{}", "y".repeat(ascii_suffix + 4000))
+            } else {
+                format!("{prefix}{body}{}", "码".repeat(4000))
+            };
+            assert!(
+                line.len() > WINDOW_BYTES,
+                "fixture must span a 16 KiB window"
+            );
+            let body_start = stated;
+            assert_eq!(
+                &line[body_start..body_start + body.len()],
+                body,
+                "body must sit exactly at the audited boundary offset"
+            );
+            if exact_lookback {
+                // Geometry pin computed with the production rounding helper
+                // from the GENERATED line (`W1-F42` audit round 7): the
+                // window boundary is `floor_char_boundary_str(line, pos +
+                // WINDOW_BYTES)`, which UTF-8 rounding could have moved —
+                // the separator must sit exactly at `raw_end - overlap`
+                // against that computed boundary, not against the constant.
+                let raw_end = floor_char_boundary_str(&line, WINDOW_BYTES.min(line.len()));
+                assert_eq!(
+                    raw_end, WINDOW_BYTES,
+                    "the ASCII suffix must round the window boundary to exactly WINDOW_BYTES"
+                );
+                let separator_offset = body_start + 3;
+                assert_eq!(
+                    separator_offset,
+                    raw_end - 512,
+                    "the comma/space must sit exactly at the first lookback byte \
+                     (raw_end - overlap)"
+                );
+            }
+            // Consumer 1: the token line index (`TokenLines::try_build`).
+            let built = TokenLines::try_build(&line, usize::MAX)
+                .expect("unbounded build")
+                .0;
+            assert!(
+                built.lines.contains_key(&whole_key),
+                "the complete {body} token must be indexed: {whole_key:?} in {:?}",
+                built.lines.keys().collect::<Vec<_>>()
+            );
+            for fragment in &fragment_texts {
+                assert!(
+                    !built
+                        .lines
+                        .keys()
+                        .any(|key| key_matches_text(key, fragment)),
+                    "the fragment `{fragment}` must not be fabricated from {body}: {:?}",
+                    built.lines.keys().collect::<Vec<_>>()
+                );
+            }
+
+            // Consumer 2: bounded grounding (`fallback_ground_tokens`).
+            let tokens: Vec<ExtractedToken> = vec![ExtractedToken {
+                key: whole_key.clone(),
+                text: body.to_string(),
+                kind: "number",
+            }];
+            let mut grounded = vec![false; tokens.len()];
+            fallback_ground_tokens(&line, None, &tokens, &mut grounded);
+            assert!(
+                grounded[0],
+                "the complete {body} token must ground through the bounded fallback"
+            );
+            for fragment in &fragment_texts {
+                let fragment_tokens: Vec<ExtractedToken> = vec![ExtractedToken {
+                    key: TcfTokenKey::BareNumber {
+                        negative: false,
+                        number: (*fragment).to_string(),
+                    },
+                    text: (*fragment).to_string(),
+                    kind: "number",
+                }];
+                let mut fragment_grounded = vec![false; fragment_tokens.len()];
+                fallback_ground_tokens(&line, None, &fragment_tokens, &mut fragment_grounded);
+                assert!(
+                    !fragment_grounded[0],
+                    "the fragment `{fragment}` must not ground from {body}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_locked_claims_query_classifies_as_learning_locked_retry() {
+        // The store maps SQLITE_BUSY to `LearningError::locked`
+        // (`LEARNING_LOCKED`, kind Lock); the live no-create path gates on
+        // exactly that kind and returns the retryable outcome instead of a
+        // fatal `LEARNING_DB_ERROR`. Pin the store side so both stay in sync.
+        let mapped = crate::learning::LearningError::locked("fixture");
+        assert_eq!(mapped.kind, crate::learning::LearningErrorKind::Lock);
+        assert_eq!(mapped.code, "LEARNING_LOCKED");
+        // Any other learning error class stays out of the retry lane.
+        let state = crate::learning::LearningError::state("fixture");
+        assert_ne!(state.kind, crate::learning::LearningErrorKind::Lock);
+    }
 
     #[test]
     fn token_extraction_respects_boundaries_and_priorities() {
@@ -6189,9 +7510,14 @@ mod tests {
             let proj = NfkcProjection::new(s);
             let expected: String = s.nfkc().collect();
             assert_eq!(proj.text, expected, "mismatch for {s:?}");
-            assert_eq!(proj.orig_starts.len(), proj.text.len());
-            assert_eq!(proj.orig_ends.len(), proj.text.len());
+            if let Some(spans) = proj.spans.as_deref() {
+                assert_eq!(spans.len(), proj.text.len());
+            }
         }
+        // Pure ASCII takes the identity projection (no span table at all).
+        let ascii = NfkcProjection::new("plain ascii v1.2");
+        assert!(ascii.spans.is_none());
+        assert_eq!(ascii.original_start(3), 3);
         // Explicitly assert Gurung Khema U+1611E U+1611E -> U+16121 composition
         // matches `unicode_normalization`'s own NFKC output.
         let gk = NfkcProjection::new("\u{1611E}\u{1611E}");
@@ -6209,8 +7535,9 @@ mod tests {
         let elapsed = started.elapsed();
         let expected: String = long_seq.nfkc().collect();
         assert_eq!(proj.text, expected);
-        assert_eq!(proj.orig_starts.len(), proj.text.len());
-        assert_eq!(proj.orig_ends.len(), proj.text.len());
+        if let Some(spans) = proj.spans.as_deref() {
+            assert_eq!(spans.len(), proj.text.len());
+        }
         assert!(
             elapsed < Duration::from_secs(2),
             "NfkcProjection took too long ({elapsed:?}), expected linear time"
@@ -7614,5 +8941,193 @@ mod tests {
         assert!(!is_valid_tcf_id("CON"));
         assert!(!is_valid_tcf_id("nul.md"));
         assert!(!is_valid_tcf_id("com1"));
+    }
+}
+
+#[cfg(test)]
+mod differential_tests {
+    use super::*;
+    use regex::Regex;
+    use std::collections::HashSet;
+
+    /// The pre-refactor anchored-regex date extraction, verbatim.
+    fn reference_date_candidates(s: &str) -> Vec<(usize, usize, TcfTokenKey)> {
+        let ymd = Regex::new(r"^([0-9]{4})[-/.]([0-9]{1,2})[-/.]([0-9]{1,2})").expect("ymd");
+        let cjk = Regex::new(r"^([0-9]{4})年([0-9]{1,2})月([0-9]{1,2})日").expect("cjk");
+        let md = Regex::new(r"^([0-9]{1,2})月([0-9]{1,2})日").expect("md");
+        let bytes = s.as_bytes();
+        let mut out = Vec::new();
+        for i in 0..bytes.len() {
+            if !bytes[i].is_ascii_digit() || (i > 0 && bytes[i - 1].is_ascii_digit()) {
+                continue;
+            }
+            let tail = &s[i..];
+            for regex in [&ymd, &cjk] {
+                if let Some(caps) = regex.captures(tail) {
+                    let m = caps.get(0).expect("group 0");
+                    let end = i + m.end();
+                    if matches!(next_char(s, end), Some(c) if c.is_ascii_digit()) {
+                        continue;
+                    }
+                    if let (Ok(year), Ok(month), Ok(day)) = (
+                        caps[1].parse::<u32>(),
+                        caps[2].parse::<u32>(),
+                        caps[3].parse::<u32>(),
+                    ) {
+                        if NaiveDate::from_ymd_opt(year as i32, month, day).is_some() {
+                            out.push((
+                                i,
+                                end,
+                                TcfTokenKey::Date {
+                                    year: Some(year),
+                                    month: month as u8,
+                                    day: day as u8,
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+            if let Some(caps) = md.captures(tail) {
+                let m = caps.get(0).expect("group 0");
+                let end = i + m.end();
+                if !matches!(next_char(s, end), Some(c) if c.is_ascii_digit()) {
+                    if let (Ok(month), Ok(day)) = (caps[1].parse::<u32>(), caps[2].parse::<u32>()) {
+                        if NaiveDate::from_ymd_opt(2024, month, day).is_some() {
+                            out.push((
+                                i,
+                                end,
+                                TcfTokenKey::Date {
+                                    year: None,
+                                    month: month as u8,
+                                    day: day as u8,
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn fast_date_candidates(s: &str) -> Vec<(usize, usize, TcfTokenKey)> {
+        let bytes = s.as_bytes();
+        let mut out = Vec::new();
+        for i in 0..bytes.len() {
+            if !bytes[i].is_ascii_digit() || (i > 0 && bytes[i - 1].is_ascii_digit()) {
+                continue;
+            }
+            for candidate in date_candidates_at(bytes, i) {
+                out.push((candidate.start, candidate.end, candidate.key));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn byte_date_parser_matches_the_anchored_regex_reference() {
+        let samples = [
+            "2026-11-07",
+            "2026-1-2",
+            "2026/12/4",
+            "2026.2.28",
+            "2026-12-2026-1-2",
+            "2026-13-01",
+            "2026-02-30",
+            "12026-12-04",
+            "2026-123-4",
+            "2026-11-07T10:00",
+            "2026年11月7日",
+            "2026年1月2日3",
+            "2026年13月1日",
+            "9月22日",
+            "09-22",
+            "2024年2月29日",
+            "2023年2月29日",
+            "12月31日99",
+            "v0.3 2026-11-07",
+            "x2026-11-07y",
+            "１２０２６－１２－０４",
+        ];
+        for sample in samples {
+            assert_eq!(
+                fast_date_candidates(sample),
+                reference_date_candidates(sample),
+                "{sample}"
+            );
+        }
+    }
+
+    fn expected_grounded(reference: &HashSet<TcfTokenKey>, key: &TcfTokenKey) -> bool {
+        match key {
+            TcfTokenKey::Count { number, .. } => {
+                reference.contains(key)
+                    || reference.contains(&TcfTokenKey::BareNumber {
+                        negative: false,
+                        number: number.clone(),
+                    })
+            }
+            other => reference.contains(other),
+        }
+    }
+
+    #[test]
+    fn token_line_index_matches_per_slice_extraction() {
+        let samples = [
+            "2026-11-07 ASCII v1.2 16 MiB 7ms\nsecond line foo_bar 42\n",
+            "中文 2026年11月7日 版本 v0.2.5 延迟 7 毫秒\n第二行 2026-12-04",
+            "line1 2026-12-04\r\nline2 v1.2.3 42 ms\r\nline3 foo_bar",
+            "a1\n\nb2\n",
+            "no tokens here\njust prose\n",
+        ];
+        for text in samples {
+            let lines = split_source_lines(text);
+            assert_eq!(lines.len(), line_count(text), "{text:?}");
+            let tokens = TokenLines::build(text);
+            let whole_reference: HashSet<TcfTokenKey> = extract_tcf_token_keys(text)
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect();
+            let all_keys: HashSet<TcfTokenKey> = tokens
+                .lines
+                .keys()
+                .cloned()
+                .chain(whole_reference.iter().cloned())
+                .collect();
+            // Whole-file grounding is the set-membership form.
+            for key in &all_keys {
+                assert_eq!(
+                    tokens.grounded(key),
+                    expected_grounded(&whole_reference, key),
+                    "whole file {text:?} key {key:?}"
+                );
+            }
+            // Every `#Lstart-Lend` slice must agree with extracting the joined
+            // slice text directly.
+            for start in 1..=line_count(text) {
+                for end in start..=line_count(text) {
+                    let sliced = lines[start - 1..end].join("\n");
+                    let reference: HashSet<TcfTokenKey> = extract_tcf_token_keys(&sliced)
+                        .into_iter()
+                        .map(|(key, _)| key)
+                        .collect();
+                    for key in &all_keys {
+                        assert_eq!(
+                            tokens.grounded_in_range(key, start as u32, end as u32),
+                            expected_grounded(&reference, key),
+                            "{text:?} range {start}-{end} key {key:?}"
+                        );
+                    }
+                    // And every key of the slice is visible to the index.
+                    for key in &reference {
+                        assert!(
+                            tokens.grounded_in_range(key, start as u32, end as u32),
+                            "{text:?} range {start}-{end} misses {key:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

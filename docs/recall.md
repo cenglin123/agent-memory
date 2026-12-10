@@ -445,7 +445,12 @@ table is binary, so the `retrieval/` artifact stays inside the P0 size budget.
 The quantization is frozen in the generation metadata
 (`generator.quantization` / `vectors.quantization`), so changing it allocates a
 full new generation instead of mixing encodings; the actual dimension is the one
-in the generation key.
+in the generation key. Scoring is runtime-dispatched AVX2 on x86_64 with a
+bit-identical portable reference: the int8 dot rounds `value * scale` once in
+`f32` and accumulates in `f64` with a fixed pairwise reduction (no FMA), and the
+norms square in `f64` — both dispatch paths return the same bits on every CPU,
+so the dispatch changes throughput, never a score: ranks, the post-fusion gate
+and `--repeat` determinism are identical across AVX2 and non-AVX2 hosts.
 
 ### Graph expansion and turn assembly (P4)
 
@@ -1066,7 +1071,7 @@ Redactor；片段窗口在完整文本上计算敏感区间后再校验：窗口
 `redacted_fields`。`index --json` 的每个 source 与顶层、
 以及 `index-health --json` 都报告 `redacted_units` / `redacted_fields`（被掩码的
 unit 数与字段槽位数：同一会话标题在每个 unit 的 `title` 列各计一次，从不打印命中
-内容）。升级到本布局后（`INDEX_SCHEMA_VERSION = 5`）旧索引会自动重建，以清掉
+内容）。升级到当前布局后（`INDEX_SCHEMA_VERSION = 6`）旧索引会自动重建，以清掉
 此前可能写入的明文；`redact` 开关或 patterns 变化同样触发 `redaction_changed`
 重建，且在重建前读侧直接拒绝旧索引。重建使用 `secure_delete`，释放页会被覆盖；
 这保证重建后的索引新页不含明文，但不承诺对历史 freelist 或回滚日志做取证级擦除。

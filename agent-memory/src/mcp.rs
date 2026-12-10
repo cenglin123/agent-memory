@@ -25,30 +25,123 @@ pub const PARSE_ERROR: i32 = -32700;
 pub const INVALID_PARAMS: i32 = -32602;
 pub const UNKNOWN_METHOD: i32 = -32601;
 
+/// Longest accepted stdin line. A real JSON-RPC message is far below this;
+/// the cap only exists so a runaway client line cannot grow the process
+/// without bound: the line is discarded, answered with a parse error, and the
+/// server keeps running.
+pub const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+/// What one bounded stdin read found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LineOutcome {
+    /// A complete line (newline-terminated, or the last line before EOF).
+    Line(Vec<u8>),
+    /// EOF before any byte of a new line.
+    Eof,
+    /// A line longer than [`MAX_LINE_BYTES`]; the rest of that line has been
+    /// drained, so the loop resynchronizes on the next request.
+    Oversized,
+}
+
+/// Read one newline-terminated line without ever buffering more than `limit`
+/// bytes: a longer line is drained to its terminator and reported as
+/// [`LineOutcome::Oversized`] instead of being accumulated.
+fn read_bounded_line(reader: &mut impl BufRead, limit: usize) -> std::io::Result<LineOutcome> {
+    let mut line = Vec::new();
+    let mut oversized = false;
+    loop {
+        let available = reader.fill_buf()?;
+        let buf_len = available.len();
+        if buf_len == 0 {
+            break;
+        }
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let take = newline.unwrap_or(buf_len);
+        if !oversized {
+            if line.len() + take > limit {
+                oversized = true;
+                line.clear();
+            } else {
+                line.extend_from_slice(&available[..take]);
+            }
+        }
+        // Consume the newline as well; an oversized line keeps draining up to
+        // its terminator.
+        let consumed = take + usize::from(newline.is_some());
+        reader.consume(consumed.min(buf_len));
+        if newline.is_some() {
+            return Ok(if oversized {
+                LineOutcome::Oversized
+            } else {
+                LineOutcome::Line(line)
+            });
+        }
+    }
+    Ok(if oversized {
+        LineOutcome::Oversized
+    } else if line.is_empty() {
+        LineOutcome::Eof
+    } else {
+        LineOutcome::Line(line)
+    })
+}
+
 /// Run the server until stdin closes. Returns the process exit code.
 pub fn run_stdio(config_path: &Path, strict_snapshot: bool) -> i32 {
+    struct ShutdownGuard;
+    impl Drop for ShutdownGuard {
+        fn drop(&mut self) {
+            crate::mcp_runtime::shutdown_kb_workers();
+        }
+    }
+    let _shutdown = ShutdownGuard;
+    let runtime = crate::mcp_runtime::McpRuntime::install();
     let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout();
+    // One flush per response: the BufWriter removes a syscall per write without
+    // ever delaying a JSON-RPC reply.
+    let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
     let options = ExecutionOptions {
         strict_snapshot,
         config_path: Some(config_path.to_string_lossy().to_string()),
     };
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else {
-            return 0;
+    let mut reader = stdin.lock();
+    loop {
+        let outcome = match read_bounded_line(&mut reader, MAX_LINE_BYTES) {
+            Ok(outcome) => outcome,
+            // stdin failed (I/O or non-UTF-8 stream): behave like EOF, exactly
+            // as the previous `lines()` loop did.
+            Err(_) => return 0,
         };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let response = match serde_json::from_str::<Value>(trimmed) {
-            Ok(message) => handle_message(&message, config_path, &options),
-            Err(err) => Some(error_response(
+        let response = match outcome {
+            LineOutcome::Eof => return 0,
+            LineOutcome::Oversized => Some(error_response(
                 &Value::Null,
                 PARSE_ERROR,
-                &format!("invalid JSON: {err}"),
+                &format!(
+                    "request line exceeds the {} MiB transport limit",
+                    MAX_LINE_BYTES / (1024 * 1024)
+                ),
                 None,
             )),
+            LineOutcome::Line(bytes) => {
+                let Ok(text) = std::str::from_utf8(&bytes) else {
+                    return 0;
+                };
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    match serde_json::from_str::<Value>(trimmed) {
+                        Ok(message) => handle_message(&message, config_path, &options, runtime),
+                        Err(err) => Some(error_response(
+                            &Value::Null,
+                            PARSE_ERROR,
+                            &format!("invalid JSON: {err}"),
+                            None,
+                        )),
+                    }
+                }
+            }
         };
         if let Some(response) = response {
             if writeln!(stdout, "{response}")
@@ -59,13 +152,13 @@ pub fn run_stdio(config_path: &Path, strict_snapshot: bool) -> i32 {
             }
         }
     }
-    0
 }
 
 fn handle_message(
     message: &Value,
     config_path: &Path,
     options: &ExecutionOptions,
+    runtime: &'static crate::mcp_runtime::McpRuntime,
 ) -> Option<Value> {
     let id = message.get("id").cloned();
     let method = message
@@ -92,7 +185,13 @@ fn handle_message(
         "ping" => Some(success_response(&id, json!({}))),
         "shutdown" => Some(success_response(&id, json!({}))),
         "tools/list" => Some(success_response(&id, tools_list())),
-        "tools/call" => Some(call_tool(&id, &params, config_path, options)),
+        "tools/call" => Some(call_tool_with_runtime(
+            &id,
+            &params,
+            config_path,
+            options,
+            Some(runtime),
+        )),
         other => Some(error_response(
             &id,
             UNKNOWN_METHOD,
@@ -121,7 +220,26 @@ pub fn call_surface() -> Value {
     crate::call_surface::surface()
 }
 
+#[allow(dead_code)]
 fn call_tool(id: &Value, params: &Value, config_path: &Path, options: &ExecutionOptions) -> Value {
+    // Tests and the CLI share the four-argument entry; a warm runtime is only
+    // present inside `run_stdio`.
+    call_tool_with_runtime(
+        id,
+        params,
+        config_path,
+        options,
+        crate::mcp_runtime::McpRuntime::get(),
+    )
+}
+
+fn call_tool_with_runtime(
+    id: &Value,
+    params: &Value,
+    config_path: &Path,
+    options: &ExecutionOptions,
+    runtime: Option<&'static crate::mcp_runtime::McpRuntime>,
+) -> Value {
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return error_response(
             id,
@@ -149,9 +267,21 @@ fn call_tool(id: &Value, params: &Value, config_path: &Path, options: &Execution
         );
     };
 
-    let executed = match load_config(config_path) {
-        Ok(config) => execute(&config, op, &arguments, options),
-        Err(error) => crate::recall::ops::config_failure(op, &error),
+    let executed = match runtime {
+        Some(runtime) => match runtime.load_config(config_path) {
+            Ok(config) => crate::recall::ops::execute_with_runtime(
+                &config,
+                op,
+                &arguments,
+                options,
+                Some(runtime),
+            ),
+            Err(error) => crate::recall::ops::config_failure(op, &error),
+        },
+        None => match load_config(config_path) {
+            Ok(config) => execute(&config, op, &arguments, options),
+            Err(error) => crate::recall::ops::config_failure(op, &error),
+        },
     };
 
     // Protocol-level invalid params only: a `memory_read` failure that exits 2
@@ -359,9 +489,23 @@ fn call_tasks(id: &Value, arguments: &Value, show: bool) -> Value {
             return tasks_usage(format!("unknown field {key:?}"));
         }
     }
-    if show && !object.contains_key("task_id") {
-        return tasks_usage("tasks_show requires task_id".to_string());
-    }
+    // `tasks_show` requires a non-empty string task_id. A non-string value
+    // (integer / null / object) or an empty string is a protocol-level usage
+    // error — never a panic inside the tool.
+    let wanted_task_id = if show {
+        match object.get("task_id") {
+            Some(Value::String(value)) if !value.is_empty() => Some(value.to_string()),
+            Some(Value::String(_)) => {
+                return tasks_usage("task_id must not be empty".to_string());
+            }
+            Some(_) => {
+                return tasks_usage("task_id must be a non-empty string".to_string());
+            }
+            None => return tasks_usage("tasks_show requires task_id".to_string()),
+        }
+    } else {
+        None
+    };
 
     let path_argument = |key: &str| -> Result<Option<std::path::PathBuf>, Value> {
         match object.get(key) {
@@ -446,17 +590,18 @@ fn call_tasks(id: &Value, arguments: &Value, show: bool) -> Value {
         }
     };
     if show {
-        let wanted = object
-            .get("task_id")
-            .and_then(Value::as_str)
-            .expect("checked above")
-            .to_string();
+        // Type-checked above; this arm is unreachable, but a non-string value
+        // degrades to the usage error instead of ever trusting `.expect()`.
+        let Some(wanted) = wanted_task_id else {
+            return tasks_usage("task_id must be a non-empty string".to_string());
+        };
         // Exact id or alias wins; a suffix match is accepted only when exactly
         // one task matches — ambiguous suffixes answer TASK_NOT_FOUND rather
         // than silently guessing.
-        let exact = document.tasks.iter().find(|task| {
-            task.task_id == wanted || task.aliases.iter().any(|alias| *alias == wanted)
-        });
+        let exact = document
+            .tasks
+            .iter()
+            .find(|task| task.task_id == wanted || task.aliases.contains(&wanted));
         let suffix_hits: Vec<&tasks_module::TaskView> = if exact.is_some() {
             Vec::new()
         } else {
@@ -661,6 +806,82 @@ mod tests {
         assert_eq!(result["isError"], json!(false));
         assert_eq!(result["structuredContent"]["task"], Value::Null);
         assert_eq!(result["structuredContent"]["code"], json!("TASK_NOT_FOUND"));
+    }
+
+    /// A non-string (or empty) `task_id` is a JSON-RPC usage error, never a
+    /// panic that takes down the whole MCP process.
+    #[test]
+    fn tasks_show_rejects_non_string_and_empty_task_ids() {
+        for task_id in [json!(123), json!(null), json!(""), json!({"long": 1})] {
+            let response = call_tool(
+                &json!(1),
+                &json!({
+                    "name": TASKS_TOOL_SHOW,
+                    "arguments": {"task_id": task_id, "kanban_db": "Z:/absent/kanban.db"}
+                }),
+                Path::new("unused.json"),
+                &ExecutionOptions::default(),
+            );
+            assert_eq!(
+                response["error"]["code"],
+                json!(INVALID_PARAMS),
+                "task_id {task_id} must be a protocol error"
+            );
+            assert_eq!(
+                response["error"]["data"]["code"],
+                json!(tasks_module::TASKS_ERROR_INVALID_PARAM)
+            );
+        }
+        // tasks_list never needs a task_id; providing one still works there.
+        let listed = call_tool(
+            &json!(1),
+            &json!({
+                "name": TASKS_TOOL_LIST,
+                "arguments": {"kanban_db": "Z:/definitely/absent/kanban.db"}
+            }),
+            Path::new("unused.json"),
+            &ExecutionOptions::default(),
+        );
+        assert_eq!(listed["error"], Value::Null);
+    }
+
+    #[test]
+    fn bounded_stdin_lines_never_overflow_and_resynchronize() {
+        let mut payload = String::with_capacity(MAX_LINE_BYTES + 128);
+        payload.push_str("{\"jsonrpc\":\"2.0\"");
+        payload.push_str(&"x".repeat(MAX_LINE_BYTES));
+        payload.push_str("}\n{}\n");
+        let mut reader = payload.as_bytes();
+        match read_bounded_line(&mut reader, MAX_LINE_BYTES).expect("first line") {
+            LineOutcome::Oversized => {}
+            other => panic!("an over-limit line must be discarded, got {other:?}"),
+        }
+        // The loop resynchronizes on the next newline-terminated request.
+        match read_bounded_line(&mut reader, MAX_LINE_BYTES).expect("second line") {
+            LineOutcome::Line(bytes) => assert_eq!(bytes, b"{}"),
+            other => panic!("the next request must read back intact, got {other:?}"),
+        }
+        assert_eq!(
+            read_bounded_line(&mut reader, MAX_LINE_BYTES).expect("eof"),
+            LineOutcome::Eof
+        );
+    }
+
+    #[test]
+    fn bounded_stdin_lines_keep_terminatorless_last_lines() {
+        let mut reader: &[u8] = b"one\ntwo";
+        assert_eq!(
+            read_bounded_line(&mut reader, MAX_LINE_BYTES).expect("one"),
+            LineOutcome::Line(b"one".to_vec())
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, MAX_LINE_BYTES).expect("two"),
+            LineOutcome::Line(b"two".to_vec())
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, MAX_LINE_BYTES).expect("eof"),
+            LineOutcome::Eof
+        );
     }
 
     #[test]

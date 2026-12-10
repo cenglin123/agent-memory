@@ -28,6 +28,8 @@ import skill_onboarding  # noqa: E402 - sibling module, explicit path above
 
 RECALL_START = '<!-- suite-recall:start -->'
 RECALL_END = '<!-- suite-recall:end -->'
+MEMORY_START = '<!-- suite-memory:start -->'
+MEMORY_END = '<!-- suite-memory:end -->'
 RECALL_RULE = (
     '- **统一回忆**：涉及以前说过什么、历史会话、过往经验、知识库或设备事实，'
     '或要接上另一个窗口时，使用 agent-memory 技能；宿主没有技能而有 agent-memory '
@@ -36,25 +38,46 @@ RECALL_RULE = (
     '- **统一体系**：本会话属于以 agent-memory 为统一记忆的多 agent 体系；'
     '会话开场若未见「任务协调区」「最近会话」注入区块，按 agent-memory 技能执行开场例程。'
 )
-RECALL_BLOCK = RECALL_START + '\n' + RECALL_RULE + '\n' + RECALL_END
+def load_recall_block():
+    """Prefer the suite template so 64 and the prompt sync cannot drift."""
+    template = Path(__file__).resolve().parents[1] / 'prompts' / 'blocks' / 'suite-recall.md'
+    if not template.is_file():
+        return RECALL_START + '\n' + RECALL_RULE + '\n' + RECALL_END
+    block = template.read_text(encoding='utf-8-sig').strip()
+    if block.count(RECALL_START) != 1 or block.count(RECALL_END) != 1:
+        raise ValueError('malformed suite-recall template: ' + str(template))
+    return block
+
+
+RECALL_BLOCK = load_recall_block()
 
 HOSTS = (('claude', '.claude/CLAUDE.md'),
          ('codex', '.codex/AGENTS.md'),
          ('opencode', '.config/opencode/AGENTS.md'),
          ('dsh', '.dsh/AGENTS.md'))
-KINDS = ('kb', 'device', 'docs', 'opencode', 'codex', 'claude_code', 'dsh', 'hermes', 'archive')
+# 与 C:\Project\agent-memory\agent-memory\src\recall\config.rs（v0.3.x 权威 schema）对齐：
+# - 每源基础键含可选 index 布尔与 reason 免费文本（credential-bearing 说明等，≤200 字）；
+# - workbuddy 是合法 kind；hermes 多出 diagnostics.carrier 开关；
+# - v2 顶层允许 freshness / redact / redact_patterns。
+_SOURCE_BASE_KEYS = {'source_id', 'kind', 'root', 'enabled', 'index', 'reason'}
+KINDS = ('kb', 'device', 'docs', 'opencode', 'codex', 'claude_code', 'workbuddy',
+         'dsh', 'hermes', 'archive', 'memfiles', 'host_instr')
+SOURCE_KEYS = {'kb': set(_SOURCE_BASE_KEYS),
+               'device': set(_SOURCE_BASE_KEYS),
+               'workbuddy': set(_SOURCE_BASE_KEYS),
+               'opencode': _SOURCE_BASE_KEYS | {'db', 'storage'},
+               'codex': _SOURCE_BASE_KEYS | {'db', 'storage'},
+               'claude_code': set(_SOURCE_BASE_KEYS),
+               'dsh': set(_SOURCE_BASE_KEYS),
+               'hermes': _SOURCE_BASE_KEYS | {'db', 'diagnostics'},
+               'docs': _SOURCE_BASE_KEYS | {'include', 'exclude'},
+               'archive': set(_SOURCE_BASE_KEYS),
+               'memfiles': _SOURCE_BASE_KEYS | {'files'},
+               'host_instr': _SOURCE_BASE_KEYS | {'host', 'config_path', 'key',
+                                                  'extra_files'}}
 CONFIG_VERSION = 2
 DOMAIN_PATTERN = re.compile(r'^[a-z0-9][a-z0-9._-]{0,63}$')
 MODEL_ID_PATTERN = re.compile(r'^[A-Za-z0-9._:/-]{1,128}$')
-SOURCE_KEYS = {'kb': {'source_id', 'kind', 'root', 'enabled'},
-               'device': {'source_id', 'kind', 'root', 'enabled'},
-               'opencode': {'source_id', 'kind', 'root', 'enabled', 'db', 'storage'},
-               'codex': {'source_id', 'kind', 'root', 'enabled', 'db', 'storage'},
-               'claude_code': {'source_id', 'kind', 'root', 'enabled'},
-                'dsh': {'source_id', 'kind', 'root', 'enabled'},
-                'hermes': {'source_id', 'kind', 'root', 'enabled', 'db'},
-               'docs': {'source_id', 'kind', 'root', 'enabled', 'include', 'exclude'},
-               'archive': {'source_id', 'kind', 'root', 'enabled'}}
 
 # The default conversation embedding is the small local bge-small-zh model,
 # served by the suite's resident sidecar on loopback (no Ollama dependency for
@@ -67,7 +90,9 @@ DEFAULT_EMBEDDING = {'model_id': 'bge-small-zh-v1.5',
                      'endpoint': 'http://127.0.0.1:11435'}
 OLLAMA_TAGS_URL = 'http://127.0.0.1:11434/api/tags'
 SIDECAR_HEALTH_URL = 'http://127.0.0.1:11435/health'
-LIVE_KINDS = ('opencode', 'codex', 'claude_code', 'dsh', 'device')
+# config.rs SourceKind::is_indexable()：kb 与 archive 不在此列（各有独立检索面）。
+LIVE_KINDS = ('opencode', 'codex', 'claude_code', 'workbuddy', 'dsh', 'hermes',
+              'device', 'docs', 'memfiles', 'host_instr')
 SCHEDULE_NAME = 'agent-memory-index'
 SCHEDULE_DEFAULT_MINUTES = 30
 SCHEDULE_LOG = 'index-last.json'
@@ -205,6 +230,88 @@ def validate_embedding(value, label):
             raise ValueError(label + '.endpoint must be a loopback http URL')
 
 
+def validate_reason(value, label):
+    """sources[].reason：免费文本说明（config.rs parse_source_reason 同口径）。"""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(label + ' must not be blank; omit the key instead')
+    if len(value) > 200:
+        raise ValueError(label + ' must be at most 200 characters')
+
+
+def validate_diagnostics(value, label):
+    """sources[].diagnostics（hermes 专属）：目前只有 diagnostics.carrier 开关。"""
+    if not isinstance(value, dict):
+        raise ValueError(label + ' must be an object')
+    unknown = set(value) - {'carrier'}
+    if unknown:
+        raise ValueError(label + ' has unknown keys: ' + ', '.join(sorted(unknown)))
+    if 'carrier' not in value:
+        return
+    # config.rs parse_carrier_options: carrier 必须是对象，null 同样拒绝
+    #（as_object 对 null 报 invalid_type），省略键才是缺省。
+    carrier = value['carrier']
+    if not isinstance(carrier, dict):
+        raise ValueError(label + '.carrier must be an object')
+    unknown = set(carrier) - {'identity_strict', 'observe_root', 'busy_timeout_ms'}
+    if unknown:
+        raise ValueError(label + '.carrier has unknown keys: ' + ', '.join(sorted(unknown)))
+    for flag in ('identity_strict', 'observe_root'):
+        if flag in carrier and type(carrier[flag]) is not bool:
+            raise ValueError(label + '.carrier.' + flag + ' must be a boolean')
+    if 'busy_timeout_ms' in carrier:
+        timeout = carrier['busy_timeout_ms']
+        # config.rs 用 as_u64 后 clamp 到 1..=5000：任何 u64 都接受（运行时钳制），
+        # 负数与非整数拒绝——Python 镜像不重复 clamp，只镜像接受域。
+        if type(timeout) is not int or not 0 <= timeout <= 18446744073709551615:
+            raise ValueError(label + '.carrier.busy_timeout_ms must be an integer in 0..=2^64-1')
+
+
+def validate_freshness(value, label):
+    """顶层 freshness 阈值（config.rs parse_freshness 同口径；全部可选）。"""
+    if not isinstance(value, dict):
+        raise ValueError(label + ' must be an object')
+    allowed = {'enabled', 'kind_lag_seconds', 'min_kind_rows', 'established_days',
+               'activity_window_seconds', 'probe_window_days', 'probe_max_rows',
+               'probe_max_ms'}
+    unknown = set(value) - allowed
+    if unknown:
+        raise ValueError(label + ' has unknown keys: ' + ', '.join(sorted(unknown)))
+    if 'enabled' in value and type(value['enabled']) is not bool:
+        raise ValueError(label + '.enabled must be a boolean')
+    for key in ('kind_lag_seconds', 'activity_window_seconds'):
+        if key in value:
+            number = value[key]
+            if type(number) is not int or number <= 0:
+                raise ValueError(label + '.' + key + ' must be a positive integer')
+    for key in ('min_kind_rows', 'established_days', 'probe_window_days',
+                'probe_max_rows', 'probe_max_ms'):
+        if key in value:
+            number = value[key]
+            if type(number) is not int or number < 0:
+                raise ValueError(label + '.' + key + ' must be a non-negative integer')
+
+
+def validate_redaction(obj, label):
+    """顶层 redact（默认 true）与 redact_patterns（只增不改内置掩码）。"""
+    if 'redact' in obj and type(obj['redact']) is not bool:
+        raise ValueError(label + ' redact must be a boolean')
+    if 'redact_patterns' in obj:
+        patterns = obj['redact_patterns']
+        if not isinstance(patterns, list) or not all(
+                isinstance(item, str) and item for item in patterns):
+            raise ValueError(label + ' redact_patterns must be an array of non-empty strings')
+        # config.rs parse_redaction 会实际编译每条（compile_custom）；非法正则
+        # 在 Rust 侧是 invalid 请求，Python 校验器必须同口径提前拒绝。
+        for index, pattern in enumerate(patterns):
+            try:
+                re.compile(pattern)
+            except re.error as err:
+                raise ValueError(
+                    '%s redact_patterns[%d] is not a valid regular expression: %s'
+                    % (label, index, err)
+                )
+
+
 def validate_config(obj, label='recall.json'):
     if not isinstance(obj, dict):
         raise ValueError(label + ' must be a JSON object')
@@ -215,12 +322,16 @@ def validate_config(obj, label='recall.json'):
         allowed = {'version', 'sources', 'source_order', 'interpreter'}
     else:
         allowed = {'version', 'sources', 'source_order', 'interpreter', 'domain',
-                   'telemetry', 'cache_root'}
+                   'telemetry', 'cache_root', 'freshness', 'redact', 'redact_patterns'}
     unknown = set(obj) - allowed
     if unknown:
         raise ValueError(label + ' has unknown keys: ' + ', '.join(sorted(unknown)))
     if version == CONFIG_VERSION and 'domain' not in obj:
         raise ValueError(label + ' domain is required in version 2')
+    if version == CONFIG_VERSION:
+        if 'freshness' in obj:
+            validate_freshness(obj['freshness'], label + ' freshness')
+        validate_redaction(obj, label)
     sources = obj.get('sources')
     if not isinstance(sources, list) or not sources:
         raise ValueError(label + ' sources must be a non-empty array')
@@ -235,28 +346,51 @@ def validate_config(obj, label='recall.json'):
             raise ValueError(where + '.kind must be one of ' + ', '.join(KINDS))
         if version == 1 and kind == 'archive':
             raise ValueError(where + '.kind archive is only allowed in configuration version 2')
-        unknown = set(source) - SOURCE_KEYS[kind] - {'index', 'reason'}
+        unknown = set(source) - SOURCE_KEYS[kind]
         if unknown:
             raise ValueError(where + ' has unknown keys for kind %s: %s' % (kind, ', '.join(sorted(unknown))))
+        if 'reason' in source:
+            validate_reason(source['reason'], where + '.reason')
+        if kind == 'hermes' and (not isinstance(source.get('db'), str) or not source.get('db')):
+            raise ValueError(where + '.db 是 hermes 源的必填项（非空字符串，指向 root 内的会话库）')
+        if kind == 'hermes' and 'diagnostics' in source:
+            validate_diagnostics(source['diagnostics'], where + '.diagnostics')
         sid = source.get('source_id')
         if not isinstance(sid, str) or not sid:
             raise ValueError(where + '.source_id must be a non-empty string')
         if sid in seen:
             raise ValueError(where + '.source_id is duplicated: ' + sid)
         seen.add(sid)
-        norm_path(source.get('root'), where + '.root')
+        if kind == 'memfiles':
+            files = source.get('files')
+            if not isinstance(files, list) or not files or not all(
+                    isinstance(item, str) and item for item in files):
+                raise ValueError(where + '.files must be a non-empty array of non-empty strings')
+            if source.get('root') is not None:
+                norm_path(source.get('root'), where + '.root')
+        elif kind == 'host_instr':
+            if source.get('host') not in (None, 'opencode'):
+                raise ValueError(where + '.host must be opencode')
+            config_path = source.get('config_path')
+            if not isinstance(config_path, str) or not config_path:
+                raise ValueError(where + '.config_path must be a non-empty string')
+            norm_path(config_path, where + '.config_path')
+            if 'key' in source:
+                # 与 Rust config.rs 对齐：显式提供时必须是去空白后非空的字符串
+                # （None/空串/纯空白一律拒绝；缺省时 Rust 取 "instructions"）。
+                key = source.get('key')
+                if not isinstance(key, str) or not key.strip():
+                    raise ValueError(where + '.key must be a non-empty string when provided')
+            extra = source.get('extra_files')
+            if extra is not None and (not isinstance(extra, list)
+                                      or not all(isinstance(item, str) and item for item in extra)):
+                raise ValueError(where + '.extra_files must be an array of non-empty strings')
+        else:
+            norm_path(source.get('root'), where + '.root')
         if type(source.get('enabled')) is not bool:
             raise ValueError(where + '.enabled must be a boolean')
         if 'index' in source and type(source['index']) is not bool:
             raise ValueError(where + '.index must be a boolean')
-        if 'reason' in source:
-            reason = source['reason']
-            if not isinstance(reason, str):
-                raise ValueError(where + '.reason must be a string')
-            if not reason.strip():
-                raise ValueError(where + '.reason must not be blank')
-            if len(reason) > 200:
-                raise ValueError(where + '.reason must be at most 200 characters')
         if source['enabled']:
             enabled.add(sid)
         if kind == 'docs':
@@ -292,7 +426,7 @@ def validate_config(obj, label='recall.json'):
         raise ValueError(label + ' interpreter must be an object containing kb'
                          + ('' if version == 1 else ' and optionally embedding'))
     kb = interp['kb']
-    if not isinstance(kb, dict) or set(kb) - {'command', 'args', 'env'}:
+    if not isinstance(kb, dict) or set(kb) - {'command', 'args', 'env', 'timeout_ms'}:
         raise ValueError(label + ' interpreter.kb has unsupported keys')
     if not isinstance(kb.get('command'), str) or not kb['command']:
         raise ValueError(label + ' interpreter.kb.command must be a non-empty string')
@@ -301,6 +435,12 @@ def validate_config(obj, label='recall.json'):
     if 'env' in kb and (not isinstance(kb['env'], dict)
                         or any(not isinstance(v, str) for v in kb['env'].values())):
         raise ValueError(label + ' interpreter.kb.env must be an object of strings')
+    if 'timeout_ms' in kb:
+        # 与 Rust config.rs parse_kb 对齐：非负整数（bool 不算）且必须在
+        # 1000..=120000 区间内，越界由 Rust 拒绝而不是钳制。
+        timeout = kb['timeout_ms']
+        if type(timeout) is not int or not 1000 <= timeout <= 120000:
+            raise ValueError(label + ' interpreter.kb.timeout_ms must be an integer in 1000..=120000')
     if version == CONFIG_VERSION:
         validate_domain(obj.get('domain'), label + ' domain')
         if 'cache_root' in obj:
@@ -359,8 +499,10 @@ def managed_memory_root(user_root):
 
 def desired_sources(vault, opencode_root, codex_root, archive_root=None,
                     claude_code_root=None, archive_capture_only=False, dsh_root=None,
-                    docs_root=None, docs_exclude=None, device_root=None):
-    sources = [dict(source_id='kb', kind='kb', root=vault, enabled=True)]
+                    docs_root=None, docs_exclude=None, device_root=None, hermes_root=None):
+    sources = []
+    if vault:
+        sources.append(dict(source_id='kb', kind='kb', root=vault, enabled=True))
     if device_root:
         # Device notes: one dated markdown file = one unit. The root is explicit
         # or adopted only when it carries the managed-memory markers.
@@ -384,6 +526,14 @@ def desired_sources(vault, opencode_root, codex_root, archive_root=None,
         # DSH session logs: the root is <UserRoot>/.dsh/sessions and is only
         # registered when that directory already exists (DSH installed).
         sources.append(dict(source_id='dsh', kind='dsh', root=dsh_root, enabled=True))
+    if hermes_root:
+        # Hermes sessions: explicit root only (never discovered). The provider
+        # needs db=<root>/state.db; install() validates the file exists.
+        source = dict(source_id='hermes', kind='hermes', root=hermes_root, enabled=True)
+        db = Path(hermes_root) / 'state.db'
+        if db.is_file():
+            source['db'] = str(db).replace('\\', '/')
+        sources.append(source)
     if docs_root:
         # Process documents: recursive markdown, heading chunks. The default
         # exclude keeps archives and trash out of retrieval.
@@ -499,6 +649,11 @@ def build_config(existing, sources, python_exe, python_explicit=False, cache_roo
               # The live full-text cache is a deletable local cache; its root is
               # written explicitly so `index` never has to guess a home dir.
               'cache_root': base.get('cache_root') or cache_root}
+    # v2 可选顶层块原样保留：freshness / redact / redact_patterns 是用户（或更高版本
+    # 安装器）写下的显式选择，64 重跑不得静默丢弃。
+    for optional in ('freshness', 'redact', 'redact_patterns'):
+        if optional in base:
+            config[optional] = base[optional]
     validate_config(config, 'generated recall.json')
     return config, notes
 
@@ -587,6 +742,15 @@ def mcp_matches(actual, rule):
     return isinstance(actual, dict) and all(actual.get(key) == value for key, value in rule.items())
 
 
+def is_legacy_v1_mcp(entry, rule):
+    """The old suite/cc-switch V1 entry: exactly type/command/enabled=true."""
+    return (isinstance(entry, dict)
+            and entry.get('type') == 'local'
+            and entry.get('command') == rule.get('command')
+            and entry.get('enabled') is True
+            and set(entry).issubset({'type', 'command', 'enabled'}))
+
+
 def merge_mcp(config, rule):
     if not isinstance(config, dict):
         raise ValueError('opencode config must be a JSON object')
@@ -608,7 +772,11 @@ def merge_mcp(config, rule):
     entry = dict(current or {})
     entry.update(rule)
     servers['agent-memory'] = entry
-    return config
+    removed_v1 = False
+    if is_legacy_v1_mcp(mcp.get('agent-memory'), rule):
+        del mcp['agent-memory']
+        removed_v1 = True
+    return config, removed_v1
 
 
 # ---------------------------------------------------------------------------
@@ -641,6 +809,92 @@ def has_recall_rule(text):
     return has_recall_block(text) or has_equivalent_rule(text)
 
 
+_BLOCK_TEMPLATES = None
+
+
+def block_templates():
+    """Both suite blocks, read from the canonical files 65 also uses."""
+    global _BLOCK_TEMPLATES
+    if _BLOCK_TEMPLATES is None:
+        base = Path(__file__).resolve().parents[1] / 'prompts' / 'blocks'
+        loaded = {}
+        for name in ('suite-memory', 'suite-recall'):
+            path = base / (name + '.md')
+            if not path.is_file():
+                raise ValueError('缺少提示词块模板：' + str(path))
+            text = normalize_newlines(text_of(path)).strip()
+            start, end = '<!-- %s:start -->' % name, '<!-- %s:end -->' % name
+            if (text.count(start) != 1 or text.count(end) != 1
+                    or text.index(end) < text.index(start)):
+                raise ValueError('malformed %s template: %s' % (name, path))
+            loaded[name] = text
+        _BLOCK_TEMPLATES = loaded
+    return _BLOCK_TEMPLATES
+
+
+def has_memory_block(text):
+    return block_templates()['suite-memory'] in normalize_newlines(text)
+
+
+def prompt_missing_blocks(text):
+    """Suite blocks that are absent or stale (empty list = complete)."""
+    missing = []
+    recall = _block_status(text, 'suite-recall')
+    if recall == 'stale':
+        missing.append('suite-recall（内容与套件模板不一致）')
+    elif recall == 'absent' and not has_equivalent_rule(text):
+        missing.append('suite-recall')
+    memory = _block_status(text, 'suite-memory')
+    if memory == 'stale':
+        missing.append('suite-memory（内容与套件模板不一致）')
+    elif memory == 'absent':
+        missing.append('suite-memory')
+    return missing
+
+
+def _block_status(text, name):
+    normalized = normalize_newlines(text)
+    if ('<!-- %s:start -->' % name) not in normalized:
+        return 'absent'
+    return 'ok' if block_templates()[name] in normalized else 'stale'
+
+
+def prompt_block_states(text):
+    """Per-block state: ok / absent / stale."""
+    states = {}
+    recall = _block_status(text, 'suite-recall')
+    if recall == 'absent' and has_equivalent_rule(text):
+        recall = 'ok'
+    states['suite-recall'] = recall
+    states['suite-memory'] = _block_status(text, 'suite-memory')
+    return states
+
+
+def prompt_absent_blocks(states):
+    return [name for name, state in states.items() if state == 'absent']
+
+
+def prompt_stale_blocks(states):
+    return [name for name, state in states.items() if state == 'stale']
+
+
+def prompt_stale_detail(host, stale, where):
+    """A source that exists but is older than the suite template is a SKIP."""
+    return ('%s: %s 的 %s 块内容旧于仓库模板（内容存在，不是缺失）。'
+            '处理：在 cc-switch 中重新导出/合并该宿主提示词后重跑 64；不要手改导出文件。'
+            % (host, where, '、'.join(stale)))
+
+
+def prompt_gap_detail(host, missing, where):
+    """Why a host fails routing, which block is missing, and how to fix it."""
+    return ('%s: %s 缺少 %s 块（从未写入）。原因：该宿主提示词来源未合并套件块，'
+            '统一回忆/设备记忆路由不会注入。补：运行 64 安装（会把两块合并到唯一启用来源并同步导出），'
+            '或运行 65-sync-prompt-blocks.ps1 -Apply；若 cc-switch 来源与导出不一致，'
+            '先在 cc-switch 重新导出再重跑。'
+            % (host, where, '、'.join(missing)))
+
+
+
 def adopt_equivalent_rule(text):
     """Replace the one unmarked equivalent line with the marked block.
 
@@ -662,21 +916,52 @@ def adopt_equivalent_rule(text):
 
 
 def merge_block(text, adopt=False):
-    if text.count(RECALL_START) != text.count(RECALL_END) or text.count(RECALL_START) > 1:
-        raise ValueError('malformed suite-recall markers; preserve and review the prompt manually')
-    if RECALL_START not in text and adopt:
-        # Adoption is explicit: exactly one candidate line, otherwise refuse.
-        return adopt_equivalent_rule(text)
-    if RECALL_START not in text and has_equivalent_rule(text):
-        return text
-    block = block_for(text)
+    """Merge both suite blocks, from the same templates 65 uses.
+
+    The two blocks are canonical under ``assets/prompts/blocks``; 64 and 65 must
+    never grow their own copy. An older unmarked recall rule is kept as-is
+    (no duplicate routing line) but the suite-memory block is still added.
+    """
+    templates = block_templates()
+    newline = '\r\n' if '\r\n' in text else '\n'
+    if adopt and RECALL_START not in text:
+        text = adopt_equivalent_rule(text)
     if RECALL_START in text:
-        start = text.index(RECALL_START)
-        end = text.index(RECALL_END)
-        if end < start:
-            raise ValueError('reversed suite-recall markers')
-        return text[:start] + block + text[end + len(RECALL_END):]
-    return text.rstrip() + ('\r\n\r\n' if '\r\n' in text else '\n\n') + block + ('\r\n' if '\r\n' in text else '\n')
+        text = _replace_block(text, 'suite-recall', templates['suite-recall'].replace('\n', newline))
+    elif has_equivalent_rule(text):
+        pass
+    else:
+        text = _insert_block(text, templates['suite-recall'])
+    if MEMORY_START in text:
+        text = _replace_block(text, 'suite-memory', templates['suite-memory'].replace('\n', newline))
+    else:
+        text = _insert_block(text, templates['suite-memory'],
+                             before=RECALL_START if RECALL_START in text else None)
+    return text
+
+
+def _replace_block(text, name, block):
+    start = '<!-- %s:start -->' % name
+    end = '<!-- %s:end -->' % name
+    if text.count(start) != 1 or text.count(end) != 1:
+        raise ValueError('malformed %s markers; preserve and review the prompt manually' % name)
+    a, b = text.index(start), text.index(end)
+    if b < a:
+        raise ValueError('reversed %s markers' % name)
+    return text[:a] + block + text[b + len(end):]
+
+
+def _insert_block(text, block, before=None):
+    newline = '\r\n' if '\r\n' in text else '\n'
+    block = block.replace('\n', newline)
+    if before and before in text:
+        index = text.index(before)
+        head = text[:index].rstrip()
+        tail = text[index:]
+        return (head + newline + newline + block + newline + newline + tail) if head else block + newline + newline + tail
+    head = text.rstrip()
+    return (head + newline + newline + block + newline) if head else block + newline
+
 
 
 def cc_db(user_root):
@@ -684,7 +969,13 @@ def cc_db(user_root):
 
 
 def plan_prompts(user_root, adopt=False):
-    """Return [(host, db_path, rowid|None, file_path, new_text, old_text)]. Read-only."""
+    """Return (plans, warnings). Read-only.
+
+    A host whose cc-switch source and export disagree, has several enabled
+    sources, or has no export is skipped with an actionable warning; the other
+    hosts still get the blocks. cc-switch is the source of truth: 64 never
+    overwrites one side of a divergent pair.
+    """
     plans = []
     warnings = []
     db = cc_db(user_root)
@@ -701,24 +992,31 @@ def plan_prompts(user_root, adopt=False):
                     warnings.append(host + ': cc-switch 无启用提示词，跳过')
                     continue
                 if len(rows) > 1:
-                    raise ValueError('%s: cc-switch 有 %d 条启用提示词；唯一启用来源才能自动合并'
-                                     % (host, len(rows)))
+                    warnings.append('%s: cc-switch 有 %d 条启用提示词，跳过（只保留一条并重新导出后重跑）'
+                                    % (host, len(rows)))
+                    continue
                 rowid, content = rows[0]
                 if not isinstance(content, str):
-                    raise ValueError(host + ': cc-switch 提示词内容不是字符串')
+                    warnings.append(host + ': cc-switch 提示词内容不是字符串，跳过')
+                    continue
                 path = user_root / rel
                 if not path.is_file():
-                    raise ValueError('%s: cc-switch 有启用来源但导出文件不存在：%s（先在 cc-switch 导出）'
-                                     % (host, path))
+                    warnings.append('%s: cc-switch 有启用来源但导出文件不存在：%s；先在 cc-switch 导出后重跑'
+                                    % (host, path))
+                    continue
                 exported = text_of(path)
                 if normalize_newlines(content).strip() != normalize_newlines(exported).strip():
-                    raise ValueError('%s: cc-switch 来源与导出文件不一致，停止以免覆盖；先由 cc-switch 重新导出'
-                                     % host)
+                    warnings.append('%s: cc-switch 来源与导出文件不一致（以 cc-switch 来源为准），跳过该宿主；'
+                                    '先在 cc-switch 重新导出后重跑' % host)
+                    continue
+                equivalent_only = has_equivalent_rule(content) and RECALL_START not in normalize_newlines(content)
                 updated = merge_block(content, adopt=adopt)
                 if updated == content:
-                    if has_equivalent_rule(content):
+                    if equivalent_only:
                         warnings.append(host + ': 已有等价 memory_search/memory_read/session_id 规则，未重复追加')
                     continue
+                if equivalent_only:
+                    warnings.append(host + ': 已有等价回忆规则，未重复追加 recall 块（仅补 suite-memory）')
                 plans.append((host, db, rowid, path, updated, content))
     else:
         for host, rel in active_hosts(user_root):
@@ -727,11 +1025,14 @@ def plan_prompts(user_root, adopt=False):
                 warnings.append(host + ': 无全局提示词文件，不创建')
                 continue
             current = text_of(path)
+            equivalent_only = has_equivalent_rule(current) and RECALL_START not in normalize_newlines(current)
             updated = merge_block(current, adopt=adopt)
             if updated == current:
-                if has_equivalent_rule(current):
+                if equivalent_only:
                     warnings.append(host + ': 已有等价 memory_search/memory_read/session_id 规则，未重复追加')
                 continue
+            if equivalent_only:
+                warnings.append(host + ': 已有等价回忆规则，未重复追加 recall 块（仅补 suite-memory）')
             plans.append((host, None, None, path, updated, current))
     return plans, warnings
 
@@ -769,7 +1070,7 @@ def check_report(user_root, vault, opencode_root, codex_root, skip_opencode, ski
                  claude_code_root=None, skip_claude_code=False,
                  task_executor=None, ollama_probe=None,
                  local_appdata=None, skill_source=None, skip_skill=False,
-                 skip_dsh=False):
+                 skip_dsh=False, hermes_root=None, skip_hermes=False):
     items = []
 
     def add(item, status, detail):
@@ -777,13 +1078,25 @@ def check_report(user_root, vault, opencode_root, codex_root, skip_opencode, ski
 
     recall = user_root / '.agent-memory' / 'recall.json'
     config = None
+    by_id = {}
     try:
         if not recall.is_file():
             raise ValueError('未找到 recall.json：%s（先运行 64 安装）' % recall)
+        # -HermesRoot is additive like -ClaudeCodeRoot: apply the same norm_path
+        # contract as install() so either separator style compares equal to the
+        # stored root. Empty/None or -SkipHermes keeps the "not provided" meaning.
+        if hermes_root and not skip_hermes:
+            hermes_root = norm_path(hermes_root, 'HermesRoot')
+        else:
+            hermes_root = None
         config = load_config(recall)
         by_id = {source['source_id']: source for source in config['sources']}
-        if 'kb' not in by_id or norm_path(by_id['kb']['root'], 'kb.root') != vault:
-            raise ValueError('recall.json 的 kb 源与 -VaultPath 不一致')
+        if vault:
+            if 'kb' not in by_id or norm_path(by_id['kb']['root'], 'kb.root') != vault:
+                raise ValueError('recall.json 的 kb 源与 -VaultPath 不一致')
+        elif 'kb' in by_id:
+            add('recall-sources', 'WARN',
+                '既有 kb 源保留，未校验（本次未提供 -VaultPath）')
         if not skip_opencode and ('opencode' not in by_id or
                                   norm_path(by_id['opencode']['root'], 'opencode.root') != opencode_root):
             raise ValueError('recall.json 缺少匹配的 opencode 源（或已过时）')
@@ -794,6 +1107,23 @@ def check_report(user_root, vault, opencode_root, codex_root, skip_opencode, ski
                 ('claude_code' not in by_id or
                  norm_path(by_id['claude_code']['root'], 'claude_code.root') != claude_code_root)):
             raise ValueError('recall.json 缺少匹配的 claude_code 源（或已过时）')
+        if (not skip_hermes and hermes_root and
+                ('hermes' not in by_id or
+                 norm_path(by_id['hermes']['root'], 'hermes.root') != hermes_root)):
+            raise ValueError('recall.json 缺少匹配的 hermes 源（或已过时）')
+        # install() refuses a hermes root without state.db, so check must not
+        # trust a stale recall.json either. -SkipHermes keeps the preserved
+        # WARN semantics: skip the existence check together with the match.
+        if not skip_hermes:
+            for source in config['sources']:
+                if source.get('kind') != 'hermes' or not source.get('enabled'):
+                    continue
+                source_root = Path(norm_path(source['root'], 'hermes.root'))
+                if not source_root.is_dir():
+                    raise ValueError('hermes 源的 root 不存在：' + source_root.as_posix())
+                source_db = Path(norm_path(source['db'], 'hermes.db'))
+                if not source_db.is_file():
+                    raise ValueError('hermes 源的 state.db 不存在：' + source_db.as_posix())
         if not skip_dsh:
             dsh_root = dsh_sessions_root(user_root)
             if dsh_root.is_dir():
@@ -815,7 +1145,8 @@ def check_report(user_root, vault, opencode_root, codex_root, skip_opencode, ski
                 'recall.json 仍为 v1：仅内存归一（domain=default、无 telemetry）；'
                 '文件未回写，显式迁移请运行 install --migrate-v1')
         preserved = [sid for sid, skip in (('opencode', skip_opencode), ('codex', skip_codex),
-                                          ('claude_code', skip_claude_code), ('dsh', skip_dsh))
+                                          ('claude_code', skip_claude_code), ('dsh', skip_dsh),
+                                          ('hermes', skip_hermes))
                      if skip and sid in by_id and by_id[sid].get('enabled')]
         if preserved:
             add('recall-sources', 'WARN', '保留但未校验：' + ','.join(preserved)
@@ -841,52 +1172,83 @@ def check_report(user_root, vault, opencode_root, codex_root, skip_opencode, ski
 
     try:
         db = cc_db(user_root)
+        failures, skips, passes = [], [], []
         if db.is_file():
-            checked = 0
             with closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True)) as conn:
                 for host, rel in active_hosts(user_root):
                     rows = conn.execute('SELECT content FROM prompts WHERE app_type=? AND enabled=1',
                                         (host,)).fetchall()
                     if not rows:
+                        skips.append(host + ': cc-switch 无启用提示词（该宿主未被管理器接管）')
                         continue
-                    checked += 1
                     if len(rows) > 1:
-                        raise ValueError(host + ': cc-switch 有多条启用来源')
+                        skips.append('%s: cc-switch 有 %d 条启用来源；在 cc-switch 只保留一条并重新导出'
+                                     % (host, len(rows)))
+                        continue
+                    content = rows[0][0] or ''
                     path = user_root / rel
                     if not path.is_file():
-                        raise ValueError(host + ': 导出文件不存在')
-                    if not has_recall_rule(rows[0][0] or ''):
-                        raise ValueError(host + ': 启用来源缺少统一回忆规则')
-                    if normalize_newlines(rows[0][0] or '').strip() != normalize_newlines(text_of(path)).strip():
-                        raise ValueError(host + ': 来源与导出文件不一致')
-            if checked == 0:
-                add('prompt-route', 'SKIP', 'cc-switch 无启用提示词；未修改')
-            else:
-                add('prompt-route', 'PASS', 'cc-switch 启用来源与导出逐字一致')
+                        skips.append('%s: cc-switch 有启用来源但导出文件不存在（%s）；在 cc-switch 导出后重跑'
+                                     % (host, rel))
+                        continue
+                    if normalize_newlines(content).strip() != normalize_newlines(text_of(path)).strip():
+                        skips.append('%s: cc-switch 来源与导出文件不一致（判定依据：enabled=1 行内容 vs 导出文件；'
+                                     '以 cc-switch 来源为准，导出视为过期）；跳过该宿主，先在 cc-switch 重新导出'
+                                     % host)
+                        continue
+                    states = prompt_block_states(content)
+                    absent = prompt_absent_blocks(states)
+                    stale = prompt_stale_blocks(states)
+                    if absent:
+                        failures.append(prompt_gap_detail(host, absent, 'cc-switch 启用来源'))
+                        continue
+                    if stale:
+                        skips.append(prompt_stale_detail(host, stale, 'cc-switch 启用来源'))
+                        continue
+                    passes.append(host)
         else:
-            present = [host for host, rel in active_hosts(user_root) if (user_root / rel).is_file()]
-            if not present:
-                add('prompt-route', 'SKIP', '无 cc-switch 且无既有全局提示词；未创建')
-            else:
-                missing = [host for host, rel in active_hosts(user_root)
-                           if (user_root / rel).is_file() and not has_recall_rule(text_of(user_root / rel))]
-                if missing:
-                    raise ValueError('既有全局提示词缺少统一回忆规则：' + ', '.join(missing))
-                unmarked = [host for host, rel in active_hosts(user_root)
-                            if (user_root / rel).is_file() and not has_recall_block(text_of(user_root / rel))]
-                detail = '既有全局提示词：' + ', '.join(present)
-                if unmarked:
-                    detail += '（等价规则未带标记：' + ', '.join(unmarked) + '）'
-                add('prompt-route', 'PASS', detail)
+            for host, rel in active_hosts(user_root):
+                path = user_root / rel
+                if not path.is_file():
+                    continue
+                states = prompt_block_states(text_of(path))
+                absent = prompt_absent_blocks(states)
+                stale = prompt_stale_blocks(states)
+                if absent:
+                    failures.append(prompt_gap_detail(host, absent, '全局提示词'))
+                elif stale:
+                    skips.append(prompt_stale_detail(host, stale, '全局提示词'))
+                else:
+                    passes.append(host)
+        if failures:
+            detail = '；'.join(failures)
+            if skips:
+                detail += '；另：' + '；'.join(skips)
+            add('prompt-route', 'FAIL', detail)
+        elif skips:
+            detail = '；'.join(skips)
+            if passes:
+                detail += '；已通过：' + ','.join(passes)
+            add('prompt-route', 'SKIP', detail)
+        elif passes:
+            add('prompt-route', 'PASS', '两个套件块齐备且来源与导出一致：' + ','.join(passes))
+        else:
+            add('prompt-route', 'SKIP', '无 cc-switch 且无既有全局提示词；未创建')
     except (ValueError, sqlite3.Error, OSError) as err:
-        add('prompt-route', 'FAIL', str(err))
+        add('prompt-route', 'FAIL',
+            '统一回忆路由检查失败：%s；先确认 cc-switch 与提示词文件可读，再重跑 64 -CheckOnly' % err)
 
-    ask = Path(vault) / '.meta' / 'scripts' / 'ask.py'
-    if ask.is_file():
-        add('kb-harness', 'PASS', str(ask))
+    if vault:
+        ask = Path(vault) / '.meta' / 'scripts' / 'ask.py'
+        if ask.is_file():
+            add('kb-harness', 'PASS', str(ask))
+        else:
+            add('kb-harness', 'WARN', '知识库未初始化（缺 .meta/scripts/ask.py）；KB 源会返回降级状态，'
+                                       '先按 init-kb-harness 初始化')
     else:
-        add('kb-harness', 'WARN', '知识库未初始化（缺 .meta/scripts/ask.py）；KB 源会返回降级状态，'
-                                   '先按 init-kb-harness 初始化')
+        add('kb-harness', 'SKIP',
+            '既有 kb 源保留；未提供 -VaultPath，未验证 ask.py' if 'kb' in by_id
+            else '未提供 -VaultPath；未配置 kb 源')
 
     items.append(embedding_report(config, probe=ollama_probe))
     items.append(schedule_report(user_root, executor=task_executor))
@@ -1084,17 +1446,16 @@ def _task_xml(spec):
     user = spec.get('user') or ''
     principal = ('<UserId>%s</UserId>' % _xml(user)) if user else ''
     trigger_user = ('<UserId>%s</UserId>' % _xml(user)) if user else ''
-    # A logon trigger only starts repeating at the next logon; the time trigger
-    # (from registration, repeating indefinitely) covers the current session.
+    # LogonTrigger 不带 Repetition：周期由 TimeTrigger 独占。早先给两个触发器都配
+    # PT30M Repetition，会在登录后叠加成 ~96 次/天的重复排队（IgnoreNew 只防同刻并发，
+    # 防不了两套间隔的交错），日志与锁文件都被无意义的重复轮次搅浑。
     start = spec.get('start_boundary') or datetime.datetime.now().replace(microsecond=0).isoformat()
     return (
         '<?xml version="1.0" encoding="UTF-16"?>\n'
         '<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">\n'
         '  <RegistrationInfo><Description>agent-memory live index refresh</Description>'
         '<URI>\\%s</URI></RegistrationInfo>\n'
-        '  <Triggers><LogonTrigger><Enabled>true</Enabled>%s'
-        '<Repetition><Interval>PT%dM</Interval><StopAtDurationEnd>false</StopAtDurationEnd>'
-        '</Repetition></LogonTrigger>'
+        '  <Triggers><LogonTrigger><Enabled>true</Enabled>%s</LogonTrigger>'
         '<TimeTrigger><Enabled>true</Enabled><StartBoundary>%s</StartBoundary>'
         '<Repetition><Interval>PT%dM</Interval><StopAtDurationEnd>false</StopAtDurationEnd>'
         '</Repetition></TimeTrigger></Triggers>\n'
@@ -1108,11 +1469,13 @@ def _task_xml(spec):
         '<AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled>'
         '<Hidden>false</Hidden><RunOnlyIfIdle>false</RunOnlyIfIdle>'
         '<WakeToRun>false</WakeToRun><ExecutionTimeLimit>PT2H</ExecutionTimeLimit>'
-        '<Priority>7</Priority></Settings>\n'
+        # Priority 4 = Normal（7 = BelowNormal 会把 45 分钟的重建拖到 70+ 分钟，
+        # 撞上 PT2H 的 ExecutionTimeLimit 在 SQLite 事务中间被强杀）。
+        '<Priority>4</Priority></Settings>\n'
         '  <Actions Context="Author"><Exec><Command>%s</Command>'
         '<Arguments>//B //NoLogo &quot;%s&quot;</Arguments></Exec></Actions>\n'
         '</Task>\n'
-    ) % (spec['name'], trigger_user, spec['interval_minutes'], _xml(start),
+    ) % (spec['name'], trigger_user, _xml(start),
          spec['interval_minutes'], principal,
          _xml(spec['command']), _xml(spec['launcher_vbs']))
 
@@ -1155,7 +1518,7 @@ _CAPTURE_PHASE = '''        # Scheduled capture first (metadata only below; neve
             $capture.next_due_at = $captureNextDue.UtcDateTime.ToString('yyyy-MM-ddTHH:mm:ssZ')
             $capture.finished_at = (& $finished)
         } else {
-            $capStdout = (& $exe capture-all --config $cfg --skip-if-locked --background 2>$null | Out-String)
+            $capStdout = Invoke-AmCli ('capture-all --config "' + $cfg + '" --skip-if-locked --background')
             $capCode = $LASTEXITCODE
             $capFinished = (& $finished)
             $capture.exit_code = $capCode
@@ -1227,7 +1590,7 @@ if ($payload.skipped -or $payload.error) {
         }
         try {
             $gateState = Join-Path $logDir 'gate-grounding.json'
-            $gateOut = (& $exe gate --job grounding --state $gateState --idle-minutes @GATE_IDLE_MINUTES@ --max-defer-hours @GATE_MAX_DEFER_HOURS@ 2>$null | Out-String)
+            $gateOut = Invoke-AmCli ('gate --job grounding --state "' + $gateState + '" --idle-minutes @GATE_IDLE_MINUTES@ --max-defer-hours @GATE_MAX_DEFER_HOURS@')
             $gateParsed = $gateOut | ConvertFrom-Json -ErrorAction Stop
             $gate.action = "$($gateParsed.action)"
             $gate.blocked = [bool]$gateParsed.blocked
@@ -1259,11 +1622,11 @@ if ($payload.skipped -or $payload.error) {
         } catch {
             $kbRoot = $null
         }
-        $groundingArgs = @('audit-grounding')
-        if ($kbRoot) { $groundingArgs += @('--kb-summaries', $kbRoot) }
-        $groundingArgs += @('--conflicts', '--config', $cfg, '--out', $groundingPath, '--background')
+        $groundingArgLine = 'audit-grounding'
+        if ($kbRoot) { $groundingArgLine += ' --kb-summaries "' + $kbRoot + '"' }
+        $groundingArgLine += ' --conflicts --config "' + $cfg + '" --out "' + $groundingPath + '" --background'
         $groundingStarted = Get-Date
-        $groundingOut = (& $exe @groundingArgs 2>$null | Out-String)
+        $groundingOut = Invoke-AmCli $groundingArgLine
         $groundingCode = $LASTEXITCODE
         $grounding.exit_code = $groundingCode
         $grounding.duration_ms = [int]((Get-Date) - $groundingStarted).TotalMilliseconds
@@ -1279,6 +1642,14 @@ if ($payload.skipped -or $payload.error) {
                 }
             } catch { }
         }
+        # cost 的权威落点在 --out 报告里；stdout 不一定携带（此前历史里 grounding
+        # elapsed_ms 恒为 null 的遥测盲区根因）。报告里有就覆盖 stdout 的值。
+        try {
+            $groundingReport = ConvertFrom-Json ([System.IO.File]::ReadAllText($groundingPath, [System.Text.Encoding]::UTF8))
+            if ($null -ne $groundingReport.cost) {
+                $grounding.cost = [ordered]@{ elapsed_ms = $groundingReport.cost.elapsed_ms; read_bytes = $groundingReport.cost.read_bytes; write_bytes = $groundingReport.cost.write_bytes; read_ops = $groundingReport.cost.read_ops; cost_unavailable = $groundingReport.cost.cost_unavailable }
+            }
+        } catch { }
         }
     }
 }
@@ -1328,28 +1699,29 @@ try {
     }
     $historyLine = ($historyEntry | ConvertTo-Json -Depth 6 -Compress)
     $historyEncoding = New-Object System.Text.UTF8Encoding($false)
-    $historyLines = @()
-    if (Test-Path -LiteralPath $historyPath -PathType Leaf) {
-        $historyLines = @([IO.File]::ReadAllLines($historyPath, [Text.Encoding]::UTF8) | Where-Object { $_.Trim() })
-    }
+    # 追加 + 按行裁剪：List[string].Add 均摊 O(1)，不再用 $array += 在每轮重建
+    # 1 千+ 行的 JSONL 时付出 O(N²) 的数组重分配。
+    $historyKept = New-Object System.Collections.Generic.List[string]
     $historyCutoff = (Get-Date).ToUniversalTime().AddDays(-14)
-    $historyKept = @()
-    foreach ($historyOld in $historyLines) {
-        $historyKeep = $true
-        try {
-            $historyParsed = $historyOld | ConvertFrom-Json -ErrorAction Stop
-            if ($historyParsed.finished_at) {
-                $historyAt = [DateTimeOffset]::Parse([string]$historyParsed.finished_at, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal)
-                if ($historyAt.UtcDateTime -lt $historyCutoff) { $historyKeep = $false }
+    if (Test-Path -LiteralPath $historyPath -PathType Leaf) {
+        foreach ($historyOld in @([IO.File]::ReadAllLines($historyPath, [Text.Encoding]::UTF8))) {
+            if (-not $historyOld.Trim()) { continue }
+            $historyKeep = $true
+            try {
+                $historyParsed = $historyOld | ConvertFrom-Json -ErrorAction Stop
+                if ($historyParsed.finished_at) {
+                    $historyAt = [DateTimeOffset]::Parse([string]$historyParsed.finished_at, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal)
+                    if ($historyAt.UtcDateTime -lt $historyCutoff) { $historyKeep = $false }
+                }
+            } catch {
+                # A line whose age cannot be read is a torn write: drop it instead
+                # of keeping it forever (it would only be counted as corrupt later).
+                $historyKeep = $false
             }
-        } catch {
-            # A line whose age cannot be read is a torn write: drop it instead
-            # of keeping it forever (it would only be counted as corrupt later).
-            $historyKeep = $false
+            if ($historyKeep) { $historyKept.Add($historyOld) }
         }
-        if ($historyKeep) { $historyKept += $historyOld }
     }
-    $historyKept += $historyLine
+    $historyKept.Add($historyLine)
     # Whole-line atomic replace: readers (AM-REFRESH-COST, -CheckOnly) never see
     # a half-written file, and a crash mid-write leaves the previous file whole.
     $historyTemp = Join-Path $logDir ('refresh-history.jsonl.tmp-' + $PID)
@@ -1368,7 +1740,16 @@ $cfg = Join-Path $amRoot 'recall.json'
 $logDir = Join-Path $amRoot 'logs'
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 $logPath = Join-Path $logDir 'index-last.json'
+# stderr 保留到日志文件（排障线索）；stdout 只剩 CLI 的纯 JSON 报告。
+$stderrLog = Join-Path $logDir 'refresh-stderr.log'
 $started = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+try {{ [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 }} catch {{ }}
+# CLI 统一经 cmd /c：2>> 直连原生命令在 PS 5.1 会把 stderr 包成 NativeCommandError
+# 记录（日志混入包装头、还向控制台漏报错），cmd /c 只见纯文本且透传退出码。
+function Invoke-AmCli {{
+    param([string]$ArgLine)
+    return (& cmd /c ('"{{0}}" {{1}} 2>>"{{2}}"' -f $exe, $ArgLine, $stderrLog) | Out-String)
+}}
 $mutex = New-Object System.Threading.Mutex($false, 'Local\\agent-memory-index')
 $acquired = $false
 try {{
@@ -1377,7 +1758,7 @@ try {{
     }} elseif (-not (Test-Path -LiteralPath $exe -PathType Leaf) -or -not (Test-Path -LiteralPath $cfg -PathType Leaf)) {{
         $payload = [ordered]@{{ ok = $false; started_at = $started; finished_at = (& $finished); exit_code = 2; error = 'agent-memory.exe or recall.json is missing'{capture_key} }}
     }} else {{
-{phase}        $stdout = (& $exe index --config $cfg --background 2>$null | Out-String)
+{phase}        $stdout = Invoke-AmCli ('index --config "' + $cfg + '" --background')
         $code = $LASTEXITCODE
         try {{
             $parsed = $stdout | ConvertFrom-Json -ErrorAction Stop
@@ -1398,13 +1779,20 @@ try {{
             $payload = [ordered]@{{ ok = $false; started_at = $started; finished_at = (& $finished); exit_code = $code; error = 'index did not return JSON'{capture_key} }}
         }}
     }}
+    # Mutex 覆盖完整轮次：grounding、refresh-history.jsonl 与 index-last.json 的
+    # 读写都在持锁区间内（此前在释放锁之后跑，重叠轮次会在三个文件上互踩）。
+    if ($acquired) {{
+{grounding_phase}{history_phase}    }}
+    # index-last.json 原子写：先落临时文件再 Move，读到半份报告的读者不存在。
+    $logTemp = Join-Path $logDir ('index-last.json.tmp-' + $PID)
+    [IO.File]::WriteAllText($logTemp, (($payload | ConvertTo-Json -Depth 8) + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+    Move-Item -LiteralPath $logTemp -Destination $logPath -Force
 }} finally {{
     if ($acquired) {{
         try {{ $mutex.ReleaseMutex() }} catch {{ }}
     }}
     $mutex.Dispose()
 }}
-{grounding_phase}{history_phase}[System.IO.File]::WriteAllText($logPath, (($payload | ConvertTo-Json -Depth 8) + "`n"), (New-Object System.Text.UTF8Encoding($false)))
 exit 0
 """
 
@@ -1488,6 +1876,14 @@ def index_schedule_spec(user_root, interval_minutes=SCHEDULE_DEFAULT_MINUTES):
                 arguments=['//B', '//NoLogo', str(scripts / 'index-refresh.vbs')])
 
 
+class ScheduleRegistrationError(ValueError):
+    """schtasks refused the task; the retained XML allows an elevated retry."""
+
+    def __init__(self, message, xml=None):
+        ValueError.__init__(self, message)
+        self.xml = xml
+
+
 class WindowsTaskExecutor:
     """Thin, injectable Scheduled Task adapter (current user, least privilege)."""
 
@@ -1531,17 +1927,17 @@ class WindowsTaskExecutor:
         xml_path = Path(spec['launcher_ps1']).with_name('index-task.xml')
         xml_path.parent.mkdir(parents=True, exist_ok=True)
         xml_path.write_bytes(b'\xff\xfe' + _task_xml(spec).encode('utf-16-le'))
-        try:
-            result = self._run([self.schtasks, '/Create', '/TN', spec['name'],
-                                '/XML', str(xml_path), '/F'])
-        finally:
-            try:
-                xml_path.unlink()
-            except OSError:
-                pass
+        result = self._run([self.schtasks, '/Create', '/TN', spec['name'],
+                            '/XML', str(xml_path), '/F'])
         if result.returncode != 0:
-            raise ValueError('注册计划任务失败（exit %d）：%s'
-                             % (result.returncode, (result.stderr or result.stdout).strip()))
+            detail = (result.stderr or result.stdout).strip()
+            raise ScheduleRegistrationError(
+                '注册计划任务失败（exit %d）：%s；任务 XML 已保留：%s'
+                % (result.returncode, detail, xml_path), xml=str(xml_path))
+        try:
+            xml_path.unlink()
+        except OSError:
+            pass
 
     def remove(self, name):
         result = self._run([self.schtasks, '/Delete', '/TN', name, '/F'])
@@ -1794,10 +2190,14 @@ def install(user_root, vault, opencode_root, codex_root, skip_opencode, skip_cod
             skip_skill=False, register_mcp=False, adopt_recall_block=False,
             skip_dsh=False, grounding_daily=False, skip_grounding_daily=False,
             capture_interval_hours=DEFAULT_CAPTURE_INTERVAL_HOURS,
-            docs_root=None, docs_exclude=None, device_root=None, skip_device=False):
-    vault = norm_path(vault, 'VaultPath')
-    if not Path(vault).is_dir():
-        raise ValueError('VaultPath 不是现有目录：' + vault)
+            docs_root=None, docs_exclude=None, device_root=None, skip_device=False,
+            hermes_root=None, skip_hermes=False):
+    if vault:
+        vault = norm_path(vault, 'VaultPath')
+        if not Path(vault).is_dir():
+            raise ValueError('VaultPath 不是现有目录：' + vault)
+    else:
+        vault = None
     roots = {}
     for name, value, skip in (('OpenCodeRoot', opencode_root, skip_opencode),
                               ('CodexRoot', codex_root, skip_codex)):
@@ -1818,6 +2218,16 @@ def install(user_root, vault, opencode_root, codex_root, skip_opencode, skip_cod
             raise ValueError('ClaudeCodeRoot 不是现有目录：' + claude_code_root)
     else:
         claude_code_root = None
+    # Hermes is additive like Claude Code: no explicit root, no source, no
+    # discovery. state.db must exist (the provider opens it read-only).
+    if hermes_root and not skip_hermes:
+        hermes_root = norm_path(hermes_root, 'HermesRoot')
+        if not Path(hermes_root).is_dir():
+            raise ValueError('HermesRoot 不是现有目录：' + hermes_root)
+        if not (Path(hermes_root) / 'state.db').is_file():
+            raise ValueError('HermesRoot 下没有 state.db：' + hermes_root)
+    else:
+        hermes_root = None
     # DSH is additive like Claude Code: without <UserRoot>/.dsh/sessions the
     # source is simply not added (no discovery, no error).
     dsh_root = None
@@ -1906,7 +2316,7 @@ def install(user_root, vault, opencode_root, codex_root, skip_opencode, skip_cod
             desired_sources(vault, opencode_root, codex_root, archive_root, claude_code_root,
                             archive_capture_only, dsh_root,
                             docs_root=docs_root, docs_exclude=docs_exclude,
-                            device_root=device_root),
+                            device_root=device_root, hermes_root=hermes_root),
             python_exe, python_explicit, cache_root=cache_root,
             embedding_overrides=embedding_overrides, skip_embedding=skip_embedding)
         existing_device = [source for source in (existing or {}).get('sources', [])
@@ -1946,7 +2356,7 @@ def install(user_root, vault, opencode_root, codex_root, skip_opencode, skip_cod
         oc_obj = {}
     rule = mcp_entry(str(user_root / '.agent-memory' / 'bin' / 'agent-memory.exe'), str(recall_path))
     before = json.dumps(oc_obj, sort_keys=True, ensure_ascii=False)
-    oc_obj = merge_mcp(oc_obj, rule)
+    oc_obj, oc_v1_removed = merge_mcp(oc_obj, rule)
     oc_changed = json.dumps(oc_obj, sort_keys=True, ensure_ascii=False) != before
 
     plans, warnings = plan_prompts(user_root, adopt=adopt_recall_block)
@@ -1977,6 +2387,10 @@ def install(user_root, vault, opencode_root, codex_root, skip_opencode, skip_cod
     else:
         items.append(dict(item='mcp-registration', status='PASS',
                           detail=str(oc_path) + '（已注册，未改写）'))
+    if oc_v1_removed:
+        items.append(dict(item='mcp-migration', status='PASS',
+                          detail='已删除旧顶层 mcp.agent-memory（仅 type/command/enabled 与旧套件形态完全一致）；'
+                                 '一次性迁移完成'))
     if plans:
         apply_prompts(user_root, plans)
         hosts = ','.join(plan[0] for plan in plans)
@@ -2021,7 +2435,23 @@ def install(user_root, vault, opencode_root, codex_root, skip_opencode, skip_cod
                               detail='已注册 %s（登录时 + 每 %d 分钟；日志 %s；%s）'
                                      % (spec['name'], spec['interval_minutes'], spec['log'],
                                         stages)))
-        except (OSError, ValueError, subprocess.SubprocessError) as err:
+        except ScheduleRegistrationError as err:
+            scripts = user_root / '.agent-memory' / 'scripts'
+            xml = err.xml or str(scripts / 'index-task.xml')
+            items.append(dict(item='index-schedule', status='WARN',
+                              detail=('计划任务未注册（可选，不阻断检索与其它宿主）：%s。'
+                                      '提权补装：以管理员身份打开 PowerShell，执行 '
+                                      'schtasks /Create /TN %s /XML "%s" /F；'
+                                      '或不用计划任务：登录后手动运行 wscript //B //NoLogo "%s"'
+                                      '（检索照常，只是不会定时刷新）'
+                                      % (err, SCHEDULE_NAME, xml, scripts / 'index-refresh.vbs'))))
+        except (OSError, subprocess.SubprocessError) as err:
+            scripts = user_root / '.agent-memory' / 'scripts'
+            items.append(dict(item='index-schedule', status='WARN',
+                              detail=('计划任务未写入（可选，不阻断检索与其它宿主）：%s；'
+                                      '用管理员 PowerShell 重跑 64 -IndexSchedule，'
+                                      '或登录后手动运行 %s' % (err, scripts / 'index-refresh.ps1'))))
+        except ValueError as err:
             items.append(dict(item='index-schedule', status='FAIL', detail=str(err)))
         if capture_schedule and not capture_enabled:
             items.append(dict(item='capture-schedule', status='FAIL',
@@ -2040,7 +2470,8 @@ def install(user_root, vault, opencode_root, codex_root, skip_opencode, skip_cod
                         claude_code_root, skip_claude_code or preserve_v1,
                         task_executor=task_executor, ollama_probe=ollama_probe,
                         local_appdata=local_appdata, skill_source=skill_source,
-                        skip_skill=skip_skill, skip_dsh=skip_dsh or preserve_v1)
+                        skip_skill=skip_skill, skip_dsh=skip_dsh or preserve_v1,
+                        hermes_root=hermes_root, skip_hermes=skip_hermes or preserve_v1)
     summary = {'recall-config', 'mcp-registration', 'prompt-route',
                'index-schedule', 'index-build'}
     already = lambda name: (name.startswith('skill-') or name.startswith('mcp-'))
@@ -2056,17 +2487,22 @@ def install(user_root, vault, opencode_root, codex_root, skip_opencode, skip_cod
 def check(user_root, vault, opencode_root, codex_root, skip_opencode, skip_codex,
           smoke=False, query='agent-memory', claude_code_root=None, skip_claude_code=False,
           task_executor=None, ollama_probe=None, local_appdata=None, skill_source=None,
-          skip_skill=False, skip_dsh=False):
-    vault = norm_path(vault, 'VaultPath')
+          skip_skill=False, skip_dsh=False, hermes_root=None, skip_hermes=False):
+    vault = norm_path(vault, 'VaultPath') if vault else None
     opencode_root = None if skip_opencode else norm_path(opencode_root, 'OpenCodeRoot')
     codex_root = None if skip_codex else norm_path(codex_root, 'CodexRoot')
     claude_code_root = (None if skip_claude_code or not claude_code_root
                         else norm_path(claude_code_root, 'ClaudeCodeRoot'))
+    if hermes_root and not skip_hermes:
+        hermes_root = norm_path(hermes_root, 'HermesRoot')
+    else:
+        hermes_root = None
     items = check_report(user_root, vault, opencode_root, codex_root, skip_opencode, skip_codex,
                          claude_code_root, skip_claude_code,
                          task_executor=task_executor, ollama_probe=ollama_probe,
                          local_appdata=local_appdata, skill_source=skill_source,
-                         skip_skill=skip_skill, skip_dsh=skip_dsh)
+                         skip_skill=skip_skill, skip_dsh=skip_dsh,
+                         hermes_root=hermes_root, skip_hermes=skip_hermes)
     if smoke:
         items.append(smoke_report(user_root, query))
     items.append(refresh_cost_report(user_root))
@@ -2087,6 +2523,7 @@ def main(argv=None):
     parser.add_argument('--opencode-root')
     parser.add_argument('--codex-root')
     parser.add_argument('--claude-code-root')
+    parser.add_argument('--hermes-root')
     parser.add_argument('--archive-root')
     parser.add_argument('--docs-root')
     parser.add_argument('--docs-exclude', action='append')
@@ -2096,6 +2533,7 @@ def main(argv=None):
     parser.add_argument('--skip-opencode', action='store_true')
     parser.add_argument('--skip-codex', action='store_true')
     parser.add_argument('--skip-claude-code', action='store_true')
+    parser.add_argument('--skip-hermes', action='store_true')
     parser.add_argument('--skip-dsh', action='store_true')
     parser.add_argument('--python-exe')
     parser.add_argument('--python-exe-explicit', action='store_true')
@@ -2142,8 +2580,6 @@ def main(argv=None):
                 args.skill_source or skill_onboarding.DEFAULT_SOURCE, root,
                 args.local_appdata)
         else:
-            if not args.vault:
-                raise ValueError('VaultPath 是必填参数')
             skill_source = args.skill_source or str(skill_onboarding.DEFAULT_SOURCE)
             if args.action == 'install':
                 if not args.python_exe:
@@ -2172,7 +2608,8 @@ def main(argv=None):
                                 skip_dsh=args.skip_dsh,
                                 grounding_daily=args.grounding_daily,
                                 skip_grounding_daily=args.skip_grounding_daily,
-                                capture_interval_hours=args.capture_interval_hours)
+                                capture_interval_hours=args.capture_interval_hours,
+                                hermes_root=args.hermes_root, skip_hermes=args.skip_hermes)
             else:
                 items = check(root, args.vault, args.opencode_root, args.codex_root,
                               args.skip_opencode, args.skip_codex, args.smoke, args.query,
@@ -2180,7 +2617,8 @@ def main(argv=None):
                               local_appdata=args.local_appdata,
                               skill_source=skill_source,
                               skip_skill=args.skip_skill,
-                              skip_dsh=args.skip_dsh)
+                              skip_dsh=args.skip_dsh,
+                              hermes_root=args.hermes_root, skip_hermes=args.skip_hermes)
     except (ValueError, OSError, sqlite3.Error) as err:
         items = [dict(item='recall-onboarding', status='FAIL', detail=str(err))]
     print(json.dumps(items, ensure_ascii=False))

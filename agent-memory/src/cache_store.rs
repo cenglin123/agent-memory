@@ -39,6 +39,224 @@ fn component_is_safe(component: &str) -> bool {
         && !component.contains(':')
 }
 
+/// Verify every intermediate directory from `root` down through the
+/// *directory* components (all of `components` except the final file name)
+/// is a real directory, never a symlink/reparse point — including `root`
+/// itself (`FIN-F03`). An aliased component would rename the write onto a
+/// host file. A missing directory is accepted: `create_dir_all` creates it
+/// through the same checked component list, never through a link.
+fn verify_components_are_real_dirs(
+    root: &Path,
+    components: &[&str],
+) -> Result<(), CacheWriteError> {
+    // Ancestors above `cache_root` are checked too: a link there aliases the
+    // whole tree outside the component list below (`FIN-F03`; the same rule the
+    // index lock applies to its roots).
+    if let Err(alias) = crate::index_lock::verify_no_link_components(root) {
+        return Err(CacheWriteError::UnsafeComponent(alias));
+    }
+    for component in components.iter().take(components.len().saturating_sub(1)) {
+        if !component_is_safe(component) {
+            return Err(CacheWriteError::UnsafeComponent((*component).to_string()));
+        }
+    }
+    let mut path = root.to_path_buf();
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if crate::recall::port::reader::is_link_or_reparse(&meta) || !meta.is_dir() {
+                return Err(CacheWriteError::Io(format!(
+                    "cache root is not a real directory: {}",
+                    path.display()
+                )));
+            }
+        }
+        // Not created yet: `create_dir_all` below builds the tree.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(CacheWriteError::Io(format!("{}: {error}", path.display()))),
+    }
+    for component in components.iter().take(components.len().saturating_sub(1)) {
+        path.push(component);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if crate::recall::port::reader::is_link_or_reparse(&meta) || !meta.is_dir() {
+                    return Err(CacheWriteError::Io(format!(
+                        "cache path component is not a real directory: {}",
+                        path.display()
+                    )));
+                }
+            }
+            // Not created yet: `create_dir_all` below builds it from the
+            // same checked components.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(CacheWriteError::Io(format!("{}: {error}", path.display())));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Outcome of verifying a cache directory or file stays inside `cache_root`
+/// without traversing symlinks/reparse points (`FIN-F03`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheContainmentError {
+    NotFound,
+    OwnershipViolation(&'static str),
+    Unreadable(&'static str),
+}
+
+/// Strict containment test on canonical paths: `path` must resolve **under**
+/// `root` (at least one extra component), so `/cache-x` is not inside
+/// `/cache` and the root itself is not inside either.
+pub fn contained_path_is_inside(path: &Path, root: &Path) -> bool {
+    path.starts_with(root) && path.components().count() > root.components().count()
+}
+
+/// Walk `cache_root/<components…>` rejecting a symlink or reparse point on ANY
+/// component from `cache_root` down, including the root itself (`FIN-F03`). A
+/// missing directory is accepted (the writer creates it); when every component
+/// exists, the leaf must also canonicalize inside the canonical root.
+pub fn verify_contained_dir(
+    cache_root: &Path,
+    components: &[&str],
+) -> Result<(), CacheContainmentError> {
+    // Ancestors above `cache_root` are checked too: a link there aliases the
+    // whole tree, so the canonical comparison below could bless a path that
+    // only resolves inside the root through that link (`FIN-F03`).
+    if crate::index_lock::verify_no_link_components(cache_root).is_err() {
+        return Err(CacheContainmentError::OwnershipViolation(
+            "cache_root_alias_refused",
+        ));
+    }
+    let mut exists = true;
+    let mut path = cache_root.to_path_buf();
+    for component in std::iter::once("").chain(components.iter().copied()) {
+        if !component.is_empty() {
+            if !component_is_safe(component) {
+                return Err(CacheContainmentError::OwnershipViolation(
+                    "index_dir_symlink_refused",
+                ));
+            }
+            path.push(component);
+        }
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if crate::recall::port::reader::is_link_or_reparse(&meta) || !meta.is_dir() {
+                    return Err(CacheContainmentError::OwnershipViolation(
+                        "index_dir_symlink_refused",
+                    ));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                exists = false;
+            }
+            Err(_) => return Err(CacheContainmentError::Unreadable("index_dir_unreadable")),
+        }
+    }
+    if exists {
+        let canonical_root = std::fs::canonicalize(cache_root)
+            .map_err(|_| CacheContainmentError::Unreadable("index_dir_unreadable"))?;
+        let canonical_leaf = std::fs::canonicalize(&path)
+            .map_err(|_| CacheContainmentError::Unreadable("index_dir_unreadable"))?;
+        if !contained_path_is_inside(&canonical_leaf, &canonical_root) {
+            return Err(CacheContainmentError::OwnershipViolation(
+                "index_dir_escapes_root",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Verify `path` is a real (never a link/reparse point) regular file resolving
+/// strictly inside the canonical `cache_root` (`FIN-F03`).
+pub fn verify_contained_file(path: &Path, cache_root: &Path) -> Result<(), CacheContainmentError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if crate::recall::port::reader::is_link_or_reparse(&meta) || !meta.is_file() {
+                return Err(CacheContainmentError::OwnershipViolation(
+                    "index_symlink_refused",
+                ));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(CacheContainmentError::NotFound)
+        }
+        Err(_) => return Err(CacheContainmentError::Unreadable("index_unreadable")),
+    }
+    let canonical_file = std::fs::canonicalize(path)
+        .map_err(|_| CacheContainmentError::Unreadable("index_unreadable"))?;
+    let canonical_root = std::fs::canonicalize(cache_root)
+        .map_err(|_| CacheContainmentError::Unreadable("index_dir_unreadable"))?;
+    if !contained_path_is_inside(&canonical_file, &canonical_root) {
+        return Err(CacheContainmentError::OwnershipViolation(
+            "index_outside_cache_root",
+        ));
+    }
+    Ok(())
+}
+
+/// Verify the ACTUAL OS handle opened by SQLite on `conn` belongs to a
+/// non-reparse regular file strictly inside `cache_root` BEFORE enabling
+/// `PRAGMA mmap_size` (`FIN-F03` / `V-12` / `INV-R2`).
+pub fn verify_sqlite_connection_contained(
+    conn: &rusqlite::Connection,
+    cache_root: &Path,
+    expected_path: &Path,
+) -> Result<(), CacheContainmentError> {
+    verify_contained_file(expected_path, cache_root)?;
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStringExt;
+        #[link(name = "kernel32")]
+        #[allow(clashing_extern_declarations)]
+        extern "system" {
+            fn GetFinalPathNameByHandleW(
+                hFile: *mut c_void,
+                lpszFilePath: *mut u16,
+                cchFilePath: u32,
+                dwFlags: u32,
+            ) -> u32;
+        }
+        let mut raw_handle: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe {
+            rusqlite::ffi::sqlite3_file_control(
+                conn.handle(),
+                c"main".as_ptr(),
+                rusqlite::ffi::SQLITE_FCNTL_WIN32_GET_HANDLE,
+                (&mut raw_handle as *mut *mut c_void).cast::<c_void>(),
+            )
+        };
+        if rc != rusqlite::ffi::SQLITE_OK || raw_handle.is_null() {
+            return Err(CacheContainmentError::Unreadable("index_unreadable"));
+        }
+        let needed = unsafe { GetFinalPathNameByHandleW(raw_handle, std::ptr::null_mut(), 0, 0) };
+        if needed == 0 {
+            return Err(CacheContainmentError::OwnershipViolation(
+                "index_outside_cache_root",
+            ));
+        }
+        let mut buf = vec![0u16; needed as usize + 1];
+        let written =
+            unsafe { GetFinalPathNameByHandleW(raw_handle, buf.as_mut_ptr(), buf.len() as u32, 0) };
+        if written == 0 || written as usize >= buf.len() {
+            return Err(CacheContainmentError::OwnershipViolation(
+                "index_outside_cache_root",
+            ));
+        }
+        let handle_final = PathBuf::from(std::ffi::OsString::from_wide(&buf[..written as usize]));
+        let canonical_root = std::fs::canonicalize(cache_root)
+            .map_err(|_| CacheContainmentError::Unreadable("index_dir_unreadable"))?;
+        if !contained_path_is_inside(&handle_final, &canonical_root) {
+            return Err(CacheContainmentError::OwnershipViolation(
+                "index_outside_cache_root",
+            ));
+        }
+    }
+    let _ = conn;
+    Ok(())
+}
+
 /// `<root>/<components…>`, validated to stay inside `root`.
 pub fn join_checked(root: &Path, components: &[&str]) -> Result<PathBuf, CacheWriteError> {
     let mut path = root.to_path_buf();
@@ -51,6 +269,36 @@ pub fn join_checked(root: &Path, components: &[&str]) -> Result<PathBuf, CacheWr
     Ok(path)
 }
 
+/// Windows transient rename errors: the destination is briefly held open by
+/// another process (`ERROR_ACCESS_DENIED`, `ERROR_SHARING_VIOLATION`,
+/// `ERROR_LOCK_VIOLATION`).
+fn is_transient_share_error(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(5) | Some(32) | Some(33))
+}
+
+/// Bounded retry budget for a rename whose destination is briefly locked
+/// (5 tries × 10 ms < 150 ms).
+const RENAME_RETRIES: usize = 5;
+const RENAME_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Rename with a bounded retry for the Windows transient sharing errors: an
+/// indexer or antivirus that holds the destination for a few milliseconds must
+/// not fail a cache write.
+fn rename_with_retry(temporary: &Path, path: &Path) -> std::io::Result<()> {
+    let mut last = None;
+    for _ in 0..RENAME_RETRIES {
+        match std::fs::rename(temporary, path) {
+            Ok(()) => return Ok(()),
+            Err(error) if is_transient_share_error(&error) => {
+                last = Some(error);
+                std::thread::sleep(RENAME_RETRY_BACKOFF);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last.unwrap_or_else(std::io::Error::last_os_error))
+}
+
 /// Write `data` to `<root>/<components…>` through a sibling temp file and a
 /// same-volume rename. Returns the destination path.
 pub fn write_atomic(
@@ -59,6 +307,7 @@ pub fn write_atomic(
     data: &[u8],
 ) -> Result<PathBuf, CacheWriteError> {
     let path = join_checked(root, components)?;
+    verify_components_are_real_dirs(root, components)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|error| CacheWriteError::Io(format!("{}: {error}", parent.display())))?;
@@ -70,13 +319,27 @@ pub fn write_atomic(
         .to_string();
     static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let counter = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let temporary = path.with_file_name(format!(
-        "{file_name}.{}.{counter}.tmp",
-        std::process::id()
-    ));
-    std::fs::write(&temporary, data)
-        .map_err(|error| CacheWriteError::Io(format!("{}: {error}", temporary.display())))?;
-    std::fs::rename(&temporary, &path).map_err(|error| {
+    let temporary =
+        path.with_file_name(format!("{file_name}.{}.{counter}.tmp", std::process::id()));
+    let write_result = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(data)?;
+        // The rename publishes the bytes: a crash right after it must not
+        // expose an empty or short cache file as the current one.
+        file.sync_all()
+    })();
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(CacheWriteError::Io(format!(
+            "{}: {error}",
+            temporary.display()
+        )));
+    }
+    rename_with_retry(&temporary, &path).map_err(|error| {
         let _ = std::fs::remove_file(&temporary);
         CacheWriteError::Io(format!("{}: {error}", path.display()))
     })?;
@@ -86,12 +349,9 @@ pub fn write_atomic(
 /// Append `data` to `<root>/<components…>`, creating the file and its parents
 /// when missing. Like [`write_atomic`], the caller passes validated components,
 /// never a full path, so it cannot aim the append at a source tree.
-pub fn append(
-    root: &Path,
-    components: &[&str],
-    data: &[u8],
-) -> Result<PathBuf, CacheWriteError> {
+pub fn append(root: &Path, components: &[&str], data: &[u8]) -> Result<PathBuf, CacheWriteError> {
     let path = join_checked(root, components)?;
+    verify_components_are_real_dirs(root, components)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|error| CacheWriteError::Io(format!("{}: {error}", parent.display())))?;

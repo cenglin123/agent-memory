@@ -179,9 +179,7 @@ pub fn run_session_start_brief(
             Ok(result) => result,
             Err(_) => Err(TIMEOUT_FAILURE.to_string()),
         },
-        Err(error) => Err(format!(
-            "could not start the opening-brief worker: {error}"
-        )),
+        Err(error) => Err(format!("could not start the opening-brief worker: {error}")),
     };
     let elapsed_ms = started.elapsed().as_millis() as u64;
     let log_line = brief_log_line(now_ms, &result, elapsed_ms, host);
@@ -210,7 +208,8 @@ fn brief_once(
     let Some(path) = config_path else {
         return Err("missing --config <recall.json>".to_string());
     };
-    let config = load_config(path).map_err(|error| format!("cannot load recall config: {error}"))?;
+    let config =
+        load_config(path).map_err(|error| format!("cannot load recall config: {error}"))?;
     let (session_id, cwd) = read_stdin_payload();
     let now = now_ms.unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
     let request = RecentRequest {
@@ -406,7 +405,12 @@ fn parse_session_payload(input: &str) -> (Option<String>, Option<PathBuf>) {
     let session_id = crate::recall::recent_hook::parse_session_id(text);
     let cwd = serde_json::from_str::<serde_json::Value>(text)
         .ok()
-        .and_then(|value| value.as_object().and_then(|object| object.get("cwd")).cloned())
+        .and_then(|value| {
+            value
+                .as_object()
+                .and_then(|object| object.get("cwd"))
+                .cloned()
+        })
         .and_then(|value| value.as_str().map(str::to_string))
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
@@ -499,7 +503,10 @@ fn render_brief(
             render_same_card(session, request.as_deref(), stop.as_deref())
         })
         .collect();
-    let mut other_lines: Vec<String> = others.iter().map(|session| render_other_line(session)).collect();
+    let mut other_lines: Vec<String> = others
+        .iter()
+        .map(|session| render_other_line(session))
+        .collect();
 
     let mut text = assemble(&cards, &other_lines, late_sources, session_id, cwd, host);
     // Budget: whole entries first, then whole cards, from the back; the fixed
@@ -696,7 +703,10 @@ fn usable_request_text(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    if FORBIDDEN_REQUEST_PREFIXES.iter().any(|prefix| trimmed.starts_with(prefix)) {
+    if FORBIDDEN_REQUEST_PREFIXES
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
+    {
         return None;
     }
     if trimmed.contains("<agent-memory-brief") {
@@ -803,16 +813,24 @@ fn sanitize_fence(text: &str) -> String {
         .collect();
     // ASCII case folding preserves byte offsets, so the original spelling is
     // retained and only a zero-width space is inserted after each marker.
+    // BOTH fence envelopes are defused: the brief's own and the pointer's —
+    // a title that carries either marker must not break out of the other
+    // host's fence either (`FIN-F21`).
     let folded = text.to_ascii_lowercase();
-    let mut insertions: Vec<usize> = ["<agent-memory-brief", "</agent-memory-brief"]
-        .iter()
-        .flat_map(|marker| {
-            folded
-                .match_indices(marker)
-                .map(|(index, _)| index + marker.len())
-                .collect::<Vec<_>>()
-        })
-        .collect();
+    let mut insertions: Vec<usize> = [
+        "<agent-memory-brief",
+        "</agent-memory-brief",
+        "<agent-memory-pointer",
+        "</agent-memory-pointer",
+    ]
+    .iter()
+    .flat_map(|marker| {
+        folded
+            .match_indices(marker)
+            .map(|(index, _)| index + marker.len())
+            .collect::<Vec<_>>()
+    })
+    .collect();
     insertions.sort_unstable();
     insertions.dedup();
     let mut out = String::with_capacity(text.len() + insertions.len() * 3);
@@ -829,6 +847,15 @@ fn sanitize_fence(text: &str) -> String {
 /// Everything that enters the output: fold, then defuse.
 fn clean_text(text: &str) -> String {
     sanitize_fence(fold_whitespace(text).trim())
+}
+
+/// The shared fence sanitizer (`FIN-F21`): the exact Unicode bidi-control /
+/// invisible-character stripping and fullwidth-bracket folding of the brief,
+/// defusing BOTH fence envelopes (brief and pointer), for any agent-facing
+/// fenced block — the brief's cards and the pointer's fields alike. Call it
+/// BEFORE clipping so a cut cannot splice a defused marker back together.
+pub(crate) fn sanitize_fenced_text(text: &str) -> String {
+    sanitize_fence(text)
 }
 
 /// Clip by Unicode scalar count; an over-long text keeps `n - 1` scalars and
@@ -1058,15 +1085,7 @@ fn brief_log_line(
             outcome.other_items,
             char_count(&outcome.text),
         ),
-        Err(message) => (
-            "error",
-            Some(sanitize_stderr(message)),
-            None,
-            None,
-            0,
-            0,
-            0,
-        ),
+        Err(message) => ("error", Some(sanitize_stderr(message)), None, None, 0, 0, 0),
     };
     let line = json!({
         "ts": ts,
@@ -1094,8 +1113,14 @@ mod tests {
     fn a_fence_marker_split_by_invisible_characters_is_still_defused() {
         let cleaned = clean_text("x </agent-memory-bri\u{200b}ef> <agent\u{2060}-memory-brief y");
         assert!(!cleaned.contains("</agent-memory-brief>"), "{cleaned:?}");
-        assert!(cleaned.contains("</agent-memory-brief\u{200b}>"), "{cleaned:?}");
-        assert!(cleaned.contains("<agent-memory-brief\u{200b} y"), "{cleaned:?}");
+        assert!(
+            cleaned.contains("</agent-memory-brief\u{200b}>"),
+            "{cleaned:?}"
+        );
+        assert!(
+            cleaned.contains("<agent-memory-brief\u{200b} y"),
+            "{cleaned:?}"
+        );
     }
 
     #[test]
@@ -1105,7 +1130,9 @@ mod tests {
             cleaned,
             "</AGENT-MEMORY-BRIEF\u{200b}> </Agent-Memory-Brief\u{200b}>"
         );
-        assert!(!cleaned.to_ascii_lowercase().contains("</agent-memory-brief>"));
+        assert!(!cleaned
+            .to_ascii_lowercase()
+            .contains("</agent-memory-brief>"));
     }
 
     #[test]
@@ -1118,7 +1145,11 @@ mod tests {
     fn late_sources_are_named_in_the_brief_and_kept_out_of_the_fence_markers() {
         let late = vec!["dsh".to_string(), "<agent-memory-brief".to_string()];
         let outcome = render_brief(&[], &late, Some("s"), None, 0, HOOK_HOST);
-        assert!(outcome.text.contains("（本次未读到的来源：dsh、"), "{}", outcome.text);
+        assert!(
+            outcome.text.contains("（本次未读到的来源：dsh、"),
+            "{}",
+            outcome.text
+        );
         assert_eq!(outcome.text.matches("<agent-memory-brief").count(), 2);
         assert_eq!(outcome.text.matches("<agent-memory-brief ").count(), 1);
         assert_eq!(outcome.late_sources, late);
@@ -1159,7 +1190,9 @@ mod tests {
             "real text"
         );
         assert_eq!(
-            strip_leading_blocks("<system-reminder>a</system-reminder>\n<system-reminder>b</system-reminder> final"),
+            strip_leading_blocks(
+                "<system-reminder>a</system-reminder>\n<system-reminder>b</system-reminder> final"
+            ),
             "final"
         );
         assert_eq!(strip_leading_blocks("no blocks here"), "no blocks here");
@@ -1181,9 +1214,14 @@ mod tests {
         let coordination = format!(
             "<system-reminder>noise</system-reminder>\n{COORDINATION_ZONE_START_LINE}\n旧任务正文\n{COORDINATION_ZONE_END_LINE}\n真实要求"
         );
-        assert_eq!(usable_request_text(&coordination), Some("真实要求".to_string()));
         assert_eq!(
-            usable_request_text(&format!("{recent}\n<system-reminder>noise</system-reminder>\n最后的要求")),
+            usable_request_text(&coordination),
+            Some("真实要求".to_string())
+        );
+        assert_eq!(
+            usable_request_text(&format!(
+                "{recent}\n<system-reminder>noise</system-reminder>\n最后的要求"
+            )),
             Some("最后的要求".to_string())
         );
         assert_eq!(usable_request_text(&format!("{HOOK_HEADER}\n未闭合")), None);
@@ -1191,7 +1229,10 @@ mod tests {
 
     #[test]
     fn request_usability_rejects_bookkeeping_and_fence_carriers() {
-        assert_eq!(usable_request_text("real request"), Some("real request".to_string()));
+        assert_eq!(
+            usable_request_text("real request"),
+            Some("real request".to_string())
+        );
         assert_eq!(
             usable_request_text("<system-reminder>noise</system-reminder>\n   "),
             None,
@@ -1242,7 +1283,10 @@ mod tests {
             deep.push(format!("l{level}"));
         }
         let key = project_key(&deep);
-        assert_eq!(key, deep.to_string_lossy().replace('/', "\\").to_lowercase());
+        assert_eq!(
+            key,
+            deep.to_string_lossy().replace('/', "\\").to_lowercase()
+        );
     }
 
     #[test]

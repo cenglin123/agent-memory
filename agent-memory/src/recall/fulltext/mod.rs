@@ -9,7 +9,7 @@
 //! key; `agent-memory index` refuses to run without it, and
 //! `memory_search`/`memory_read` only ever open an existing file read-only.
 //!
-//! Layout (`schema_version = 5`):
+//! Layout (`schema_version = 6`):
 //!
 //! ```text
 //! meta(key, value)                     schema/source identity + watermark
@@ -57,6 +57,7 @@ use crate::recall::hash::{root_sha256, sha256_hex};
 use crate::recall::refs::Locator;
 use rusqlite::{params, Connection, OpenFlags};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -72,8 +73,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// version 3 is dropped and rebuilt like any other layout change. Version 5
 /// masks credentials at index time ([`redact`]); the layout is unchanged but
 /// every pre-5 index may hold plaintext copied from a source, so it is staged
-/// out and rebuilt rather than reused.
-pub const INDEX_SCHEMA_VERSION: u32 = 5;
+/// out and rebuilt rather than reused. Version 6 pins the bundled SQLite
+/// 3.54.1 FTS5 integrity floor (`>= 3.53.2`) and adds the additive
+/// narrow-table covering/lookup indexes ([`ensure_narrow_indexes`]); the table
+/// layout is unchanged, but a pre-6 file is rebuilt so the planner always sees
+/// the same index set.
+pub const INDEX_SCHEMA_VERSION: u32 = 6;
 
 /// Version of the **archive fallback rules** that add evidence-backed units for
 /// sessions missing from the live source. A different value means archive rows
@@ -145,6 +150,9 @@ pub const LIVE_DIR: &str = "live";
 pub const INDEX_FILENAME: &str = "fts.sqlite";
 /// Conversation vector cache beside the index: `<…>/vectors.bin`.
 pub const VECTORS_FILENAME: &str = "vectors.bin";
+/// Sidecar digest binding `vectors.bin` to the exact indexed input generation
+/// and payload SHA-256 (`W1-F5`).
+pub const VECTORS_STAMP_FILENAME: &str = "vectors.stamp.json";
 
 /// Tool output is indexed up to this many characters; the rest is dropped and
 /// the row is flagged `truncated`.
@@ -413,28 +421,41 @@ impl Unit {
     /// The digest over an explicit (already masked) body and label. The writer
     /// uses this so masking never has to clone the whole unit.
     pub fn doc_digest_with(&self, source_id: &str, text: &str, title: &str) -> String {
-        let canonical = [
-            source_id.to_string(),
-            self.rel_path.clone(),
-            self.locator.compact_json(),
-            self.kind.to_string(),
-            self.role.to_string(),
-            self.timestamp_ms.to_string(),
-            self.session_kind.to_string(),
-            title.to_string(),
-            self.range_len.to_string(),
-            self.range_lines.to_string(),
-            self.range_sha256.clone(),
-            self.row_sha256.clone().unwrap_or_default(),
-            if self.truncated {
-                "1".into()
-            } else {
-                "0".into()
-            },
-            text.to_string(),
-        ]
-        .join("\u{1f}");
-        sha256_hex(canonical.as_bytes())
+        self.doc_digest_with_locator(source_id, text, title, &self.locator.compact_json())
+    }
+
+    /// [`Unit::doc_digest_with`] with the locator JSON already rendered. The
+    /// writer needs the same locator string for the key, the digest and the
+    /// stored row, so one render serves all three.
+    pub fn doc_digest_with_locator(
+        &self,
+        source_id: &str,
+        text: &str,
+        title: &str,
+        locator_json: &str,
+    ) -> String {
+        // Streamed straight into the hasher: same field order and separators as
+        // the former `fields.join("\u{1f}")` composition, byte for byte.
+        let mut hasher = Sha256::new();
+        let mut feed = |field: &str| {
+            hasher.update(field.as_bytes());
+            hasher.update(&[0x1f]);
+        };
+        feed(source_id);
+        feed(&self.rel_path);
+        feed(locator_json);
+        feed(self.kind);
+        feed(self.role);
+        feed(&self.timestamp_ms.to_string());
+        feed(self.session_kind);
+        feed(title);
+        feed(&self.range_len.to_string());
+        feed(&self.range_lines.to_string());
+        feed(&self.range_sha256);
+        feed(self.row_sha256.as_deref().unwrap_or_default());
+        feed(if self.truncated { "1" } else { "0" });
+        hasher.update(text.as_bytes());
+        crate::recall::hash::hex_lookup(&hasher.finalize())
     }
 
     /// The message/row id of the locator, whichever field the generation uses
@@ -449,12 +470,14 @@ impl Unit {
     /// Stable identity of one index unit. Two builds of the same source produce
     /// the same key, so an update replaces instead of duplicating.
     pub fn doc_key(&self, source_id: &str) -> String {
+        self.doc_key_with(source_id, &self.locator.compact_json())
+    }
+
+    /// [`Unit::doc_key`] with the locator JSON already rendered.
+    pub fn doc_key_with(&self, source_id: &str, locator_json: &str) -> String {
         format!(
             "{}\u{1f}{}\u{1f}{}\u{1f}{}",
-            source_id,
-            self.rel_path,
-            self.locator.compact_json(),
-            self.kind
+            source_id, self.rel_path, locator_json, self.kind
         )
     }
 }
@@ -486,11 +509,481 @@ pub fn vectors_path(cache_root: &Path, source_id: &str) -> PathBuf {
     source_dir(cache_root, source_id).join(VECTORS_FILENAME)
 }
 
+/// `<cache_root>/live/<source_id>/vectors.stamp.json`
+pub fn vectors_stamp_path(cache_root: &Path, source_id: &str) -> PathBuf {
+    source_dir(cache_root, source_id).join(VECTORS_STAMP_FILENAME)
+}
+
 /// `<cache_root>/live/<source_id>/`
 pub fn source_dir(cache_root: &Path, source_id: &str) -> PathBuf {
     cache_root
         .join(LIVE_DIR)
         .join(sanitize_source_id(source_id))
+}
+
+// ---------------------------------------------------------------------------
+// Generation pointer (`V-10`)
+// ---------------------------------------------------------------------------
+//
+// A rebuild can run while a reader still holds the previous database open. On
+// Windows a rename over an open file fails, so a rebuild publishes an immutable
+// `fts-g<N>.sqlite` and points `current.json` at it. Every reader resolves the
+// active file through [`active_index_path`]; the legacy `fts.sqlite` path stays
+// the answer whenever no pointer exists, so an index built by an older version
+// (or by a fresh, uncontended build) is still found by every existing caller.
+
+/// Single-segment pointer file naming the active index generation.
+pub const INDEX_POINTER_FILENAME: &str = "current.json";
+const INDEX_POINTER_SCHEMA: u64 = 1;
+
+/// A validated `current.json` value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexPointer {
+    pub generation: u64,
+    pub file: String,
+}
+
+/// `true` for the legacy file name or a single-segment `fts-g<digits>.sqlite`.
+/// The name must not escape the source directory.
+pub fn is_valid_index_file_name(name: &str) -> bool {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains(':') {
+        return false;
+    }
+    if name == INDEX_FILENAME {
+        return true;
+    }
+    let Some(rest) = name.strip_prefix("fts-g") else {
+        return false;
+    };
+    let Some(digits) = rest.strip_suffix(".sqlite") else {
+        return false;
+    };
+    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// `<cache_root>/live/<source_id>/fts-g<generation>.sqlite`
+pub fn generation_index_path(cache_root: &Path, source_id: &str, generation: u64) -> PathBuf {
+    source_dir(cache_root, source_id).join(format!("fts-g{generation}.sqlite"))
+}
+
+/// Why an active-index path could not be resolved (`FIN-F03`).
+///
+/// The distinction decides recovery: a
+/// [`IndexResolveError::PointerCorrupt`] or
+/// [`IndexResolveError::MissingTarget`] pointer is repaired by rebuilding
+/// (the rebuild stages a fresh generation and republishes the pointer),
+/// while an [`IndexResolveError::OwnershipViolation`] — a symlink or
+/// Windows reparse point on the cache root, `live`, the source directory,
+/// the pointer or the target database — is NEVER repaired by writing: a
+/// rebuild staged into an aliased directory would follow the link onto a
+/// host file. [`IndexResolveError::Unreadable`] is a probe failure that
+/// must fail closed like every other unknown state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndexResolveError {
+    /// The pointer exists but is not a usable record.
+    PointerCorrupt(&'static str),
+    /// A cache path component is a symlink/reparse point: fail closed.
+    OwnershipViolation(&'static str),
+    /// No index file exists behind the pointer (or the legacy layout has
+    /// none).
+    MissingTarget(&'static str),
+    /// The path exists but cannot be probed right now.
+    Unreadable(&'static str),
+}
+
+impl IndexResolveError {
+    /// The `&'static str` reason every existing caller reports.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            IndexResolveError::PointerCorrupt(reason)
+            | IndexResolveError::OwnershipViolation(reason)
+            | IndexResolveError::MissingTarget(reason)
+            | IndexResolveError::Unreadable(reason) => reason,
+        }
+    }
+}
+
+/// Walk `root/<components…>` rejecting a symlink or reparse point on ANY
+/// component from `root` down, including the root itself (`FIN-F03` — the
+/// leaf-only check missed an aliased `cache_root` or `live`). Containment
+/// resolution lives in `crate::cache_store` so `src/recall` never calls
+/// `canonicalize` directly.
+fn verify_contained_dir(cache_root: &Path, components: &[&str]) -> Result<(), IndexResolveError> {
+    use crate::cache_store::CacheContainmentError;
+    crate::cache_store::verify_contained_dir(cache_root, components).map_err(|err| match err {
+        CacheContainmentError::NotFound => IndexResolveError::MissingTarget("index_dir_missing"),
+        CacheContainmentError::OwnershipViolation(reason) => {
+            IndexResolveError::OwnershipViolation(reason)
+        }
+        CacheContainmentError::Unreadable(reason) => IndexResolveError::Unreadable(reason),
+    })
+}
+
+/// Read and validate the pointer. `Ok(None)` means no pointer exists (legacy
+/// `fts.sqlite` layout); `Err` is a present but corrupt/unreadable pointer.
+fn current_index_pointer_typed(
+    cache_root: &Path,
+    source_id: &str,
+) -> Result<Option<IndexPointer>, IndexResolveError> {
+    let component = sanitize_source_id(source_id);
+    verify_contained_dir(cache_root, &[LIVE_DIR, component.as_str()])?;
+    let dir = source_dir(cache_root, source_id);
+    let path = dir.join(INDEX_POINTER_FILENAME);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if crate::recall::port::reader::is_link_or_reparse(&meta) || !meta.is_file() {
+                return Err(IndexResolveError::OwnershipViolation(
+                    "index_pointer_symlink_refused",
+                ));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(IndexResolveError::Unreadable("index_pointer_unreadable")),
+    }
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(IndexResolveError::Unreadable("index_pointer_unreadable")),
+    };
+    let corrupt = || IndexResolveError::PointerCorrupt("index_pointer_corrupt");
+    let value: Value = serde_json::from_slice(&bytes).map_err(|_| corrupt())?;
+    if value.get("schema").and_then(Value::as_u64) != Some(INDEX_POINTER_SCHEMA) {
+        return Err(corrupt());
+    }
+    let (Some(file), Some(generation)) = (
+        value.get("file").and_then(Value::as_str),
+        value.get("generation").and_then(Value::as_u64),
+    ) else {
+        return Err(corrupt());
+    };
+    if !is_valid_index_file_name(file) || generation == 0 {
+        return Err(corrupt());
+    }
+    // Enforce exact consistency between `generation` and `file` so
+    // `{"generation":2,"file":"fts-g99.sqlite"}` or leading zeros fail closed.
+    let expected_name = if generation == 1 {
+        INDEX_FILENAME.to_string()
+    } else {
+        format!("fts-g{generation}.sqlite")
+    };
+    if file != expected_name {
+        return Err(corrupt());
+    }
+    Ok(Some(IndexPointer {
+        generation,
+        file: file.to_string(),
+    }))
+}
+
+/// Read and validate the pointer. `Ok(None)` means no pointer exists (legacy
+/// `fts.sqlite` layout); `Err` is a present but corrupt/unreadable pointer.
+pub fn current_index_pointer(
+    cache_root: &Path,
+    source_id: &str,
+) -> Result<Option<IndexPointer>, &'static str> {
+    current_index_pointer_typed(cache_root, source_id).map_err(|err| err.reason())
+}
+
+/// Resolve the active database. A present but invalid pointer or symlinked
+/// target fails closed: the caller reports `Corrupt` and a rebuild repairs it,
+/// instead of silently answering from a different file. Ownership faults
+/// (symlinks/reparse points anywhere from the cache root down) are typed —
+/// [`resolve_active_index_typed`] — so a rebuild can refuse to "repair" them.
+pub fn resolve_active_index(cache_root: &Path, source_id: &str) -> Result<PathBuf, &'static str> {
+    resolve_active_index_typed(cache_root, source_id).map_err(|err| err.reason())
+}
+
+/// [`resolve_active_index`] with typed errors: an
+/// [`IndexResolveError::OwnershipViolation`] must never enter the rebuild
+/// path (`FIN-F03`), while `PointerCorrupt`/`MissingTarget` are the
+/// recoverable faults a staged rebuild repairs.
+fn resolve_active_index_typed(
+    cache_root: &Path,
+    source_id: &str,
+) -> Result<PathBuf, IndexResolveError> {
+    let dir = source_dir(cache_root, source_id);
+    match current_index_pointer_typed(cache_root, source_id)? {
+        Some(pointer) => {
+            let path = dir.join(&pointer.file);
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) => {
+                    if crate::recall::port::reader::is_link_or_reparse(&meta) || !meta.is_file() {
+                        return Err(IndexResolveError::OwnershipViolation(
+                            "index_symlink_refused",
+                        ));
+                    }
+                    Ok(path)
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(
+                    IndexResolveError::MissingTarget("index_pointer_missing_target"),
+                ),
+                Err(_) => Err(IndexResolveError::Unreadable("index_unreadable")),
+            }
+        }
+        None => {
+            let path = dir.join(INDEX_FILENAME);
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) => {
+                    if crate::recall::port::reader::is_link_or_reparse(&meta) || !meta.is_file() {
+                        return Err(IndexResolveError::OwnershipViolation(
+                            "index_symlink_refused",
+                        ));
+                    }
+                    Ok(path)
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(path),
+                Err(_) => Err(IndexResolveError::Unreadable("index_unreadable")),
+            }
+        }
+    }
+}
+
+/// `Ok(())` when `path` is still a real (never a link/reparse point) regular
+/// file resolving strictly inside the canonical `cache_root` (`FIN-F03`).
+/// The TOCTOU window between path resolution, `Connection::open` and
+/// `PRAGMA mmap_size` closes here: only a file that is still the approved
+/// target inside the cache gets memory-mapped.
+fn verify_opened_index_target(path: &Path, cache_root: &Path) -> Result<(), IndexState> {
+    use crate::cache_store::CacheContainmentError;
+    crate::cache_store::verify_contained_file(path, cache_root).map_err(|err| match err {
+        CacheContainmentError::NotFound => IndexState::Missing,
+        CacheContainmentError::OwnershipViolation(reason)
+        | CacheContainmentError::Unreadable(reason) => IndexState::Corrupt(reason),
+    })
+}
+
+/// The database a reader should open. A corrupt pointer degrades to the legacy
+/// path here; [`open_for_query_handle`] validates the pointer separately and
+/// fails closed instead.
+pub fn active_index_path(cache_root: &Path, source_id: &str) -> PathBuf {
+    resolve_active_index(cache_root, source_id)
+        .unwrap_or_else(|_| index_path(cache_root, source_id))
+}
+
+/// Publish a pointer through the validated cache writer (never a raw write in
+/// `src/recall`, which the boundary tripwire forbids).
+pub fn write_index_pointer(
+    cache_root: &Path,
+    source_id: &str,
+    generation: u64,
+    file: &str,
+) -> Result<PathBuf, String> {
+    if !is_valid_index_file_name(file) {
+        return Err(format!("unsafe index file name: {file}"));
+    }
+    let payload = serde_json::json!({
+        "schema": INDEX_POINTER_SCHEMA,
+        "file": file,
+        "generation": generation,
+    });
+    let bytes = serde_json::to_vec(&payload).map_err(|error| error.to_string())?;
+    let component = sanitize_source_id(source_id);
+    crate::cache_store::write_atomic(
+        cache_root,
+        &[LIVE_DIR, component.as_str(), INDEX_POINTER_FILENAME],
+        &bytes,
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// Next generation number: one above every file/pointer generation on disk,
+/// never below 2 (generation 1 is the legacy `fts.sqlite` it supersedes).
+pub fn next_index_generation(cache_root: &Path, source_id: &str) -> u64 {
+    let mut highest = current_index_pointer(cache_root, source_id)
+        .ok()
+        .flatten()
+        .map(|pointer| pointer.generation)
+        .unwrap_or(0);
+    if let Ok(entries) = std::fs::read_dir(source_dir(cache_root, source_id)) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Some(rest) = name.strip_prefix("fts-g") else {
+                continue;
+            };
+            let Some(digits) = rest.strip_suffix(".sqlite") else {
+                continue;
+            };
+            if let Ok(value) = digits.parse::<u64>() {
+                if value < u64::MAX {
+                    highest = highest.max(value);
+                }
+            }
+        }
+    }
+    highest.saturating_add(1).max(2)
+}
+
+/// Marker file naming a superseded (possibly still-plaintext) index
+/// generation that a reader held open when it should have been purged
+/// (`FIN-F01`). `current.json` has already moved to the new generation when
+/// this is written, so the next build cannot re-derive the debt from
+/// `redaction_changed` — the marker is the memory, and only a complete
+/// sweep clears it.
+pub(crate) const PENDING_REDACTION_PURGE_FILENAME: &str = "pending-redaction-purge.json";
+const PENDING_REDACTION_PURGE_SCHEMA: u64 = 1;
+
+/// `<cache_root>/live/<source_id>/pending-redaction-purge.json`
+fn pending_redaction_purge_path(cache_root: &Path, source_id: &str) -> PathBuf {
+    source_dir(cache_root, source_id).join(PENDING_REDACTION_PURGE_FILENAME)
+}
+
+/// `Ok(true)` when a pending redaction purge is recorded, `Ok(false)` when
+/// none is. An unreadable marker is treated as pending by the caller (fail
+/// closed): the debt is never forgotten because a probe failed.
+pub(crate) fn has_pending_redaction_purge(
+    cache_root: &Path,
+    source_id: &str,
+) -> Result<bool, String> {
+    let path = pending_redaction_purge_path(cache_root, source_id);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if crate::recall::port::reader::is_link_or_reparse(&meta) || !meta.is_file() {
+                Err("pending purge marker is a symlink/reparse point".to_string())
+            } else {
+                Ok(true)
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Persist the pending-purge debt through the validated cache writer. Written
+/// BEFORE the new generation is published, so a crash between publish and
+/// sweep leaves the marker and the next build finishes the purge.
+pub(crate) fn write_pending_redaction_purge(
+    cache_root: &Path,
+    source_id: &str,
+) -> Result<(), String> {
+    let component = sanitize_source_id(source_id);
+    let payload = json!({
+        "schema": PENDING_REDACTION_PURGE_SCHEMA,
+        "source_id": source_id,
+    });
+    let bytes = serde_json::to_vec(&payload).map_err(|error| error.to_string())?;
+    crate::cache_store::write_atomic(
+        cache_root,
+        &[
+            LIVE_DIR,
+            component.as_str(),
+            PENDING_REDACTION_PURGE_FILENAME,
+        ],
+        &bytes,
+    )
+    .map(|_| ())
+    .map_err(|error| error.to_string())
+}
+
+/// Remove the marker after a complete sweep succeeded. Any removal failure
+/// other than a missing file fails closed: the caller keeps reporting the
+/// un-purged plaintext instead of silently forgetting the debt.
+pub(crate) fn clear_pending_redaction_purge(
+    cache_root: &Path,
+    source_id: &str,
+) -> Result<(), String> {
+    let path = pending_redaction_purge_path(cache_root, source_id);
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if crate::recall::port::reader::is_link_or_reparse(&meta) {
+            return Err("pending purge marker is a symlink/reparse point".to_string());
+        }
+    }
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Remove superseded index artifacts (generation files, their WAL/SHM/rollback
+/// journal sidecars, and abandoned `*.tmp.<pid>.<seq>` staging files) that no
+/// reader holds open. Returns `true` when every superseded artifact was
+/// removed, or `false` if at least one remained locked/undeletable — the
+/// caller fails closed while a redaction purge is owed (`INV-C7`).
+///
+/// Fail-closed rules (`FIN-F01`): the source directory must be contained
+/// before anything is unlinked, a `read_dir` error other than a missing
+/// directory reports `false` (never a silent skip), and an entry that cannot
+/// be iterated counts as unswept instead of being flattened away.
+pub fn sweep_superseded_generations(cache_root: &Path, source_id: &str, keep: &Path) -> bool {
+    let component = sanitize_source_id(source_id);
+    if verify_contained_dir(cache_root, &[LIVE_DIR, component.as_str()]).is_err() {
+        return false;
+    }
+    let keep_name = keep
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let entries = match std::fs::read_dir(source_dir(cache_root, source_id)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    };
+    let mut all_removed = true;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => {
+                all_removed = false;
+                continue;
+            }
+        };
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !is_superseded_index_artifact(&name, &keep_name) {
+            continue;
+        }
+        let candidate = entry.path();
+        if let Err(error) = std::fs::remove_file(&candidate) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                all_removed = false;
+            }
+        }
+    }
+    all_removed
+}
+
+/// `true` when `name` is a superseded index artifact the sweep may unlink:
+/// an `fts.sqlite` / `fts-g<N>.sqlite` generation (or its `-wal` / `-shm` /
+/// `-journal` sidecar), or an abandoned `fts*.sqlite.tmp.<pid>.<seq>` staging
+/// file (or its sidecars) left by a crashed build — anything except the
+/// active generation itself and its own sidecars.
+fn is_superseded_index_artifact(name: &str, keep_name: &str) -> bool {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        if let Some(base) = name.strip_suffix(suffix) {
+            return is_superseded_index_artifact(base, keep_name);
+        }
+    }
+    if name == keep_name || keep_name.is_empty() {
+        return false;
+    }
+    if is_valid_index_file_name(name) {
+        return true;
+    }
+    // Quarantined corrupt index artifacts (`fts.sqlite.corrupt-*`,
+    // `fts-g<N>.sqlite.corrupt-*`) may also carry pre-redaction plaintext and
+    // must be swept on a redaction purge (`FIN-F01`).
+    if let Some((base, tail)) = name.split_once(".corrupt-") {
+        if !tail.is_empty() && is_valid_index_file_name(base) {
+            return true;
+        }
+    }
+    // Abandoned staging file: `<valid index name>.tmp.<pid>.<seq>`. An active
+    // staging file cannot exist during a sweep — every caller sweeps only
+    // after its own rename completed, so any remaining staging file is
+    // another process's crash leftover.
+    match name.rfind(".tmp.") {
+        Some(position) => {
+            let base = &name[..position];
+            let tail = &name[position + ".tmp.".len()..];
+            let numeric =
+                |value: &str| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
+            let mut parts = tail.split('.');
+            let (Some(pid), Some(seq), None) = (parts.next(), parts.next(), parts.next()) else {
+                return false;
+            };
+            numeric(pid) && numeric(seq) && is_valid_index_file_name(base)
+        }
+        None => false,
+    }
 }
 
 /// Keep the configured `source_id` as the directory name when it is already a
@@ -584,11 +1077,7 @@ pub struct IndexMeta {
 }
 
 impl IndexMeta {
-    pub fn new(
-        source: &SourceConfig,
-        watermark: Value,
-        redactor: &redact::Redactor,
-    ) -> IndexMeta {
+    pub fn new(source: &SourceConfig, watermark: Value, redactor: &redact::Redactor) -> IndexMeta {
         IndexMeta {
             schema_version: INDEX_SCHEMA_VERSION,
             source_id: source.source_id.clone(),
@@ -632,6 +1121,107 @@ fn meta_key_rows(conn: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
     })?;
     rows.collect()
+}
+
+/// v2 watermark fields per watermark variant, keyed by the watermark's
+/// top-level `kind`. The frozen shape of `INDEX_SCHEMA_VERSION` 5 and below
+/// is variant-specific: the JSONL/DSH file stamps already carried
+/// `file_identity` at schema 5 while the generic `files` stamp did not, the
+/// SQLite stamp already carried `identity`, and the SQLite watermark's
+/// `db_header`/`shm_header` are schema-6 additions — so a stale-schema store
+/// strips exactly the v2 additions of the variant being written, **at the
+/// fields' actual structural locations** (`W1-F34`): the keys of a `files`
+/// map are file paths and a path may legitimately equal a v2 key name, so
+/// the strip never deletes map entries. Every current write path builds
+/// schema 6 (`IndexMeta::new`); the strip is the mechanism that keeps a
+/// future in-place stale-schema write from leaking v2 keys into the frozen
+/// shape. Reads stay compatible in the other direction via `serde(default)`
+/// on the v2 fields.
+fn strip_watermark_v2_keys(value: &mut Value) {
+    let kind = value
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    match kind.as_deref() {
+        Some("files") => {
+            strip_stamp_map(value, "files", &["file_identity", "change_time_ns"]);
+        }
+        Some("jsonl") | Some("dsh") => {
+            strip_stamp_map(value, "files", &["change_time_ns", "full_sha256"]);
+        }
+        Some("sqlite-v2") => {
+            // The SQLite watermark's header digests serialize at the ROOT of
+            // the watermark object (`SqliteWatermark::db_header`/`shm_header`
+            // are root fields, not stamp fields — `W1-F37` audit round 4);
+            // the stamps only carry `change_time_ns` as their v2 addition.
+            value.as_object_mut().map(|root| {
+                for key in ["db_header", "shm_header"] {
+                    root.remove(key);
+                }
+            });
+            for stamp_field in ["db_stamp", "wal_stamp"] {
+                strip_stamp_object(value, stamp_field, &["change_time_ns"]);
+            }
+        }
+        // Unknown variant: strip every v2 key defensively, wherever it sits.
+        _ => {
+            strip_keys_recursive(
+                value,
+                &[
+                    "file_identity",
+                    "change_time_ns",
+                    "full_sha256",
+                    "db_header",
+                    "shm_header",
+                ],
+            );
+        }
+    }
+}
+
+/// Strip `keys` from every stamp object under the map field `map_field`.
+/// The map's keys are file paths and are never touched: a relative path that
+/// happens to equal a v2 key name survives with its stamp (`W1-F34`).
+fn strip_stamp_map(value: &mut Value, map_field: &str, keys: &[&str]) {
+    let Some(entries) = value.get_mut(map_field).and_then(Value::as_object_mut) else {
+        return;
+    };
+    for (_path, stamp) in entries.iter_mut() {
+        if let Some(stamp_obj) = stamp.as_object_mut() {
+            for key in keys {
+                stamp_obj.remove(*key);
+            }
+        }
+    }
+}
+
+/// Strip `keys` from one named stamp object (present or absent).
+fn strip_stamp_object(value: &mut Value, field: &str, keys: &[&str]) {
+    if let Some(stamp) = value.get_mut(field).and_then(Value::as_object_mut) {
+        for key in keys {
+            stamp.remove(*key);
+        }
+    }
+}
+
+/// Defensive full-tree key removal, used only for unknown watermark kinds.
+fn strip_keys_recursive(value: &mut Value, keys: &[&str]) {
+    match value {
+        Value::Object(map) => {
+            for key in keys {
+                map.remove(*key);
+            }
+            for child in map.values_mut() {
+                strip_keys_recursive(child, keys);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                strip_keys_recursive(item, keys);
+            }
+        }
+        _ => {}
+    }
 }
 
 impl IndexMeta {
@@ -690,6 +1280,13 @@ impl IndexMeta {
 
     pub fn store(&self, conn: &Connection) -> rusqlite::Result<()> {
         conn.execute("DELETE FROM meta", [])?;
+        // `W1-F28`: the frozen watermark shape belongs to schema 5 and below;
+        // strip the v2 keys when this meta would be stored under a stale
+        // schema version (see `strip_watermark_v2_keys`).
+        let mut watermark = self.watermark.clone();
+        if self.schema_version < INDEX_SCHEMA_VERSION {
+            strip_watermark_v2_keys(&mut watermark);
+        }
         let mut entries = vec![
             ("schema_version", self.schema_version.to_string()),
             ("source_id", self.source_id.clone()),
@@ -713,7 +1310,7 @@ impl IndexMeta {
             ),
             (
                 "watermark",
-                serde_json::to_string(&self.watermark).unwrap_or_else(|_| "null".into()),
+                serde_json::to_string(&watermark).unwrap_or_else(|_| "null".into()),
             ),
         ];
         if let Some(fallback) = &self.fallback {
@@ -1058,7 +1655,16 @@ fn ensure_narrow_indexes(conn: &Connection) -> rusqlite::Result<()> {
          CREATE INDEX IF NOT EXISTS doc_keys_kind_ts ON doc_keys(kind, ts);
          CREATE INDEX IF NOT EXISTS doc_keys_session_kind ON doc_keys(session_id, kind);
          CREATE INDEX IF NOT EXISTS doc_keys_export
-             ON doc_keys(session_id, message_seq, part_ordinal);",
+             ON doc_keys(session_id, message_seq, part_ordinal);
+         -- Version 6: the narrow-table lookup/covering indexes. `doc_keys.rowid`
+         -- is the table's own bookkeeping column (not SQLite's implicit rowid),
+         -- so counting and tail probes stop scanning the narrow body.
+         CREATE INDEX IF NOT EXISTS doc_keys_rowid ON doc_keys(rowid);
+         CREATE INDEX IF NOT EXISTS doc_keys_origin_session ON doc_keys(origin, session_id);
+         CREATE INDEX IF NOT EXISTS doc_keys_part_identity
+             ON doc_keys(session_id, message_id, part_type, part_ordinal);
+         CREATE INDEX IF NOT EXISTS conversation_units_filter_order
+             ON conversation_units(role, session_kind, ts DESC, rowid DESC);",
     )
 }
 
@@ -1089,6 +1695,25 @@ fn stored_narrow_fingerprint(conn: &Connection) -> rusqlite::Result<Option<Strin
         |row| row.get::<_, String>(0),
     )
     .optional()
+}
+
+/// True when a narrow repair would run if the index were opened writable: the
+/// stored shape fingerprint does not match the narrow tables. Read-only, for
+/// the unchanged probes — they must not answer from a file the next writable
+/// open would rewrite.
+pub(crate) fn narrow_repair_pending(conn: &Connection) -> bool {
+    let version: i64 = match conn.query_row("PRAGMA user_version", [], |row| row.get(0)) {
+        Ok(version) => version,
+        Err(_) => return true,
+    };
+    if version < NARROW_LAYOUT_VERSION {
+        return true;
+    }
+    let Ok((rows, max_rowid)) = narrow_shape(conn) else {
+        return true;
+    };
+    let expected = narrow_fingerprint(rows, max_rowid);
+    stored_narrow_fingerprint(conn).ok().flatten().as_deref() != Some(expected.as_str())
 }
 
 /// Record the current shape. Called at the end of every build (after `meta` is
@@ -1591,6 +2216,13 @@ pub fn open_writable(path: &Path) -> rusqlite::Result<Connection> {
     }
     let conn = Connection::open(path)?;
     conn.busy_timeout(Duration::from_secs(10))?;
+    // Keep the historical rollback-journal layout: the read-only copy verifier
+    // treats any `-shm` sidecar as a torn snapshot (`V-11`), so a persistent
+    // WAL mode would make every healthy index report `unverified_readonly`. The
+    // generation pointer, not WAL, is what decouples a rebuild from a reader.
+    let _ = conn.pragma_update(None, "synchronous", "NORMAL");
+    let _ = conn.pragma_update(None, "temp_store", "MEMORY");
+    let _ = conn.pragma_update(None, "cache_size", -65536i64);
     // A rebuild drops old tables that may hold pre-redaction plaintext. With
     // `secure_delete` SQLite overwrites freed page content instead of leaving it
     // in the file's freelist, so "the rebuild purged the plaintext" also holds
@@ -1688,72 +2320,199 @@ impl IndexState {
     }
 }
 
+/// One read-only index handle resolved for a query. `state` is `Ready` when
+/// the index can answer; a `Stale` index still carries its `meta` so coverage
+/// can describe it without a second open.
+pub struct OpenedIndex {
+    pub conn: Connection,
+    pub path: PathBuf,
+    pub cache_root: PathBuf,
+    pub meta: IndexMeta,
+    pub state: IndexState,
+}
+
 /// Open the index of `source` read-only for a query.
+///
+/// `Err` means no usable handle at all (`Missing` / `Corrupt`); a `Stale` index
+/// is returned as `Ok` with `state != Ready` so callers can report coverage
+/// from the same open.
+pub fn open_for_query_handle(
+    config: &RecallConfig,
+    source: &SourceConfig,
+) -> Result<OpenedIndex, IndexState> {
+    let cache_root = configured_cache_root(config).map_err(|_| IndexState::Missing)?;
+    // A present but corrupt/symlinked pointer fails closed; retry up to three
+    // times when a concurrent rebuild rotated `current.json` and swept the old
+    // generation between resolution and open (`MissingTarget` /
+    // `SQLITE_CANTOPEN`), re-resolving the active file each time.
+    const OPEN_ATTEMPTS: usize = 3;
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let mut attempt = 0usize;
+    let (path, conn) = loop {
+        let path = match resolve_active_index_typed(&cache_root, &source.source_id) {
+            Ok(path) => path,
+            Err(IndexResolveError::MissingTarget(_)) if attempt + 1 < OPEN_ATTEMPTS => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(25 * attempt as u64));
+                continue;
+            }
+            Err(IndexResolveError::MissingTarget(_)) => return Err(IndexState::Missing),
+            Err(error) => return Err(IndexState::Corrupt(error.reason())),
+        };
+        if !path.is_file() {
+            // Only a pointer-present layout can lose its generation to a
+            // concurrent sweep between resolve and this check; a legacy
+            // layout without one is simply an index that does not exist, and
+            // must not pay the retry budget on the query hot path.
+            let pointer_present = current_index_pointer(&cache_root, &source.source_id)
+                .map_err(IndexState::Corrupt)?
+                .is_some();
+            if pointer_present && attempt + 1 < OPEN_ATTEMPTS {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(25 * attempt as u64));
+                continue;
+            }
+            return Err(IndexState::Missing);
+        }
+        #[cfg(feature = "test-hooks")]
+        crate::recall::test_hooks::increment("cache_open");
+        match Connection::open_with_flags(&path, flags) {
+            Ok(conn) => {
+                // Verify the ACTUAL OS handle opened by SQLite before setting
+                // `PRAGMA mmap_size` (`FIN-F03` / `V-12` / `INV-R2`).
+                if let Err(err) = crate::cache_store::verify_sqlite_connection_contained(
+                    &conn,
+                    &cache_root,
+                    &path,
+                ) {
+                    let state = match err {
+                        crate::cache_store::CacheContainmentError::NotFound => IndexState::Missing,
+                        crate::cache_store::CacheContainmentError::OwnershipViolation(r)
+                        | crate::cache_store::CacheContainmentError::Unreadable(r) => {
+                            IndexState::Corrupt(r)
+                        }
+                    };
+                    return Err(state);
+                }
+                break (path, conn);
+            }
+            Err(err) => {
+                let cantopen = matches!(
+                    &err,
+                    rusqlite::Error::SqliteFailure(inner, _)
+                        if inner.code == rusqlite::ErrorCode::CannotOpen
+                );
+                if cantopen && attempt + 1 < OPEN_ATTEMPTS {
+                    // A sweep can hold the destination open for a few
+                    // milliseconds on Windows (`delete-pending`): re-resolve
+                    // and retry instead of reporting a corrupt index.
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(25 * attempt as u64));
+                    continue;
+                }
+                if attempt == 0 {
+                    if let Ok(newer) = resolve_active_index(&cache_root, &source.source_id) {
+                        if newer != path {
+                            attempt += 1;
+                            continue;
+                        }
+                    }
+                }
+                let state = match &err {
+                    rusqlite::Error::SqliteFailure(inner, _)
+                        if matches!(
+                            inner.code,
+                            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                        ) =>
+                    {
+                        IndexState::Corrupt("index_locked")
+                    }
+                    _ => IndexState::Corrupt("index_unreadable"),
+                };
+                return Err(state);
+            }
+        }
+    };
+    // Fixed read-only query settings for the AM-owned index (never a host DB):
+    // no writes, temporary b-trees in RAM, a bounded page cache, and a 256 MiB
+    // memory map. `mmap_size` is only ever set on AM's own `fts*.sqlite` under
+    // `cache_root` — re-verified above, after the open (`V-12` / `INV-R2` /
+    // `FIN-F03`).
+    let _ = conn.busy_timeout(Duration::from_secs(5));
+    let _ = conn.execute_batch(
+        "PRAGMA mmap_size = 268435456; PRAGMA query_only = ON; \
+         PRAGMA temp_store = MEMORY; PRAGMA cache_size = -32000;",
+    );
+    let meta = match IndexMeta::load(&conn) {
+        Ok(Some(meta)) => meta,
+        Ok(None) => return Err(IndexState::Corrupt("index_meta_missing")),
+        Err(_) => return Err(IndexState::Corrupt("index_meta_unreadable")),
+    };
+    let state = resolve_index_state(&conn, source, config, &meta);
+    Ok(OpenedIndex {
+        conn,
+        path,
+        cache_root,
+        meta,
+        state,
+    })
+}
+
+/// Legacy tuple form used by index diagnostics (`digest`, `vectors`): it
+/// always yields a connection (placeholder when unreadable) plus the path and
+/// state. Query paths use [`open_for_query_handle`] and never open twice.
 pub fn open_for_query(
     config: &RecallConfig,
     source: &SourceConfig,
 ) -> (Connection, PathBuf, IndexState) {
-    let Ok(cache_root) = configured_cache_root(config) else {
-        return (
-            unreachable_connection(),
-            PathBuf::new(),
-            IndexState::Missing,
-        );
-    };
-    let path = index_path(&cache_root, &source.source_id);
-    if !path.is_file() {
-        return (unreachable_connection(), path, IndexState::Missing);
-    }
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    #[cfg(feature = "test-hooks")]
-    crate::recall::test_hooks::increment("cache_open");
-    let conn = match Connection::open_with_flags(&path, flags) {
-        Ok(conn) => conn,
-        Err(err) => {
-            let state = match &err {
-                rusqlite::Error::SqliteFailure(inner, _)
-                    if matches!(
-                        inner.code,
-                        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-                    ) =>
-                {
-                    IndexState::Corrupt("index_locked")
-                }
-                _ => IndexState::Corrupt("index_unreadable"),
-            };
-            return (unreachable_connection(), path, state);
+    match open_for_query_handle(config, source) {
+        Ok(opened) => (opened.conn, opened.path, opened.state),
+        Err(state) => {
+            let path = configured_cache_root(config)
+                .map(|root| active_index_path(&root, &source.source_id))
+                .unwrap_or_default();
+            (unreachable_connection(), path, state)
         }
-    };
-    let _ = conn.busy_timeout(Duration::from_secs(5));
-    let meta = match IndexMeta::load(&conn) {
-        Ok(Some(meta)) => meta,
-        Ok(None) => return (conn, path, IndexState::Corrupt("index_meta_missing")),
-        Err(_) => return (conn, path, IndexState::Corrupt("index_meta_unreadable")),
-    };
-    if meta.schema_version != INDEX_SCHEMA_VERSION {
-        return (conn, path, IndexState::Stale("index_schema_version"));
     }
-    if schema_migration_state(&conn).as_deref() == Some(MIGRATION_HALF) {
+}
+
+/// Placeholder connection handed back when the index cannot be opened. It is
+/// never queried: callers branch on [`IndexState`] first.
+fn unreachable_connection() -> Connection {
+    Connection::open_in_memory().expect("in-memory sqlite is always available")
+}
+
+/// Validate the stored identity, schema and generation of an opened index.
+fn resolve_index_state(
+    conn: &Connection,
+    source: &SourceConfig,
+    config: &RecallConfig,
+    meta: &IndexMeta,
+) -> IndexState {
+    if meta.schema_version != INDEX_SCHEMA_VERSION {
+        return IndexState::Stale("index_schema_version");
+    }
+    if schema_migration_state(conn).as_deref() == Some(MIGRATION_HALF) {
         // The migration committed but the rebuild that fills the new layout
         // did not: the version key is present so the cause must be the marker,
         // not `index_meta_missing`.
-        return (conn, path, IndexState::Stale("index_schema_half_migrated"));
+        return IndexState::Stale("index_schema_half_migrated");
     }
     if meta.source_id != source.source_id || meta.source_root != source.root {
-        return (conn, path, IndexState::Stale("source_identity_mismatch"));
+        return IndexState::Stale("source_identity_mismatch");
     }
     if meta.source_kind != source.kind.as_str() {
-        return (conn, path, IndexState::Stale("source_kind_mismatch"));
+        return IndexState::Stale("source_kind_mismatch");
     }
     if meta.root_sha256 != root_sha256(&source.root) {
-        return (conn, path, IndexState::Stale("source_root_mismatch"));
+        return IndexState::Stale("source_root_mismatch");
     }
     if meta.projector_version != projector_version(source.kind) {
         // The rows were projected by older rules: an index built by them is not
         // a smaller index, it is a different one (it can be missing whole
         // channels). Rebuild instead of answering from it. Checked last so an
         // identity mismatch keeps its more fundamental cause.
-        return (conn, path, IndexState::Stale("projector_version_changed"));
+        return IndexState::Stale("projector_version_changed");
     }
     // A redaction change (toggle or pattern set) means the stored rows may hold
     // plaintext the current configuration forbids. Refuse to answer from them
@@ -1761,24 +2520,24 @@ pub fn open_for_query(
     if meta.redaction_enabled != config.redact
         || meta.redaction_patterns_sha256 != redact::patterns_sha256(&config.redact_patterns)
     {
-        return (conn, path, IndexState::Stale("redaction_changed"));
+        return IndexState::Stale("redaction_changed");
     }
     if source.kind == SourceKind::Opencode {
-        let state = index_state(&conn, projector_version(source.kind));
+        let state = index_state(conn, projector_version(source.kind));
         if state == "old" {
-            return (conn, path, IndexState::Stale("metadata_columns_missing"));
+            return IndexState::Stale("metadata_columns_missing");
         }
         if state == "migrated_only" {
-            return (conn, path, IndexState::Stale("kind_stats_missing"));
+            return IndexState::Stale("kind_stats_missing");
         }
         if state == "rebuild_failed" {
-            return (conn, path, IndexState::Stale("rebuild_failed"));
+            return IndexState::Stale("rebuild_failed");
         }
     }
-    if source.kind == SourceKind::Hermes && !hermes_index_matches_db(&conn, source, &meta) {
-        return (conn, path, IndexState::Stale("source_db_mismatch"));
+    if source.kind == SourceKind::Hermes && !hermes_index_matches_db(conn, source, meta) {
+        return IndexState::Stale("source_db_mismatch");
     }
-    (conn, path, IndexState::Ready)
+    IndexState::Ready
 }
 
 /// Hermes indexes one database per source; every key records that database
@@ -1801,7 +2560,10 @@ fn hermes_index_matches_db(conn: &Connection, source: &SourceConfig, meta: &Inde
 /// uses it to choose between hybrid and the legacy scan; a source without an
 /// index keeps exactly its previous behavior.
 pub fn index_ready(config: &RecallConfig, source: &SourceConfig) -> bool {
-    open_for_query(config, source).2 == IndexState::Ready
+    matches!(
+        open_for_query_handle(config, source),
+        Ok(opened) if opened.state == IndexState::Ready
+    )
 }
 
 /// Whether a readable `host_instr` index still covers the current file set.
@@ -1811,20 +2573,13 @@ pub fn host_instr_index_matches(config: &RecallConfig, source: &SourceConfig) ->
     if source.kind != SourceKind::HostInstr {
         return true;
     }
-    let (conn, _path, state) = open_for_query(config, source);
-    if state != IndexState::Ready {
-        return false;
-    }
-    let Ok(Some(meta)) = IndexMeta::load(&conn) else {
+    let Ok(opened) = open_for_query_handle(config, source) else {
         return false;
     };
-    build::host_instr_files_match(source, &meta)
-}
-
-/// Placeholder connection handed back when the index cannot be opened. It is
-/// never queried: callers branch on [`IndexState`] first.
-fn unreachable_connection() -> Connection {
-    Connection::open_in_memory().expect("in-memory sqlite is always available")
+    if opened.state != IndexState::Ready {
+        return false;
+    }
+    build::host_instr_files_match(source, &opened.meta)
 }
 
 /// `line_end` of the whole projection (the ref always spans `0..len`).
@@ -2023,12 +2778,12 @@ impl Order {
 /// length** (probing it would cost the file size on every round). What that means
 /// per case:
 ///
-/// * equal length: a rewrite whose first `PROBE_WINDOW` bytes and whose
-///   `PROBE_WINDOW` bytes ending at the committed offset are byte-identical, that
-///   keeps the file identity, and that lands in the middle is indistinguishable
-///   from an unchanged file. It is reported as `index.mtime_only_refresh`, which
-///   therefore means *"no change visible to the probes"*, not "the bytes are
-///   provably identical";
+/// * equal length, new timestamp: a same-length rewrite is only cleared as
+///   `index.mtime_only_refresh` when the stored whole-carrier digest matches
+///   (`W1-F2`); a differing or absent digest is a rescan and the rescan
+///   stores a fresh digest. An edit that keeps the size *and* the mtime and
+///   change time remains invisible to every round — that remains the declared
+///   blind spot;
 /// * growth: a rewrite of the middle below the committed offset is not seen
 ///   either; the append resumes there exactly as it did before the probes
 ///   existed;
@@ -2062,6 +2817,17 @@ pub mod watermark {
         /// Windows volume serial number + file id; empty when unavailable.
         #[serde(default)]
         pub file_identity: String,
+        /// NTFS change time in nanoseconds since epoch; 0 when unavailable.
+        #[serde(default)]
+        pub change_time_ns: u128,
+        /// SHA-256 over the whole carrier, verified before a same-length
+        /// mtime-changed file is classified `MtimeOnly` (`W1-F2`): the probes
+        /// never see the middle of a file, so only this digest proves "touched,
+        /// bytes identical". Empty on watermarks written before this field;
+        /// the round after a mtime change stores it. Shape-v2 key: stripped on
+        /// a stale-schema store (`strip_watermark_v2_keys`, `W1-F28`).
+        #[serde(default)]
+        pub full_sha256: String,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2074,6 +2840,12 @@ pub mod watermark {
     pub struct FileStamp {
         pub size: u64,
         pub mtime_ns: u128,
+        /// Windows volume serial number + file id; empty when unavailable.
+        #[serde(default)]
+        pub file_identity: String,
+        /// NTFS change time in nanoseconds since epoch; 0 when unavailable.
+        #[serde(default)]
+        pub change_time_ns: u128,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2103,6 +2875,15 @@ pub mod watermark {
         /// Windows volume serial number + file id; empty when unavailable.
         #[serde(default)]
         pub file_identity: String,
+        /// NTFS change time in nanoseconds since epoch; 0 when unavailable.
+        #[serde(default)]
+        pub change_time_ns: u128,
+        /// SHA-256 over the whole carrier, verified before a same-length
+        /// mtime-changed carrier is classified `MtimeOnly` (`W1-F2`). Empty
+        /// on watermarks written before this field; the next mtime-changed
+        /// round rescans once and stores it.
+        #[serde(default)]
+        pub full_sha256: String,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2136,6 +2917,11 @@ pub mod watermark {
         /// Windows volume serial number + file id; empty when unavailable.
         #[serde(default)]
         pub identity: String,
+        /// NTFS change time in nanoseconds since epoch; 0 when unavailable.
+        /// Shape-v2 key: stripped on a stale-schema store
+        /// (`strip_watermark_v2_keys`, `W1-F28`).
+        #[serde(default)]
+        pub change_time_ns: u128,
     }
 
     /// One `session_message` row the last reads witnessed above the per-record
@@ -2204,6 +2990,15 @@ pub mod watermark {
         /// size, and this value still changes.
         #[serde(default)]
         pub wal_salt: String,
+        /// Main SQLite file header bytes 24..44 (change counter, page count,
+        /// freelist stats, schema cookie), hex.
+        #[serde(default)]
+        pub db_header: String,
+        /// Committed WAL-index header bytes 0..48 (`iChange`, `mxFrame`,
+        /// `aFrameCksum`, `aSalt`, `aCksum`) when `-shm` matches `-wal`, or
+        /// `"wal-sha256:<hex>"` when `-wal` holds frames without `-shm`.
+        #[serde(default)]
+        pub shm_header: String,
         /// Consecutive rounds without an observed source write. The unchanged
         /// fast path stays off until this reaches `reconcile_window`: one slice
         /// per quiet round then covers every session once after the last write,
@@ -2261,6 +3056,199 @@ pub fn file_stamp(path: &Path) -> Option<(u64, u128)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watermark_store_strips_v2_keys_under_a_stale_schema() {
+        use watermark::{DshWatermark, FilesWatermark, JsonlWatermark, SqliteWatermark};
+        let conn = Connection::open_in_memory().expect("in-memory index");
+        conn.execute_batch("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);")
+            .expect("meta table");
+        // Production-shaped watermarks, built from the typed structures and
+        // serialized exactly like a build would (`W1-F34`). The SQLite
+        // watermark carries its schema-6 header fields; the `files` variant
+        // includes a path-key collision — an entry whose relative path equals
+        // a v2 key name — which must survive the strip untouched.
+        let files_wm: FilesWatermark = serde_json::from_value(serde_json::json!({
+            "kind": "files",
+            "files": {
+                "notes.md": {
+                    "size": 10,
+                    "mtime_ns": 1,
+                    "file_identity": "vol:fid",
+                    "change_time_ns": 42
+                },
+                "file_identity": {
+                    "size": 7,
+                    "mtime_ns": 2,
+                    "file_identity": "vol:fid",
+                    "change_time_ns": 9
+                }
+            }
+        }))
+        .expect("files watermark");
+        let jsonl_wm: JsonlWatermark = serde_json::from_value(serde_json::json!({
+            "kind": "jsonl",
+            "files": {
+                "session.jsonl": {
+                    "file": "session.jsonl",
+                    "size": 10,
+                    "mtime_ns": 1,
+                    "offset": 10,
+                    "lines": 1,
+                    "head_probe": "h",
+                    "anchor_probe": "a",
+                    "file_identity": "vol:fid",
+                    "change_time_ns": 42,
+                    "full_sha256": "deadbeef"
+                }
+            }
+        }))
+        .expect("jsonl watermark");
+        let dsh_wm: DshWatermark = serde_json::from_value(serde_json::json!({
+            "kind": "dsh",
+            "files": {
+                "dir": {
+                    "file": "session.v4.jsonl.zstd",
+                    "size": 10,
+                    "mtime_ns": 1,
+                    "lines": 1,
+                    "head_probe": "h",
+                    "anchor_probe": "a",
+                    "file_identity": "vol:fid",
+                    "change_time_ns": 42,
+                    "full_sha256": "deadbeef"
+                }
+            }
+        }))
+        .expect("dsh watermark");
+        let sqlite_wm: SqliteWatermark = serde_json::from_value(serde_json::json!({
+            "kind": "sqlite-v2",
+            "ts_column": "time_updated",
+            "generation": "g",
+            "db_stamp": {
+                "size": 1,
+                "mtime_ns": 1,
+                "identity": "vol:fid",
+                "change_time_ns": 7
+            },
+            "wal_salt": "salt",
+            "db_header": "deadbeef",
+            "shm_header": "cafebabe"
+        }))
+        .expect("sqlite watermark");
+
+        let variants: Vec<(&str, Value)> = vec![
+            ("files", serde_json::to_value(&files_wm).unwrap()),
+            ("jsonl", serde_json::to_value(&jsonl_wm).unwrap()),
+            ("dsh", serde_json::to_value(&dsh_wm).unwrap()),
+            ("sqlite-v2", serde_json::to_value(&sqlite_wm).unwrap()),
+        ];
+        let mut meta = IndexMeta {
+            schema_version: 5,
+            source_id: "src".into(),
+            source_kind: "jsonl".into(),
+            source_root: "root".into(),
+            root_sha256: String::new(),
+            rows: 0,
+            built_at_ms: 0,
+            projector_version: String::new(),
+            newest_unit_ts: 0,
+            skipped_oversize: 0,
+            redacted_units: 0,
+            redacted_fields: 0,
+            redaction_enabled: true,
+            redaction_patterns_sha256: String::new(),
+            watermark: Value::Null,
+            fallback: None,
+            kind_stats: Default::default(),
+            last_build_failed: false,
+        };
+
+        for (kind, watermark) in &variants {
+            meta.watermark = watermark.clone();
+            meta.store(&conn).expect("store under schema 5");
+            let raw = stored_meta_value(&conn, "watermark");
+            let actual: Value = serde_json::from_str(&raw).expect("stored watermark parses");
+            // The exact schema-5 shape: the stored value equals the typed
+            // value minus the variant's v2 keys — no more, no less.
+            let mut expected = watermark.clone();
+            strip_watermark_v2_keys(&mut expected);
+            assert_eq!(
+                actual, expected,
+                "kind {kind}: the stored shape must be the frozen shape exactly"
+            );
+            // Explicit v2-key absence per variant, checked structurally: a
+            // substring hit can be the path-key collision, not a field, and
+            // the v2 key set is variant-specific (jsonl/dsh keep their frozen
+            // `file_identity`; the generic `files` stamp and the SQLite
+            // header fields do not have it at schema 5).
+            let v2_keys: &[&str] = match *kind {
+                "files" => &["file_identity", "change_time_ns"],
+                "jsonl" | "dsh" => &["change_time_ns", "full_sha256"],
+                "sqlite-v2" => &["change_time_ns", "db_header", "shm_header"],
+                _ => &[
+                    "change_time_ns",
+                    "full_sha256",
+                    "file_identity",
+                    "db_header",
+                    "shm_header",
+                ],
+            };
+            let v2_field = |root: &Value, key: &str| -> bool {
+                match root.get("kind").and_then(Value::as_str) {
+                    Some("files") | Some("jsonl") | Some("dsh") => root["files"]
+                        .as_object()
+                        .map(|entries| entries.values().any(|stamp| stamp.get(key).is_some()))
+                        .unwrap_or(false),
+                    // `db_header`/`shm_header` are ROOT fields of the SQLite
+                    // watermark; `change_time_ns` lives in the stamps.
+                    Some("sqlite-v2") => {
+                        (key == "db_header" || key == "shm_header") && root.get(key).is_some()
+                            || key != "db_header"
+                                && key != "shm_header"
+                                && ["db_stamp", "wal_stamp"]
+                                    .iter()
+                                    .any(|field| root[*field].get(key).is_some())
+                    }
+                    _ => false,
+                }
+            };
+            for v2_key in v2_keys {
+                if v2_field(&actual, v2_key) {
+                    panic!("kind {kind}: frozen shape leaked the v2 key `{v2_key}`: {raw}");
+                }
+            }
+            // The path-key collision survives: the `files` entry whose
+            // relative path equals a v2 key name keeps its stamp.
+            if *kind == "files" {
+                assert!(
+                    actual["files"]["file_identity"].is_object(),
+                    "a relative path equal to a v2 key name must survive: {actual}"
+                );
+                assert_eq!(actual["files"]["file_identity"]["size"], 7);
+            }
+        }
+
+        // Schema 6 keeps every v2 shape and round-trips through load.
+        for (kind, watermark) in &variants {
+            meta.schema_version = INDEX_SCHEMA_VERSION;
+            meta.watermark = watermark.clone();
+            meta.store(&conn).expect("store under schema 6");
+            let reloaded = IndexMeta::load(&conn).expect("load").expect("some meta");
+            assert_eq!(reloaded.schema_version, INDEX_SCHEMA_VERSION);
+            assert_eq!(
+                reloaded.watermark, *watermark,
+                "kind {kind}: the v2 shape must round-trip at schema 6"
+            );
+        }
+    }
+
+    fn stored_meta_value(conn: &Connection, key: &str) -> String {
+        conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |row| {
+            row.get(0)
+        })
+        .expect("meta row")
+    }
 
     #[test]
     fn terms_split_on_whitespace_and_keep_phrases() {
@@ -2362,7 +3350,9 @@ mod tests {
         .expect("v3 fixture");
         let error = migrate_layout_inner(&conn, Some(1)).expect_err("interruption");
         assert!(
-            error.to_string().contains("injected migration interruption"),
+            error
+                .to_string()
+                .contains("injected migration interruption"),
             "{error}"
         );
         // The whole migration is one transaction: the first DROP and the version
@@ -2377,6 +3367,65 @@ mod tests {
             .expect("sqlite_master");
         assert_eq!(units, 1, "the dropped table must be rolled back");
         assert_eq!(schema_migration_state(&conn), None);
+    }
+
+    #[test]
+    fn bundled_sqlite_version_and_v6_indexes_answer_with_integrity() {
+        // FTS-00 Part 2: the bundled amalgamation must be >= 3.53.2.
+        assert!(
+            rusqlite::version_number() >= 3_053_002,
+            "bundled SQLite {} is below the 3.53.2 floor",
+            rusqlite::version()
+        );
+
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory db");
+        create_schema(&conn).expect("schema");
+
+        // Embedded NUL bytes are legal text and must survive one FTS5 round
+        // without breaking the logical integrity check.
+        conn.execute(
+            "INSERT INTO units(
+                 text, tool_input, tool_output, source_id, session_id, message_id,
+                 record_index, pointer, locator, rel_path, ts, role, kind, session_kind,
+                 title, range_len, range_lines, range_sha256, row_sha256, origin)
+             VALUES (?1, '', '', 'src', 's1', 'm1', 0, '/text', '{}', '', 1, 'user',
+                     'text', 'opencode', 't', 0, 0, '', '', 'live')",
+            rusqlite::params!["alpha\0beta gamma"],
+        )
+        .expect("FTS5 insert with an embedded NUL");
+
+        let quick: String = conn
+            .query_row("PRAGMA quick_check", [], |row| row.get(0))
+            .expect("quick_check");
+        assert_eq!(quick, "ok", "quick_check after an embedded NUL");
+        conn.execute("INSERT INTO units(units) VALUES('integrity-check')", [])
+            .expect("FTS5 integrity-check after an embedded NUL");
+
+        let plan = |sql: &str| -> String {
+            let mut statement = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .expect("explain");
+            statement
+                .query_map([], |row| row.get::<_, String>(3))
+                .expect("plan rows")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("plan")
+                .join(" | ")
+        };
+        assert!(
+            plan("SELECT rowid FROM doc_keys ORDER BY rowid DESC LIMIT 1")
+                .contains("doc_keys_rowid"),
+            "the planner must use the v6 doc_keys rowid index"
+        );
+        assert!(
+            plan(
+                "SELECT doc_key FROM conversation_units \
+                 WHERE role = 'user' AND session_kind = 'opencode' \
+                 ORDER BY ts DESC, rowid DESC LIMIT 5"
+            )
+            .contains("conversation_units_filter_order"),
+            "the planner must use the v6 conversation_units filter index"
+        );
     }
 
     #[test]
@@ -2422,7 +3471,10 @@ mod tests {
                 "origin",
             ]
         );
-        assert_eq!(columns("session_titles"), vec!["title_text", "session_id", "title"]);
+        assert_eq!(
+            columns("session_titles"),
+            vec!["title_text", "session_id", "title"]
+        );
         // One weight per label-table column, or `bm25()` would be rejected.
         let weights = TITLE_TABLE_BM25
             .trim_start_matches("bm25(session_titles, ")
@@ -2475,5 +3527,57 @@ mod tests {
             })
             .expect("row count");
         assert_eq!(rows, 1, "the migration keeps existing rows");
+    }
+
+    #[test]
+    fn streaming_doc_digest_matches_joined_formula_byte_for_byte() {
+        use crate::recall::contract::{ROLE_ASSISTANT, SESSION_KIND_INTERACTIVE, UNIT_KIND_TEXT};
+        let unit = Unit {
+            session_id: "sess-1".to_string(),
+            session_kind: SESSION_KIND_INTERACTIVE,
+            title: "中文标题 title".to_string(),
+            rel_path: "dir/会话.jsonl".to_string(),
+            locator: Locator::codex("sess-1", Some("m-1"), 42, "/content/0"),
+            timestamp_ms: 1_700_000_000_123,
+            role: ROLE_ASSISTANT,
+            kind: UNIT_KIND_TEXT,
+            text: "raw body".to_string(),
+            range_len: 1234,
+            range_lines: 17,
+            range_sha256: "a".repeat(64),
+            row_sha256: Some("b".repeat(64)),
+            truncated: true,
+            origin: ORIGIN_LIVE,
+            ..Unit::default()
+        };
+        let masked_text = "masked body 正文";
+        let masked_title = "masked 标题";
+        let locator_json = unit.locator.compact_json();
+        let legacy_joined = [
+            "src-1",
+            unit.rel_path.as_str(),
+            locator_json.as_str(),
+            unit.kind,
+            unit.role,
+            &unit.timestamp_ms.to_string(),
+            unit.session_kind,
+            masked_title,
+            &unit.range_len.to_string(),
+            &unit.range_lines.to_string(),
+            unit.range_sha256.as_str(),
+            unit.row_sha256.as_deref().unwrap_or_default(),
+            if unit.truncated { "1" } else { "0" },
+            masked_text,
+        ]
+        .join("\u{1f}");
+        let expected = sha256_hex(legacy_joined.as_bytes());
+        assert_eq!(
+            unit.doc_digest_with("src-1", masked_text, masked_title),
+            expected
+        );
+        assert_eq!(
+            unit.doc_digest_with_locator("src-1", masked_text, masked_title, &locator_json),
+            expected
+        );
     }
 }

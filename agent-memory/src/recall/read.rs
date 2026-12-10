@@ -798,10 +798,13 @@ fn read_span_segment(
             "readback produced an empty segment",
         ));
     }
-    // Re-check that truncation never splits a multi-byte character.
+    // Re-check that truncation never splits a multi-byte character. One
+    // `from_utf8` pass names the longest valid prefix directly
+    // (`valid_up_to`); the byte-pop loop it replaces re-validated the whole
+    // buffer per byte, which went quadratic on large invalid tails.
     if truncated {
-        while !bytes.is_empty() && std::str::from_utf8(&bytes).is_err() {
-            bytes.pop();
+        if let Err(error) = std::str::from_utf8(&bytes) {
+            bytes.truncate(error.valid_up_to());
         }
     }
     // The pop loop can empty a target that consisted only of continuation
@@ -1752,7 +1755,7 @@ fn read_hermes_live(source: &SourceConfig, request: &ReadRequest) -> ReadRespons
                         ),
                     ));
                 }
-                Ok(conn) => {
+                Ok(mut conn) => {
                     #[cfg(feature = "test-hooks")]
                     crate::recall::test_hooks::run_hook("after_open_hook");
                     hermes::schema_probe(&conn, &mut signals);
@@ -1766,7 +1769,7 @@ fn read_hermes_live(source: &SourceConfig, request: &ReadRequest) -> ReadRespons
                     }
                     let mut tracker = hermes::BudgetTracker::new(&Default::default());
                     tracker.enable_long_sql(resolved.long_sql);
-                    hermes::install_progress(&conn, &tracker);
+                    hermes::install_progress(&mut conn, &tracker);
                     let watchdog = hermes::InterruptWatchdog::arm(&conn, tracker.watchdog_after());
                     #[cfg(feature = "test-hooks")]
                     crate::recall::test_hooks::run_hook("mid_query_hook");
@@ -1774,7 +1777,7 @@ fn read_hermes_live(source: &SourceConfig, request: &ReadRequest) -> ReadRespons
                     // Cleanup: business statements are gone, stop the fallback
                     // interrupt thread, remove the cancel source, end the tx.
                     drop(watchdog);
-                    hermes::remove_progress(&conn);
+                    hermes::remove_progress(&mut conn);
                     let tx_end = hermes::end_read_tx(&conn, &mut signals);
                     commit_failed = tx_end.commit_failed;
                     #[cfg(feature = "test-hooks")]
@@ -2250,6 +2253,9 @@ pub(crate) fn scan_dsh_log(
         if line.bytes.is_empty() {
             continue;
         }
+        if request.context_before == 0 && target.is_none() && line.index < record_index {
+            continue;
+        }
         let Ok(value) = serde_json::from_slice::<Value>(line.bytes) else {
             continue;
         };
@@ -2537,16 +2543,23 @@ pub(crate) fn scan_claude_stream(
             index += 1;
             continue;
         }
+        // No context before and still behind the target: only the `\n`
+        // boundary and byte budget matter. Parsing, projecting and hashing
+        // every earlier line was pure waste on a long transcript.
+        if request.context_before == 0 && target.is_none() && index < record_index {
+            index += 1;
+            continue;
+        }
         let Ok(value) = serde_json::from_slice::<Value>(&buffer) else {
             index += 1;
             continue;
         };
-        let row_sha256 = sha256_hex(&buffer);
         let units = match claude_code::project_record(&value) {
             ClaudeRecordOutcome::Units(units) => units,
             _ => Vec::new(),
         };
         if index == record_index && target.is_none() {
+            let row_sha256 = sha256_hex(&buffer);
             let unit = units
                 .iter()
                 .find(|unit| unit.pointer == pointer)
@@ -2775,11 +2788,11 @@ fn workbuddy_row_warning(
 /// Split a byte region into complete newline-terminated lines. Each item is
 /// `(absolute offset, content without CR/LF, consumed bytes including newline)`.
 /// A partial first/last line is never a record.
-fn workbuddy_region_lines(
-    data: &[u8],
+fn workbuddy_region_lines<'a>(
+    data: &'a [u8],
     base: u64,
     skip_partial_first: bool,
-) -> Vec<(u64, Vec<u8>, u64)> {
+) -> Vec<(u64, &'a [u8], u64)> {
     let mut out = Vec::new();
     let mut start = 0usize;
     let mut first = true;
@@ -2795,7 +2808,7 @@ fn workbuddy_region_lines(
         if !(first && skip_partial_first) {
             out.push((
                 base.saturating_add(start as u64),
-                data[start..end].to_vec(),
+                &data[start..end],
                 consumed,
             ));
         }
@@ -3203,16 +3216,22 @@ fn scan_workbuddy_sequential<R: std::io::BufRead + Seek>(
             index += 1;
             continue;
         }
+        // Behind the target with no context requested: no JSON, projection or
+        // hash can affect the outcome.
+        if request.context_before == 0 && target.is_none() && index < record_index {
+            index += 1;
+            continue;
+        }
         let Ok(value) = serde_json::from_slice::<Value>(&buffer) else {
             index += 1;
             continue;
         };
-        let row_sha256 = sha256_hex(&buffer);
         let units = match crate::recall::providers::workbuddy::project_record(&value) {
             WorkbuddyRecordOutcome::Units(units) => units,
             _ => Vec::new(),
         };
         if index == record_index && target.is_none() {
+            let row_sha256 = sha256_hex(&buffer);
             let meta = verify_workbuddy_identity(&reference.rel_path, locator, &value)?;
             let unit = units
                 .iter()
@@ -5020,14 +5039,20 @@ fn find_forward_end(
 }
 
 /// Largest UTF-8 boundary (at least one character) within `limit` bytes.
+///
+/// One `from_utf8` pass over `bytes[..limit]` names the longest standalone-
+/// valid prefix via `valid_up_to`: no larger cut is valid (its bytes begin an
+/// invalid or incomplete sequence) and every shorter prefix of a valid string
+/// is valid. The byte-pop loop this replaces re-validated the whole prefix per
+/// step, which went quadratic on large non-UTF-8 inputs.
 fn utf8_floor_bytes(bytes: &[u8], limit: usize) -> usize {
     if bytes.len() <= limit {
         return bytes.len();
     }
-    let mut cut = limit;
-    while cut > 0 && std::str::from_utf8(&bytes[..cut]).is_err() {
-        cut -= 1;
-    }
+    let cut = match std::str::from_utf8(&bytes[..limit]) {
+        Ok(_) => limit,
+        Err(error) => error.valid_up_to(),
+    };
     if cut == 0 && !bytes.is_empty() {
         let mut width = 1usize;
         let first = bytes[0];
@@ -5041,6 +5066,95 @@ fn utf8_floor_bytes(bytes: &[u8], limit: usize) -> usize {
         width.min(bytes.len())
     } else {
         cut
+    }
+}
+
+#[cfg(test)]
+mod utf8_floor_regression_tests {
+    use super::*;
+
+    /// The pre-fix reference semantics: pop bytes off the end until the
+    /// prefix is valid standalone UTF-8 (with the same first-byte-width
+    /// fallback when nothing survives). Kept byte-for-byte so the O(N) pass
+    /// must match it exactly.
+    fn reference_floor(bytes: &[u8], limit: usize) -> usize {
+        if bytes.len() <= limit {
+            return bytes.len();
+        }
+        let mut cut = limit;
+        while cut > 0 && std::str::from_utf8(&bytes[..cut]).is_err() {
+            cut -= 1;
+        }
+        if cut == 0 && !bytes.is_empty() {
+            let mut width = 1usize;
+            let first = bytes[0];
+            if first & 0b1111_1000 == 0b1111_0000 {
+                width = 4;
+            } else if first & 0b1111_0000 == 0b1110_0000 {
+                width = 3;
+            } else if first & 0b1110_0000 == 0b1100_0000 {
+                width = 2;
+            }
+            width.min(bytes.len())
+        } else {
+            cut
+        }
+    }
+
+    #[test]
+    fn floor_matches_the_pop_loop_reference_on_tricky_boundaries() {
+        let corpus: Vec<Vec<u8>> = vec![
+            b"plain ascii".to_vec(),
+            "你好，世界".as_bytes().to_vec(),
+            "emoji \u{1F600} four-byte".as_bytes().to_vec(),
+            vec![0xFF],                               // invalid lead only
+            vec![0xFF; 7],                            // invalid run
+            vec![b'A', 0xC3],                         // incomplete at end
+            vec![b'A', 0xC3, 0x28],                   // invalid continuation
+            vec![0xE2, 0x82],                         // incomplete euro
+            vec![0xE2, 0x82, 0xAC, b'B'],             // complete euro
+            vec![b'a', 0xF0, 0x9F, 0x92],             // incomplete four-byte
+            vec![0x80, 0x80, 0x80],                   // stray continuation bytes
+            vec![b'x', b'y', 0xE4, 0xB8, 0xAD, b'z'], // CJK between ascii
+        ];
+        for bytes in &corpus {
+            for limit in 0..=bytes.len() + 2 {
+                assert_eq!(
+                    utf8_floor_bytes(bytes, limit),
+                    reference_floor(bytes, limit),
+                    "mismatch for {bytes:?} at limit {limit}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn large_invalid_tail_stays_linear_and_matches_the_reference() {
+        // 30k invalid bytes followed by a valid tail: the byte-pop loop this
+        // replaces re-validated the whole prefix per byte (O(N^2), minutes on
+        // this input); the single-pass cut must land on the same boundary.
+        let mut bytes = vec![0xFFu8; 30_000];
+        bytes.extend_from_slice("tail 是有效文本".as_bytes());
+        let limit = bytes.len() - 10;
+        assert_eq!(
+            utf8_floor_bytes(&bytes, limit),
+            reference_floor(&bytes, limit)
+        );
+        // The truncation primitive used for budget-cut context is the same
+        // `valid_up_to` cut: the longest valid prefix of the whole buffer.
+        let pop_reference = {
+            let mut copy = bytes.clone();
+            while !copy.is_empty() && std::str::from_utf8(&copy).is_err() {
+                copy.pop();
+            }
+            copy.len()
+        };
+        let single_pass = match std::str::from_utf8(&bytes) {
+            Ok(_) => bytes.len(),
+            Err(error) => error.valid_up_to(),
+        };
+        assert_eq!(single_pass, pop_reference);
+        assert!(std::str::from_utf8(&bytes[..single_pass]).is_ok());
     }
 }
 

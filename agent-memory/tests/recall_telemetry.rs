@@ -37,9 +37,7 @@ fn hit(ch: char) -> String {
 }
 
 fn now() -> String {
-    chrono::Utc::now()
-        .format("%Y-%m-%dT%H:%M:%SZ")
-        .to_string()
+    chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
 fn offset_days(days: i64) -> String {
@@ -266,7 +264,11 @@ fn mcp_search_and_read(config: &Path) {
     let tools = mcp.request("tools/list", json!({}));
     for tool in tools["result"]["tools"].as_array().unwrap() {
         let name = tool["name"].as_str().unwrap();
-        let expected = if name == "memory_read" { json!(false) } else { json!(true) };
+        let expected = if name == "memory_read" {
+            json!(false)
+        } else {
+            json!(true)
+        };
         assert_eq!(tool["annotations"]["readOnlyHint"], expected, "{name}");
     }
     let search = mcp.call("memory_search", json!({"query": "stub"}));
@@ -281,7 +283,10 @@ fn mcp_search_and_read(config: &Path) {
         json!({"ref": reference, "context_before": 0, "context_after": 0}),
     );
     assert_eq!(read["result"]["isError"], json!(false));
-    assert_eq!(read["result"]["structuredContent"]["side_effects"], json!([]));
+    assert_eq!(
+        read["result"]["structuredContent"]["side_effects"],
+        json!([])
+    );
 }
 
 #[test]
@@ -356,7 +361,10 @@ fn retrieved_and_read_events_are_recorded_and_counted() {
     assert_eq!(code, 0, "{response}");
     assert_eq!(response["code"], json!("EVENTS_RECORDED"));
     assert_eq!(response["wrote"], json!(true));
-    assert!(response["location"].as_str().unwrap().ends_with("retrieval_events.sqlite"));
+    assert!(response["location"]
+        .as_str()
+        .unwrap()
+        .ends_with("retrieval_events.sqlite"));
 
     let (code, response) = record(&config, &read_event(&id));
     assert_eq!(code, 0, "{response}");
@@ -386,7 +394,10 @@ fn applied_requires_an_external_anchor_in_the_evidence_file() {
     let env = support::TestEnv::new();
     let (config, events) = enabled_config(&env, "applied");
     let id = hit('c');
-    let evidence = env.write("applied-evidence/plan.md", format!("# plan\nhit {id}\n").as_bytes());
+    let evidence = env.write(
+        "applied-evidence/plan.md",
+        format!("# plan\nhit {id}\n").as_bytes(),
+    );
 
     let applied = json!({
         "kind": "applied",
@@ -457,7 +468,9 @@ fn confirmed_requires_actor_and_verifiable_evidence() {
     assert_eq!(response["wrote"], json!(true));
 
     let mut unanchored = confirmed.clone();
-    unanchored["evidence"] = json!([env.write("confirmed-evidence/none.md", b"nothing").to_string_lossy()]);
+    unanchored["evidence"] = json!([env
+        .write("confirmed-evidence/none.md", b"nothing")
+        .to_string_lossy()]);
     let (code, response) = record(&config, &unanchored);
     assert_eq!(code, 2);
     assert_eq!(response["code"], json!("EVIDENCE_UNVERIFIED"));
@@ -518,7 +531,10 @@ fn stats_and_export_agree_per_hit() {
     let (config, _) = enabled_config(&env, "stats-export");
     let first = hit('f');
     let second = hit('1');
-    let evidence = env.write("stats-evidence/commit.md", format!("commit {first}").as_bytes());
+    let evidence = env.write(
+        "stats-evidence/commit.md",
+        format!("commit {first}").as_bytes(),
+    );
 
     let mut applied = json!({
         "kind": "applied",
@@ -618,7 +634,10 @@ fn export_never_contains_query_text_by_default() {
     let (code, lines, summary) = export(&config, false);
     assert_eq!(code, 0);
     assert_eq!(summary["exported"], json!(1));
-    assert!(lines[0].get("query").is_none(), "default export leaked a query key");
+    assert!(
+        lines[0].get("query").is_none(),
+        "default export leaked a query key"
+    );
     assert!(!lines[0].to_string().contains(secret));
     assert!(
         !run(&["events", "export", "--config", config.to_str().unwrap()])
@@ -666,10 +685,19 @@ fn include_query_exports_only_unexpired_bodies() {
     let (code, lines, _) = export(&config, true);
     assert_eq!(code, 0);
     assert_eq!(lines.len(), 2);
-    let fresh_line = lines.iter().find(|line| line["hit_id"] == json!(fresh)).unwrap();
-    let stale_line = lines.iter().find(|line| line["hit_id"] == json!(stale)).unwrap();
+    let fresh_line = lines
+        .iter()
+        .find(|line| line["hit_id"] == json!(fresh))
+        .unwrap();
+    let stale_line = lines
+        .iter()
+        .find(|line| line["hit_id"] == json!(stale))
+        .unwrap();
     assert_eq!(fresh_line["query"], json!(fresh_text));
-    assert!(stale_line["query"].is_null(), "expired body must not be exported");
+    assert!(
+        stale_line["query"].is_null(),
+        "expired body must not be exported"
+    );
 }
 
 #[test]
@@ -709,7 +737,10 @@ fn prune_blanks_expired_query_text_and_keeps_counts() {
 
     let (code, lines, _) = export(&config, true);
     assert_eq!(code, 0);
-    let row = lines.iter().find(|line| line["kind"] == json!("retrieved")).unwrap();
+    let row = lines
+        .iter()
+        .find(|line| line["kind"] == json!("retrieved"))
+        .unwrap();
     assert!(row["query"].is_null());
     assert!(!serde_json::to_string(&lines).unwrap().contains(secret));
 }
@@ -742,7 +773,11 @@ fn retention_deletes_old_details_but_keeps_aggregate_counts() {
 
     let (code, stats) = stats(&config, None);
     assert_eq!(code, 0);
-    assert_eq!(stats["totals"]["hits"], json!(2), "counters survive detail deletion");
+    assert_eq!(
+        stats["totals"]["hits"],
+        json!(2),
+        "counters survive detail deletion"
+    );
     assert_eq!(find_hit(&stats, &old)["retrieved"], json!(1));
     assert_eq!(find_hit(&stats, &recent)["retrieved"], json!(1));
 
@@ -1115,5 +1150,8 @@ fn prune_never_initialises_schema_in_a_foreign_database() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(tables, 0, "prune created event tables in a foreign database");
+    assert_eq!(
+        tables, 0,
+        "prune created event tables in a foreign database"
+    );
 }

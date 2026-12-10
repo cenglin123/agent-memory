@@ -96,8 +96,8 @@ pub fn write_rollout(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
     let modified = std::fs::metadata(path)
         .and_then(|meta| meta.modified())
         .ok();
-    let encoded =
-        zstd::stream::encode_all(bytes, WRITE_LEVEL).map_err(|error| AppError::io(path, error))?;
+    let encoded = crate::zstd_pool::compress_all(bytes, WRITE_LEVEL)
+        .map_err(|error| AppError::io(path, error))?;
     atomic_write(path, &encoded)?;
     if let Some(modified) = modified {
         File::options()

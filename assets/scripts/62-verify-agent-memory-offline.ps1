@@ -41,6 +41,8 @@ $pwsh7 = @(
     (Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\pwsh.exe')
 ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
 $savedPath = $env:Path
+# Python 只用于配置校验回归；PATH 随后被收窄到系统目录，先解析绝对路径。
+$pythonExe = (Get-Command python.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
 $proxyKeys = @('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy')
 $savedProxies = @{}
 foreach ($key in $proxyKeys) { $savedProxies[$key] = [System.Environment]::GetEnvironmentVariable($key, 'Process') }
@@ -178,6 +180,8 @@ try {
     }
     # AM-SKILL 用 recall_onboarding.py 对照套件技能来源审计分发（沙箱技能分发为空，按设计 WARN 而非「无法检查」）
     Copy-Item -LiteralPath (Join-Path $SuiteRoot 'assets\scripts\recall_onboarding.py') -Destination $sandboxScripts -Force
+    # recall_onboarding 在导入时加载同级 skill_onboarding，配置校验回归需要它
+    Copy-Item -LiteralPath (Join-Path $SuiteRoot 'assets\scripts\skill_onboarding.py') -Destination $sandboxScripts -Force
     New-Item -ItemType Directory -Force -Path (Join-Path $sandbox 'assets\skills') | Out-Null
     Copy-Item -LiteralPath (Join-Path $SuiteRoot 'assets\skills\agent-memory') -Destination (Join-Path $sandbox 'assets\skills') -Recurse -Force
     Copy-Item -Path (Join-Path $SuiteRoot 'assets\dist\agent-memory\*') -Destination $sandboxDist -Force
@@ -269,6 +273,18 @@ try {
         "SHA256 $($actual.Substring(0, 12))…，install.json 已记录"
     }
 
+    Check '分发物清单原件已持久化且与 install.json 记录一致' {
+        $persisted = Join-Path $userA '.agent-memory\build-manifest.json'
+        if (-not (Test-Path -LiteralPath $persisted -PathType Leaf)) { throw "未持久化清单：$persisted" }
+        $pHash = Get-AgentMemoryFileSha256 -Path $persisted
+        $dHash = Get-AgentMemoryFileSha256 -Path (Join-Path $sandboxDist 'build-manifest.json')
+        if ($pHash -ne $dHash) { throw "持久化清单与分发物清单不一致：$pHash / $dHash" }
+        $record = [System.IO.File]::ReadAllText((Join-Path $userA '.agent-memory\install.json'), [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+        if ("$($record.manifestSha256)" -ne $pHash) { throw 'install.json.manifestSha256 与持久化清单不符' }
+        if (-not $record.builtAtUtc) { throw 'install.json 未记录构建时间' }
+        "SHA256 $($pHash.Substring(0, 12))…，与分发物逐字节一致"
+    }
+
     Check '安装后 CLI help / version 可运行' {
         $help = Invoke-AgentMemoryCli -ExePath $installedExe -Arguments @('--help')
         if ($help.ExitCode -ne 0) { throw "help exit $($help.ExitCode)：$($help.Stderr)" }
@@ -288,6 +304,29 @@ try {
         if ($probe.Stdout -notmatch '语义辅助脚本已安装且与分发物一致') { throw "审计未执行语义辅助脚本检查：$($probe.Stdout)" }
         if ($probe.Stdout -match '无法检查') { throw "沙箱缺审计依赖，AM-* 项报「无法检查」：$($probe.Stdout)" }
         '预编译分发物 / 谱系 / 安装 / 辅助脚本 / GUI / 空运行时根 全 PASS'
+    }
+
+    Check '审计隔离：HERMES_HOME 指向启用 profile 不影响空白 UserRoot' {
+        $envHome = Join-Path $work 'hermes-env-home'
+        $envPlugin = Join-Path $envHome 'plugins\agent-memory-brief'
+        New-Item -ItemType Directory -Force -Path $envPlugin | Out-Null
+        foreach ($name in @('plugin.yaml', '__init__.py')) {
+            Copy-Item -LiteralPath (Join-Path $sandboxHermesPlugin $name) -Destination $envPlugin -Force
+        }
+        [System.IO.File]::WriteAllText((Join-Path $envHome 'config.yaml'), "plugins:`r`n  enabled:`r`n    - agent-memory-brief`r`n", $utf8NoBom)
+        $savedHermesHome = $env:HERMES_HOME
+        try {
+            $env:HERMES_HOME = $envHome
+            . (Join-Path $sandboxScripts 'agent-memory-hermes-brief.ps1')
+            $resolved = Get-HermesBriefHome -UserRoot $userA
+            $expected = [System.IO.Path]::GetFullPath((Join-Path $userA 'AppData\Local\hermes'))
+            if ($resolved -ine $expected) { throw "fixture UserRoot 解析到环境 profile：$resolved（期望 $expected）" }
+            $probe = Invoke-AgentMemoryAudit -UserRoot $userA
+            if ($probe.ExitCode -ne 0) { throw "空白根审计受 HERMES_HOME 影响（exit $($probe.ExitCode)）：$($probe.Stdout)$($probe.Stderr)" }
+            '空白根只读自身；审计 exit 0'
+        } finally {
+            if ($null -eq $savedHermesHome) { Remove-Item Env:HERMES_HOME -ErrorAction SilentlyContinue } else { $env:HERMES_HOME = $savedHermesHome }
+        }
     }
 
     $syntheticSource = Join-Path $work 'synthetic\rollout.jsonl'
@@ -737,6 +776,315 @@ try {
         '删除/篡改用例结束后状态已复原'
     }
 
+    # --- 反向：版本/构建身份判定（同版本异哈希、降级默认拒绝；-AllowDowngrade 显式放行）---
+    $gateManifestPath = Join-Path $sandboxDist 'build-manifest.json'
+    $gateExePath = Join-Path $sandboxDist 'agent-memory.exe'
+    $gateManifestOrig = [System.IO.File]::ReadAllBytes($gateManifestPath)
+    $gateExeOrig = [System.IO.File]::ReadAllBytes($gateExePath)
+    $userE = Join-Path $work 'userE'
+    try {
+        $probe = Invoke-Installer -UserRoot $userE
+        if ($probe.ExitCode -ne 0) { throw "身份判定前置安装失败：$($probe.Stderr)" }
+        $userEExe = Join-Path $userE '.agent-memory\bin\agent-memory.exe'
+        $userEHashBefore = Get-AgentMemoryFileSha256 -Path $userEExe
+        # 构造「同版本异哈希」的可运行分发物：向 exe 末尾追加 overlay 标记字节。
+        # PE 加载器按头/节映射映像，尾部追加数据不影响运行（拒绝用例不执行它；
+        # 放行用例的安装后 --version 自检也能过）。哈希与大小同步写入沙箱清单。
+        # 禁止用「翻转中间字节」构造：可能破坏 PE，使放行用例在安装自检处失真。
+        $bytes = [System.IO.File]::ReadAllBytes($gateExePath)
+        $marker = [System.Text.Encoding]::ASCII.GetBytes('R1-ALT-BUILD-OVERLAY-MARKER')
+        $appended = New-Object byte[] ($bytes.Length + $marker.Length)
+        [System.Array]::Copy($bytes, 0, $appended, 0, $bytes.Length)
+        [System.Array]::Copy($marker, 0, $appended, $bytes.Length, $marker.Length)
+        [System.IO.File]::WriteAllBytes($gateExePath, $appended)
+        $alteredHash = Get-AgentMemoryFileSha256 -Path $gateExePath
+        $gateManifestText = [System.Text.Encoding]::UTF8.GetString($gateManifestOrig)
+        $gateManifest = $gateManifestText | ConvertFrom-Json
+        $gateVersion = $gateManifest.version
+        # PS 7 can parse ISO timestamps as DateTime; retain the original text
+        # for the diagnostic assertion and across PS 5.1 / PS 7 serialization.
+        $gateManifest.build.builtAtUtc = [regex]::Match($gateManifestText, '"builtAtUtc"\s*:\s*"([^"]+)"').Groups[1].Value
+        $gateManifest.binarySha256 = $alteredHash
+        $gateManifest.binaryBytes = $appended.Length
+        [System.IO.File]::WriteAllText($gateManifestPath, (($gateManifest | ConvertTo-Json -Depth 8) -replace "`r?`n", "`r`n") + "`r`n", $utf8NoBom)
+        Check '反向：同版本异哈希分发物默认拒绝覆盖' {
+            $probe = Invoke-Installer -UserRoot $userE
+            Assert-ExitNonZero $probe '同版本异哈希安装' | Out-Null
+            Assert-FailureMentions $probe 'AllowDowngrade|同版本' '同版本异哈希安装'
+            $message = $probe.Stdout + "`n" + $probe.Stderr
+            # Write-Error wraps at host width, which can split a hash across lines; compare whitespace-free.
+            $flat = $message -replace '\s', ''
+            $builtNeedle = ("$($gateManifest.build.builtAtUtc)") -replace '\s', ''
+            if ($flat -notmatch [regex]::Escape($alteredHash)) { throw '拒绝消息未打印分发物侧哈希' }
+            if ($flat -notmatch [regex]::Escape($userEHashBefore)) { throw '拒绝消息未打印已装侧哈希' }
+            if ($flat -notmatch [regex]::Escape($builtNeedle)) { throw '拒绝消息未打印构建时间' }
+            if ((Get-AgentMemoryFileSha256 -Path $userEExe) -ne $userEHashBefore) { throw '拒绝后已装二进制被改动' }
+            '显式拒绝，两侧版本/哈希/构建时间可见，已装二进制未变'
+        }
+        Check '反向：跨版本降级默认拒绝' {
+            $gateManifest.version = '0.0.9'
+            [System.IO.File]::WriteAllText($gateManifestPath, (($gateManifest | ConvertTo-Json -Depth 8) -replace "`r?`n", "`r`n") + "`r`n", $utf8NoBom)
+            $probe = Invoke-Installer -UserRoot $userE
+            Assert-ExitNonZero $probe '降级安装' | Out-Null
+            Assert-FailureMentions $probe '降级|AllowDowngrade' '降级安装'
+            if ((Get-AgentMemoryFileSha256 -Path $userEExe) -ne $userEHashBefore) { throw '降级拒绝后已装二进制被改动' }
+            "$gateVersion → 0.0.9 被拒绝"
+        }
+        Check '反向：-AllowDowngrade 显式放行并持久化新清单' {
+            # 放行分支会执行安装后 --version/--help 自检，altered 构建必须可运行：
+            # 从原始字节重新构造 overlay，并还原真实分发版本，以测试同版本异哈希显式放行。
+            $orig = $gateExeOrig
+            $overlay = [System.Text.Encoding]::ASCII.GetBytes('R1-ALLOW-DOWNGRADE-OVERLAY-0123456789abcdef')
+            $alt = New-Object byte[] ($orig.Length + $overlay.Length)
+            [System.Array]::Copy($orig, 0, $alt, 0, $orig.Length)
+            [System.Array]::Copy($overlay, 0, $alt, $orig.Length, $overlay.Length)
+            [System.IO.File]::WriteAllBytes($gateExePath, $alt)
+            $altHash = Get-AgentMemoryFileSha256 -Path $gateExePath
+            $gateManifest.binarySha256 = $altHash
+            $gateManifest.binaryBytes = $alt.Length
+            $gateManifest.version = $gateVersion
+            [System.IO.File]::WriteAllText($gateManifestPath, (($gateManifest | ConvertTo-Json -Depth 8) -replace "`r?`n", "`r`n") + "`r`n", $utf8NoBom)
+            $probe = Invoke-Installer -UserRoot $userE -Extra @('-AllowDowngrade')
+            if ($probe.ExitCode -ne 0) { throw "-AllowDowngrade exit $($probe.ExitCode)：$($probe.Stdout)$($probe.Stderr)" }
+            if ((Get-AgentMemoryFileSha256 -Path $userEExe) -ne $altHash) { throw '放行后未替换为异哈希构建' }
+            $persisted = Join-Path $userE '.agent-memory\build-manifest.json'
+            if ((Get-AgentMemoryFileSha256 -Path $persisted) -ne (Get-AgentMemoryFileSha256 -Path $gateManifestPath)) { throw '放行后持久化清单未同步' }
+            '显式放行成功，新清单逐字节持久化'
+        }
+        Check '反向：陈旧清单不能证明已装版本（身份未知→拒绝）' {
+            # 审计同构探针：先以 -AllowDowngrade 装好同版本的不同构建，再让元数据
+            # 指向「更低版本 + 不匹配 binarySha256」，安装器不得把它当成版本升级。
+            $staleManifestPath = Join-Path $userE '.agent-memory\build-manifest.json'
+            $staleRecordPath = Join-Path $userE '.agent-memory\install.json'
+            $installedNow = Get-AgentMemoryFileSha256 -Path $userEExe
+            $recordNow = [System.IO.File]::ReadAllText($staleRecordPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+            if ("$($recordNow.binarySha256)" -ne $installedNow) { throw '前置失败：install.json 未描述当前已装构建' }
+            # 恢复原始分发物：让「盘上 exe ≠ 分发物」回到判定路径（否则同哈希会直接跳过）。
+            [System.IO.File]::WriteAllBytes($gateExePath, $gateExeOrig)
+            [System.IO.File]::WriteAllBytes($gateManifestPath, $gateManifestOrig)
+            $origManifest = [System.IO.File]::ReadAllText($gateManifestPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+            $stale = [System.IO.File]::ReadAllText($gateManifestPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+            $stale.version = '0.0.9'
+            $stale.binarySha256 = "$($origManifest.binarySha256)"
+            [System.IO.File]::WriteAllText($staleManifestPath, (($stale | ConvertTo-Json -Depth 8) -replace "`r?`n", "`r`n") + "`r`n", $utf8NoBom)
+            $before = Get-AgentMemoryFileSha256 -Path $userEExe
+            # 1) 只有持久化清单陈旧（安装记录仍描述盘上 exe）：拒绝，不改盘。
+            $probe = Invoke-Installer -UserRoot $userE
+            Assert-ExitNonZero $probe '陈旧清单安装' | Out-Null
+            Assert-FailureMentions $probe '同版本|AllowDowngrade' '陈旧清单安装'
+            if ((Get-AgentMemoryFileSha256 -Path $userEExe) -ne $before) { throw '陈旧清单拒绝后已装二进制被改动' }
+            # 2) 清单与安装记录都不描述盘上 exe：身份未知，仍须拒绝。
+            $recordNow.version = '0.0.9'
+            $recordNow.binarySha256 = "$($origManifest.binarySha256)"
+            [System.IO.File]::WriteAllText($staleRecordPath, (($recordNow | ConvertTo-Json -Depth 6) -replace "`r?`n", "`r`n") + "`r`n", $utf8NoBom)
+            $probe = Invoke-Installer -UserRoot $userE
+            Assert-ExitNonZero $probe '身份未知安装' | Out-Null
+            Assert-FailureMentions $probe '身份未知|记录不符' '身份未知安装'
+            if ((Get-AgentMemoryFileSha256 -Path $userEExe) -ne $before) { throw '身份未知拒绝后已装二进制被改动' }
+            '陈旧清单按同版本拒绝；记录全部不符时按身份未知拒绝；exe 前后未变'
+        }
+    } finally {
+        [System.IO.File]::WriteAllBytes($gateExePath, $gateExeOrig)
+        [System.IO.File]::WriteAllBytes($gateManifestPath, $gateManifestOrig)
+    }
+
+    Check '反向：hermes 源缺 db 被配置校验拒绝' {
+        if (-not $pythonExe) { throw '未找到 python.exe，无法执行 recall_onboarding 配置校验' }
+        $fixture = Join-Path $work 'hermes-config'
+        New-Item -ItemType Directory -Force -Path $fixture | Out-Null
+        $probeFile = Join-Path $work 'probe-hermes-config.py'
+        $pythonSource = @'
+import sys
+from pathlib import Path
+
+scripts, fixture = Path(sys.argv[1]), Path(sys.argv[2])
+sys.path.insert(0, str(scripts))
+import recall_onboarding as r
+
+vault = fixture / 'vault'
+hermes = fixture / 'hermes'
+vault.mkdir(exist_ok=True)
+hermes.mkdir(exist_ok=True)
+db = hermes / 'state.db'
+db.write_bytes(b'synthetic')
+posix = Path.as_posix
+valid = dict(source_id='hermes', kind='hermes', root=posix(hermes), enabled=True, db=posix(db))
+cfg = dict(version=2,
+           sources=[dict(source_id='kb', kind='kb', root=posix(vault), enabled=True), valid],
+           source_order=['kb', 'hermes'],
+           interpreter={'kb': {'command': sys.executable}},
+           domain='default', telemetry={'enabled': False},
+           cache_root=posix(fixture / 'cache'))
+r.validate_config(cfg)
+merged, _ = r.build_config(cfg, r.desired_sources(posix(vault), None, None,
+                                                  hermes_root=posix(hermes)), sys.executable)
+if [s for s in merged['sources'] if s['source_id'] == 'hermes'] != [valid]:
+    raise SystemExit('build_config did not retain the enabled hermes source')
+cases = [('missing db', {k: v for k, v in valid.items() if k != 'db'}),
+         ('db outside root', {**valid, 'db': posix(fixture / 'outside.db')}),
+         ('unknown key', {**valid, 'storage': posix(db)})]
+for name, candidate in cases:
+    try:
+        r.validate_config({**cfg, 'sources': [cfg['sources'][0], candidate]})
+    except ValueError:
+        continue
+    raise SystemExit('ACCEPTED, expected ValueError: ' + name)
+print('OK')
+'@
+        [System.IO.File]::WriteAllText($probeFile, ($pythonSource -replace "`r?`n", "`r`n") + "`r`n", $utf8NoBom)
+        $probe = Invoke-AgentMemoryProcess -ExePath $pythonExe -Arguments @('-I', '-B', $probeFile, $sandboxScripts, $fixture)
+        if ($probe.ExitCode -ne 0) { throw "hermes 配置校验 exit $($probe.ExitCode)：$($probe.Stdout)$($probe.Stderr)" }
+        '缺 db / db 在 root 外 / 未知键 三者均抛 ValueError；合法源可合并保留'
+    }
+
+    Check '正向：hermes 根的正斜杠与反斜杠写法均通过配置检查' {
+        if (-not $pythonExe) { throw '未找到 python.exe，无法执行 recall_onboarding 配置检查' }
+        $fixture = Join-Path $work 'hermes-checkonly'
+        New-Item -ItemType Directory -Force -Path $fixture | Out-Null
+        $probeFile = Join-Path $work 'probe-hermes-checkonly.py'
+        $pythonSource = @'
+import json
+import sys
+from pathlib import Path
+
+scripts, fixture = Path(sys.argv[1]), Path(sys.argv[2])
+sys.path.insert(0, str(scripts))
+import recall_onboarding as r
+
+fixture = fixture.resolve()
+user = fixture / 'user'
+vault = fixture / 'vault'
+hermes = fixture / 'hermes'
+(user / '.agent-memory').mkdir(parents=True, exist_ok=True)
+vault.mkdir(exist_ok=True)
+hermes.mkdir(exist_ok=True)
+db = hermes / 'state.db'
+db.write_bytes(b'synthetic')
+posix = Path.as_posix
+cfg = dict(version=2,
+           sources=[dict(source_id='kb', kind='kb', root=posix(vault), enabled=True),
+                    dict(source_id='hermes', kind='hermes', root=posix(hermes),
+                         enabled=True, db=posix(db))],
+           source_order=['kb', 'hermes'],
+           interpreter={'kb': {'command': sys.executable}},
+           domain='default', telemetry={'enabled': False},
+           cache_root=posix(fixture / 'cache'))
+r.validate_config(cfg)
+(user / '.agent-memory' / 'recall.json').write_text(
+    json.dumps(cfg, ensure_ascii=False), encoding='utf-8')
+
+
+def status(root):
+    items = r.check(user, posix(vault), None, None, True, True,
+                    hermes_root=root, skip_skill=True)
+    return next(item for item in items if item['item'] == 'recall-config')
+
+
+backslash = str(hermes)
+if '\\' not in backslash:
+    raise SystemExit('fixture path has no backslash; separator probe is inconclusive')
+forward = status(posix(hermes))
+back = status(backslash)
+missing = status(posix(fixture / 'hermes-missing'))
+if forward['status'] != 'PASS':
+    raise SystemExit('forward-slash root: ' + repr(forward))
+if back['status'] != 'PASS':
+    raise SystemExit('backslash root: ' + repr(back))
+if missing['status'] != 'FAIL' or 'hermes' not in missing['detail']:
+    raise SystemExit('missing root must FAIL for the hermes source: ' + repr(missing))
+print('OK')
+'@
+        [System.IO.File]::WriteAllText($probeFile, ($pythonSource -replace "`r?`n", "`r`n") + "`r`n", $utf8NoBom)
+        $probe = Invoke-AgentMemoryProcess -ExePath $pythonExe -Arguments @('-I', '-B', $probeFile, $sandboxScripts, $fixture)
+        if ($probe.ExitCode -ne 0) { throw "hermes 根分隔符检查 exit $($probe.ExitCode)：$($probe.Stdout)$($probe.Stderr)" }
+        '正斜杠、反斜杠两种写法均 recall-config=PASS；不存在路径仍 FAIL（hermes 源）'
+    }
+
+    Check '反向：配置指向已删除的 hermes 根时两个检查入口均 FAIL' {
+        if (-not $pythonExe) { throw '未找到 python.exe，无法执行 recall_onboarding 配置检查' }
+        $fixture = Join-Path $work 'hermes-stale-root'
+        New-Item -ItemType Directory -Force -Path $fixture | Out-Null
+        $probeFile = Join-Path $work 'probe-hermes-stale-root.py'
+        $pythonSource = @'
+import json
+import shutil
+import sys
+from pathlib import Path
+
+scripts, fixture = Path(sys.argv[1]), Path(sys.argv[2])
+sys.path.insert(0, str(scripts))
+import recall_onboarding as r
+
+fixture = fixture.resolve()
+user = fixture / 'user'
+vault = fixture / 'vault'
+hermes = fixture / 'hermes'
+(user / '.agent-memory').mkdir(parents=True, exist_ok=True)
+vault.mkdir(exist_ok=True)
+hermes.mkdir(exist_ok=True)
+db = hermes / 'state.db'
+db.write_bytes(b'synthetic')
+posix = Path.as_posix
+cfg = dict(version=2,
+           sources=[dict(source_id='kb', kind='kb', root=posix(vault), enabled=True),
+                    dict(source_id='hermes', kind='hermes', root=posix(hermes),
+                         enabled=True, db=posix(db))],
+           source_order=['kb', 'hermes'],
+           interpreter={'kb': {'command': sys.executable}},
+           domain='default', telemetry={'enabled': False},
+           cache_root=posix(fixture / 'cache'))
+r.validate_config(cfg)
+(user / '.agent-memory' / 'recall.json').write_text(
+    json.dumps(cfg, ensure_ascii=False), encoding='utf-8')
+
+
+def item(items, name):
+    return next(entry for entry in items if entry['item'] == name)
+
+
+def via_check(root, **kwargs):
+    return item(r.check(user, posix(vault), None, None, True, True,
+                        hermes_root=root, skip_skill=True, **kwargs), 'recall-config')
+
+
+def via_report(root, **kwargs):
+    return item(r.check_report(user, posix(vault), None, None, True, True,
+                               hermes_root=root, skip_skill=True, **kwargs), 'recall-config')
+
+
+def expect(label, result, status, needle=None):
+    if result['status'] != status:
+        raise SystemExit('%s must be %s: %r' % (label, status, result))
+    if needle and needle not in result['detail']:
+        raise SystemExit('%s must mention %s: %r' % (label, needle, result))
+
+
+expect('normal check', via_check(posix(hermes)), 'PASS')
+expect('normal report', via_report(posix(hermes)), 'PASS')
+expect('wrong path check', via_check(posix(fixture / 'hermes-other')), 'FAIL', 'hermes')
+expect('wrong path report', via_report(posix(fixture / 'hermes-other')), 'FAIL', 'hermes')
+db.unlink()
+expect('missing db check', via_check(posix(hermes)), 'FAIL', 'state.db')
+expect('missing db report', via_report(posix(hermes)), 'FAIL', 'state.db')
+shutil.rmtree(hermes)
+if hermes.exists():
+    raise SystemExit('root still exists after removal: %s' % hermes)
+expect('deleted root check', via_check(posix(hermes)), 'FAIL', 'root 不存在')
+expect('deleted root report', via_report(posix(hermes)), 'FAIL', 'root 不存在')
+expect('skip-hermes check', via_check(posix(hermes), skip_hermes=True), 'PASS')
+preserved = item(r.check(user, posix(vault), None, None, True, True,
+                         hermes_root=posix(hermes), skip_hermes=True, skip_skill=True),
+                 'recall-sources')
+if preserved['status'] != 'WARN' or 'hermes' not in preserved['detail']:
+    raise SystemExit('skip-hermes must keep the preserved WARN: ' + repr(preserved))
+print('OK')
+'@
+        [System.IO.File]::WriteAllText($probeFile, ($pythonSource -replace "`r?`n", "`r`n") + "`r`n", $utf8NoBom)
+        $probe = Invoke-AgentMemoryProcess -ExePath $pythonExe -Arguments @('-I', '-B', $probeFile, $sandboxScripts, $fixture)
+        if ($probe.ExitCode -ne 0) { throw "hermes 陈旧根检查 exit $($probe.ExitCode)：$($probe.Stdout)$($probe.Stderr)" }
+        '正常配置 PASS；传错路径 FAIL；state.db 缺失与根被删除时 check()/check_report() 均 FAIL；-SkipHermes 仍 PASS + WARN'
+    }
+
     Check '卸载只移除程序目录，运行时数据保留' {
         $probe = Invoke-Installer -UserRoot $userA -Extra @('-Uninstall')
         if ($probe.ExitCode -ne 0) { throw "uninstall exit $($probe.ExitCode)：$($probe.Stdout)$($probe.Stderr)" }
@@ -773,6 +1121,9 @@ try {
 Write-Host ''
 Write-Host '===== agent-memory 离线验收结果 ====='
 $results | Format-Table -AutoSize | Out-String | Write-Host
+foreach ($fail in @($results | Where-Object { $_.Result -eq 'FAIL' })) {
+    Write-Host ("FAIL 完整 Detail [{0}]: {1}" -f $fail.Item, $fail.Detail)
+}
 $failCount = @($results | Where-Object { $_.Result -eq 'FAIL' }).Count
 if ($failCount -gt 0) {
     Write-Host "$failCount 项未通过；按 Detail 排查（参考 assets\references\agent-memory-archive.md）"

@@ -46,7 +46,11 @@ fn v1_body_and_tool_projection_hits() {
 
     assert_eq!(source_status(&response, "oc").status, status::OK);
     assert_eq!(response.exit_code, 0);
-    assert_eq!(response.results.len(), 4, "text + tool + two non-injected variants");
+    assert_eq!(
+        response.results.len(),
+        4,
+        "text + tool + two non-injected variants"
+    );
     assert!(response.errors.is_empty());
 
     for result in &response.results {
@@ -69,8 +73,11 @@ fn v1_body_and_tool_projection_hits() {
         assert!(locator.get("session_id").is_some());
     }
 
-    let unique: std::collections::BTreeSet<&str> =
-        response.results.iter().map(|result| result.hit_id.as_str()).collect();
+    let unique: std::collections::BTreeSet<&str> = response
+        .results
+        .iter()
+        .map(|result| result.hit_id.as_str())
+        .collect();
     assert_eq!(unique.len(), response.results.len());
 
     let snippets: Vec<&str> = response
@@ -78,9 +85,15 @@ fn v1_body_and_tool_projection_hits() {
         .iter()
         .map(|result| result.snippet.as_str())
         .collect();
-    assert!(snippets.iter().any(|snippet| snippet.contains("beginoutput")));
-    assert!(snippets.iter().any(|snippet| snippet.contains("synthetic-string")));
-    assert!(snippets.iter().any(|snippet| snippet.contains("user-origin")));
+    assert!(snippets
+        .iter()
+        .any(|snippet| snippet.contains("beginoutput")));
+    assert!(snippets
+        .iter()
+        .any(|snippet| snippet.contains("synthetic-string")));
+    assert!(snippets
+        .iter()
+        .any(|snippet| snippet.contains("user-origin")));
     assert!(!snippets.iter().any(|snippet| snippet.contains("injected")));
 
     let ignored = detail_value(&response, "oc", "ignored_types").expect("ignored_types");
@@ -153,7 +166,12 @@ fn snippet_bytes_changes_display_only() {
         let mut pairs: Vec<(String, String)> = response
             .results
             .iter()
-            .map(|result| (result.hit_id.clone(), format!("{:?}", result.reference.text_range)))
+            .map(|result| {
+                (
+                    result.hit_id.clone(),
+                    format!("{:?}", result.reference.text_range),
+                )
+            })
             .collect();
         pairs.sort();
         pairs
@@ -161,7 +179,10 @@ fn snippet_bytes_changes_display_only() {
     assert_eq!(ids(&small), ids(&large));
     assert!(small.results.iter().any(|result| result.snippet_truncated));
     assert!(!large.results.iter().all(|result| result.snippet_truncated));
-    assert!(small.results.iter().all(|result| result.snippet.len() <= 40));
+    assert!(small
+        .results
+        .iter()
+        .all(|result| result.snippet.len() <= 40));
 }
 
 #[test]
@@ -188,8 +209,14 @@ fn root_sha_and_hit_id_are_stable_across_config_spellings() {
         ),
     );
 
-    let first = search(&lowercase_config, json!({"query": support::NEEDLE, "limit": 50}));
-    let second = search(&uppercase_config, json!({"query": support::NEEDLE, "limit": 50}));
+    let first = search(
+        &lowercase_config,
+        json!({"query": support::NEEDLE, "limit": 50}),
+    );
+    let second = search(
+        &uppercase_config,
+        json!({"query": support::NEEDLE, "limit": 50}),
+    );
     assert_eq!(first.results.len(), second.results.len());
     let first_ids: Vec<&str> = first.results.iter().map(|r| r.hit_id.as_str()).collect();
     let second_ids: Vec<&str> = second.results.iter().map(|r| r.hit_id.as_str()).collect();
@@ -329,7 +356,10 @@ fn v2_without_parent_column_still_works() {
     );
     assert_eq!(source_status(&response, "oc").status, status::OK);
     assert_eq!(response.results.len(), 1);
-    assert_eq!(response.results[0].reference.locator.pointer.as_deref(), Some("/text"));
+    assert_eq!(
+        response.results[0].reference.locator.pointer.as_deref(),
+        Some("/text")
+    );
 }
 
 #[test]
@@ -370,11 +400,8 @@ fn v1_fallback_reports_session_v2_state() {
     let db = root.join("opencode.db");
     let conn = Connection::open(&db).unwrap();
     conn.execute_batch(support::V1_SCHEMA).unwrap();
-    conn.execute(
-        "CREATE TABLE session_v2 (id TEXT PRIMARY KEY)",
-        [],
-    )
-    .unwrap();
+    conn.execute("CREATE TABLE session_v2 (id TEXT PRIMARY KEY)", [])
+        .unwrap();
     conn.execute(
         "INSERT INTO session (id, parent_id, title, time_created, time_updated) VALUES ('s1', NULL, 'fallback', 1, 2)",
         [],
@@ -439,10 +466,7 @@ fn unavailable_unsupported_and_corrupt_are_distinct() {
     let configured = support::configured(&env, "corrupt", &corrupt_root);
     let response = search(&configured.config, json!({"query": "anything"}));
     assert_eq!(source_status(&response, "oc").status, status::UNAVAILABLE);
-    assert_eq!(
-        source_status(&response, "oc").code,
-        Some(codes::DB_CORRUPT)
-    );
+    assert_eq!(source_status(&response, "oc").code, Some(codes::DB_CORRUPT));
 
     // A missing root.
     let missing_root = env.path().join("does-not-exist");
@@ -466,10 +490,7 @@ fn locked_database_is_not_an_empty_source() {
     holder.execute_batch("ROLLBACK").unwrap();
 
     assert_eq!(source_status(&response, "oc").status, status::UNAVAILABLE);
-    assert_eq!(
-        source_status(&response, "oc").code,
-        Some(codes::DB_LOCKED)
-    );
+    assert_eq!(source_status(&response, "oc").code, Some(codes::DB_LOCKED));
     assert!(response.results.is_empty());
     assert_eq!(response.exit_code, 4);
 }
@@ -537,7 +558,10 @@ fn budget_progress_reports_coverage_and_truncation() {
     );
     assert_eq!(truncated.next_offset, None);
     assert_eq!(truncated.exit_code, 10);
-    assert!(truncated.pagination.sources_incomplete.contains(&"oc".to_string()));
+    assert!(truncated
+        .pagination
+        .sources_incomplete
+        .contains(&"oc".to_string()));
 
     let complete = search(
         &configured.config,
@@ -666,7 +690,10 @@ fn unconfigured_sources_and_pagination() {
     assert!(beyond.results.is_empty());
     assert_eq!(beyond.next_offset, None);
 
-    let unknown = search(&config_path, json!({"query": support::NEEDLE, "sources": ["nope"]}));
+    let unknown = search(
+        &config_path,
+        json!({"query": support::NEEDLE, "sources": ["nope"]}),
+    );
     assert!(unknown.results.is_empty());
     assert_eq!(unknown.exit_code, 3);
     assert_eq!(unknown.pagination.sources_incomplete, vec!["nope"]);
@@ -750,8 +777,10 @@ fn adapters_report_real_statuses_instead_of_a_placeholder() {
     // A device root with no whitelisted event is a healthy empty source.
     let device_root = env.root("device-root");
     env.write("device-root/README.md", b"not an event");
-    let config_value =
-        env.config_value(vec![env.md_source("device", "device", &device_root)], vec!["device"]);
+    let config_value = env.config_value(
+        vec![env.md_source("device", "device", &device_root)],
+        vec!["device"],
+    );
     let config_path = env.write_json("device-config.json", &config_value);
     let response = search(&config_path, json!({"query": "anything"}));
     assert_eq!(source_status(&response, "device").status, status::EMPTY);
@@ -974,10 +1003,7 @@ fn explicit_db_path_sets_rel_path_and_is_used() {
         vec!["oc"],
     );
     let config_path = env.write_json("custom-db.json", &config_value);
-    let response = search(
-        &config_path,
-        json!({"query": support::NEEDLE, "limit": 50}),
-    );
+    let response = search(&config_path, json!({"query": support::NEEDLE, "limit": 50}));
     assert_eq!(source_status(&response, "oc").status, status::OK);
     assert!(!response.results.is_empty());
     for result in &response.results {
@@ -1049,10 +1075,7 @@ fn session_filter_applies_to_every_generation() {
     let legacy = support::build_legacy(&env);
     let legacy_config = env.write_json(
         "filter-legacy.json",
-        &env.config_value(
-            vec![env.opencode_source("oc", &legacy.root)],
-            vec!["oc"],
-        ),
+        &env.config_value(vec![env.opencode_source("oc", &legacy.root)], vec!["oc"]),
     );
     let response = search(
         &legacy_config,
@@ -1141,7 +1164,10 @@ fn session_filter_does_not_exempt_the_budget_and_keeps_hit_ids() {
         }),
     );
     assert_eq!(source_status(&truncated, "oc").status, status::TRUNCATED);
-    assert_eq!(source_status(&truncated, "oc").code, Some(codes::BUDGET_BYTES));
+    assert_eq!(
+        source_status(&truncated, "oc").code,
+        Some(codes::BUDGET_BYTES)
+    );
     assert_eq!(
         detail_value(&truncated, "oc", "budget").unwrap()["reason"],
         json!(codes::BUDGET_BYTES)
@@ -1157,7 +1183,10 @@ fn session_filter_does_not_exempt_the_budget_and_keeps_hit_ids() {
         "filter-ids-oc.json",
         &env.config_value(vec![env.opencode_source("oc", &small.root)], vec!["oc"]),
     );
-    let unfiltered = search(&small_config, json!({"query": support::NEEDLE, "limit": 100}));
+    let unfiltered = search(
+        &small_config,
+        json!({"query": support::NEEDLE, "limit": 100}),
+    );
     let filtered = search(
         &small_config,
         json!({"query": support::NEEDLE, "limit": 100, "session_id": "s-001"}),

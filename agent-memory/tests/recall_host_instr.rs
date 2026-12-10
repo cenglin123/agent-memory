@@ -232,12 +232,11 @@ fn status_codes_separate_missing_config_missing_key_no_files_and_parse_errors() 
 
     // 4. The key exists with the wrong type.
     write_text(&missing, r#"{"instructions": 42}"#);
-    let config_path = config(
-        &env,
-        host_instr_source(&missing, json!([]), true),
-        &cache,
+    let config_path = config(&env, host_instr_source(&missing, json!([]), true), &cache);
+    let response = search(
+        &config_path,
+        json!({"query": "needle-x", "sources": ["opencode_instr"]}),
     );
-    let response = search(&config_path, json!({"query": "needle-x", "sources": ["opencode_instr"]}));
     let live = status(&response, "opencode_instr");
     assert_eq!(live.status, "unavailable", "{live:?}");
     assert_eq!(live.code, Some("KEY_INVALID"), "{live:?}");
@@ -319,7 +318,10 @@ fn extra_files_works_without_the_host_key() {
     let cache = env.root("cache");
     let host = env.root("host");
     let config_file = host.join(".config/opencode/opencode.jsonc");
-    write_text(&host.join(".config/opencode/MEMORY.md"), "# Memory\nneedle-extra-only\n");
+    write_text(
+        &host.join(".config/opencode/MEMORY.md"),
+        "# Memory\nneedle-extra-only\n",
+    );
     write_text(&config_file, r#"{"theme": "dark"}"#);
     let config_path = config(
         &env,
@@ -463,8 +465,14 @@ fn a_configuration_change_never_returns_a_dead_indexed_hit() {
     let cache = env.root("cache");
     let host = env.root("host");
     let config_file = host.join(".config/opencode/opencode.jsonc");
-    write_text(&host.join(".config/opencode/MEMORY.md"), "# Memory\nneedle-memory\n");
-    write_text(&host.join(".config/opencode/OTHER.md"), "# Other\nneedle-other\n");
+    write_text(
+        &host.join(".config/opencode/MEMORY.md"),
+        "# Memory\nneedle-memory\n",
+    );
+    write_text(
+        &host.join(".config/opencode/OTHER.md"),
+        "# Other\nneedle-other\n",
+    );
     write_text(
         &config_file,
         r#"{"instructions": ["MEMORY.md", "OTHER.md"]}"#,

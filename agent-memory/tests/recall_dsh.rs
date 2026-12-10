@@ -132,7 +132,10 @@ fn load(env: &support::TestEnv, name: &str, value: Value) -> RecallConfig {
 }
 
 fn search(config: &RecallConfig, request: Value) -> SearchResponse {
-    memory_search(config, &SearchRequest::parse(&request).expect("search request"))
+    memory_search(
+        config,
+        &SearchRequest::parse(&request).expect("search request"),
+    )
 }
 
 fn search_value(config: &RecallConfig, request: Value) -> Value {
@@ -147,7 +150,10 @@ fn read(config: &RecallConfig, reference: Value) -> ReadResponse {
 }
 
 fn recent(config: &RecallConfig, request: Value) -> RecentResponse {
-    memory_recent(config, &RecentRequest::parse(&request).expect("recent request"))
+    memory_recent(
+        config,
+        &RecentRequest::parse(&request).expect("recent request"),
+    )
 }
 
 fn detail_of(response: &Value, source_id: &str) -> Value {
@@ -200,13 +206,25 @@ fn build(env: &support::TestEnv) -> Fixture {
     let root = env.root("dsh");
     let interactive_dir = root.join(PROJECT).join(format!("session-{INTERACTIVE}"));
     let worker_dir = root.join(PROJECT).join(WORKER);
-    let legacy_dir = root.join("--C-Users-x-Other--").join("session-33333333-3333-4333-8333-333333333333");
+    let legacy_dir = root
+        .join("--C-Users-x-Other--")
+        .join("session-33333333-3333-4333-8333-333333333333");
 
     let t0 = ts("2026-11-07T09:00:00Z");
     let lines = vec![
         header(4, INTERACTIVE, json!({"agentPreset": "standard"})),
-        event("user/message", 1, t0 + 1_000, user_v4("dshneedle user text")),
-        event("assistant/message", 2, t0 + 2_000, assistant_v4("dshneedle assistant text")),
+        event(
+            "user/message",
+            1,
+            t0 + 1_000,
+            user_v4("dshneedle user text"),
+        ),
+        event(
+            "assistant/message",
+            2,
+            t0 + 2_000,
+            assistant_v4("dshneedle assistant text"),
+        ),
         event(
             "tool/call",
             3,
@@ -254,7 +272,12 @@ fn build(env: &support::TestEnv) -> Fixture {
             json!({"id": "m-synthetic", "role": "user", "source": {"kind": "system"},
                 "content": [{"type": "text", "text": "dshleaksynthetic"}]}),
         ),
-        event("session/title", 9, t0 + 9_000, json!({"title": "DSH 主会话"})),
+        event(
+            "session/title",
+            9,
+            t0 + 9_000,
+            json!({"title": "DSH 主会话"}),
+        ),
     ];
     write_log(&interactive_dir.join("session.v4.jsonl.zstd"), &lines, 3);
 
@@ -297,7 +320,12 @@ fn build(env: &support::TestEnv) -> Fixture {
     let legacy_lines = vec![
         header(1, "id-legacy", json!({})),
         event("user/message", 1, t2, user_v4("dshneedlelegacy user")),
-        event("assistant/message", 2, t2 + 1_000, assistant_v4("dshneedlelegacy answer")),
+        event(
+            "assistant/message",
+            2,
+            t2 + 1_000,
+            assistant_v4("dshneedlelegacy answer"),
+        ),
     ];
     write_log(&legacy_dir.join("session.jsonl.zstd"), &legacy_lines, 2);
 
@@ -317,7 +345,11 @@ fn build(env: &support::TestEnv) -> Fixture {
 fn v4_v3_and_legacy_sessions_project_user_assistant_and_tool_units() {
     let env = support::TestEnv::new();
     let fixture = build(&env);
-    let config = load(&env, "dsh-projection", config_value(vec![source("dsh", &fixture.root)], vec!["dsh"], None));
+    let config = load(
+        &env,
+        "dsh-projection",
+        config_value(vec![source("dsh", &fixture.root)], vec!["dsh"], None),
+    );
 
     let response = search_value(&config, json!({"query": "dshneedle", "limit": 50}));
     assert_eq!(status_of(&response, "dsh"), json!("ok"), "{response}");
@@ -332,7 +364,10 @@ fn v4_v3_and_legacy_sessions_project_user_assistant_and_tool_units() {
         assert!(hit["ref"]["locator"]["record_index"].is_number());
         assert!(hit["ref"]["locator"]["event_seq"].is_number());
         assert_eq!(hit["ref"]["locator"]["carrier"], hit["ref"]["rel_path"]);
-        assert!(hit["ref"]["rel_path"].as_str().unwrap().ends_with(".jsonl.zstd"));
+        assert!(hit["ref"]["rel_path"]
+            .as_str()
+            .unwrap()
+            .ends_with(".jsonl.zstd"));
     }
     // Skipped envelopes never appear.
     for needle in [
@@ -375,7 +410,11 @@ fn v4_v3_and_legacy_sessions_project_user_assistant_and_tool_units() {
 fn lexical_path_never_returns_workers() {
     let env = support::TestEnv::new();
     let fixture = build(&env);
-    let config = load(&env, "dsh-worker", config_value(vec![source("dsh", &fixture.root)], vec!["dsh"], None));
+    let config = load(
+        &env,
+        "dsh-worker",
+        config_value(vec![source("dsh", &fixture.root)], vec!["dsh"], None),
+    );
 
     let response = search_value(&config, json!({"query": "dshworkerneedle"}));
     assert!(
@@ -398,14 +437,27 @@ fn highest_generation_wins_and_a_future_generation_is_unsupported() {
     ];
     let v4 = vec![
         header(4, INTERACTIVE, json!({})),
-        event("user/message", 1, t + 1_000, user_v4("dshneedle from v4 only")),
+        event(
+            "user/message",
+            1,
+            t + 1_000,
+            user_v4("dshneedle from v4 only"),
+        ),
     ];
     write_log(&dir.join("session.v3.jsonl.zstd"), &v3, 2);
     write_log(&dir.join("session.v4.jsonl.zstd"), &v4, 2);
 
-    let config = load(&env, "dsh-generations", config_value(vec![source("dsh", &root)], vec!["dsh"], None));
+    let config = load(
+        &env,
+        "dsh-generations",
+        config_value(vec![source("dsh", &root)], vec!["dsh"], None),
+    );
     let response = search_value(&config, json!({"query": "dshneedle"}));
-    assert_eq!(response["results"].as_array().unwrap().len(), 1, "{response}");
+    assert_eq!(
+        response["results"].as_array().unwrap().len(),
+        1,
+        "{response}"
+    );
     assert_eq!(
         response["results"][0]["snippet"],
         json!("dshneedle from v4 only"),
@@ -415,20 +467,27 @@ fn highest_generation_wins_and_a_future_generation_is_unsupported() {
     // A future generation in the same directory makes that session unsupported.
     let future_dir = root.join(PROJECT).join(format!("session-{WORKER}"));
     std::fs::create_dir_all(&future_dir).unwrap();
-    std::fs::write(future_dir.join("session.v5.jsonl.zstd"), frame_of(&[header(
-        5,
-        WORKER,
-        json!({}),
-    )]))
+    std::fs::write(
+        future_dir.join("session.v5.jsonl.zstd"),
+        frame_of(&[header(5, WORKER, json!({}))]),
+    )
     .unwrap();
     let response = search_value(&config, json!({"query": "dshneedle"}));
-    assert_eq!(code_of(&response, "dsh"), json!(codes::SCHEMA_UNSUPPORTED), "{response}");
+    assert_eq!(
+        code_of(&response, "dsh"),
+        json!(codes::SCHEMA_UNSUPPORTED),
+        "{response}"
+    );
     assert_eq!(
         detail_of(&response, "dsh")["coverage"]["unsupported_sessions"],
         json!(1)
     );
     // The readable session still answers (partial, not lost).
-    assert_eq!(response["results"].as_array().unwrap().len(), 1, "{response}");
+    assert_eq!(
+        response["results"].as_array().unwrap().len(),
+        1,
+        "{response}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -445,15 +504,30 @@ fn multi_frame_logs_read_every_frame_and_a_torn_tail_is_disclosed() {
         header(4, INTERACTIVE, json!({})),
         event("user/message", 1, t, user_v4("dshneedle frame one")),
         event("user/message", 2, t + 1_000, user_v4("dshneedle frame two")),
-        event("user/message", 3, t + 2_000, user_v4("dshneedle frame three")),
+        event(
+            "user/message",
+            3,
+            t + 2_000,
+            user_v4("dshneedle frame three"),
+        ),
     ];
     let path = dir.join("session.v4.jsonl.zstd");
     write_log(&path, &lines, 1); // one frame per line: four frames
 
-    let config = load(&env, "dsh-frames", config_value(vec![source("dsh", &root)], vec!["dsh"], None));
+    let config = load(
+        &env,
+        "dsh-frames",
+        config_value(vec![source("dsh", &root)], vec!["dsh"], None),
+    );
     let response = search_value(&config, json!({"query": "dshneedle"}));
-    assert_eq!(response["results"].as_array().unwrap().len(), 3, "{response}");
-    assert!(detail_of(&response, "dsh")["coverage"].get("partial_tail").is_none());
+    assert_eq!(
+        response["results"].as_array().unwrap().len(),
+        3,
+        "{response}"
+    );
+    assert!(detail_of(&response, "dsh")["coverage"]
+        .get("partial_tail")
+        .is_none());
 
     // Truncate the last frame in half: earlier complete frames stay readable,
     // the torn frame contributes nothing and `partial_tail` is disclosed.
@@ -471,7 +545,10 @@ fn multi_frame_logs_read_every_frame_and_a_torn_tail_is_disclosed() {
     std::fs::write(&path, &bytes[..cut]).unwrap();
     let response = search_value(&config, json!({"query": "dshneedle"}));
     let count = response["results"].as_array().unwrap().len();
-    assert!(count >= 1 && count < 3, "torn tail keeps the complete prefix: {response}");
+    assert!(
+        count >= 1 && count < 3,
+        "torn tail keeps the complete prefix: {response}"
+    );
     assert_eq!(
         detail_of(&response, "dsh")["coverage"]["partial_tail"],
         json!(1),
@@ -489,8 +566,18 @@ fn an_interior_corrupt_frame_is_record_skipped() {
     let lines = vec![
         header(4, INTERACTIVE, json!({})),
         event("user/message", 1, t, user_v4("dshneedle before damage")),
-        event("user/message", 2, t + 1_000, user_v4("dshneedle inside damage")),
-        event("user/message", 3, t + 2_000, user_v4("dshneedle after damage")),
+        event(
+            "user/message",
+            2,
+            t + 1_000,
+            user_v4("dshneedle inside damage"),
+        ),
+        event(
+            "user/message",
+            3,
+            t + 2_000,
+            user_v4("dshneedle after damage"),
+        ),
     ];
     let path = dir.join("session.v4.jsonl.zstd");
     write_log(&path, &lines, 1);
@@ -509,19 +596,36 @@ fn an_interior_corrupt_frame_is_record_skipped() {
     bytes[start] ^= 0xFF; // break the frame magic: no valid frame at this offset
     std::fs::write(&path, &bytes).unwrap();
 
-    let config = load(&env, "dsh-corrupt", config_value(vec![source("dsh", &root)], vec!["dsh"], None));
+    let config = load(
+        &env,
+        "dsh-corrupt",
+        config_value(vec![source("dsh", &root)], vec!["dsh"], None),
+    );
     let response = search_value(&config, json!({"query": "dshneedle"}));
     assert_eq!(status_of(&response, "dsh"), json!("partial"), "{response}");
-    assert_eq!(code_of(&response, "dsh"), json!(codes::RECORD_SKIPPED), "{response}");
-    assert_eq!(detail_of(&response, "dsh")["coverage"]["corrupt_sessions"], json!(1));
+    assert_eq!(
+        code_of(&response, "dsh"),
+        json!(codes::RECORD_SKIPPED),
+        "{response}"
+    );
+    assert_eq!(
+        detail_of(&response, "dsh")["coverage"]["corrupt_sessions"],
+        json!(1)
+    );
     let hits = response["results"].as_array().unwrap();
     let snippets: Vec<&str> = hits
         .iter()
         .map(|hit| hit["snippet"].as_str().unwrap())
         .collect();
-    assert!(snippets.contains(&"dshneedle before damage"), "{snippets:?}");
+    assert!(
+        snippets.contains(&"dshneedle before damage"),
+        "{snippets:?}"
+    );
     assert!(snippets.contains(&"dshneedle after damage"), "{snippets:?}");
-    assert!(!snippets.contains(&"dshneedle inside damage"), "{snippets:?}");
+    assert!(
+        !snippets.contains(&"dshneedle inside damage"),
+        "{snippets:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -532,7 +636,11 @@ fn an_interior_corrupt_frame_is_record_skipped() {
 fn every_hit_reads_back_and_tampering_fails_closed() {
     let env = support::TestEnv::new();
     let fixture = build(&env);
-    let config = load(&env, "dsh-read", config_value(vec![source("dsh", &fixture.root)], vec!["dsh"], None));
+    let config = load(
+        &env,
+        "dsh-read",
+        config_value(vec![source("dsh", &fixture.root)], vec!["dsh"], None),
+    );
     let response = search_value(&config, json!({"query": "dshneedle", "limit": 50}));
     for hit in response["results"].as_array().unwrap() {
         let read = serde_json::to_value(read(&config, hit["ref"].clone())).unwrap();
@@ -545,7 +653,10 @@ fn every_hit_reads_back_and_tampering_fails_closed() {
         .unwrap()
         .iter()
         .find(|hit| {
-            hit["ref"]["rel_path"].as_str().unwrap().contains("session.v4")
+            hit["ref"]["rel_path"]
+                .as_str()
+                .unwrap()
+                .contains("session.v4")
                 && hit["ref"]["locator"]["record_index"] == json!(1)
         })
         .expect("v4 user hit")
@@ -626,7 +737,12 @@ fn every_hit_reads_back_and_tampering_fails_closed() {
         .as_array()
         .unwrap()
         .iter()
-        .filter(|hit| hit["ref"]["rel_path"].as_str().unwrap().contains("session.v4"))
+        .filter(|hit| {
+            hit["ref"]["rel_path"]
+                .as_str()
+                .unwrap()
+                .contains("session.v4")
+        })
         .max_by_key(|hit| hit["ref"]["locator"]["record_index"].as_u64().unwrap_or(0))
         .unwrap()
         .clone();
@@ -668,7 +784,12 @@ fn the_index_is_incremental_and_a_generation_switch_rebuilds_the_session() {
     let lines = vec![
         header(3, INTERACTIVE, json!({})),
         event("user/message", 1, t, user_v4("dshneedle indexed user")),
-        event("assistant/message", 2, t + 1_000, assistant_v4("dshneedle indexed answer")),
+        event(
+            "assistant/message",
+            2,
+            t + 1_000,
+            assistant_v4("dshneedle indexed answer"),
+        ),
     ];
     let path = dir.join("session.v3.jsonl.zstd");
     write_log(&path, &lines, 2);
@@ -696,7 +817,10 @@ fn the_index_is_incremental_and_a_generation_switch_rebuilds_the_session() {
     );
 
     // Append one frame: only the new line is inserted.
-    let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
     file.write_all(&frame_of(&[event(
         "user/message",
         3,
@@ -715,22 +839,28 @@ fn the_index_is_incremental_and_a_generation_switch_rebuilds_the_session() {
     );
     assert_eq!(after["results"].as_array().unwrap().len(), 1, "{after}");
     // The default mode resolves to the indexed path once the index is ready.
-    let default_mode = search_value(
-        &config,
-        json!({"query": "dshneedle appended", "limit": 10}),
-    );
+    let default_mode = search_value(&config, json!({"query": "dshneedle appended", "limit": 10}));
     assert_eq!(
         default_mode["results"].as_array().unwrap().len(),
         1,
         "{default_mode}"
     );
-    assert_eq!(status_of(&default_mode, "dsh"), json!("ok"), "{default_mode}");
+    assert_eq!(
+        status_of(&default_mode, "dsh"),
+        json!("ok"),
+        "{default_mode}"
+    );
 
     // Generation switch: a v4 carrier replaces the v3 rows (the old generation
     // file stays on disk untouched).
     let v4 = vec![
         header(4, INTERACTIVE, json!({})),
-        event("user/message", 1, t + 5_000, user_v4("dshneedle v4 replacement")),
+        event(
+            "user/message",
+            1,
+            t + 5_000,
+            user_v4("dshneedle v4 replacement"),
+        ),
     ];
     write_log(&dir.join("session.v4.jsonl.zstd"), &v4, 1);
     let third = index_all(&config, None, false).expect("index");
@@ -763,7 +893,14 @@ fn build_opencode(root: &Path, text: &str, at_ms: i64) -> PathBuf {
     conn.execute(
         "INSERT INTO session_v2 (id, title, directory, time_created, time_updated, parent_id) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        rusqlite::params!["oc-main", "OC 会话", "C:/work", at_ms - 1_000, at_ms, Option::<String>::None],
+        rusqlite::params![
+            "oc-main",
+            "OC 会话",
+            "C:/work",
+            at_ms - 1_000,
+            at_ms,
+            Option::<String>::None
+        ],
     )
     .unwrap();
     conn.execute(
@@ -808,8 +945,16 @@ fn recent_orders_across_sources_excludes_workers_and_tail_refs_match_search_hits
     let fixture = build(&env);
     let opencode_root = env.root("dsh-recent-oc");
     let claude_root = env.root("dsh-recent-cc");
-    build_opencode(&opencode_root, "dshneedle opencode turn", ts("2026-11-07T11:00:00Z"));
-    build_claude(&claude_root, "dshneedle claude turn", "2026-11-07T12:00:00Z");
+    build_opencode(
+        &opencode_root,
+        "dshneedle opencode turn",
+        ts("2026-11-07T11:00:00Z"),
+    );
+    build_claude(
+        &claude_root,
+        "dshneedle claude turn",
+        "2026-11-07T12:00:00Z",
+    );
 
     let config = load(
         &env,
@@ -835,7 +980,10 @@ fn recent_orders_across_sources_excludes_workers_and_tail_refs_match_search_hits
     assert_eq!(
         sessions,
         vec![
-            ("cc".to_string(), "44444444-4444-4444-8444-444444444444".to_string()),
+            (
+                "cc".to_string(),
+                "44444444-4444-4444-8444-444444444444".to_string()
+            ),
             ("oc".to_string(), "oc-main".to_string()),
             ("dsh".to_string(), INTERACTIVE.to_string()),
             ("dsh".to_string(), "id-legacy".to_string()),
@@ -872,7 +1020,10 @@ fn recent_orders_across_sources_excludes_workers_and_tail_refs_match_search_hits
     // A tail ref is byte-identical to the search hit ref for the same unit.
     let latest = dsh.tail.last().expect("dsh tail");
     let needle = latest.text.split_whitespace().last().unwrap_or("dshneedle");
-    let hits = search_value(&config, json!({"query": needle, "sources": ["dsh"], "limit": 50}));
+    let hits = search_value(
+        &config,
+        json!({"query": needle, "sources": ["dsh"], "limit": 50}),
+    );
     let mut matched = false;
     for hit in hits["results"].as_array().unwrap() {
         if hit["ref"] == serde_json::to_value(&latest.reference).unwrap() {
@@ -890,15 +1041,28 @@ fn a_bookkeeping_only_session_uses_the_event_clock_and_has_no_title() {
     let t = ts("2026-11-07T09:30:00Z");
     let lines = vec![
         header(4, INTERACTIVE, json!({})),
-        event("system/message", 1, t, json!({"message": {"id": "s1", "role": "system",
+        event(
+            "system/message",
+            1,
+            t,
+            json!({"message": {"id": "s1", "role": "system",
             "source": {"kind": "system"}, "content": [{"type": "text", "text": "boot"}]}}),
         ),
         event("turn/start", 2, t + 1_000, json!({"turn": 1})),
-        event("turn/end", 3, t + 2_000, json!({"turn": 1, "reason": {"kind": "completed"}})),
+        event(
+            "turn/end",
+            3,
+            t + 2_000,
+            json!({"turn": 1, "reason": {"kind": "completed"}}),
+        ),
     ];
     write_log(&dir.join("session.v4.jsonl.zstd"), &lines, 4);
 
-    let config = load(&env, "dsh-clock", config_value(vec![source("dsh", &root)], vec!["dsh"], None));
+    let config = load(
+        &env,
+        "dsh-clock",
+        config_value(vec![source("dsh", &root)], vec!["dsh"], None),
+    );
     let response = recent(&config, json!({"limit": 5}));
     assert_eq!(response.sessions.len(), 1, "{:?}", response.errors);
     let session = &response.sessions[0];
@@ -921,15 +1085,25 @@ fn a_bookkeeping_only_session_uses_the_event_clock_and_has_no_title() {
 fn missing_root_is_unavailable_not_empty() {
     let env = support::TestEnv::new();
     let missing = env.path().join("no-dsh-here");
-    let config = load(&env, "dsh-missing", config_value(vec![source("dsh", &missing)], vec!["dsh"], None));
+    let config = load(
+        &env,
+        "dsh-missing",
+        config_value(vec![source("dsh", &missing)], vec!["dsh"], None),
+    );
     let response = search_value(&config, json!({"query": "dshneedle"}));
     assert_eq!(status_of(&response, "dsh"), json!("unavailable"));
     assert_eq!(code_of(&response, "dsh"), json!(codes::SOURCE_ROOT_INVALID));
-    assert_eq!(detail_of(&response, "dsh")["reason"], json!("root_unreadable"));
+    assert_eq!(
+        detail_of(&response, "dsh")["reason"],
+        json!("root_unreadable")
+    );
 
     let recent = recent(&config, json!({"limit": 5}));
     assert_eq!(recent.source_status[0].status, status::UNAVAILABLE);
-    assert_eq!(recent.source_status[0].code, Some(codes::SOURCE_ROOT_INVALID));
+    assert_eq!(
+        recent.source_status[0].code,
+        Some(codes::SOURCE_ROOT_INVALID)
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1001,15 +1175,18 @@ fn context_before_counts_logical_lines_not_projected_units() {
     ))
     .expect("read response");
     assert_eq!(read_value["ok"], json!(true), "{read_value}");
-    let text = read_value["text"].as_str().map(str::to_string).unwrap_or_else(|| {
-        read_value["segments"]
-            .as_array()
-            .expect("segments")
-            .iter()
-            .filter_map(|segment| segment["text"].as_str())
-            .collect::<Vec<_>>()
-            .join("")
-    });
+    let text = read_value["text"]
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            read_value["segments"]
+                .as_array()
+                .expect("segments")
+                .iter()
+                .filter_map(|segment| segment["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("")
+        });
     assert!(
         text.contains("ctxdual-block-A") && text.contains("ctxdual-block-B"),
         "the whole preceding logical line must be included: {read_value}"

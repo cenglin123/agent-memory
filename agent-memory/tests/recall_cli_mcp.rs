@@ -181,7 +181,10 @@ fn cli_and_mcp_return_the_same_search_envelope() {
 
     let mut mcp = McpSession::start(&config);
     let response = mcp.call("memory_search", request.clone());
-    assert!(response.get("error").is_none(), "unexpected error: {response}");
+    assert!(
+        response.get("error").is_none(),
+        "unexpected error: {response}"
+    );
     let result = &response["result"];
     assert_eq!(result["isError"], json!(false));
     assert_eq!(
@@ -209,8 +212,7 @@ fn non_default_domain_does_not_restrict_live_sources() {
     assert_eq!(cli.code, 0, "{}", cli.value);
     assert_eq!(cli.value["results"].as_array().unwrap().len(), 1);
     assert_eq!(
-        cli.value["results"][0]["hit_id"],
-        default_search.value["results"][0]["hit_id"],
+        cli.value["results"][0]["hit_id"], default_search.value["results"][0]["hit_id"],
         "a live source hit is domain-independent"
     );
 
@@ -317,10 +319,7 @@ fn strict_snapshot_flag_serves_an_opencode_source_through_the_cli() {
     let fixture = support::build_v1_hits(&env, "cli-strict-oc", 2, 2);
     let config = env.write_json(
         "cli-strict-oc.json",
-        &env.config_value(
-            vec![env.opencode_source("oc", &fixture.root)],
-            vec!["oc"],
-        ),
+        &env.config_value(vec![env.opencode_source("oc", &fixture.root)], vec!["oc"]),
     );
 
     let normal = run_cli("memory_search", &config, &json!({"query": support::NEEDLE}));
@@ -347,7 +346,10 @@ fn strict_snapshot_flag_serves_an_opencode_source_through_the_cli() {
     );
     assert_eq!(read.code, 0, "{:?}", read.value);
     assert_eq!(read.value["ok"], json!(true));
-    assert!(read.value["text"].as_str().unwrap().contains(support::NEEDLE));
+    assert!(read.value["text"]
+        .as_str()
+        .unwrap()
+        .contains(support::NEEDLE));
 }
 
 #[test]
@@ -358,8 +360,19 @@ fn mcp_exposes_exactly_six_read_only_tools() {
     let response = mcp.request("tools/list", json!({}));
     let tools = response["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 6);
-    let names: Vec<&str> = tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect();
-    assert_eq!(&names[..4], &["memory_search", "memory_read", "memory_recent", "memory_qualified"]);
+    let names: Vec<&str> = tools
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        &names[..4],
+        &[
+            "memory_search",
+            "memory_read",
+            "memory_recent",
+            "memory_qualified"
+        ]
+    );
     assert_eq!(names[4], "tasks_list");
     assert_eq!(names[5], "tasks_show");
     let description = tools[0]["description"].as_str().unwrap();
@@ -368,7 +381,11 @@ fn mcp_exposes_exactly_six_read_only_tools() {
     assert!(description.contains("no Archive required"));
     for tool in tools {
         let name = tool["name"].as_str().unwrap();
-        let expected = if name == "memory_read" { json!(false) } else { json!(true) };
+        let expected = if name == "memory_read" {
+            json!(false)
+        } else {
+            json!(true)
+        };
         assert_eq!(tool["annotations"]["readOnlyHint"], expected, "{name}");
         for banned in ["write", "delete", "capture", "init", "update"] {
             assert!(!name.contains(banned), "no write tool: {name}");
@@ -389,7 +406,11 @@ fn a_running_mcp_server_does_not_block_the_cli() {
     let config_for_thread = config.clone();
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let result = run_cli("memory_search", &config_for_thread, &json!({"query": "stub"}));
+        let result = run_cli(
+            "memory_search",
+            &config_for_thread,
+            &json!({"query": "stub"}),
+        );
         let _ = sender.send(result.code);
     });
     let code = receiver
@@ -485,11 +506,7 @@ fn non_hermes_exit_two_read_is_an_error_result_not_a_protocol_error() {
         }),
     );
     let search = run_cli("memory_search", &config, &json!({"query": "needle"}));
-    assert!(
-        search.code == 0 || search.code == 10,
-        "{}",
-        search.value
-    );
+    assert!(search.code == 0 || search.code == 10, "{}", search.value);
     assert!(!search.value["results"].as_array().unwrap().is_empty());
     let reference = search.value["results"][0]["ref"].clone();
 

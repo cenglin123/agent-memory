@@ -127,7 +127,8 @@ fn one_manifest_set_is_parsed_per_source_build_not_per_carrier() {
 
         assert_eq!(added, carriers as u64, "every carrier is projected once");
         assert_eq!(
-            parsed, manifest_files,
+            parsed,
+            manifest_files,
             "K={carriers}: the manifest set is parsed once ({manifest_files} files), \
              not once per carrier ({} reads)",
             carriers as u64 * manifest_files

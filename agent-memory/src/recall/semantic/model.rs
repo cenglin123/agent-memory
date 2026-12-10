@@ -97,9 +97,9 @@ impl EmbeddingModelSpec {
 
         let model_id = required_string(map, "model_id", path)?;
         if model_id.len() > MAX_MODEL_ID_LEN
-            || !model_id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'/' | b'-'))
+            || !model_id.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'/' | b'-')
+            })
         {
             return Err(RecallError::invalid(
                 &format!("{path}.model_id"),
@@ -111,9 +111,9 @@ impl EmbeddingModelSpec {
         }
 
         let dimension = match map.get("dimension") {
-            Some(Value::Number(number)) => number.as_u64().ok_or_else(|| {
-                invalid_type(&format!("{path}.dimension"), "positive integer")
-            })?,
+            Some(Value::Number(number)) => number
+                .as_u64()
+                .ok_or_else(|| invalid_type(&format!("{path}.dimension"), "positive integer"))?,
             Some(_) => {
                 return Err(invalid_type(
                     &format!("{path}.dimension"),
@@ -362,8 +362,7 @@ mod tests {
                 "model_path": "C:/models/bge"
             });
             mutate(&mut value);
-            let error = EmbeddingModelSpec::parse(&value, "interpreter.embedding")
-                .expect_err(path);
+            let error = EmbeddingModelSpec::parse(&value, "interpreter.embedding").expect_err(path);
             assert_eq!(
                 error.detail.as_ref().unwrap()["path"].as_str().unwrap(),
                 path

@@ -104,7 +104,10 @@ fn tree_digest(root: &Path) -> String {
                 .unwrap()
                 .to_string_lossy()
                 .to_string();
-            format!("{relative}|{}", hex_sha256(&std::fs::read(entry.path()).unwrap()))
+            format!(
+                "{relative}|{}",
+                hex_sha256(&std::fs::read(entry.path()).unwrap())
+            )
         })
         .collect();
     entries.sort();
@@ -129,7 +132,8 @@ fn manifest_objects(root: &Path) -> Vec<(String, String, u64)> {
     let manifests_dir = root.join("archive").join("manifests");
     let mut out = Vec::new();
     for entry in std::fs::read_dir(&manifests_dir).unwrap().flatten() {
-        let manifest: Value = serde_json::from_slice(&std::fs::read(entry.path()).unwrap()).unwrap();
+        let manifest: Value =
+            serde_json::from_slice(&std::fs::read(entry.path()).unwrap()).unwrap();
         for object in manifest["objects"].as_array().unwrap() {
             out.push((
                 object["sha256"].as_str().unwrap().to_string(),
@@ -215,7 +219,11 @@ fn jsonl_capture_stores_zstd_and_reads_back_byte_exact() {
 #[test]
 fn compressed_rollout_whole_file_stays_plain() {
     let (temp, archive) = init_root();
-    let plain = write_jsonl(temp.path(), "rollout-zst-src.jsonl", &codex_lines("s25-z", &[]));
+    let plain = write_jsonl(
+        temp.path(),
+        "rollout-zst-src.jsonl",
+        &codex_lines("s25-z", &[]),
+    );
     let zst = support::build_codex_zst(&plain);
     let zst_bytes = std::fs::read(&zst).unwrap();
 
@@ -224,8 +232,14 @@ fn compressed_rollout_whole_file_stays_plain() {
 
     let objects = manifest_objects(archive.root());
     assert_eq!(objects.len(), 2, "whole_file + decoded roles");
-    let whole = objects.iter().find(|(_, role, _)| role == "whole_file").unwrap();
-    let decoded = objects.iter().find(|(_, role, _)| role == "decoded").unwrap();
+    let whole = objects
+        .iter()
+        .find(|(_, role, _)| role == "whole_file")
+        .unwrap();
+    let decoded = objects
+        .iter()
+        .find(|(_, role, _)| role == "decoded")
+        .unwrap();
 
     // The raw `.zst` file object keeps the plain encoding (no double zstd).
     let whole_path = object_file(archive.root(), &whole.0).unwrap();
@@ -240,7 +254,10 @@ fn compressed_rollout_whole_file_stays_plain() {
     let decoded_path = object_file(archive.root(), &decoded.0).unwrap();
     assert!(decoded_path.to_string_lossy().ends_with(".zst"));
     let original_text = std::fs::read(&plain).unwrap();
-    assert_eq!(archive.read_object_bytes(&decoded.0).unwrap(), original_text);
+    assert_eq!(
+        archive.read_object_bytes(&decoded.0).unwrap(),
+        original_text
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -251,7 +268,11 @@ fn compressed_rollout_whole_file_stays_plain() {
 fn compact_migrates_and_all_readers_agree() {
     let env = support::TestEnv::new();
     let (temp, archive) = init_root();
-    let src = write_jsonl(temp.path(), "rollout-s25-m.jsonl", &codex_lines("s25-m", &[]));
+    let src = write_jsonl(
+        temp.path(),
+        "rollout-s25-m.jsonl",
+        &codex_lines("s25-m", &[]),
+    );
     capture_source(&archive, &src, "codex", DOMAIN, None).unwrap();
     downgrade_to_legacy_plain(archive.root());
 
@@ -284,11 +305,17 @@ fn compact_migrates_and_all_readers_agree() {
 
     let config_path = v2_archive_config(archive.root(), &env.root("cfg").join("v2.json"));
     let search_before = search(&config_path, NEEDLE);
-    assert_eq!(search_before.exit_code, 0, "{}", serde_json::to_string(&search_before).unwrap());
+    assert_eq!(
+        search_before.exit_code,
+        0,
+        "{}",
+        serde_json::to_string(&search_before).unwrap()
+    );
     assert_eq!(search_before.results.len(), 1);
     let read_before = {
         let config = load_config(&config_path).unwrap();
-        let request = ReadRequest::parse(&json!({"ref": search_before.results[0].reference})).unwrap();
+        let request =
+            ReadRequest::parse(&json!({"ref": search_before.results[0].reference})).unwrap();
         memory_read(&config, &request)
     };
     assert!(read_before.ok);
@@ -304,7 +331,10 @@ fn compact_migrates_and_all_readers_agree() {
     // --- compact -------------------------------------------------------------
     let report = agent_memory::compact::compact(&archive, false).unwrap();
     assert!(report.ok, "{report:?}");
-    assert!(report.compressed >= 1, "plain objects must migrate: {report:?}");
+    assert!(
+        report.compressed >= 1,
+        "plain objects must migrate: {report:?}"
+    );
     assert!(report.saved_bytes > 0);
     assert_eq!(report.corrupted, 0);
 
@@ -319,7 +349,10 @@ fn compact_migrates_and_all_readers_agree() {
         retrieval_sha_before,
         "retrieval artifact must be byte-identical across compact"
     );
-    assert_eq!(replay_after.retrieval.as_ref().map(|r| r.units), units_before);
+    assert_eq!(
+        replay_after.retrieval.as_ref().map(|r| r.units),
+        units_before
+    );
     // Derived artifact readback is byte-identical.
     for derived_ref in &derived_refs_before {
         let (bytes, meta) = read_derived(&archive, derived_ref, DOMAIN).unwrap();
@@ -336,7 +369,8 @@ fn compact_migrates_and_all_readers_agree() {
     );
     let config = load_config(&config_path).unwrap();
     let read_after = {
-        let request = ReadRequest::parse(&json!({"ref": search_after.results[0].reference})).unwrap();
+        let request =
+            ReadRequest::parse(&json!({"ref": search_after.results[0].reference})).unwrap();
         memory_read(&config, &request)
     };
     assert_eq!(read_after.text, read_before.text);
@@ -357,7 +391,11 @@ fn compact_migrates_and_all_readers_agree() {
 #[test]
 fn compact_is_idempotent() {
     let (temp, archive) = init_root();
-    let src = write_jsonl(temp.path(), "rollout-s25-i.jsonl", &codex_lines("s25-i", &[]));
+    let src = write_jsonl(
+        temp.path(),
+        "rollout-s25-i.jsonl",
+        &codex_lines("s25-i", &[]),
+    );
     capture_source(&archive, &src, "codex", DOMAIN, None).unwrap();
     downgrade_to_legacy_plain(archive.root());
 
@@ -383,7 +421,11 @@ fn compact_is_idempotent() {
 #[test]
 fn dual_encoding_crash_window_reads_and_converges() {
     let (temp, archive) = init_root();
-    let src = write_jsonl(temp.path(), "rollout-s25-d.jsonl", &codex_lines("s25-d", &[]));
+    let src = write_jsonl(
+        temp.path(),
+        "rollout-s25-d.jsonl",
+        &codex_lines("s25-d", &[]),
+    );
     capture_source(&archive, &src, "codex", DOMAIN, None).unwrap();
     let objects = manifest_objects(archive.root());
     let (sha, _, bytes) = &objects[0];
@@ -401,7 +443,10 @@ fn dual_encoding_crash_window_reads_and_converges() {
     assert_eq!(*bytes, decoded.len() as u64);
 
     // Reads prefer the verified zstd file and stay byte-exact.
-    assert_eq!(archive.object_encoding(sha), Some(agent_memory::archive::ObjectEncoding::Zstd));
+    assert_eq!(
+        archive.object_encoding(sha),
+        Some(agent_memory::archive::ObjectEncoding::Zstd)
+    );
     assert_eq!(archive.read_object_bytes(sha).unwrap(), decoded);
     let reconcile = archive.reconcile(&[]).unwrap();
     assert_eq!(reconcile.dual_encoding, vec![sha.clone()]);
@@ -412,7 +457,10 @@ fn dual_encoding_crash_window_reads_and_converges() {
     assert_eq!(report.converged, 1, "{report:?}");
     assert!(report.ok);
     assert!(!dir.join(sha).exists());
-    assert_eq!(archive.reconcile(&[]).unwrap().dual_encoding, Vec::<String>::new());
+    assert_eq!(
+        archive.reconcile(&[]).unwrap().dual_encoding,
+        Vec::<String>::new()
+    );
     assert_eq!(archive.read_object_bytes(sha).unwrap(), decoded);
 }
 
@@ -423,7 +471,11 @@ fn dual_encoding_crash_window_reads_and_converges() {
 #[test]
 fn dry_run_writes_nothing() {
     let (temp, archive) = init_root();
-    let src = write_jsonl(temp.path(), "rollout-s25-dr.jsonl", &codex_lines("s25-dr", &[]));
+    let src = write_jsonl(
+        temp.path(),
+        "rollout-s25-dr.jsonl",
+        &codex_lines("s25-dr", &[]),
+    );
     capture_source(&archive, &src, "codex", DOMAIN, None).unwrap();
     downgrade_to_legacy_plain(archive.root());
 
@@ -456,7 +508,10 @@ fn duplicate_content_second_capture_dedupes() {
     assert_eq!(second.status, "captured");
     assert_eq!(first.sha256, second.sha256, "same content, same address");
     let reconcile = archive.reconcile(&[]).unwrap();
-    assert_eq!(reconcile.objects_on_disk, 1, "dedupe: one object for both captures");
+    assert_eq!(
+        reconcile.objects_on_disk, 1,
+        "dedupe: one object for both captures"
+    );
     // The dedupe hit did not create a second encoding of the same sha.
     assert!(reconcile.dual_encoding.is_empty());
 }
@@ -489,7 +544,8 @@ fn sqlite_objects_are_never_double_compressed() {
             rusqlite::params![
                 format!("prt_{index:02}"),
                 100 + index,
-                json!({"type":"text","text":format!("part body {index} padding padding")}).to_string()
+                json!({"type":"text","text":format!("part body {index} padding padding")})
+                    .to_string()
             ],
         )
         .unwrap();
@@ -544,7 +600,9 @@ fn attachments_compress_by_worth_not_by_media_type() {
         AttachmentRequest {
             provider: "codex".into(),
             source: session.to_string_lossy().into(),
-            content_ref: ContentRef::Sidecar { rel_path: name.into() },
+            content_ref: ContentRef::Sidecar {
+                rel_path: name.into(),
+            },
             target: "local_file".into(),
             roots: vec![dir.to_string_lossy().into()],
             access: vec![DOMAIN.into()],
@@ -612,7 +670,11 @@ fn attachments_compress_by_worth_not_by_media_type() {
 #[test]
 fn status_reports_storage_statistics() {
     let (temp, archive) = init_root();
-    let src = write_jsonl(temp.path(), "rollout-s25-st.jsonl", &codex_lines("s25-st", &[]));
+    let src = write_jsonl(
+        temp.path(),
+        "rollout-s25-st.jsonl",
+        &codex_lines("s25-st", &[]),
+    );
     capture_source(&archive, &src, "codex", DOMAIN, None).unwrap();
 
     let probe = cli()
@@ -627,13 +689,15 @@ fn status_reports_storage_statistics() {
     assert_eq!(storage["plainObjects"].as_u64(), Some(0));
     let original = storage["zstdOriginalBytes"].as_u64().unwrap();
     let stored = storage["zstdStoredBytes"].as_u64().unwrap();
-    assert!(stored > 0 && stored < original, "stored {stored} < original {original}");
-    assert_eq!(
-        status["reconcile"]["objects_on_disk"].as_u64(),
-        Some(1)
+    assert!(
+        stored > 0 && stored < original,
+        "stored {stored} < original {original}"
     );
+    assert_eq!(status["reconcile"]["objects_on_disk"].as_u64(), Some(1));
     assert_eq!(
-        status["reconcile"]["dual_encoding"].as_array().map(|a| a.len()),
+        status["reconcile"]["dual_encoding"]
+            .as_array()
+            .map(|a| a.len()),
         Some(0)
     );
     // compact --dry-run via CLI keeps the same contract (exit 0, no writes).
@@ -667,10 +731,9 @@ fn audit_scan_counts_hits_without_leaking_values() {
     ];
     let src = write_jsonl(temp.path(), "rollout-s25-scan.jsonl", &lines);
     capture_source(&archive, &src, "codex", DOMAIN, None).unwrap();
-    assert!(
-        archive.read_object_bytes(&manifest_objects(archive.root())[0].0)
-            .is_ok()
-    );
+    assert!(archive
+        .read_object_bytes(&manifest_objects(archive.root())[0].0)
+        .is_ok());
 
     let patterns = json!([
         {"name": "assigned-secret", "pattern": "(?i)\\b(api[_-]?key|secret|password|credential|access[_-]?token|bearer)\\b[\"']?\\s*[:=]\\s*[\"']?([A-Za-z0-9_\\-\\.\\/\\+]{12,})"},
@@ -691,11 +754,21 @@ fn audit_scan_counts_hits_without_leaking_values() {
     assert_eq!(report["hitsByRule"]["known-key-prefix"].as_u64(), Some(1));
     assert_eq!(report["hitsByRule"].get("assigned-secret"), None);
     // Counts only: the matched value never appears in the report.
-    assert!(!stdout.contains(&fake_key), "audit report leaked the matched value");
-    assert!(!stdout.contains(NEEDLE), "audit report leaked object content");
+    assert!(
+        !stdout.contains(&fake_key),
+        "audit report leaked the matched value"
+    );
+    assert!(
+        !stdout.contains(NEEDLE),
+        "audit report leaked object content"
+    );
 
     // The clean part of the same corpus produces no hit.
-    let clean = write_jsonl(temp.path(), "rollout-s25-clean.jsonl", &codex_lines("s25-clean", &[]));
+    let clean = write_jsonl(
+        temp.path(),
+        "rollout-s25-clean.jsonl",
+        &codex_lines("s25-clean", &[]),
+    );
     capture_source(&archive, &clean, "codex", DOMAIN, None).unwrap();
     let probe = cli()
         .args(["audit-scan", "--root"])
@@ -705,10 +778,61 @@ fn audit_scan_counts_hits_without_leaking_values() {
         .output()
         .unwrap();
     let report: Value = serde_json::from_slice(&probe.stdout).unwrap();
-    assert_eq!(report["filesWithHits"].as_u64(), Some(1), "only the planted object hits");
+    assert_eq!(
+        report["filesWithHits"].as_u64(),
+        Some(1),
+        "only the planted object hits"
+    );
     assert!(
         report["objects"].as_u64().unwrap() >= 2,
         "both captured objects were scanned"
+    );
+}
+
+/// AUD-01: a credential pattern that straddles the scanner's read boundary is
+/// still found. The scanner reads the decoded stream in 64 KiB windows with a
+/// 64 KiB carry-over; the padding below puts the match head ~4 bytes before
+/// the 192 KiB decoded offset (the carry of the third read window), so the
+/// match can only be found across the carry — a per-chunk-only scan would
+/// miss it, as would a carry shorter than one full window.
+#[test]
+fn audit_scan_finds_patterns_spanning_chunk_boundaries() {
+    let (temp, archive) = init_root();
+    let fake_key = format!("sk-{}{}", "sample", "abcdefghijklmnop");
+    // Decoded stream: padding up to 192 KiB - 8, then `bearer <key> end`.
+    let match_text = format!("bearer {fake_key} end");
+    let padding_len = 192 * 1024 - 8;
+    let mut body = String::with_capacity(padding_len + match_text.len() + 2);
+    body.push_str(&"x".repeat(padding_len));
+    body.push_str(&match_text);
+    body.push('\n');
+    let lines = vec![support::codex_meta("s25-span"), support::codex_user(&body)];
+    let src = write_jsonl(temp.path(), "rollout-s25-span.jsonl", &lines);
+    capture_source(&archive, &src, "codex", DOMAIN, None).unwrap();
+
+    let patterns = json!([
+        {"name": "known-key-prefix", "pattern": "(?:sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})"}
+    ]);
+    let probe = cli()
+        .args(["audit-scan", "--root"])
+        .arg(archive.root())
+        .arg("--patterns")
+        .arg(serde_json::to_string(&patterns).unwrap())
+        .output()
+        .unwrap();
+    assert!(probe.status.success(), "{:?}", probe.stderr);
+    let stdout = String::from_utf8(probe.stdout.clone()).unwrap();
+    let report: Value = serde_json::from_slice(&probe.stdout).unwrap();
+    assert_eq!(report["ok"], json!(true));
+    assert_eq!(
+        report["hitsByRule"]["known-key-prefix"].as_u64(),
+        Some(1),
+        "the boundary-spanning key must be found: {stdout}"
+    );
+    assert_eq!(report["filesWithHits"].as_u64(), Some(1));
+    assert!(
+        !stdout.contains(&fake_key),
+        "audit report leaked the matched value"
     );
 }
 
@@ -719,7 +843,11 @@ fn audit_scan_counts_hits_without_leaking_values() {
 #[test]
 fn compact_cli_exit_codes() {
     let (temp, archive) = init_root();
-    let src = write_jsonl(temp.path(), "rollout-s25-cli.jsonl", &codex_lines("s25-cli", &[]));
+    let src = write_jsonl(
+        temp.path(),
+        "rollout-s25-cli.jsonl",
+        &codex_lines("s25-cli", &[]),
+    );
     capture_source(&archive, &src, "codex", DOMAIN, None).unwrap();
     downgrade_to_legacy_plain(archive.root());
 
@@ -731,7 +859,9 @@ fn compact_cli_exit_codes() {
         .output()
         .unwrap();
     assert_eq!(probe.status.code(), Some(4), "{:?}", probe.stderr);
-    assert!(String::from_utf8(probe.stderr).unwrap().contains("\"ok\":false"));
+    assert!(String::from_utf8(probe.stderr)
+        .unwrap()
+        .contains("\"ok\":false"));
     drop(_lock);
 
     let probe = cli()
@@ -765,7 +895,11 @@ fn compact_cli_exit_codes() {
 #[test]
 fn undecodable_orphan_zst_never_fails_status_or_capture() {
     let (temp, archive) = init_root();
-    let first = write_jsonl(temp.path(), "rollout-s25-orphan-a.jsonl", &codex_lines("s25-orphan-a", &[]));
+    let first = write_jsonl(
+        temp.path(),
+        "rollout-s25-orphan-a.jsonl",
+        &codex_lines("s25-orphan-a", &[]),
+    );
     capture_source(&archive, &first, "codex", DOMAIN, None).unwrap();
 
     let sha = hex_sha256(b"hand-placed orphan");
@@ -778,17 +912,37 @@ fn undecodable_orphan_zst_never_fails_status_or_capture() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join(format!("{sha}.zst")), b"\x00not a zstd frame").unwrap();
 
-    let probe = cli().args(["status", "--root"]).arg(archive.root()).output().unwrap();
-    assert!(probe.status.success(), "{}", String::from_utf8_lossy(&probe.stderr));
+    let probe = cli()
+        .args(["status", "--root"])
+        .arg(archive.root())
+        .output()
+        .unwrap();
+    assert!(
+        probe.status.success(),
+        "{}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
     let status: Value = serde_json::from_slice(&probe.stdout).unwrap();
-    assert_eq!(status["reconcile"]["storage"]["unreadableObjects"].as_u64(), Some(1));
+    assert_eq!(
+        status["reconcile"]["storage"]["unreadableObjects"].as_u64(),
+        Some(1)
+    );
     let orphans = status["reconcile"]["orphan_objects"].as_array().unwrap();
     assert!(
-        orphans.iter().any(|o| o.as_str().is_some_and(|s| s.contains(&sha))),
+        orphans
+            .iter()
+            .any(|o| o.as_str().is_some_and(|s| s.contains(&sha))),
         "the damaged object stays reported as an orphan: {orphans:?}"
     );
 
-    let second = write_jsonl(temp.path(), "rollout-s25-orphan-b.jsonl", &codex_lines("s25-orphan-b", &[]));
+    let second = write_jsonl(
+        temp.path(),
+        "rollout-s25-orphan-b.jsonl",
+        &codex_lines("s25-orphan-b", &[]),
+    );
     let report = capture_source(&archive, &second, "codex", DOMAIN, None).unwrap();
-    assert!(report.ok, "capture must not fail because of an unrelated damaged orphan");
+    assert!(
+        report.ok,
+        "capture must not fail because of an unrelated damaged orphan"
+    );
 }

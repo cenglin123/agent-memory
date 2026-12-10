@@ -108,7 +108,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, ErrorCode, OpenFlags};
+use rusqlite::{Connection, ErrorCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::Digest;
@@ -158,6 +158,467 @@ pub const BASELINE_CHAIN_BYTE_PERCENT: u64 = 50;
 pub const FULL_SCAN_HASH_MAX_ROWS: u64 = 10_000;
 /// Periodic verification cycle (7 days), recorded in the collector state.
 pub const VERIFY_INTERVAL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+/// Byte-level commit stamp of one SQLite source (SQL-01): the header fields
+/// SQLite itself bumps on every committed transaction, plus the WAL and
+/// WAL-index identity, plus the observation state file's identity. When two
+/// captures read the **same** stamp, no transaction can have committed in
+/// between — the read-only collector proves "nothing to observe" without
+/// opening the database at all.
+///
+/// This is collector bookkeeping inside `sources.json`, never evidence: a
+/// stale or missing stamp only costs one normal observation round.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SqliteCommitStamp {
+    /// Main database file length.
+    pub len: u64,
+    /// Main database file modification time (ms).
+    pub mtime_ms: i64,
+    /// Windows volume serial + file index (`W1-F6`): detects same-size/same-mtime
+    /// database replacement without opening SQLite.
+    #[serde(default)]
+    pub file_identity: String,
+    /// NTFS change time (ns); catches same-size in-place rewrites with preserved mtime.
+    #[serde(default)]
+    pub change_time_ns: u128,
+    /// File-format change counter (`header[24..28]`, big-endian): bumped by
+    /// every transaction that changes the main file.
+    pub change_counter: [u8; 4],
+    /// Database size in pages (`header[28..32]`, big-endian).
+    #[serde(default)]
+    pub db_size_pages: [u8; 4],
+    /// SQLite schema cookie (`header[40..44]`, big-endian): bumped on every DDL change.
+    #[serde(default)]
+    pub schema_cookie: [u8; 4],
+    /// File format write/read versions (`header[18..20]`: `[2, 2]` = WAL).
+    #[serde(default)]
+    pub format_read_write: [u8; 2],
+    /// Version-valid-for number (`header[92..96]`, big-endian).
+    pub version_valid_for: [u8; 4],
+    /// `-wal` identity when the file exists: length, mtime and the first/last
+    /// 32 header bytes (frames only move these when WAL content moves).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal: Option<SqliteWalStamp>,
+    /// `-shm` WAL-index identity when the file exists: length plus the first
+    /// 48 header bytes (mxFrame, aSalt, nBackfill live here). A live writer
+    /// moves mxFrame before any reader could miss the frames, so an unchanged
+    /// `-shm` together with an unchanged `-wal` excludes hidden WAL activity.
+    /// (The 48 bytes are carried as 32 + 16 to keep the state file plain
+    /// serde-array compatible.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shm: Option<SqliteShmStamp>,
+    /// Observation state file (`obs.zst`) identity: length, mtime, and full
+    /// streaming SHA-256 (`W1-F7`), catching interior corruption without zstd
+    /// decompression or JSON parsing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation: Option<SqliteObsStamp>,
+}
+
+/// Observation state file (`obs.zst`) side of [`SqliteCommitStamp`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SqliteObsStamp {
+    pub len: u64,
+    pub mtime_ms: i64,
+    #[serde(default)]
+    pub sha256: String,
+}
+
+/// `-wal` side of [`SqliteCommitStamp`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SqliteWalStamp {
+    pub len: u64,
+    pub mtime_ms: i64,
+    pub header_32: [u8; 32],
+    pub tail_32: [u8; 32],
+}
+
+/// `-shm` side of [`SqliteCommitStamp`] (the V-11 guard's input): the first
+/// 48 WAL-index header bytes, split as 32 + 16 for the serde array impls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SqliteShmStamp {
+    pub len: u64,
+    pub header_32: [u8; 32],
+    pub header_16: [u8; 16],
+}
+
+impl SqliteCommitStamp {
+    /// Read the commit stamp of `source` (and its `-wal` / `-shm` / observation
+    /// file) with plain file reads — the database is **never** opened here.
+    ///
+    /// Returns `None` when the stamp cannot be trusted as "unchanged"
+    /// evidence: an unreadable/short main header, or — the V-11 guard — a
+    /// `-wal` with content whose `-shm` is absent or unreadable. After a
+    /// PASSIVE/RESTART checkpoint SQLite may reuse pre-allocated WAL pages
+    /// without moving any stamp byte we watch, and the `-shm` mxFrame/salt
+    /// readback is what makes that reuse visible; without it the idle claim
+    /// would be unsound, so the caller falls through to a normal observation.
+    fn capture(source: &Path, observation_path: Option<&Path>) -> Option<SqliteCommitStamp> {
+        let meta_stamp = crate::recall::fulltext::stamp::file_stamp_full(source)?;
+        let file_identity = if cfg!(windows) {
+            // Fail closed if host file identity cannot be established (`W1-F6`).
+            meta_stamp.identity?
+        } else {
+            meta_stamp.identity.unwrap_or_default()
+        };
+        let meta = fs::metadata(source).ok()?;
+        let mut main = [0u8; 100];
+        {
+            use std::io::Read;
+            let mut file = fs::File::open(source).ok()?;
+            file.read_exact(&mut main).ok()?;
+        }
+        if &main[0..16] != SQLITE_MAGIC {
+            return None;
+        }
+        // A hot rollback journal means a transaction is active or needs
+        // recovery — never claim "unchanged" while `<db>-journal` is present.
+        if fs::metadata(journal_suffix_path(source)).is_ok() {
+            return None;
+        }
+        let wal_path = wal_suffix_path(source);
+        let wal_meta = fs::metadata(&wal_path).ok();
+        let wal = match wal_meta {
+            Some(meta) => {
+                let len = meta.len();
+                let mut wal_stamp = SqliteWalStamp {
+                    len,
+                    mtime_ms: mtime_ms_of(&meta),
+                    header_32: [0u8; 32],
+                    tail_32: [0u8; 32],
+                };
+                if len > 0 {
+                    if len < 32 {
+                        return None;
+                    }
+                    use std::io::{Read, Seek, SeekFrom};
+                    let mut file = fs::File::open(&wal_path).ok()?;
+                    file.read_exact(&mut wal_stamp.header_32).ok()?;
+                    if len > 32 {
+                        file.seek(SeekFrom::End(-(32_i64))).ok()?;
+                        file.read_exact(&mut wal_stamp.tail_32).ok()?;
+                    }
+                }
+                Some(wal_stamp)
+            }
+            None => None,
+        };
+        let shm_path = shm_suffix_path(source);
+        let shm = match fs::metadata(&shm_path).ok() {
+            Some(meta) => {
+                // Verify both copies of `WalIndexHdr` (`0..48 == 48..96`) and
+                // `isInit == 1`; a torn/short `-shm` cannot vouch for idle.
+                use std::io::Read;
+                let mut file = fs::File::open(&shm_path).ok()?;
+                let mut hdr = [0u8; 96];
+                if file.read_exact(&mut hdr).is_err() || hdr[0..48] != hdr[48..96] || hdr[12] != 1 {
+                    return None;
+                }
+                let mut header_32 = [0u8; 32];
+                let mut header_16 = [0u8; 16];
+                header_32.copy_from_slice(&hdr[0..32]);
+                header_16.copy_from_slice(&hdr[32..48]);
+                Some(SqliteShmStamp {
+                    len: meta.len(),
+                    header_32,
+                    header_16,
+                })
+            }
+            None => None,
+        };
+        // V-11 (post-read check): WAL content (>32 bytes) without a readable,
+        // initialized `-shm` whose `aSalt` (`header_16[0..8]`) matches `-wal`
+        // bytes `16..24` cannot exclude pre-allocated WAL reuse after a
+        // PASSIVE/RESTART checkpoint, so refuse to vouch for "unchanged".
+        if let Some(wal_stamp) = wal.as_ref().filter(|w| w.len > 32) {
+            let Some(shm_stamp) = shm.as_ref() else {
+                return None;
+            };
+            if shm_stamp.header_16[0..8] != wal_stamp.header_32[16..24] {
+                return None;
+            }
+        }
+        let observation = match observation_path {
+            Some(path) => capture_obs_stamp(path),
+            None => None,
+        };
+        Some(SqliteCommitStamp {
+            len: meta.len(),
+            mtime_ms: mtime_ms_of(&meta),
+            file_identity,
+            change_time_ns: meta_stamp.change_time_ns,
+            change_counter: [main[24], main[25], main[26], main[27]],
+            db_size_pages: [main[28], main[29], main[30], main[31]],
+            schema_cookie: [main[40], main[41], main[42], main[43]],
+            format_read_write: [main[18], main[19]],
+            version_valid_for: [main[92], main[93], main[94], main[95]],
+            wal,
+            shm,
+            observation,
+        })
+    }
+
+    /// Stamp with the observation file identity read from `root`.
+    fn capture_with_observation(
+        source: &Path,
+        observation_path: &Path,
+    ) -> Option<SqliteCommitStamp> {
+        Self::capture(source, Some(observation_path))
+    }
+
+    /// Stamp without an observation file identity (pre-baseline states).
+    #[cfg(test)]
+    fn capture_source_only(source: &Path) -> Option<SqliteCommitStamp> {
+        Self::capture(source, None)
+    }
+
+    /// Same committed source state, regardless of the observation file
+    /// identity each stamp carries: the source part must match byte-for-byte
+    /// for "unchanged" to be provable; the observation half is re-read fresh
+    /// for the state actually written.
+    fn same_source(&self, other: &SqliteCommitStamp) -> bool {
+        if self.len != other.len
+            || self.mtime_ms != other.mtime_ms
+            || self.file_identity != other.file_identity
+            || self.change_time_ns != other.change_time_ns
+            || self.change_counter != other.change_counter
+            || self.db_size_pages != other.db_size_pages
+            || self.schema_cookie != other.schema_cookie
+            || self.format_read_write != other.format_read_write
+            || self.version_valid_for != other.version_valid_for
+        {
+            return false;
+        }
+        if self.wal == other.wal && self.shm == other.shm {
+            return true;
+        }
+        // Opening a WAL-mode database read-only during a normal capture round
+        // when no writer is active may leave an empty `-wal` (0 bytes) and/or
+        // an initialized `-shm` with `mxFrame == 0`. When BOTH snapshots have
+        // zero WAL bytes and zero `mxFrame` (and identical main DB identity,
+        // schema cookie, and counters), no transaction committed during the read.
+        let empty_wal = |w: &Option<SqliteWalStamp>| w.as_ref().is_none_or(|wal| wal.len == 0);
+        let zero_mx_frame = |s: &Option<SqliteShmStamp>| {
+            s.as_ref()
+                .is_none_or(|shm| shm.header_32[16..20] == [0, 0, 0, 0])
+        };
+        empty_wal(&self.wal)
+            && empty_wal(&other.wal)
+            && zero_mx_frame(&self.shm)
+            && zero_mx_frame(&other.shm)
+    }
+}
+
+/// Re-verify an entry stamp against the source now, and return the stamp the
+/// current state should record: `None` when the source moved during the unit
+/// (no claim is vouched for), otherwise the stamp re-read with the identity of
+/// the observation file that is about to (or just did) represent this run.
+fn recheck_commit_stamp(
+    source: &Path,
+    recorded: Option<SqliteCommitStamp>,
+    observation_path: &Path,
+) -> Option<SqliteCommitStamp> {
+    let recorded = recorded?;
+    let now = SqliteCommitStamp::capture_with_observation(source, observation_path)?;
+    if recorded.same_source(&now) {
+        Some(now)
+    } else {
+        None
+    }
+}
+
+fn mtime_ms_of(meta: &fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|duration| i64::try_from(duration.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+/// `<source>-wal` (the SQLite WAL sidecar path).
+fn wal_suffix_path(source: &Path) -> PathBuf {
+    suffix_path(source, "-wal")
+}
+
+/// `<source>-shm` (the SQLite WAL-index sidecar path).
+fn shm_suffix_path(source: &Path) -> PathBuf {
+    suffix_path(source, "-shm")
+}
+
+/// `<source>-journal` (the SQLite rollback-journal sidecar path).
+fn journal_suffix_path(source: &Path) -> PathBuf {
+    suffix_path(source, "-journal")
+}
+
+fn capture_obs_stamp(path: &Path) -> Option<SqliteObsStamp> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let meta = fs::metadata(path).ok()?;
+    let len = meta.len();
+    if len == 0 {
+        return None;
+    }
+    let mut file = fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    if total != len {
+        return None;
+    }
+    Some(SqliteObsStamp {
+        len,
+        mtime_ms: mtime_ms_of(&meta),
+        sha256: crate::recall::hash::hex_lookup(&hasher.finalize()),
+    })
+}
+
+/// Non-mutating OS byte-range lock probe (`W1-F6` + `INV-R2`): verifies no
+/// active writer holds SQLite's exclusive/write locks WITHOUT opening SQLite
+/// or creating/modifying any host `-wal` or `-shm` sidecar.
+///
+/// - WAL mode (`format_read_write == [2, 2]`): when `-shm` already exists,
+///   tests non-blocking shared locks on `WAL_WRITE_LOCK..=WAL_RECOVER_LOCK`
+///   (bytes `120..123` of `-shm`), plus main-DB `PENDING_BYTE`/`SHARED_FIRST`
+///   if `-shm` is absent.
+/// - Rollback-journal mode: tests main-DB `PENDING_BYTE` (`0x4000_0000`, 1 B)
+///   and `SHARED_FIRST` (`0x4000_0002`, 510 B).
+/// - Off Windows: returns `false` (fail-closed bypass to regular observation).
+fn probe_idle_lock_free(source: &Path, stamp: &SqliteCommitStamp) -> bool {
+    #[cfg(windows)]
+    {
+        if stamp.format_read_write == [2, 2] {
+            let shm_path = shm_suffix_path(source);
+            if fs::metadata(&shm_path).is_ok() {
+                // WAL writer/checkpointer/recovery hold exclusive locks on
+                // bytes 120..123 of `-shm`; readers only lock 123..128.
+                return win_probe_shared_ranges(&shm_path, &[(120, 3)]);
+            }
+            if stamp.wal.as_ref().is_some_and(|w| w.len > 0) {
+                return false;
+            }
+        }
+        // Main DB: PENDING_BYTE (0x4000_0000, 1 byte) + SHARED_FIRST (0x4000_0002, 510 bytes).
+        win_probe_shared_ranges(source, &[(0x4000_0000, 1), (0x4000_0002, 510)])
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (source, stamp);
+        false
+    }
+}
+
+#[cfg(windows)]
+#[allow(clashing_extern_declarations)]
+fn win_probe_shared_ranges(path: &Path, ranges: &[(u32, u32)]) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    type Handle = isize;
+    #[repr(C)]
+    #[derive(Default)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: Handle,
+    }
+    extern "system" {
+        fn CreateFileW(
+            file_name: *const u16,
+            desired_access: u32,
+            share_mode: u32,
+            security_attributes: *mut core::ffi::c_void,
+            creation_disposition: u32,
+            flags_and_attributes: u32,
+            template_file: Handle,
+        ) -> Handle;
+        fn LockFileEx(
+            file: Handle,
+            flags: u32,
+            reserved: u32,
+            bytes_low: u32,
+            bytes_high: u32,
+            overlapped: *mut Overlapped,
+        ) -> i32;
+        fn UnlockFileEx(
+            file: Handle,
+            reserved: u32,
+            bytes_low: u32,
+            bytes_high: u32,
+            overlapped: *mut Overlapped,
+        ) -> i32;
+        fn CloseHandle(object: Handle) -> i32;
+    }
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const SHARE_READ_WRITE_DELETE: u32 = 0x0000_0007;
+    const OPEN_EXISTING: u32 = 3;
+    const INVALID_HANDLE_VALUE: Handle = -1;
+    const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ,
+            SHARE_READ_WRITE_DELETE,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            0,
+            0,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle == 0 {
+        return false;
+    }
+    let mut all_free = true;
+    for &(offset, len) in ranges {
+        let mut ov = Overlapped {
+            offset,
+            ..Overlapped::default()
+        };
+        let locked = unsafe { LockFileEx(handle, LOCKFILE_FAIL_IMMEDIATELY, 0, len, 0, &mut ov) };
+        if locked == 0 {
+            all_free = false;
+            break;
+        }
+        unsafe {
+            UnlockFileEx(handle, 0, len, 0, &mut ov);
+        }
+    }
+    unsafe {
+        CloseHandle(handle);
+    }
+    all_free
+}
+
+fn any_test_hook_installed() -> bool {
+    let tid = std::thread::current().id();
+    let pre_obs = PRE_OBSERVATION_HOOK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .is_some_and(|(_, owner)| owner == tid);
+    let pre_snap = PRE_SNAPSHOT_HOOK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .is_some_and(|(_, owner)| owner == tid);
+    pre_obs || pre_snap
+}
+
+fn suffix_path(source: &Path, suffix: &str) -> PathBuf {
+    let mut os = source.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
 
 /// Insert order for replay materialization: parents before children so foreign
 /// keys never see a dangling row, whitelisted extras last. S4.5: the OpenCode
@@ -307,17 +768,14 @@ fn profile_registry() -> &'static std::sync::RwLock<ProfileRegistry> {
 /// profile id (re-registration replaces). Production wiring for a new
 /// framework is this call plus the cc-switch provider — the engine and the
 /// capture enumeration stay unchanged.
-pub fn register_sqlite_capture_profile(
-    provider: &str,
-    profile: &'static SqliteCaptureProfile,
-) {
+pub fn register_sqlite_capture_profile(provider: &str, profile: &'static SqliteCaptureProfile) {
     let mut registry = profile_registry()
         .write()
         .unwrap_or_else(|poison| poison.into_inner());
+    registry.by_provider.insert(provider.to_string(), profile);
     registry
-        .by_provider
-        .insert(provider.to_string(), profile);
-    registry.by_id.insert(profile.profile_id.to_string(), profile);
+        .by_id
+        .insert(profile.profile_id.to_string(), profile);
 }
 
 /// Resolve a capture profile by its [`SqliteCaptureProfile::profile_id`]
@@ -481,11 +939,7 @@ fn quote_ident(name: &str) -> String {
 }
 
 fn open_readonly(path: &Path) -> Result<Connection, SqliteHealthError> {
-    let conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|err| {
+    let conn = crate::grounding::tcf::open_host_sqlite_readonly(path).map_err(|err| {
         if is_busy(&err) {
             map_sqlite_error(err)
         } else {
@@ -501,6 +955,13 @@ fn open_readonly(path: &Path) -> Result<Connection, SqliteHealthError> {
     // must stay memory-predictable at an 8.8 GB source, and the default cache
     // lets the pager grow with the table instead of with the observation.
     conn.pragma_update(None, "cache_size", -16_000i64)
+        .map_err(map_sqlite_error)?;
+    // SQL-05: keep temp B-trees (the verification merge sorts, the watermark
+    // scans sort) off the host's disk. The source is read-only, so its temp
+    // store would land next to the database file — a live host directory we
+    // must not grow. `mmap_size` stays 0 (never memory-map a live host DB,
+    // V-12).
+    conn.pragma_update(None, "temp_store", "MEMORY")
         .map_err(map_sqlite_error)?;
     Ok(conn)
 }
@@ -531,7 +992,9 @@ fn read_schema(conn: &Connection) -> Result<BTreeMap<String, SchemaTable>, Sqlit
             .prepare(&format!("PRAGMA table_info({})", quote_ident(&name)))
             .map_err(map_sqlite_error)?;
         let rows = info
-            .query_map([], |row| Ok((row.get::<_, String>(1)?, row.get::<_, i64>(5)?)))
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(1)?, row.get::<_, i64>(5)?))
+            })
             .map_err(map_sqlite_error)?;
         let mut columns = Vec::new();
         let mut keys: Vec<(i64, String)> = Vec::new();
@@ -543,9 +1006,19 @@ fn read_schema(conn: &Connection) -> Result<BTreeMap<String, SchemaTable>, Sqlit
             columns.push(column);
         }
         keys.sort();
+        // Whitespace-insensitive `WITHOUT ROWID` detection: the declaration can
+        // carry newlines/tabs between the tokens (`WITHOUT\nROWID`), and a
+        // space-only strip used to miss them — the table was then treated as a
+        // rowid table and every read failed on the nonexistent rowid column.
         let without_rowid = sql
             .as_deref()
-            .map(|s| s.to_uppercase().replace(' ', "").contains("WITHOUTROWID"))
+            .map(|s| {
+                s.to_uppercase()
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect::<String>()
+                    .contains("WITHOUTROWID")
+            })
             .unwrap_or(false);
         tables.insert(
             name,
@@ -730,16 +1203,150 @@ fn row_key_from_object(
     format!("row:{}", hex_sha256(canonical.as_bytes()))
 }
 
-fn row_key(
-    row: &rusqlite::Row<'_>,
-    declared: &SchemaTable,
-    object: &Map<String, Value>,
-) -> String {
+fn row_key(row: &rusqlite::Row<'_>, declared: &SchemaTable, object: &Map<String, Value>) -> String {
     row_key_from_object(declared, object, rowid_value(row, declared))
 }
 
 fn row_hash(object: &Map<String, Value>) -> String {
-    hex_sha256(&serde_json::to_vec(&Value::Object(object.clone())).unwrap_or_default())
+    // The map serializes to exactly the bytes `Value::Object(map)` would, so
+    // the per-row clone the old path made is gone.
+    hex_sha256_streamed(object)
+}
+
+/// One SQLite cell rendered exactly like [`value_to_json`] but straight from
+/// the borrowed `ValueRef` — no per-row `serde_json::Map`/`Value` DOM.
+struct JsonScalar<'a>(ValueRef<'a>);
+
+impl Serialize for JsonScalar<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        match self.0 {
+            ValueRef::Null => serializer.serialize_unit(),
+            ValueRef::Integer(number) => serializer.serialize_i64(number),
+            ValueRef::Real(number) if number.is_finite() => serializer.serialize_f64(number),
+            // Mirrors `value_to_json`: non-finite reals become the same
+            // sentinel strings instead of a null.
+            ValueRef::Real(number) => serializer.serialize_str(if number.is_nan() {
+                "nan"
+            } else if number > 0.0 {
+                "inf"
+            } else {
+                "-inf"
+            }),
+            // Text that is not valid UTF-8 (SQLite does not enforce it) and
+            // blobs are preserved as exact hex, same shape as `value_to_json`.
+            ValueRef::Text(text) => match std::str::from_utf8(text) {
+                Ok(text) => serializer.serialize_str(text),
+                Err(_) => {
+                    let mut map = serializer.serialize_map(Some(1))?;
+                    map.serialize_entry("invalid_utf8_hex", &hex_lower(text))?;
+                    map.end()
+                }
+            },
+            ValueRef::Blob(bytes) => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry("blob_hex", &hex_lower(bytes))?;
+                map.end()
+            }
+        }
+    }
+}
+
+/// A row serialized directly from its SQLite cells in declared-column order —
+/// byte-identical to `serde_json::to_writer(Value::Object(row_object(..)))`.
+struct RowValues<'r, 'stmt> {
+    row: &'r rusqlite::Row<'stmt>,
+    declared: &'r SchemaTable,
+    offset: usize,
+}
+
+impl RowValues<'_, '_> {
+    fn cell(&self, column: &str) -> Option<ValueRef<'_>> {
+        let index = self
+            .declared
+            .columns
+            .iter()
+            .position(|name| name == column)?;
+        self.row.get_ref(index + self.offset).ok()
+    }
+}
+
+impl Serialize for RowValues<'_, '_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.declared.columns.len()))?;
+        for (index, column) in self.declared.columns.iter().enumerate() {
+            let value = self
+                .row
+                .get_ref(index + self.offset)
+                .map_err(|error| <S::Error as serde::ser::Error>::custom(error.to_string()))?;
+            map.serialize_entry(column, &JsonScalar(value))?;
+        }
+        map.end()
+    }
+}
+
+/// `BaselineRowLine` shape (`{"key":…,"row":…}`) without building the row DOM.
+#[derive(Serialize)]
+struct StreamedRowLine<'a, T: Serialize> {
+    key: &'a str,
+    row: &'a T,
+}
+
+/// Canonical row key from the borrowed cells (same bytes as
+/// [`row_key_from_object`]).
+fn row_key_streamed(
+    row: &rusqlite::Row<'_>,
+    declared: &SchemaTable,
+    offset: usize,
+) -> Result<String, SqliteHealthError> {
+    if !declared.primary_key.is_empty() {
+        let values: Vec<JsonScalar<'_>> = declared
+            .primary_key
+            .iter()
+            .map(|key| {
+                let index = declared.columns.iter().position(|name| name == key);
+                let value = index
+                    .and_then(|index| row.get_ref(index + offset).ok())
+                    .unwrap_or(ValueRef::Null);
+                JsonScalar(value)
+            })
+            .collect();
+        let canonical = serde_json::to_string(&values).unwrap_or_default();
+        return Ok(format!("pk:{canonical}"));
+    }
+    if let Some(rowid) = rowid_value(row, declared) {
+        return Ok(format!("rowid:{rowid}"));
+    }
+    let values = RowValues {
+        row,
+        declared,
+        offset,
+    };
+    let canonical = serde_json::to_string(&values).unwrap_or_default();
+    Ok(format!("row:{}", hex_sha256(canonical.as_bytes())))
+}
+
+/// The text [`DuplicateTracker::observe`] would have hashed, straight from the
+/// borrowed cell.
+fn duplicate_text(value: ValueRef<'_>) -> Option<String> {
+    match value {
+        ValueRef::Text(text) => match std::str::from_utf8(text) {
+            Ok(text) => Some(text.to_string()),
+            Err(_) => serde_json::to_string(&JsonScalar(value)).ok(),
+        },
+        ValueRef::Real(number) if !number.is_finite() => Some(
+            if number.is_nan() {
+                "nan"
+            } else if number > 0.0 {
+                "inf"
+            } else {
+                "-inf"
+            }
+            .to_string(),
+        ),
+        other => serde_json::to_string(&JsonScalar(other)).ok(),
+    }
 }
 
 fn row_hash_value(row: &Value) -> String {
@@ -776,6 +1383,25 @@ impl DuplicateTracker {
         }
     }
 
+    /// Zero-DOM variant of [`DuplicateTracker::observe`] over borrowed cells.
+    fn observe_row(&mut self, table: &str, row: &RowValues<'_, '_>) {
+        for column in ["data", "content"] {
+            let Some(value) = row.cell(column) else {
+                continue;
+            };
+            let Some(text) = duplicate_text(value) else {
+                continue;
+            };
+            if text.is_empty() {
+                continue;
+            }
+            self.payload_tables
+                .entry(hex_sha256(text.as_bytes()))
+                .or_default()
+                .insert(table.to_string());
+        }
+    }
+
     fn count(&self) -> u64 {
         self.payload_tables
             .values()
@@ -785,13 +1411,20 @@ impl DuplicateTracker {
 }
 
 /// Run `f` inside one read transaction (one consistent observation).
+///
+/// SQL-05: a failing body rolls the transaction **back** instead of
+/// committing it — a read transaction holds a shared lock, and `COMMIT` on a
+/// read transaction releases it just like `ROLLBACK`, but only `ROLLBACK`
+/// documents the intent and both keep a long-lived statement's cursor from
+/// outliving the consistency window. (Behaviorally identical for readers;
+/// the distinction matters the day the body starts writing a temp table.)
 fn in_read_transaction<T>(
     conn: &Connection,
     f: impl FnOnce(&Connection) -> Result<T, SqliteHealthError>,
 ) -> Result<T, SqliteHealthError> {
     conn.execute_batch("BEGIN").map_err(map_sqlite_error)?;
     let result = f(conn);
-    let _ = conn.execute_batch("COMMIT");
+    let _ = conn.execute_batch(if result.is_ok() { "COMMIT" } else { "ROLLBACK" });
     result
 }
 
@@ -862,9 +1495,16 @@ fn read_all_rows(
         format!("SELECT * FROM {}", quote_ident(table))
     };
     if let Some(since) = session_since {
-        if is_session_table && declared.columns.iter().any(|c| c == profile.session_time_column)
+        if is_session_table
+            && declared
+                .columns
+                .iter()
+                .any(|c| c == profile.session_time_column)
         {
-            sql += &format!(" WHERE {} >= {since}", quote_ident(profile.session_time_column));
+            sql += &format!(
+                " WHERE {} >= {since}",
+                quote_ident(profile.session_time_column)
+            );
         }
     }
     sql += &order_suffix(declared);
@@ -909,6 +1549,11 @@ fn scan_table_keys(
 ) -> Result<BTreeSet<String>, SqliteHealthError> {
     let mut out = BTreeSet::new();
     if !declared.primary_key.is_empty() {
+        // Fast path for the dominant key shape: one TEXT primary key column.
+        // A value without a quote, a backslash or a control byte serializes to
+        // exactly `pk:["<id>"]`, so the per-row `serde_json::Value` build (and
+        // its serializer) is skipped for millions of rows.
+        let single_text_pk = declared.primary_key.len() == 1;
         let mut select: Vec<String> = declared
             .primary_key
             .iter()
@@ -917,31 +1562,48 @@ fn scan_table_keys(
         if declared.rowid {
             select.push("rowid".to_string());
         }
-        let mut sql = format!(
-            "SELECT {} FROM {}",
-            select.join(", "),
-            quote_ident(table)
-        );
+        let mut sql = format!("SELECT {} FROM {}", select.join(", "), quote_ident(table));
         sql += &order_suffix(declared);
         let mut statement = conn.prepare(&sql).map_err(map_sqlite_error)?;
         let mut rows = statement.query([]).map_err(map_sqlite_error)?;
         while let Some(row) = rows.next().map_err(map_sqlite_error)? {
-            let values: Vec<Value> = declared
-                .primary_key
-                .iter()
-                .enumerate()
-                .map(|(index, _)| {
-                    row.get_ref(index)
-                        .map(value_to_json)
-                        .unwrap_or(Value::Null)
-                })
-                .collect();
-            let key = format!(
-                "pk:{}",
-                serde_json::to_string(&values).unwrap_or_default()
-            );
+            let key = if single_text_pk {
+                match row.get_ref(0) {
+                    Ok(ValueRef::Text(text))
+                        if std::str::from_utf8(text).is_ok()
+                            && text
+                                .iter()
+                                .all(|byte| *byte >= 0x20 && *byte != b'"' && *byte != b'\\') =>
+                    {
+                        // Byte-identical to the generic path below.
+                        format!("pk:[\"{}\"]", std::str::from_utf8(text).unwrap_or_default())
+                    }
+                    _ => {
+                        let values: Vec<Value> = declared
+                            .primary_key
+                            .iter()
+                            .enumerate()
+                            .map(|(index, _)| {
+                                row.get_ref(index).map(value_to_json).unwrap_or(Value::Null)
+                            })
+                            .collect();
+                        format!("pk:{}", serde_json::to_string(&values).unwrap_or_default())
+                    }
+                }
+            } else {
+                let values: Vec<Value> = declared
+                    .primary_key
+                    .iter()
+                    .enumerate()
+                    .map(|(index, _)| row.get_ref(index).map(value_to_json).unwrap_or(Value::Null))
+                    .collect();
+                format!("pk:{}", serde_json::to_string(&values).unwrap_or_default())
+            };
             let rowid = if declared.rowid {
-                Some(row.get::<_, i64>(declared.primary_key.len()).map_err(map_sqlite_error)?)
+                Some(
+                    row.get::<_, i64>(declared.primary_key.len())
+                        .map_err(map_sqlite_error)?,
+                )
             } else {
                 None
             };
@@ -1030,7 +1692,12 @@ fn scan_session_keys(
     if declared.primary_key.len() == 1 && declared.primary_key[0] == key_column {
         return Ok(scan_session_ids(profile, conn, table, declared, since)?
             .into_iter()
-            .map(|id| format!("pk:{}", serde_json::to_string(&[Value::from(id)]).unwrap_or_default()))
+            .map(|id| {
+                format!(
+                    "pk:{}",
+                    serde_json::to_string(&[Value::from(id)]).unwrap_or_default()
+                )
+            })
             .collect());
     }
     // Any other shape (e.g. a session table without a declared primary key,
@@ -1043,10 +1710,7 @@ fn scan_session_keys(
     } else {
         format!("SELECT * FROM {}", quote_ident(table))
     };
-    sql += &format!(
-        " WHERE {} >= ?1",
-        quote_ident(profile.session_time_column)
-    );
+    sql += &format!(" WHERE {} >= ?1", quote_ident(profile.session_time_column));
     sql += &order_suffix(declared);
     let mut statement = conn.prepare(&sql).map_err(map_sqlite_error)?;
     let mut rows = statement.query([since]).map_err(map_sqlite_error)?;
@@ -1054,7 +1718,12 @@ fn scan_session_keys(
     while let Some(row) = rows.next().map_err(map_sqlite_error)? {
         let object = row_object(row, declared, offset)?;
         let key = row_key(row, declared, &object);
-        let key = disambiguate_key(out.contains(&key), rowid_value(row, declared), out.len(), key);
+        let key = disambiguate_key(
+            out.contains(&key),
+            rowid_value(row, declared),
+            out.len(),
+            key,
+        );
         out.insert(key);
     }
     Ok(out)
@@ -1084,21 +1753,26 @@ fn scan_child_keys(
                 .collect(),
         );
     }
+    // Same canonical shape as `scan_table_keys`: primary-key columns plus the
+    // rowid when the table has one, in `order_suffix` order, with the same
+    // disambiguation for repeated keys. Without it, a duplicated or NULL child
+    // key silently collapsed to one set entry (a ghost delete at verify time),
+    // and the disambiguated suffixes disagreed with the content scan.
     let mut out = BTreeSet::new();
     let mut columns: Vec<String> = declared
         .primary_key
         .iter()
         .map(|column| quote_ident(column))
         .collect();
+    if declared.rowid {
+        columns.push("rowid".to_string());
+    }
     columns.push(quote_ident(link));
-    let sql = format!(
-        "SELECT {} FROM {}",
-        columns.join(", "),
-        quote_ident(table)
-    );
+    let mut sql = format!("SELECT {} FROM {}", columns.join(", "), quote_ident(table));
+    sql += &order_suffix(declared);
     let mut statement = conn.prepare(&sql).map_err(map_sqlite_error)?;
     let mut rows = statement.query([]).map_err(map_sqlite_error)?;
-    let session_index = declared.primary_key.len();
+    let session_index = declared.primary_key.len() + if declared.rowid { 1 } else { 0 };
     while let Some(row) = rows.next().map_err(map_sqlite_error)? {
         let session_id: Option<String> = row.get(session_index).ok();
         match session_id.as_deref() {
@@ -1109,16 +1783,19 @@ fn scan_child_keys(
             .primary_key
             .iter()
             .enumerate()
-            .map(|(index, _)| {
-                row.get_ref(index)
-                    .map(value_to_json)
-                    .unwrap_or(Value::Null)
-            })
+            .map(|(index, _)| row.get_ref(index).map(value_to_json).unwrap_or(Value::Null))
             .collect();
-        out.insert(format!(
-            "pk:{}",
-            serde_json::to_string(&values).unwrap_or_default()
-        ));
+        let key = format!("pk:{}", serde_json::to_string(&values).unwrap_or_default());
+        let rowid = if declared.rowid {
+            Some(
+                row.get::<_, i64>(declared.primary_key.len())
+                    .map_err(map_sqlite_error)?,
+            )
+        } else {
+            None
+        };
+        let key = disambiguate_key(out.contains(&key), rowid, out.len(), key);
+        out.insert(key);
     }
     Ok(out)
 }
@@ -1248,6 +1925,39 @@ struct ObservationFile {
     excluded: BTreeMap<String, u64>,
 }
 
+/// `Sha256` behind `io::Write`, so a canonical digest can stream through the
+/// serializer instead of materializing the serialized bytes first (the
+/// observation digest used to allocate the full serialized map — tens of MB
+/// on a large key set — only to hash and drop it).
+#[derive(Default)]
+struct Sha256Write {
+    hasher: sha2::Sha256,
+}
+
+impl std::io::Write for Sha256Write {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.hasher.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// sha256 over the bytes `serde_json` writes for `value` — byte-identical to
+/// `hex_sha256(&serde_json::to_vec(value))` without the `Vec`.
+fn hex_sha256_streamed<T: serde::Serialize>(value: &T) -> String {
+    let mut writer = Sha256Write::default();
+    let outcome = serde_json::to_writer(&mut writer, value);
+    if outcome.is_err() {
+        // Same default the `to_vec(...).unwrap_or_default()` path produced:
+        // the digest of zero bytes.
+        return hex_sha256(&[]);
+    }
+    hex_lower(&writer.hasher.finalize())
+}
+
 impl ObservationFile {
     fn new(
         profile: &SqliteCaptureProfile,
@@ -1273,10 +1983,24 @@ impl ObservationFile {
     }
 
     fn compute_digest(&self) -> String {
-        let canonical =
-            serde_json::to_vec(&(&self.tables, &self.excluded, &self.selected_sessions))
-                .unwrap_or_default();
-        hex_sha256(&canonical)
+        hex_sha256_streamed(&(&self.tables, &self.excluded, &self.selected_sessions))
+    }
+
+    /// Same logical observation (everything but the observation timestamp):
+    /// the seal digest covers exactly these fields, so equal digests over
+    /// equal bookkeeping mean the file rewrite would only move
+    /// `observed_at_ms` (SQL-01: the unchanged fast path skips that rewrite).
+    fn same_observation_as(&self, other: &ObservationFile) -> bool {
+        self.schema == other.schema
+            && self.source == other.source
+            && self.profile_id == other.profile_id
+            && self.capture_seq == other.capture_seq
+            && self.schema_fingerprint == other.schema_fingerprint
+            && self.state_digest == other.state_digest
+            && self.session_since_ms == other.session_since_ms
+            && self.selected_sessions == other.selected_sessions
+            && self.tables == other.tables
+            && self.excluded == other.excluded
     }
 
     fn seal(&mut self) {
@@ -1344,10 +2068,9 @@ fn verify_gate_decision(
              so the 48 h ceiling cannot accumulate",
             path.display()
         ));
-        decision.detection.insert(
-            "gate_state".to_string(),
-            format!("write_failed: {error}"),
-        );
+        decision
+            .detection
+            .insert("gate_state".to_string(), format!("write_failed: {error}"));
     }
     cost::counter(
         if decision.action.executes() {
@@ -1365,10 +2088,7 @@ fn verify_gate_decision(
 
 /// Attach the gate verdict to the report (both the delta and the unchanged
 /// path publish it, so a deferred verification is visible, never silent).
-fn apply_verify_gate(
-    report: &mut CaptureReport,
-    gate: &Option<crate::gate::GateDecision>,
-) {
+fn apply_verify_gate(report: &mut CaptureReport, gate: &Option<crate::gate::GateDecision>) {
     if let Some(info) = report.sqlite.as_mut() {
         info.verify_gate = gate.clone();
     }
@@ -1400,12 +2120,9 @@ fn load_observation_in(
     };
     cost::counter("observation_state.reads", 1);
     cost::counter("observation_state.read_bytes", bytes.len() as u64);
-    let decoded = zstd::stream::decode_all(bytes.as_slice())
+    let decoded = crate::zstd_pool::decompress_all(bytes.as_slice())
         .map_err(|err| ArchiveError::Corrupt(format!("{relative}: {err}")))?;
-    cost::counter(
-        "observation_state.decompressed_bytes",
-        decoded.len() as u64,
-    );
+    cost::counter("observation_state.decompressed_bytes", decoded.len() as u64);
     let probe: ObservationSchemaProbe = serde_json::from_slice(&decoded).map_err(|err| {
         ArchiveError::Corrupt(format!("{relative}: not an observation state: {err}"))
     })?;
@@ -1452,7 +2169,12 @@ fn load_observation(
     relative: &str,
     source_key: &str,
 ) -> Result<Option<ObservationFile>, ArchiveError> {
-    load_observation_in(archive, relative, source_key, &SqliteCaptureProfile::OPENCODE)
+    load_observation_in(
+        archive,
+        relative,
+        source_key,
+        &SqliteCaptureProfile::OPENCODE,
+    )
 }
 
 fn save_observation(
@@ -1465,7 +2187,7 @@ fn save_observation(
     file.seal();
     let json = serde_json::to_vec(&file)
         .map_err(|err| ArchiveError::Corrupt(format!("observation state: {err}")))?;
-    let compressed = zstd::stream::encode_all(json.as_slice(), ZSTD_LEVEL)
+    let compressed = crate::zstd_pool::compress_all(json.as_slice(), ZSTD_LEVEL)
         .map_err(|err| ArchiveError::Corrupt(format!("observation state: {err}")))?;
     atomic_write(&archive.root().join(relative), &compressed)?;
     cost::counter("observation_state.writes", 1);
@@ -1560,6 +2282,7 @@ impl<'a> ChunkWriter<'a> {
         self.buffer.push(b'\n');
     }
 
+    #[cfg(test)]
     fn push(&mut self, key: &str, object: &Map<String, Value>) -> Result<(), ArchiveError> {
         let line = BaselineRowLine {
             key: key.to_string(),
@@ -1568,6 +2291,22 @@ impl<'a> ChunkWriter<'a> {
         serde_json::to_writer(&mut self.buffer, &line)
             .map_err(|err| ArchiveError::Corrupt(format!("baseline chunk line: {err}")))?;
         self.buffer.push(b'\n');
+        self.track(key);
+        self.maybe_flush()
+    }
+
+    /// Zero-DOM variant: the row is serialized straight from borrowed SQLite
+    /// cells (same `{"key":…,"row":…}` bytes as [`ChunkWriter::push`]).
+    fn push_streamed<T: Serialize>(&mut self, key: &str, row: &T) -> Result<(), ArchiveError> {
+        let line = StreamedRowLine { key, row };
+        serde_json::to_writer(&mut self.buffer, &line)
+            .map_err(|err| ArchiveError::Corrupt(format!("baseline chunk line: {err}")))?;
+        self.buffer.push(b'\n');
+        self.track(key);
+        self.maybe_flush()
+    }
+
+    fn track(&mut self, key: &str) {
         // Track the chunk's key range so `before` lookups can skip chunks
         // whose range cannot contain the target keys.
         self.min_key = Some(match self.min_key.take() {
@@ -1579,6 +2318,9 @@ impl<'a> ChunkWriter<'a> {
             _ => key.to_string(),
         });
         self.rows += 1;
+    }
+
+    fn maybe_flush(&mut self) -> Result<(), ArchiveError> {
         if self.buffer.len() >= self.max_bytes {
             self.flush()?;
         }
@@ -1591,7 +2333,7 @@ impl<'a> ChunkWriter<'a> {
         }
         let raw = std::mem::take(&mut self.buffer);
         let raw_sha = hex_sha256(&raw);
-        let compressed = zstd::stream::encode_all(raw.as_slice(), ZSTD_LEVEL)
+        let compressed = crate::zstd_pool::compress_all(raw.as_slice(), ZSTD_LEVEL)
             .map_err(|err| ArchiveError::Corrupt(format!("baseline chunk compression: {err}")))?;
         let (sha, compressed_bytes, is_new) = self.archive.put_object(&compressed)?;
         if is_new {
@@ -1628,6 +2370,123 @@ fn read_chunk_rows(
     read_chunk_rows_fetch(&fetch, chunk)
 }
 
+/// Stream-verify one unselected baseline chunk without retaining its rows in
+/// memory (`W1-F11`): verifies outer content address, zstd framing, raw byte
+/// count and SHA-256, chunk header schema/table, every row's JSON framing, and
+/// exact row count.
+fn verify_chunk_rows_streaming(
+    fetch: ObjectFetch<'_>,
+    chunk: &ManifestSqliteChunk,
+) -> Result<(), ArchiveError> {
+    use sha2::{Digest, Sha256};
+
+    let compressed = fetch(&chunk.sha256)?;
+    if hex_sha256(&compressed) != chunk.sha256 {
+        return Err(ArchiveError::Integrity(format!(
+            "baseline chunk {} does not match its content address",
+            chunk.sha256
+        )));
+    }
+    let mut hasher = Sha256::new();
+    let mut raw_bytes = 0u64;
+    let mut saw_header = false;
+    let mut row_count = 0u64;
+    let mut pending = Vec::<u8>::new();
+    let chunk_sha = &chunk.sha256;
+    let chunk_table = &chunk.table;
+
+    let mut handle_line = |line: &[u8]| -> Result<(), ArchiveError> {
+        if !saw_header {
+            saw_header = true;
+            let header: BaselineChunkHeader = serde_json::from_slice(line)
+                .map_err(|err| ArchiveError::Corrupt(format!("chunk {chunk_sha} header: {err}")))?;
+            if header.schema != BASELINE_CHUNK_SCHEMA || header.table != *chunk_table {
+                return Err(ArchiveError::Corrupt(format!(
+                    "chunk {chunk_sha} declares table {:?} but the manifest says {:?}",
+                    header.table, chunk_table
+                )));
+            }
+            return Ok(());
+        }
+        if line.is_empty() {
+            return Ok(());
+        }
+        let _parsed: BaselineRowLine = serde_json::from_slice(line)
+            .map_err(|err| ArchiveError::Corrupt(format!("chunk {chunk_sha} line: {err}")))?;
+        row_count = row_count.saturating_add(1);
+        Ok(())
+    };
+
+    let mut verify_err: Option<ArchiveError> = None;
+    let decode_res = crate::zstd_pool::with_decoder(compressed.as_slice(), |decoder| {
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = decoder.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            let slice = &buf[..n];
+            hasher.update(slice);
+            raw_bytes = raw_bytes.saturating_add(n as u64);
+            let mut start = 0usize;
+            for (idx, &byte) in slice.iter().enumerate() {
+                if byte == b'\n' {
+                    if pending.is_empty() {
+                        if let Err(err) = handle_line(&slice[start..idx]) {
+                            verify_err = Some(err);
+                            return Ok(());
+                        }
+                    } else {
+                        pending.extend_from_slice(&slice[start..idx]);
+                        if let Err(err) = handle_line(&pending) {
+                            verify_err = Some(err);
+                            return Ok(());
+                        }
+                        pending.clear();
+                    }
+                    start = idx + 1;
+                }
+            }
+            if start < n {
+                pending.extend_from_slice(&slice[start..]);
+            }
+        }
+        Ok(())
+    });
+    if let Some(err) = verify_err {
+        return Err(err);
+    }
+    decode_res.map_err(|err| {
+        ArchiveError::Integrity(format!("chunk {} is not zstd: {err}", chunk.sha256))
+    })?;
+    if !pending.is_empty() {
+        handle_line(&pending)?;
+    }
+    drop(handle_line);
+    if !saw_header {
+        serde_json::from_slice::<BaselineChunkHeader>(&[])
+            .map_err(|err| ArchiveError::Corrupt(format!("chunk {chunk_sha} header: {err}")))?;
+    }
+    let digest_hex: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if raw_bytes != chunk.bytes || digest_hex != chunk.raw_sha256 {
+        return Err(ArchiveError::Integrity(format!(
+            "baseline chunk {} failed raw content verification",
+            chunk.sha256
+        )));
+    }
+    if row_count != chunk.rows {
+        return Err(ArchiveError::Integrity(format!(
+            "chunk {} holds {} rows, manifest says {}",
+            chunk.sha256, row_count, chunk.rows
+        )));
+    }
+    Ok(())
+}
+
 /// Read one baseline chunk over a caller-supplied object fetcher (batch
 /// readers precompute the object access map, so N chunk reads cost one
 /// manifest scan).
@@ -1642,7 +2501,7 @@ pub fn read_chunk_rows_fetch(
             chunk.sha256
         )));
     }
-    let raw = zstd::stream::decode_all(compressed.as_slice()).map_err(|err| {
+    let raw = crate::zstd_pool::decompress_all(compressed.as_slice()).map_err(|err| {
         ArchiveError::Integrity(format!("chunk {} is not zstd: {err}", chunk.sha256))
     })?;
     note_decompressed(raw.len() as u64);
@@ -1732,7 +2591,10 @@ impl ChunkLineStream {
 
     /// Open over a caller-supplied object fetcher, so a pass that already owns
     /// an access snapshot reads and checks the object exactly once.
-    fn open_with(fetch: ObjectFetch<'_>, chunk: &ManifestSqliteChunk) -> Result<Self, ArchiveError> {
+    fn open_with(
+        fetch: ObjectFetch<'_>,
+        chunk: &ManifestSqliteChunk,
+    ) -> Result<Self, ArchiveError> {
         let compressed = fetch(&chunk.sha256)?;
         Self::open_compressed(compressed, chunk)
     }
@@ -1804,8 +2666,8 @@ impl ChunkLineStream {
             }
             if !self.header_parsed {
                 self.header_parsed = true;
-                let header: BaselineChunkHeader = serde_json::from_slice(&self.buffer)
-                    .map_err(|err| {
+                let header: BaselineChunkHeader =
+                    serde_json::from_slice(&self.buffer).map_err(|err| {
                         ArchiveError::Corrupt(format!("chunk {} header: {err}", chunk.sha256))
                     })?;
                 if header.schema != BASELINE_CHUNK_SCHEMA || header.table != self.table {
@@ -1985,7 +2847,9 @@ fn export_baseline(
             .map(|column| declared.columns.iter().any(|c| c == column))
             .unwrap_or(false);
         let child_filtered = filter_active && session_link.is_some() && child_scopable;
-        if filter_active && session_link.is_some() && !child_scopable
+        if filter_active
+            && session_link.is_some()
+            && !child_scopable
             && !export.unfiltered_tables.contains(&table.to_string())
         {
             export.unfiltered_tables.push(table.to_string());
@@ -2030,8 +2894,12 @@ fn export_baseline(
             let mut rows = statement.query([]).map_err(map_sqlite_error)?;
             let offset = if declared.rowid { 1 } else { 0 };
             while let Some(row) = rows.next().map_err(map_sqlite_error)? {
-                let object = row_object(row, declared, offset)?;
-                let raw_key = row_key(row, declared, &object);
+                let row_values = RowValues {
+                    row,
+                    declared,
+                    offset,
+                };
+                let raw_key = row_key_streamed(row, declared, offset)?;
                 let key = disambiguate_key(
                     keys.contains(&raw_key),
                     rowid_value(row, declared),
@@ -2039,19 +2907,22 @@ fn export_baseline(
                     raw_key,
                 );
                 if let Some(column) = &watermark {
-                    if let Some(value) = object.get(column).and_then(Value::as_i64) {
+                    if let Some(ValueRef::Integer(value)) = row_values.cell(column) {
                         let candidate = (value, key.clone());
-                        if watermark_max.as_ref().is_none_or(|current| candidate > *current) {
+                        if watermark_max
+                            .as_ref()
+                            .is_none_or(|current| candidate > *current)
+                        {
                             watermark_max = Some(candidate);
                         }
                     }
                 }
                 if let Some(hashes) = hashes.as_mut() {
-                    hashes.insert(key.clone(), row_hash(&object));
+                    hashes.insert(key.clone(), hex_sha256_streamed(&row_values));
                 }
-                duplicates.observe(table, &object);
+                duplicates.observe_row(table, &row_values);
                 keys.insert(key.clone());
-                writer.push(&key, &object)?;
+                writer.push_streamed(&key, &row_values)?;
                 table_row_count += 1;
             }
         }
@@ -2059,7 +2930,9 @@ fn export_baseline(
         for exported in &writer.chunks {
             export.total_bytes += exported.chunk.bytes;
             export.compressed_bytes_total += exported.compressed_bytes;
-            export.chunk_compressed_bytes.push(exported.compressed_bytes);
+            export
+                .chunk_compressed_bytes
+                .push(exported.compressed_bytes);
             export.chunks.push(exported.chunk.clone());
         }
         export.objects_new += writer.objects_new;
@@ -2266,7 +3139,10 @@ fn observe_one_table(
             }
             if let Some(value) = object.get(column).and_then(Value::as_i64) {
                 let candidate = (value, key.clone());
-                if watermark_max.as_ref().is_none_or(|current| candidate > *current) {
+                if watermark_max
+                    .as_ref()
+                    .is_none_or(|current| candidate > *current)
+                {
                     watermark_max = Some(candidate);
                 }
             }
@@ -2588,7 +3464,13 @@ fn observe_changes(
         {
             let session_ids = {
                 let _filter = cost::phase("session_filter_read");
-                scan_session_ids(profile, conn, table, declared, session_since_ms.unwrap_or(0))?
+                scan_session_ids(
+                    profile,
+                    conn,
+                    table,
+                    declared,
+                    session_since_ms.unwrap_or(0),
+                )?
             };
             selected.extend(session_ids);
         }
@@ -2601,35 +3483,44 @@ fn observe_changes(
                 .filter(|s| s.watermark_column == state.watermark_column)
                 .map(|s| s.watermark_known)
                 .unwrap_or(false);
-            let previous_keys: BTreeSet<String> = previous_state
-                .map(|s| s.primary_keys.clone())
-                .unwrap_or_default();
             let live_keys = {
                 let _compare = cost::phase("key_compare");
                 let live_keys = if filter_active {
-                    scan_session_keys(profile, conn, table, declared, session_since_ms.unwrap_or(0))?
+                    scan_session_keys(
+                        profile,
+                        conn,
+                        table,
+                        declared,
+                        session_since_ms.unwrap_or(0),
+                    )?
                 } else {
                     scan_table_keys(profile, conn, table, declared)?
                 };
                 if watermark_known {
-                    for key in &previous_keys {
-                        if !live_keys.contains(key) {
-                            changes.push(Change {
-                                table: table.to_string(),
-                                key: key.clone(),
-                                op: "delete",
-                                before: None,
-                                after: None,
-                            });
+                    // Borrow the previous key set instead of cloning it: the
+                    // delete detection only reads it, and the previous
+                    // observation outlives this scope.
+                    if let Some(previous_keys) = previous_state.map(|s| &s.primary_keys) {
+                        for key in previous_keys {
+                            if !live_keys.contains(key) {
+                                changes.push(Change {
+                                    table: table.to_string(),
+                                    key: key.clone(),
+                                    op: "delete",
+                                    before: None,
+                                    after: None,
+                                });
+                            }
                         }
                     }
                 }
                 live_keys
             };
-            let mut keys = state.primary_keys.clone();
-            for key in live_keys {
-                keys.insert(key);
-            }
+            // The union is built by moving the state's own set out and back in:
+            // the clone-then-extend used to copy millions of key strings per
+            // table on every active run.
+            let mut keys = std::mem::take(&mut state.primary_keys);
+            keys.extend(live_keys);
             state.primary_keys = keys;
             tables.insert(table.to_string(), state);
             rows_total += key_count;
@@ -2656,9 +3547,7 @@ fn observe_changes(
         if change.op == "update" && profile.is_session_table(&change.table) {
             // The session key column of this session table identifies the
             // session whose children may need the backfill.
-            let key_column = profile
-                .session_key_column(&change.table)
-                .unwrap_or("id");
+            let key_column = profile.session_key_column(&change.table).unwrap_or("id");
             if let Some(id) = change
                 .after
                 .as_ref()
@@ -2681,10 +3570,8 @@ fn observe_changes(
         backfill.clear();
     }
     if filter_active && !backfill.is_empty() {
-        conn.execute_batch(
-            "CREATE TEMP TABLE am_backfill_sessions (id TEXT PRIMARY KEY)",
-        )
-        .map_err(map_sqlite_error)?;
+        conn.execute_batch("CREATE TEMP TABLE am_backfill_sessions (id TEXT PRIMARY KEY)")
+            .map_err(map_sqlite_error)?;
         let mut statement = conn
             .prepare("INSERT INTO am_backfill_sessions (id) VALUES (?1)")
             .map_err(map_sqlite_error)?;
@@ -2744,9 +3631,6 @@ fn observe_changes(
                 .filter(|s| s.watermark_column == state.watermark_column)
                 .map(|s| s.watermark_known)
                 .unwrap_or(false);
-            let previous_keys: BTreeSet<String> = previous_state
-                .map(|s| s.primary_keys.clone())
-                .unwrap_or_default();
             let live_keys = {
                 let _compare = cost::phase("key_compare");
                 let live_keys = if scoped {
@@ -2756,24 +3640,30 @@ fn observe_changes(
                     scan_table_keys(profile, conn, table, declared)?
                 };
                 if watermark_known {
-                    for key in &previous_keys {
-                        if !live_keys.contains(key) {
-                            changes.push(Change {
-                                table: table.to_string(),
-                                key: key.clone(),
-                                op: "delete",
-                                before: None,
-                                after: None,
-                            });
+                    // Borrow the previous key set instead of cloning it: the
+                    // delete detection only reads it, and the previous
+                    // observation outlives this scope.
+                    if let Some(previous_keys) = previous_state.map(|s| &s.primary_keys) {
+                        for key in previous_keys {
+                            if !live_keys.contains(key) {
+                                changes.push(Change {
+                                    table: table.to_string(),
+                                    key: key.clone(),
+                                    op: "delete",
+                                    before: None,
+                                    after: None,
+                                });
+                            }
                         }
                     }
                 }
                 live_keys
             };
-            let mut keys = state.primary_keys.clone();
-            for key in live_keys {
-                keys.insert(key);
-            }
+            // The union is built by moving the state's own set out and back in:
+            // the clone-then-extend used to copy millions of key strings per
+            // table on every active run.
+            let mut keys = std::mem::take(&mut state.primary_keys);
+            keys.extend(live_keys);
             state.primary_keys = keys;
             tables.insert(table.to_string(), state);
             rows_total += key_count;
@@ -2824,6 +3714,11 @@ fn observe_changes(
 /// whole manifest set. Both amplifiers are gone: the read count is bounded by
 /// the objects actually hit, and access is decided against the run's shared
 /// manifest snapshot ([`crate::archive::ManifestSnapshot`]).
+///
+/// The snapshot the caller passes must be the **content-verified** one
+/// (`Archive::manifests_verified_content`, `W1-F27`): `fetch` authorizes every
+/// object below from it, and a stamp-only snapshot can be stale behind an
+/// in-place manifest rewrite that keeps size, mtime and creation time.
 ///
 /// Cost is still bounded by what changed, not by the evidence size: only
 /// baseline chunks whose `[min_key, max_key]` range contains a target key and
@@ -2881,16 +3776,17 @@ fn fill_before_from_evidence(
         })
         .collect();
     let mut archived: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
-    let range_hit = |meta: &SqliteDeltaBatchMeta, table: &str, targets: &BTreeSet<String>| -> bool {
-        match meta.table_ranges.get(table) {
-            // N-R3: a batch without recorded ranges (legacy manifest) may
-            // contain the target key and is always read.
-            None => meta.table_ranges.is_empty(),
-            Some((min, max)) => targets
-                .iter()
-                .any(|key| key.as_str() >= min.as_str() && key.as_str() <= max.as_str()),
-        }
-    };
+    let range_hit =
+        |meta: &SqliteDeltaBatchMeta, table: &str, targets: &BTreeSet<String>| -> bool {
+            match meta.table_ranges.get(table) {
+                // N-R3: a batch without recorded ranges (legacy manifest) may
+                // contain the target key and is always read.
+                None => meta.table_ranges.is_empty(),
+                Some((min, max)) => targets
+                    .iter()
+                    .any(|key| key.as_str() >= min.as_str() && key.as_str() <= max.as_str()),
+            }
+        };
 
     // (1) Baseline chunks: once each, streamed, restricted to the target keys of
     // their own table.
@@ -3062,12 +3958,18 @@ fn decide_plan(
     if previous.session_since_ms != options.session_since_ms {
         return Ok(Plan::Baseline("filter_changed"));
     }
-    if previous.baseline_bytes > 0
-        && previous.delta_chain_bytes * 100 > previous.baseline_bytes * BASELINE_CHAIN_BYTE_PERCENT
-    {
+    if delta_chain_exceeds_threshold(previous) {
         return Ok(Plan::Baseline("delta_chain_threshold"));
     }
     Ok(Plan::Delta)
+}
+
+/// Shared delta-chain byte threshold predicate used by both `decide_plan` and
+/// the SQL-01 idle guard (`W1-F7`).
+fn delta_chain_exceeds_threshold(previous: &SqliteState) -> bool {
+    previous.baseline_bytes > 0
+        && u128::from(previous.delta_chain_bytes) * 100
+            > u128::from(previous.baseline_bytes) * u128::from(BASELINE_CHAIN_BYTE_PERCENT)
 }
 
 // ---------------------------------------------------------------------------
@@ -3217,9 +4119,13 @@ fn parse_delta_lines(raw: &[u8]) -> Result<Vec<DeltaLine>, ArchiveError> {
 // Evidence projections (baselines, deltas, replay)
 // ---------------------------------------------------------------------------
 
-fn decompress_object(archive: &Archive, domain: &str, sha256: &str) -> Result<Vec<u8>, ArchiveError> {
+fn decompress_object(
+    archive: &Archive,
+    domain: &str,
+    sha256: &str,
+) -> Result<Vec<u8>, ArchiveError> {
     let compressed = archive.reader(domain).read_object(sha256)?;
-    let raw = zstd::stream::decode_all(compressed.as_slice())
+    let raw = crate::zstd_pool::decompress_all(compressed.as_slice())
         .map_err(|err| ArchiveError::Integrity(format!("object {sha256} is not zstd: {err}")))?;
     note_decompressed(raw.len() as u64);
     Ok(raw)
@@ -3287,7 +4193,10 @@ pub fn sqlite_baselines(
     archive: &Archive,
     source: &str,
 ) -> Result<Vec<SqliteBaseline>, ArchiveError> {
-    Ok(sqlite_baselines_in(&sqlite_manifests(archive, source)?, source))
+    Ok(sqlite_baselines_in(
+        &sqlite_manifests(archive, source)?,
+        source,
+    ))
 }
 
 /// Baselines over pre-parsed manifests (batch readers parse the manifest
@@ -3383,8 +4292,9 @@ pub fn sqlite_deltas(
         let lines = {
             let raw = decompress_object(archive, domain, &meta.delta_object)?;
             raw_len = raw.len() as u64;
-            parse_delta_lines(&raw)
-                .map_err(|err| ArchiveError::Corrupt(format!("delta {}: {err}", meta.delta_object)))?
+            parse_delta_lines(&raw).map_err(|err| {
+                ArchiveError::Corrupt(format!("delta {}: {err}", meta.delta_object))
+            })?
         };
         out.push(SqliteDeltaBatch {
             capture_id: meta.capture_id.clone(),
@@ -3512,7 +4422,7 @@ pub fn read_delta_lines_fetch_measured(
     meta: &SqliteDeltaBatchMeta,
 ) -> Result<(Vec<DeltaLine>, u64), ArchiveError> {
     let compressed = fetch(&meta.delta_object)?;
-    let raw = zstd::stream::decode_all(compressed.as_slice()).map_err(|err| {
+    let raw = crate::zstd_pool::decompress_all(compressed.as_slice()).map_err(|err| {
         ArchiveError::Integrity(format!("delta {} is not zstd: {err}", meta.delta_object))
     })?;
     note_decompressed(raw.len() as u64);
@@ -3660,8 +4570,13 @@ pub fn read_baseline_rows_filtered(
         .keys()
         .map(|table| (table.clone(), BTreeMap::new()))
         .collect();
+    let reader = archive.reader(domain);
     for chunk in &baseline.chunks {
         if !tables.is_empty() && !tables.contains(&chunk.table.as_str()) {
+            // Stream-verify outer SHA-256, inner zstd frame, raw byte count &
+            // digest, header table, and every row's framing without retaining
+            // rows in memory (`W1-F11`).
+            verify_chunk_rows_streaming(&|sha| reader.read_object(sha), chunk)?;
             continue;
         }
         let rows = read_chunk_rows(archive, domain, chunk)?;
@@ -3711,7 +4626,6 @@ pub fn sqlite_delta_batches_after(
     out.sort_by_key(|batch| batch.capture_seq);
     Ok(out)
 }
-
 
 // ---------------------------------------------------------------------------
 // Capture
@@ -3846,20 +4760,11 @@ fn changes_match_lines(changes: &[Change], lines: &[DeltaLine]) -> bool {
     };
     let mut left: Vec<(String, String, String, Option<String>)> = changes
         .iter()
-        .map(|change| {
-            fingerprint(
-                &change.table,
-                &change.key,
-                change.op,
-                change.after.as_ref(),
-            )
-        })
+        .map(|change| fingerprint(&change.table, &change.key, change.op, change.after.as_ref()))
         .collect();
     let mut right: Vec<(String, String, String, Option<String>)> = lines
         .iter()
-        .map(|line| {
-            fingerprint(&line.table, &line.key, &line.op, line.after.as_ref())
-        })
+        .map(|line| fingerprint(&line.table, &line.key, &line.op, line.after.as_ref()))
         .collect();
     left.sort();
     right.sort();
@@ -3953,9 +4858,13 @@ fn adopt_committed_unit(
         entry.generation = meta.baseline_generation;
         entry.discovered = rows;
         entry.captured = entry.captured.saturating_add(rows);
-        entry.bytes = entry
-            .bytes
-            .saturating_add(manifest.objects.iter().map(|object| object.bytes).sum::<u64>());
+        entry.bytes = entry.bytes.saturating_add(
+            manifest
+                .objects
+                .iter()
+                .map(|object| object.bytes)
+                .sum::<u64>(),
+        );
         entry.errors = entry.errors.saturating_add(report.errors);
         entry.observed_len = Some(db_len);
         entry.incomplete_tail_bytes = 0;
@@ -3991,6 +4900,7 @@ fn adopt_committed_unit(
             verify_mismatches_total: previous.map(|p| p.verify_mismatches_total).unwrap_or(0),
             excluded_tables: BTreeMap::new(),
             unfiltered_tables: Vec::new(),
+            oversize_full_scan_tables: Vec::new(),
             schema_fingerprint: meta.schema_fingerprint.clone(),
             known_tables: meta.baseline_columns.keys().cloned().collect(),
             known_columns: meta.baseline_columns.clone(),
@@ -4007,14 +4917,16 @@ fn adopt_committed_unit(
             rows_discovered: rows,
             duplicate_payload_rows: 0,
             last_observed_at_ms: now,
-            previous_observed_at_ms: previous.and_then(|p| {
-                (p.last_observed_at_ms > 0).then_some(p.last_observed_at_ms)
-            }),
+            previous_observed_at_ms: previous
+                .and_then(|p| (p.last_observed_at_ms > 0).then_some(p.last_observed_at_ms)),
             observation_interval_ms: interval,
             wal_bytes: wal_len,
             last_unavailable: None,
             last_snapshot_reason: meta.snapshot_reason.clone(),
             observation_file: observation_relative,
+            // Crash-adopted states are untrusted windows (N-R4): the next run
+            // verifies, and no idle claim is vouched for until then.
+            commit_stamp: None,
         });
         archive.save_sources(state)?;
         report.ok = false;
@@ -4166,6 +5078,7 @@ fn adopt_committed_unit(
             verify_mismatches_total: previous.verify_mismatches_total,
             excluded_tables: pending.excluded.clone(),
             unfiltered_tables: pending.unfiltered_tables.clone(),
+            oversize_full_scan_tables: pending.oversize_full_scan_tables.clone(),
             schema_fingerprint: schema_fingerprint_now.clone(),
             known_tables: previous.known_tables.clone(),
             known_columns: previous.known_columns.clone(),
@@ -4181,8 +5094,12 @@ fn adopt_committed_unit(
             rows_inserted_total: previous
                 .rows_inserted_total
                 .saturating_add(meta.rows_inserted),
-            rows_updated_total: previous.rows_updated_total.saturating_add(meta.rows_updated),
-            rows_deleted_total: previous.rows_deleted_total.saturating_add(meta.rows_deleted),
+            rows_updated_total: previous
+                .rows_updated_total
+                .saturating_add(meta.rows_updated),
+            rows_deleted_total: previous
+                .rows_deleted_total
+                .saturating_add(meta.rows_deleted),
             rows_discovered: rows,
             duplicate_payload_rows: pending.duplicates,
             last_observed_at_ms: now,
@@ -4193,6 +5110,9 @@ fn adopt_committed_unit(
             last_unavailable: None,
             last_snapshot_reason: previous.last_snapshot_reason.clone(),
             observation_file: observation_relative,
+            // Crash-adopted delta: the adopted evidence may describe a state
+            // the stamp cannot vouch for; the next round observes normally.
+            commit_stamp: None,
         });
         archive.save_sources(state)?;
         report.ok = false;
@@ -4292,57 +5212,159 @@ pub(crate) fn capture_sqlite_source(
         .map(|sqlite| sqlite.observation_file.clone())
         .filter(|relative| !relative.is_empty())
         .unwrap_or_else(|| observation_relative_path(source_key));
-    let mut observation_state_rejected = false;
-    let previous_observation = match load_observation_in(
-        archive,
-        &previous_observation_file,
-        source_key,
-        profile,
-    ) {
-        // A state file may legitimately be one sequence ahead of `state` only in
-        // the real crash window (manifest committed, state not yet written), and
-        // then a committed unit must actually exist at that sequence. Anything
-        // else is rejected: an unverifiable `+1` state could otherwise smuggle a
-        // "before" row image that was never observed.
-        Ok(Some(file)) => {
-            let mut accept = true;
-            if let Some(prev) = previous.as_ref() {
-                let seq = file.capture_seq;
-                if seq == prev.capture_seq + 1 {
-                    if committed_unit_at(archive, source_key, seq)?.is_none() {
-                        accept = false;
+    let previous_observation_path = archive.root().join(&previous_observation_file);
+    let interval = observation_interval(previous.as_ref(), now);
+
+    // (0) Byte-level commit stamp (SQL-01) checked BEFORE decompressing `obs.zst`:
+    // plain header/tail file reads prove nothing moved on disk, then a 0ms
+    // non-blocking SHARED-lock probe proves no writer holds `BEGIN EXCLUSIVE`.
+    // When all mandatory V-11 & verify/completeness guards hold, an idle run
+    // pays ZERO `obs.zst` decompression, ZERO JSON parsing, and ZERO table scans.
+    let commit_stamp_now =
+        SqliteCommitStamp::capture_with_observation(source, &previous_observation_path);
+    let idle_guards_hold = !options.verify
+        && !options.rebaseline
+        && !any_test_hook_installed()
+        && commit_stamp_now.is_some();
+    if idle_guards_hold {
+        if let (Some(previous), Some(stamp)) = (previous.as_ref(), commit_stamp_now.as_ref()) {
+            let verify_due = previous.last_verify_at_ms == 0
+                || now.saturating_sub(previous.last_verify_at_ms) >= VERIFY_INTERVAL_MS;
+            let state_complete = previous.baseline_generation != 0
+                && !previous.baseline_digest.is_empty()
+                && !previous.known_columns.is_empty()
+                && !previous.schema_fingerprint.is_empty()
+                && stamp
+                    .observation
+                    .as_ref()
+                    .is_some_and(|obs| !obs.sha256.is_empty());
+            if previous.commit_stamp.as_ref() == Some(stamp)
+                && state_complete
+                && previous.profile_id == profile.profile_id
+                && previous.session_since_ms == options.session_since_ms
+                && previous.last_unavailable.is_none()
+                && !verify_due
+                && !delta_chain_exceeds_threshold(previous)
+            {
+                let crash_unit = committed_unit_at(archive, source_key, previous.capture_seq + 1)?;
+                let baseline_present =
+                    baseline_objects_present_ok(archive, source_key, &previous.baseline_digest)?;
+                if crash_unit.is_none()
+                    && baseline_present
+                    && probe_idle_lock_free(source, stamp)
+                    && SqliteCommitStamp::capture_with_observation(
+                        source,
+                        &previous_observation_path,
+                    )
+                    .as_ref()
+                        == Some(stamp)
+                {
+                    cost::counter("sqlite_capture.idle_fast_path", 1);
+                    let pending_stub = PendingObservation {
+                        changes: Vec::new(),
+                        tables: BTreeMap::new(),
+                        excluded: BTreeMap::new(),
+                        selected_sessions: BTreeSet::new(),
+                        rows_total: previous.rows_discovered,
+                        duplicates: previous.duplicate_payload_rows,
+                        oversize_full_scan_tables: previous.oversize_full_scan_tables.clone(),
+                        unfiltered_tables: previous.unfiltered_tables.clone(),
+                    };
+                    let mut report = finish_unchanged_with_state(
+                        archive,
+                        &mut state,
+                        report,
+                        source_key,
+                        provider,
+                        previous.clone(),
+                        None,
+                        None,
+                        &pending_stub,
+                        now,
+                        db_len,
+                        wal_len,
+                        interval,
+                        Some(stamp.clone()),
+                        None,
+                        None,
+                        false,
+                    )?;
+                    if let Some(reconcile) = archive.reconcile_after_unit()? {
+                        report.orphan_objects = reconcile.orphan_objects;
                     }
-                } else if seq < prev.capture_seq || seq > prev.capture_seq + 1 {
-                    accept = false;
+                    return Ok(report);
                 }
             }
-            if accept {
-                Some(file)
-            } else {
+        }
+    }
+
+    let mut observation_state_rejected = false;
+    let previous_observation =
+        match load_observation_in(archive, &previous_observation_file, source_key, profile) {
+            // A state file may legitimately be one sequence ahead of `state` only in
+            // the real crash window (manifest committed, state not yet written), and
+            // then a committed unit must actually exist at that sequence. Anything
+            // else is rejected: an unverifiable `+1` state could otherwise smuggle a
+            // "before" row image that was never observed.
+            Ok(Some(file)) => {
+                let mut accept = true;
+                if let Some(prev) = previous.as_ref() {
+                    let seq = file.capture_seq;
+                    if seq == prev.capture_seq + 1 {
+                        if committed_unit_at(archive, source_key, seq)?.is_none() {
+                            accept = false;
+                        }
+                    } else if seq < prev.capture_seq || seq > prev.capture_seq + 1 {
+                        accept = false;
+                    }
+                }
+                if accept {
+                    Some(file)
+                } else {
+                    observation_state_rejected = true;
+                    report
+                        .anomalies
+                        .push("sqlite:observation_state_unreadable".to_string());
+                    report.errors = report.errors.saturating_add(1);
+                    None
+                }
+            }
+            Ok(None) => None,
+            Err(err) => {
+                // Unreadable collector state (including an older schema version) is
+                // not silently ignored: it forces a new baseline and is reported.
                 observation_state_rejected = true;
                 report
                     .anomalies
-                    .push("sqlite:observation_state_unreadable".to_string());
+                    .push(format!("sqlite:observation_state_unreadable: {err}"));
                 report.errors = report.errors.saturating_add(1);
                 None
             }
-        }
-        Ok(None) => None,
-        Err(err) => {
-            // Unreadable collector state (including an older schema version) is
-            // not silently ignored: it forces a new baseline and is reported.
-            observation_state_rejected = true;
-            report
-                .anomalies
-                .push(format!("sqlite:observation_state_unreadable: {err}"));
-            report.errors = report.errors.saturating_add(1);
-            None
+        };
+    // (1) Cheap preflight: schema only, one read transaction. Lock timeouts and
+    // unavailable databases become explicit health failures here. The single
+    // read-only connection (and its schema) is reused by the whole unit — the
+    // delta path used to open the database a second time and re-read the
+    // schema (SQL-01/SQL-03).
+    let conn = match open_readonly(source) {
+        Ok(conn) => conn,
+        Err(error) => {
+            let mut state = state;
+            record_health_failure(
+                archive,
+                profile,
+                &mut state,
+                source_key,
+                provider,
+                &mut report,
+                &error,
+                db_len,
+                wal_len,
+            )?;
+            return Ok(report);
         }
     };
-    // (1) Cheap preflight: schema only, one read transaction. Lock timeouts and
-    // unavailable databases become explicit health failures here.
-    let preflight = open_readonly(source).and_then(|conn| probe_schema(profile, &conn));
-    let (schema, schema_fingerprint_now) = match preflight {
+    let (schema, schema_fingerprint_now) = match probe_schema(profile, &conn) {
         Ok(value) => value,
         Err(error) => {
             let mut state = state;
@@ -4381,7 +5403,6 @@ pub(crate) fn capture_sqlite_source(
         }
         other => other,
     };
-    let interval = observation_interval(previous.as_ref(), now);
 
     // Crash window: the manifest is the commit point, state is written after it.
     // If a unit already sits at the next sequence number, adopt it rather than
@@ -4431,6 +5452,9 @@ pub(crate) fn capture_sqlite_source(
             db_len,
             wal_len,
             interval,
+            conn,
+            schema,
+            commit_stamp_now,
         ),
         Plan::Delta => capture_delta(
             archive,
@@ -4443,12 +5467,16 @@ pub(crate) fn capture_sqlite_source(
             options,
             state,
             report,
-            previous.as_ref().expect("delta plan requires previous state"),
+            previous
+                .as_ref()
+                .expect("delta plan requires previous state"),
             previous_observation.expect("delta plan requires a previous observation"),
             now,
             db_len,
             wal_len,
             interval,
+            conn,
+            commit_stamp_now,
         ),
     }
 }
@@ -4465,7 +5493,7 @@ pub fn set_pre_snapshot_hook(hook: Option<fn(&Path)>) {
     let mut guard = PRE_SNAPSHOT_HOOK
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
-    *guard = hook;
+    *guard = hook.map(|f| (f, std::thread::current().id()));
 }
 
 fn run_pre_snapshot_hook(source: &Path) {
@@ -4473,14 +5501,15 @@ fn run_pre_snapshot_hook(source: &Path) {
         let guard = PRE_SNAPSHOT_HOOK
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        *guard
+        guard.map(|(f, _)| f)
     };
     if let Some(hook) = hook {
         hook(source);
     }
 }
 
-static PRE_SNAPSHOT_HOOK: std::sync::Mutex<Option<fn(&Path)>> = std::sync::Mutex::new(None);
+static PRE_SNAPSHOT_HOOK: std::sync::Mutex<Option<(fn(&Path), std::thread::ThreadId)>> =
+    std::sync::Mutex::new(None);
 
 /// Test seam: run a hook immediately before the full observation of a delta run,
 /// i.e. after the schema preflight and after the plan was decided. A test can use
@@ -4490,7 +5519,7 @@ pub fn set_pre_observation_hook(hook: Option<fn(&Path)>) {
     let mut guard = PRE_OBSERVATION_HOOK
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
-    *guard = hook;
+    *guard = hook.map(|f| (f, std::thread::current().id()));
 }
 
 fn run_pre_observation_hook(source: &Path) {
@@ -4498,14 +5527,15 @@ fn run_pre_observation_hook(source: &Path) {
         let guard = PRE_OBSERVATION_HOOK
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        *guard
+        guard.map(|(f, _)| f)
     };
     if let Some(hook) = hook {
         hook(source);
     }
 }
 
-static PRE_OBSERVATION_HOOK: std::sync::Mutex<Option<fn(&Path)>> = std::sync::Mutex::new(None);
+static PRE_OBSERVATION_HOOK: std::sync::Mutex<Option<(fn(&Path), std::thread::ThreadId)>> =
+    std::sync::Mutex::new(None);
 
 #[allow(clippy::too_many_arguments)]
 fn capture_baseline(
@@ -4525,30 +5555,17 @@ fn capture_baseline(
     db_len: u64,
     wal_len: u64,
     interval: Option<i64>,
+    conn: Connection,
+    schema: BTreeMap<String, SchemaTable>,
+    commit_stamp: Option<SqliteCommitStamp>,
 ) -> Result<CaptureReport, ArchiveError> {
     run_pre_snapshot_hook(source);
     // (2) Chunked export inside one read transaction: no backup copy, no
-    // whole-database image, whitelist rows only.
+    // whole-database image, whitelist rows only. The connection (and schema)
+    // come from the preflight — a second open and a second schema probe read
+    // exactly the same bytes and are gone (SQL-01/SQL-03).
     let export = {
-        let conn = match open_readonly(source) {
-            Ok(conn) => conn,
-            Err(error) => {
-                return record_health_failure(
-                    archive,
-                    profile,
-                    &mut state,
-                    source_key,
-                    provider,
-                    &mut report,
-                    &error,
-                    db_len,
-                    wal_len,
-                )
-                .map(|_| report);
-            }
-        };
         match in_read_transaction(&conn, |conn| {
-            let schema = read_schema(conn)?;
             let _read = cost::phase("watermark_read");
             export_baseline(profile, archive, conn, &schema, options.session_since_ms)
         }) {
@@ -4569,6 +5586,23 @@ fn capture_baseline(
             }
         }
     };
+    // Close the read-only SQLite handle BEFORE rechecking the commit stamp:
+    // opening a WAL-mode DB with no active writer temporarily creates `-shm`
+    // until `conn` drops, which would otherwise make `same_source` see a
+    // spurious `shm: None -> Some` delta and discard the stamp.
+    drop(conn);
+    // The stamp vouches for "the source did not change while this unit was
+    // read"; when it moved during the export the state records none, so the
+    // next run observes normally instead of trusting a fast path that would
+    // skip rows the observation never saw. The observation file is rewritten
+    // after this check, so the recorded identity is the pre-write one; the
+    // first unchanged round after a baseline re-records a fresh stamp.
+    let observation_relative = observation_relative_path(source_key);
+    let commit_stamp = recheck_commit_stamp(
+        source,
+        commit_stamp,
+        &archive.root().join(&observation_relative),
+    );
     // Read-back verification of every chunk (crash order: object → verify).
     for chunk in &export.chunks {
         if let Err(err) = archive.read_object_bytes(&chunk.sha256) {
@@ -4626,6 +5660,14 @@ fn capture_baseline(
                 observation.excluded = export.excluded.clone();
                 observation.selected_sessions = export.selected_sessions.clone();
                 save_observation(archive, &observation_relative, &observation)?;
+                // The observation file moved with this write: re-read the
+                // stamp so the state records the identity the NEXT run will
+                // compare against.
+                let commit_stamp = recheck_commit_stamp(
+                    source,
+                    commit_stamp,
+                    &archive.root().join(&observation_relative),
+                );
                 let unchanged_state = sqlite_state_after_baseline(
                     profile,
                     Some(previous),
@@ -4639,6 +5681,7 @@ fn capture_baseline(
                     true,
                     previous.capture_seq,
                     previous.baseline_generation,
+                    commit_stamp.clone(),
                 );
                 return finish_unchanged(
                     archive,
@@ -4653,6 +5696,7 @@ fn capture_baseline(
                     db_len,
                     wal_len,
                     interval,
+                    commit_stamp,
                     Some(format!("snapshot_deduplicated:{trigger}")),
                     degraded_trigger.then(|| trigger.to_string()),
                     true,
@@ -4669,7 +5713,11 @@ fn capture_baseline(
         .map(|state| state.capture_seq + 1)
         .unwrap_or(1)
         .max(max_committed_capture_seq(archive, source_key)? + 1);
-    let change = if capture_seq == 1 { "initial" } else { "baseline" };
+    let change = if capture_seq == 1 {
+        "initial"
+    } else {
+        "baseline"
+    };
     report.change = change.to_string();
     report.change_reason = Some(trigger.to_string());
     // A baseline trigger is a capture fact, not an anomaly: `schema_change`,
@@ -4771,6 +5819,13 @@ fn capture_baseline(
         panic!("agent-memory failpoint: after_manifest_before_state");
     }
     save_observation(archive, &observation_relative, &observation)?;
+    // The observation file moved with this write: re-read the stamp so the
+    // state records the identity the NEXT run will compare against.
+    let commit_stamp = recheck_commit_stamp(
+        source,
+        commit_stamp,
+        &archive.root().join(&observation_relative),
+    );
 
     let entry = entry_for(&mut state, source_key, provider);
     entry.status = if degraded_trigger {
@@ -4815,6 +5870,7 @@ fn capture_baseline(
         false,
         capture_seq,
         generation,
+        commit_stamp,
     ));
     archive.save_sources(&state)?;
     drop(write_phase);
@@ -4910,6 +5966,7 @@ fn sqlite_state_after_baseline(
     deduplicated: bool,
     capture_seq: u64,
     generation: u64,
+    commit_stamp: Option<SqliteCommitStamp>,
 ) -> SqliteState {
     SqliteState {
         profile_id: profile.profile_id.to_string(),
@@ -4924,6 +5981,7 @@ fn sqlite_state_after_baseline(
         verify_mismatches_total: previous.map(|p| p.verify_mismatches_total).unwrap_or(0),
         excluded_tables: export.excluded.clone(),
         unfiltered_tables: export.unfiltered_tables.clone(),
+        oversize_full_scan_tables: export.oversize_full_scan_tables.clone(),
         schema_fingerprint: export.schema_fingerprint.clone(),
         known_tables: export.table_rows.keys().cloned().collect(),
         known_columns: export.columns.clone(),
@@ -4938,7 +5996,9 @@ fn sqlite_state_after_baseline(
             0
         },
         delta_chain_started_ms: if deduplicated {
-            previous.map(|state| state.delta_chain_started_ms).unwrap_or(0)
+            previous
+                .map(|state| state.delta_chain_started_ms)
+                .unwrap_or(0)
         } else {
             0
         },
@@ -4954,14 +6014,16 @@ fn sqlite_state_after_baseline(
         rows_discovered: export.rows_discovered,
         duplicate_payload_rows: export.duplicates,
         last_observed_at_ms: now,
-        previous_observed_at_ms: previous.and_then(|state| {
-            (state.last_observed_at_ms > 0).then_some(state.last_observed_at_ms)
-        }),
+        previous_observed_at_ms: previous
+            .and_then(|state| (state.last_observed_at_ms > 0).then_some(state.last_observed_at_ms)),
         observation_interval_ms: interval,
         wal_bytes: wal_len,
         last_unavailable: None,
         last_snapshot_reason: trigger.to_string(),
         observation_file: observation_relative,
+        // Vouched for by the caller only when the source provably did not
+        // change during the baseline read (see `capture_baseline`).
+        commit_stamp,
     }
 }
 
@@ -4987,6 +6049,8 @@ fn capture_delta(
     db_len: u64,
     wal_len: u64,
     interval: Option<i64>,
+    conn: Connection,
+    commit_stamp: Option<SqliteCommitStamp>,
 ) -> Result<CaptureReport, ArchiveError> {
     run_pre_observation_hook(source);
     let baseline = {
@@ -5015,31 +6079,21 @@ fn capture_delta(
             db_len,
             wal_len,
             interval,
+            recheck_commit_stamp(
+                source,
+                commit_stamp,
+                &archive.root().join(&previous.observation_file),
+            ),
             None,
             Some("baseline_unavailable".to_string()),
             false,
         );
     };
 
-    // (3) Watermark observation inside one read transaction.
+    // (3) Watermark observation inside one read transaction, on the preflight
+    // connection — the second read-only open (and its schema re-read) is gone;
+    // the transaction still re-reads the schema for the drift check (SQL-01).
     let mut pending = {
-        let conn = match open_readonly(source) {
-            Ok(conn) => conn,
-            Err(error) => {
-                return record_health_failure(
-                    archive,
-                    profile,
-                    &mut state,
-                    source_key,
-                    provider,
-                    &mut report,
-                    &error,
-                    db_len,
-                    wal_len,
-                )
-                .map(|_| report);
-            }
-        };
         match in_read_transaction(&conn, |conn| {
             let schema = read_schema(conn)?;
             // A schema drift between the preflight and the observation cannot
@@ -5076,6 +6130,7 @@ fn capture_delta(
                     wal_len,
                     interval,
                     None,
+                    None,
                     Some("schema_changed_during_observation".to_string()),
                     false,
                 );
@@ -5096,13 +6151,22 @@ fn capture_delta(
             }
         }
     };
+    // Close the read-only SQLite handle BEFORE rechecking the commit stamp so
+    // any transient WAL `-shm` created by our own read handle is released.
+    drop(conn);
     let mut changes = std::mem::take(&mut pending.changes);
     let mut missing_before = 0u64;
+    // Test-only tracing: a release binary must not read test environment
+    // variables nor print to stderr (INV: deterministic production output).
+    #[cfg(feature = "test-hooks")]
     if std::env::var_os("AM_TRACE_DECOMPRESS").is_some() {
         eprintln!(
             "[delta] pending changes: {} ops: {:?}",
             changes.len(),
-            changes.iter().map(|c| (c.table.as_str(), c.key.as_str(), c.op)).collect::<Vec<_>>()
+            changes
+                .iter()
+                .map(|c| (c.table.as_str(), c.key.as_str(), c.op))
+                .collect::<Vec<_>>()
         );
     }
     if changes.iter().any(|change| change.op != "insert") {
@@ -5111,7 +6175,12 @@ fn capture_delta(
         // touched keys (N4). An observation with inserts only, or with no
         // changes at all, decompresses no evidence object.
         let batch_metas = sqlite_delta_batch_metas(archive, source_key)?;
-        let snapshot = archive.manifests()?;
+        // One content-verified snapshot per capture run (`W1-F27`): the fetch
+        // below authorizes every evidence object against it, and a stamp-only
+        // snapshot would let an in-place manifest rewrite (same size, same
+        // mtime, same creation time) serve bytes the committed tags deny. The
+        // verification is paid once per run, never per object.
+        let snapshot = archive.manifests_verified_content()?;
         let _evidence = cost::phase("evidence_read");
         fill_before_from_evidence(
             archive,
@@ -5157,7 +6226,9 @@ fn capture_delta(
             observed_at_ms: now,
             schema_fingerprint: previous.schema_fingerprint.clone(),
             session_since_ms: options.session_since_ms,
-            ..previous_observation
+            // Cloned (not moved): the previous file is still needed for the
+            // unchanged-observation comparison in `finish_unchanged_with_state`.
+            ..previous_observation.clone()
         };
         observation.tables = pending.tables.clone();
         observation.excluded = pending.excluded.clone();
@@ -5170,11 +6241,17 @@ fn capture_delta(
             provider,
             previous.clone(),
             Some(observation),
+            Some(&previous_observation),
             &pending,
             now,
             db_len,
             wal_len,
             interval,
+            recheck_commit_stamp(
+                source,
+                commit_stamp,
+                &archive.root().join(&previous.observation_file),
+            ),
             None,
             None,
             false,
@@ -5182,17 +6259,8 @@ fn capture_delta(
         apply_verify_gate(&mut report, &verify_gate);
         if verify_due {
             return run_verification_and_correct(
-                archive,
-                profile,
-                source,
-                source_key,
-                provider,
-                domain,
-                state,
-                report,
-                &baseline,
-                now,
-                interval,
+                archive, profile, source, source_key, provider, domain, state, report, &baseline,
+                now, interval,
             );
         }
         // One object-directory walk per round: inside a capture-all round the
@@ -5203,8 +6271,8 @@ fn capture_delta(
         return Ok(report);
     }
 
-    let capture_seq = (previous.capture_seq + 1)
-        .max(max_committed_capture_seq(archive, source_key)? + 1);
+    let capture_seq =
+        (previous.capture_seq + 1).max(max_committed_capture_seq(archive, source_key)? + 1);
     // Deterministic line order (table, key, op). This puts child rows
     // (session_message) before their parents (session_v2) when both change in
     // one window; replay application is a row map and the derived
@@ -5242,11 +6310,13 @@ fn capture_delta(
         raw.extend_from_slice(&line.to_line_bytes());
     }
     let raw_len = raw.len() as u64;
-    let compressed = zstd::stream::encode_all(raw.as_slice(), ZSTD_LEVEL)
+    let compressed = crate::zstd_pool::compress_all(raw.as_slice(), ZSTD_LEVEL)
         .map_err(|err| ArchiveError::Corrupt(format!("delta compression: {err}")))?;
     let (object_sha, compressed_len, is_new) = archive.put_object(&compressed)?;
     archive.read_object_bytes(&object_sha).map_err(|err| {
-        ArchiveError::Integrity(format!("delta {object_sha} failed write verification: {err}"))
+        ArchiveError::Integrity(format!(
+            "delta {object_sha} failed write verification: {err}"
+        ))
     })?;
     if is_new {
         report.objects_new += 1;
@@ -5365,19 +6435,23 @@ fn capture_delta(
     };
     archive.commit_manifest(&manifest)?;
 
-    // Staged in memory; the ledger is written once per capture-all round (and
-    // immediately for a single-source capture).
-    for record in &records {
-        archive.stage_record_ref(
-            &record.sha256,
-            RecordRef {
-                object: record.object.clone(),
-                offset: record.offset,
-                len: record.len,
-                capture_id: manifest.capture_id.clone(),
-            },
-        )?;
-    }
+    // Staged in one batch; the ledger is written once per capture-all round
+    // (and immediately for a single-source capture).
+    let staged_refs: Vec<(String, RecordRef)> = records
+        .iter()
+        .map(|record| {
+            (
+                record.sha256.clone(),
+                RecordRef {
+                    object: record.object.clone(),
+                    offset: record.offset,
+                    len: record.len,
+                    capture_id: manifest.capture_id.clone(),
+                },
+            )
+        })
+        .collect();
+    archive.stage_record_refs_batch(&staged_refs)?;
     archive.flush_records()?;
     if failpoint == Some(Failpoint::AfterManifestBeforeState) {
         // Crash window: manifest + record index committed, observation state
@@ -5385,6 +6459,14 @@ fn capture_delta(
         panic!("agent-memory failpoint: after_manifest_before_state");
     }
     save_observation(archive, &observation_relative, &observation)?;
+    // The observation file moved with this write: the recorded stamp must
+    // carry the identity the NEXT run reads, and only vouches when the source
+    // itself did not move while this unit observed it.
+    let commit_stamp = recheck_commit_stamp(
+        source,
+        commit_stamp,
+        &archive.root().join(&observation_relative),
+    );
     let entry = entry_for(&mut state, source_key, provider);
     entry.status = "captured".to_string();
     entry.change = "delta".to_string();
@@ -5427,6 +6509,7 @@ fn capture_delta(
         verify_mismatches_total: previous.verify_mismatches_total,
         excluded_tables: observation.excluded.clone(),
         unfiltered_tables: pending.unfiltered_tables.clone(),
+        oversize_full_scan_tables: pending.oversize_full_scan_tables.clone(),
         schema_fingerprint: previous.schema_fingerprint.clone(),
         known_tables: previous.known_tables.clone(),
         known_columns: previous.known_columns.clone(),
@@ -5448,6 +6531,7 @@ fn capture_delta(
         last_unavailable: None,
         last_snapshot_reason: previous.last_snapshot_reason.clone(),
         observation_file: observation_relative,
+        commit_stamp,
     });
     archive.save_sources(&state)?;
     drop(write_phase);
@@ -5503,16 +6587,7 @@ fn capture_delta(
     apply_verify_gate(&mut report, &verify_gate);
     if verify_due {
         return run_verification_and_correct(
-            archive,
-            profile,
-            source,
-            source_key,
-            provider,
-            domain,
-            state,
-            report,
-            &baseline,
-            now,
+            archive, profile, source, source_key, provider, domain, state, report, &baseline, now,
             interval,
         );
     }
@@ -5528,6 +6603,7 @@ fn capture_delta(
 /// schema-drift/baseline-unavailable runs). `export` carries the fresh
 /// observation state when one may be persisted.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn finish_unchanged(
     archive: &Archive,
     profile: &SqliteCaptureProfile,
@@ -5541,6 +6617,7 @@ fn finish_unchanged(
     db_len: u64,
     wal_len: u64,
     interval: Option<i64>,
+    commit_stamp: Option<SqliteCommitStamp>,
     deduplicated: Option<String>,
     degraded_reason: Option<String>,
     chain_reset: bool,
@@ -5597,11 +6674,13 @@ fn finish_unchanged(
         provider,
         previous,
         observation,
+        None,
         &pending,
         now,
         db_len,
         wal_len,
         interval,
+        commit_stamp,
         deduplicated,
         degraded_reason,
         chain_reset,
@@ -5620,11 +6699,13 @@ fn finish_unchanged_with_state(
     provider: &str,
     previous: SqliteState,
     observation: Option<ObservationFile>,
+    previous_observation: Option<&ObservationFile>,
     pending: &PendingObservation,
     now: i64,
     db_len: u64,
     wal_len: u64,
     interval: Option<i64>,
+    commit_stamp: Option<SqliteCommitStamp>,
     deduplicated: Option<String>,
     degraded_reason: Option<String>,
     chain_reset: bool,
@@ -5713,6 +6794,12 @@ fn finish_unchanged_with_state(
     // Persist the fresh observation state (watermarks/pk sets advance even on
     // unchanged runs). On drift-unchanged runs (`observation = None`) the state
     // is left untouched: a schema the plan did not see must not be diffed next.
+    //
+    // SQL-01: when the fresh observation is logically identical to the one on
+    // disk (same seal digest over the same key sets — only `observed_at_ms`
+    // moved), the rewrite would produce the same compressed bytes except that
+    // timestamp; the file is kept and the state still advances. The next run
+    // loads the identical tables either way.
     let mut sqlite = previous.clone();
     if let Some(file) = observation {
         let relative = if previous.observation_file.is_empty() {
@@ -5720,18 +6807,27 @@ fn finish_unchanged_with_state(
         } else {
             previous.observation_file.clone()
         };
-        save_observation(archive, &relative, &file)?;
+        let observation_unchanged = previous_observation
+            .map(|previous_file| file.same_observation_as(previous_file))
+            .unwrap_or(false);
+        if !observation_unchanged {
+            save_observation(archive, &relative, &file)?;
+        }
         sqlite.observation_file = relative;
     }
     sqlite.rows_discovered = rows;
     sqlite.duplicate_payload_rows = duplicates;
     sqlite.unfiltered_tables = pending.unfiltered_tables.clone();
+    sqlite.oversize_full_scan_tables = pending.oversize_full_scan_tables.clone();
     sqlite.excluded_tables = excluded;
     sqlite.previous_observed_at_ms =
         (sqlite.last_observed_at_ms > 0).then_some(sqlite.last_observed_at_ms);
     sqlite.last_observed_at_ms = now;
     sqlite.observation_interval_ms = interval;
     sqlite.wal_bytes = wal_len;
+    // The stamp travels with the state it vouches for: the caller proved the
+    // source did not change around this observation, otherwise `None`.
+    sqlite.commit_stamp = commit_stamp;
     if chain_reset {
         // A chain whose net effect is zero is provably back at the baseline:
         // reset it, otherwise every later run would take a baseline only to
@@ -5974,12 +7070,8 @@ impl Ord for SortValue {
             (SortValue::Integer(a), SortValue::Integer(b)) => a.cmp(b),
             (SortValue::Real(a), SortValue::Real(b)) => a.cmp(b),
             // Mixed integer/real compares numerically, like SQLite.
-            (SortValue::Integer(a), SortValue::Real(b)) => {
-                f64_to_ordered_bits(*a as f64).cmp(b)
-            }
-            (SortValue::Real(a), SortValue::Integer(b)) => {
-                a.cmp(&f64_to_ordered_bits(*b as f64))
-            }
+            (SortValue::Integer(a), SortValue::Real(b)) => f64_to_ordered_bits(*a as f64).cmp(b),
+            (SortValue::Real(a), SortValue::Integer(b)) => a.cmp(&f64_to_ordered_bits(*b as f64)),
             (SortValue::Text(a), SortValue::Text(b)) => a.cmp(b),
             (SortValue::Blob(a), SortValue::Blob(b)) => a.cmp(b),
             _ => std::cmp::Ordering::Equal,
@@ -6044,10 +7136,9 @@ fn sort_values_from_key(key: &str) -> Option<Vec<SortValue>> {
 fn sort_value_from_json(value: &Value) -> SortValue {
     match value {
         Value::Null => SortValue::Null,
-        Value::Number(number) => number
-            .as_i64()
-            .map(SortValue::Integer)
-            .unwrap_or_else(|| SortValue::Real(f64_to_ordered_bits(number.as_f64().unwrap_or(0.0)))),
+        Value::Number(number) => number.as_i64().map(SortValue::Integer).unwrap_or_else(|| {
+            SortValue::Real(f64_to_ordered_bits(number.as_f64().unwrap_or(0.0)))
+        }),
         Value::String(text) => SortValue::Text(text.as_bytes().to_vec()),
         Value::Object(map) => {
             let hex = map
@@ -6080,10 +7171,7 @@ fn compare_sort_keys(a: &[SortValue], b: &[SortValue]) -> std::cmp::Ordering {
 /// primary keys are detectable through `index_xinfo`; WITHOUT ROWID tables
 /// carry no pk index entry and rely on the merge's own monotonicity check
 /// (a misaligned merge falls back to the bounded path in the same run).
-fn pk_collation_non_binary(
-    conn: &Connection,
-    table: &str,
-) -> Result<bool, SqliteHealthError> {
+fn pk_collation_non_binary(conn: &Connection, table: &str) -> Result<bool, SqliteHealthError> {
     let mut statement = conn
         .prepare(&format!("PRAGMA index_list({})", quote_ident(table)))
         .map_err(map_sqlite_error)?;
@@ -6162,9 +7250,13 @@ fn verify_table_merge(
     let offset = if declared.rowid { 1 } else { 0 };
     // Duplicate primary keys are adjacent under the canonical order, so the
     // `#rowid:`/`#dup:` suffixes are assigned with O(1) state and match the
-    // chunk export exactly.
+    // chunk export exactly. The chunk export disambiguates `#dup:` with the
+    // 0-based iteration index over in-scope rows (`keys.len()` at that row),
+    // so the live side must count the same rows the same way — a per-run dup
+    // counter produced suffixes the evidence never used and turned every
+    // dup-key match into a false insert/delete pair.
     let mut last_raw_key: Option<String> = None;
-    let mut dup_index = 0usize;
+    let mut rows_seen = 0usize;
     let mut expected_stream = ExpectedStream::new(baseline, table);
     let mut expected = expected_stream.next(archive, domain)?;
     let mut last_source_sort: Option<Vec<SortValue>> = None;
@@ -6195,6 +7287,7 @@ fn verify_table_merge(
             }
         }
         let raw_key = row_key(row, declared, &object);
+        rows_seen += 1;
         let Some(source_sort) = sort_values_from_key(&raw_key) else {
             // Unorderable key on an orderable table: fall back rather than
             // guess an order.
@@ -6210,17 +7303,17 @@ fn verify_table_merge(
         last_source_sort = Some(source_sort.clone());
         let is_dup = last_raw_key.as_deref() == Some(raw_key.as_str());
         let (key, hash, source_row) = if is_dup {
-            dup_index += 1;
+            // The suffix index is the 0-based in-scope row index (the export
+            // convention), not a per-run counter.
             let key = disambiguate_key(
                 true,
                 rowid_value(row, declared),
-                dup_index,
+                rows_seen - 1,
                 raw_key.clone(),
             );
             let hash = row_hash(&object);
             (key, hash, Value::Object(object))
         } else {
-            dup_index = 0;
             let hash = row_hash(&object);
             (raw_key.clone(), hash, Value::Object(object))
         };
@@ -6621,7 +7714,9 @@ fn run_verification_and_correct(
 
     if !changes.is_empty() {
         let mut missing_before = 0u64;
-        let snapshot = archive.manifests()?;
+        // One content-verified snapshot per verification run (`W1-F27`); see the
+        // delta path for why the stamp snapshot cannot authorize these bytes.
+        let snapshot = archive.manifests_verified_content()?;
         fill_before_from_evidence(
             archive,
             &snapshot,
@@ -6658,8 +7753,8 @@ fn run_verification_and_correct(
 
     // Commit the correction delta unit.
     drop(verify_phase);
-    let capture_seq = (sqlite.capture_seq + 1)
-        .max(max_committed_capture_seq(archive, source_key)? + 1);
+    let capture_seq =
+        (sqlite.capture_seq + 1).max(max_committed_capture_seq(archive, source_key)? + 1);
     let mut lines: Vec<DeltaLine> = Vec::with_capacity(changes.len());
     let mut inserted = 0u64;
     let mut updated = 0u64;
@@ -6687,11 +7782,13 @@ fn run_verification_and_correct(
         raw.extend_from_slice(&line.to_line_bytes());
     }
     let raw_len = raw.len() as u64;
-    let compressed = zstd::stream::encode_all(raw.as_slice(), ZSTD_LEVEL)
+    let compressed = crate::zstd_pool::compress_all(raw.as_slice(), ZSTD_LEVEL)
         .map_err(|err| ArchiveError::Corrupt(format!("delta compression: {err}")))?;
     let (object_sha, compressed_len, is_new) = archive.put_object(&compressed)?;
     archive.read_object_bytes(&object_sha).map_err(|err| {
-        ArchiveError::Integrity(format!("delta {object_sha} failed write verification: {err}"))
+        ArchiveError::Integrity(format!(
+            "delta {object_sha} failed write verification: {err}"
+        ))
     })?;
     if is_new {
         report.objects_new += 1;
@@ -6946,15 +8043,12 @@ mod tests {
     fn chunk_writer_splits_and_roundtrips() {
         let temp = tempfile::tempdir().unwrap();
         let archive = Archive::init(temp.path()).unwrap();
-        let mut writer =
-            ChunkWriter::new(&archive, "part", columns(&["id", "data"]), 64).unwrap();
+        let mut writer = ChunkWriter::new(&archive, "part", columns(&["id", "data"]), 64).unwrap();
         for index in 0..10 {
             let mut object = Map::new();
             object.insert("id".to_string(), Value::from(format!("p{index}")));
             object.insert("data".to_string(), Value::from("x".repeat(32)));
-            writer
-                .push(&format!("pk:[\"p{index}\"]"), &object)
-                .unwrap();
+            writer.push(&format!("pk:[\"p{index}\"]"), &object).unwrap();
         }
         writer.flush().unwrap();
         assert!(
@@ -6967,11 +8061,9 @@ mod tests {
         // integration tests (a committed manifest is required there).
         let mut seen = 0u64;
         for exported in &writer.chunks {
-            let compressed = archive
-                .read_object_bytes(&exported.chunk.sha256)
-                .unwrap();
+            let compressed = archive.read_object_bytes(&exported.chunk.sha256).unwrap();
             assert_eq!(compressed.len() as u64, exported.compressed_bytes);
-            let raw = zstd::stream::decode_all(compressed.as_slice()).unwrap();
+            let raw = crate::zstd_pool::decompress_all(compressed.as_slice()).unwrap();
             assert_eq!(raw.len() as u64, exported.chunk.bytes);
             assert_eq!(hex_sha256(&raw), exported.chunk.raw_sha256);
             let header: BaselineChunkHeader =
@@ -6988,7 +8080,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let archive = Archive::init(temp.path()).unwrap();
         let v1 = r#"{"schema":"agent-memory/sqlite-observation@1","source":"x"}"#;
-        let compressed = zstd::stream::encode_all(v1.as_bytes(), 3).unwrap();
+        let compressed = crate::zstd_pool::compress_all(v1.as_bytes(), 3).unwrap();
         let relative = "state/sqlite/test.obs.zst";
         std::fs::create_dir_all(archive.root().join("state/sqlite")).unwrap();
         std::fs::write(archive.root().join(relative), &compressed).unwrap();
@@ -7189,12 +8281,17 @@ mod tests {
             "registry-test"
         );
         assert_eq!(
-            sqlite_capture_profile_by_id("registry-test").unwrap().profile_id,
+            sqlite_capture_profile_by_id("registry-test")
+                .unwrap()
+                .profile_id,
             "registry-test"
         );
         // Unknown providers and unknown ids fall back to (respectively) or
         // miss the OpenCode built-in.
-        assert_eq!(profile_for_provider("never-seen-provider").profile_id, "opencode");
+        assert_eq!(
+            profile_for_provider("never-seen-provider").profile_id,
+            "opencode"
+        );
         assert_eq!(profile_for_provider("opencode").profile_id, "opencode");
         assert!(sqlite_capture_profile_by_id("never-registered").is_none());
         assert_eq!(
@@ -7259,7 +8356,7 @@ mod tests {
         let relative = "state/sqlite/legacy.obs.zst";
         std::fs::create_dir_all(archive.root().join("state/sqlite")).unwrap();
         let json = serde_json::to_vec(&file).unwrap();
-        let compressed = zstd::stream::encode_all(json.as_slice(), 3).unwrap();
+        let compressed = crate::zstd_pool::compress_all(json.as_slice(), 3).unwrap();
         std::fs::write(archive.root().join(relative), &compressed).unwrap();
         let loaded =
             load_observation_in(&archive, relative, "src", &SqliteCaptureProfile::OPENCODE)
@@ -7277,7 +8374,7 @@ mod tests {
         other.profile_id = "some-other-profile".to_string();
         other.seal();
         let json = serde_json::to_vec(&other).unwrap();
-        let compressed = zstd::stream::encode_all(json.as_slice(), 3).unwrap();
+        let compressed = crate::zstd_pool::compress_all(json.as_slice(), 3).unwrap();
         std::fs::write(archive.root().join(relative), &compressed).unwrap();
         let err = load_observation_in(&archive, relative, "src2", &SqliteCaptureProfile::OPENCODE)
             .unwrap_err();
@@ -7285,5 +8382,301 @@ mod tests {
             err.to_string().contains("capture profile"),
             "explicit profile-mismatch error, got: {err}"
         );
+    }
+
+    #[test]
+    fn without_rowid_detection_survives_whitespace_in_the_declaration() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE weird (\n    id TEXT PRIMARY KEY\n) WITHOUT\nROWID;\n\
+             CREATE TABLE normal (id TEXT PRIMARY KEY);",
+        )
+        .unwrap();
+        let schema = read_schema(&conn).unwrap();
+        // A newline between the tokens used to defeat the space-only strip:
+        // the table was treated as a rowid table and every `SELECT rowid`
+        // against it failed.
+        assert!(!schema["weird"].rowid, "{:?}", schema["weird"]);
+        assert!(schema["normal"].rowid);
+    }
+
+    #[test]
+    fn scan_child_keys_disambiguates_null_primary_keys() {
+        // SQLite allows NULL in a TEXT primary key, so a child table can hold
+        // several rows with the identical (NULL) key. The key scan must apply
+        // the same disambiguation as the content scan — a collapse to one key
+        // turns the second row into a ghost delete at verify time.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE todo (
+                id TEXT PRIMARY KEY,
+                session_id TEXT,
+                content TEXT
+            );
+            INSERT INTO todo VALUES (NULL, 'ses_1', 'a');
+            INSERT INTO todo VALUES (NULL, 'ses_1', 'b');
+            INSERT INTO todo VALUES ('t1', 'ses_1', 'c');
+            INSERT INTO todo VALUES ('t2', 'ses_2', 'd');",
+        )
+        .unwrap();
+        let schema = read_schema(&conn).unwrap();
+        let declared = &schema["todo"];
+        let mut selected = BTreeSet::new();
+        selected.insert("ses_1".to_string());
+        let keys = scan_child_keys(
+            &SqliteCaptureProfile::OPENCODE,
+            &conn,
+            "todo",
+            declared,
+            &selected,
+        )
+        .unwrap();
+        assert_eq!(keys.len(), 3, "{keys:?}");
+        assert!(keys.contains("pk:[\"t1\"]"), "{keys:?}");
+        let null_keys: Vec<&String> = keys.iter().filter(|k| k.starts_with("pk:[null]")).collect();
+        assert_eq!(null_keys.len(), 2, "{keys:?}");
+        // Out-of-scope rows are not keys.
+        assert!(!keys.iter().any(|k| k.contains("t2")), "{keys:?}");
+    }
+
+    #[test]
+    fn scan_table_keys_fast_path_matches_the_generic_json_shape() {
+        // The single-TEXT-PK fast path must produce the exact bytes the
+        // serde path produces, including values that force the fallback.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE part (
+                id TEXT PRIMARY KEY,
+                session_id TEXT,
+                data TEXT
+            );
+            INSERT INTO part VALUES ('plain', 'ses_1', 'a');
+            INSERT INTO part VALUES ('has\"quote', 'ses_1', 'b');
+            INSERT INTO part VALUES ('back\\slash', 'ses_1', 'c');
+            INSERT INTO part VALUES (NULL, 'ses_1', 'd');",
+        )
+        .unwrap();
+        let schema = read_schema(&conn).unwrap();
+        let declared = &schema["part"];
+        let keys =
+            scan_table_keys(&SqliteCaptureProfile::OPENCODE, &conn, "part", declared).unwrap();
+        // NULL serializes as `null` (generic path); quote/backslash values use
+        // the generic path too; the plain value takes the fast path.
+        assert!(keys.contains("pk:[\"plain\"]"), "{keys:?}");
+        assert!(keys.contains("pk:[\"has\\\"quote\"]"), "{keys:?}");
+        assert!(keys.contains("pk:[\"back\\\\slash\"]"), "{keys:?}");
+        assert!(keys.contains("pk:[null]"), "{keys:?}");
+        assert_eq!(keys.len(), 4, "{keys:?}");
+    }
+
+    #[test]
+    fn commit_stamp_refuses_wal_content_without_a_readable_shm() {
+        // V-11: after a PASSIVE/RESTART checkpoint SQLite may reuse
+        // pre-allocated WAL pages without moving the bytes this stamp watches;
+        // only the WAL-index (mxFrame/salt) readback proves "no hidden
+        // frames". A `-wal` with content and no readable `-shm` therefore
+        // refuses to vouch for "unchanged" instead of enabling the idle fast
+        // path.
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("opencode.db");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, title TEXT, parent_id TEXT, \
+             directory TEXT, time_created INTEGER, time_updated INTEGER);
+             INSERT INTO session_v2 VALUES ('ses_v2', 't', NULL, 'C:/w', 1, 2);",
+        )
+        .unwrap();
+        // Fabricate a non-empty -wal and a valid matching 96-byte -shm beside it.
+        let wal = temp.path().join("opencode.db-wal");
+        let shm = temp.path().join("opencode.db-shm");
+        let mut wal_bytes = vec![0u8; 129];
+        wal_bytes[16..24].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        std::fs::write(&wal, &wal_bytes).unwrap();
+        let mut shm_hdr = [0u8; 48];
+        shm_hdr[12] = 1; // isInit = 1
+        shm_hdr[32..40].copy_from_slice(&wal_bytes[16..24]); // matching aSalt
+        let mut shm_bytes = Vec::with_capacity(96);
+        shm_bytes.extend_from_slice(&shm_hdr);
+        shm_bytes.extend_from_slice(&shm_hdr);
+        std::fs::write(&shm, &shm_bytes).unwrap();
+        let with_shm = SqliteCommitStamp::capture_source_only(&db);
+        assert!(
+            with_shm.is_some(),
+            "wal + valid matching shm stamps cleanly"
+        );
+        let stamp = with_shm.unwrap();
+        assert!(stamp.wal.is_some() && stamp.shm.is_some(), "{stamp:?}");
+        // Mismatched aSalt between -wal and -shm must refuse.
+        let mut bad_salt = shm_bytes.clone();
+        bad_salt[32] ^= 0xff;
+        bad_salt[80] ^= 0xff;
+        std::fs::write(&shm, &bad_salt).unwrap();
+        assert!(
+            SqliteCommitStamp::capture_source_only(&db).is_none(),
+            "wal/shm salt mismatch must not vouch for unchanged"
+        );
+        // Truncated -shm (< 96 bytes) must also refuse.
+        std::fs::write(&shm, vec![7u8; 16]).unwrap();
+        assert!(
+            SqliteCommitStamp::capture_source_only(&db).is_none(),
+            "wal content with truncated shm must not vouch for unchanged"
+        );
+        // Drop the -shm: the stamp must refuse.
+        std::fs::remove_file(&shm).unwrap();
+        assert!(
+            SqliteCommitStamp::capture_source_only(&db).is_none(),
+            "wal content without a readable shm must not vouch for unchanged"
+        );
+        // Hot rollback journal must refuse even without WAL.
+        std::fs::remove_file(&wal).unwrap();
+        let journal = temp.path().join("opencode.db-journal");
+        std::fs::write(&journal, b"hot").unwrap();
+        assert!(
+            SqliteCommitStamp::capture_source_only(&db).is_none(),
+            "presence of rollback journal must refuse idle stamp"
+        );
+    }
+
+    #[test]
+    fn commit_stamp_captures_change_counter_and_observation_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("opencode.db");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE TABLE t (id TEXT PRIMARY KEY);")
+            .unwrap();
+        let obs = temp.path().join("state.obs.zst");
+        std::fs::write(&obs, b"compressed").unwrap();
+        let first = SqliteCommitStamp::capture_with_observation(&db, &obs).expect("stamp");
+        assert!(
+            first.observation.is_some(),
+            "the observation file identity travels with the stamp"
+        );
+        // A committed write moves the change counter (bytes 24..28).
+        conn.execute("INSERT INTO t VALUES ('x')", []).unwrap();
+        let second = SqliteCommitStamp::capture_with_observation(&db, &obs).expect("stamp");
+        assert_ne!(
+            first.change_counter, second.change_counter,
+            "a committed transaction must move the change counter"
+        );
+        assert!(!first.same_source(&second));
+        // Moving the observation file identity alone keeps the source stamp
+        // equal but changes the whole stamp (the fast path re-checks both).
+        std::fs::write(&obs, b"compressed longer").unwrap();
+        let third = SqliteCommitStamp::capture_with_observation(&db, &obs).expect("stamp");
+        assert!(second.same_source(&third));
+        assert_ne!(second, third);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn probe_idle_lock_free_detects_exclusive_writer_in_rollback_and_wal_modes() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("opencode.db");
+        let wal = temp.path().join("opencode.db-wal");
+        let shm = temp.path().join("opencode.db-shm");
+
+        // 1. Rollback-journal mode: no sidecars created, detects BEGIN EXCLUSIVE.
+        {
+            let writer = Connection::open(&db).unwrap();
+            writer
+                .execute_batch("CREATE TABLE t (id TEXT PRIMARY KEY); INSERT INTO t VALUES ('a');")
+                .unwrap();
+            let stamp = SqliteCommitStamp::capture_source_only(&db).expect("rollback stamp");
+            assert!(probe_idle_lock_free(&db, &stamp));
+            assert!(!wal.exists() && !shm.exists());
+
+            writer.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+            assert!(
+                !probe_idle_lock_free(&db, &stamp),
+                "exclusive rollback writer must block idle probe"
+            );
+            writer.execute_batch("ROLLBACK;").unwrap();
+            assert!(probe_idle_lock_free(&db, &stamp));
+        }
+
+        // 2. WAL mode: detects active WAL write lock without opening SQLite.
+        {
+            let writer = Connection::open(&db).unwrap();
+            writer
+                .execute_batch("PRAGMA journal_mode=WAL; INSERT INTO t VALUES ('b');")
+                .unwrap();
+            let stamp = SqliteCommitStamp::capture_source_only(&db).expect("wal stamp");
+            assert!(probe_idle_lock_free(&db, &stamp));
+
+            writer
+                .execute_batch("BEGIN IMMEDIATE; INSERT INTO t VALUES ('c');")
+                .unwrap();
+            assert!(
+                !probe_idle_lock_free(&db, &stamp),
+                "active WAL writer must block idle probe"
+            );
+            writer.execute_batch("ROLLBACK;").unwrap();
+            assert!(probe_idle_lock_free(&db, &stamp));
+        }
+    }
+
+    #[test]
+    fn streamed_row_json_is_byte_identical_to_the_dom_path() {
+        // NULL / INTEGER / REAL (incl. edges, infinities, -0.0) / TEXT (quotes,
+        // escapes, CJK, invalid UTF-8) / BLOB must serialize to the exact bytes
+        // the DOM path produced, and the key/hash must match too.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE exotic (
+                id INTEGER PRIMARY KEY,
+                n INTEGER,
+                r REAL,
+                txt TEXT,
+                blob BLOB
+            );
+            INSERT INTO exotic VALUES (1, NULL, NULL, NULL, NULL);
+            INSERT INTO exotic VALUES (2, -9223372036854775808, 1.5, 'quote\" backslash\\ tab\t end', x'00ff10');
+            INSERT INTO exotic VALUES (3, 42, 1e300, '中文标题 — テスト', x'');
+            INSERT INTO exotic VALUES (4, 0, 0.0, '', x'deadbeef');
+            INSERT INTO exotic VALUES (5, 7, -0.0, 'negative zero', NULL);
+            INSERT INTO exotic VALUES (6, 1, 9e999, 'positive infinity', x'01');
+            INSERT INTO exotic VALUES (7, 1, -9e999, 'negative infinity', x'02');
+            INSERT INTO exotic VALUES (8, 1, 1.0, CAST(x'ff41fe' AS TEXT), x'03');",
+        )
+        .unwrap();
+        let schema = read_schema(&conn).unwrap();
+        let declared = &schema["exotic"];
+        let mut statement = conn.prepare("SELECT * FROM exotic ORDER BY id").unwrap();
+        let mut rows = statement.query([]).unwrap();
+        let mut seen = 0u64;
+        while let Some(row) = rows.next().unwrap() {
+            let object = row_object(row, declared, 0).unwrap();
+            let values = RowValues {
+                row,
+                declared,
+                offset: 0,
+            };
+            let dom_line = serde_json::to_string(&BaselineRowLine {
+                key: "k1".to_string(),
+                row: Value::Object(object.clone()),
+            })
+            .unwrap();
+            let streamed_line = serde_json::to_string(&StreamedRowLine {
+                key: "k1",
+                row: &values,
+            })
+            .unwrap();
+            assert_eq!(streamed_line, dom_line, "row line bytes differ");
+            let dom_row = serde_json::to_string(&Value::Object(object.clone())).unwrap();
+            let streamed_row = serde_json::to_string(&values).unwrap();
+            assert_eq!(streamed_row, dom_row, "row map bytes differ");
+            assert_eq!(
+                row_key_streamed(row, declared, 0).unwrap(),
+                row_key(row, declared, &object),
+                "row key differs"
+            );
+            assert_eq!(
+                hex_sha256_streamed(&values),
+                row_hash(&object),
+                "row hash differs"
+            );
+            seen += 1;
+        }
+        assert_eq!(seen, 8);
     }
 }

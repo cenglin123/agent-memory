@@ -30,6 +30,9 @@ pub struct SqliteCarrier {
     pub path: PathBuf,
     pub rel_path: String,
     pub probe: crate::recall::port::probe::Probe,
+    /// The probe's read-only connection, handed to the reader so the same
+    /// carrier is not opened twice.
+    pub conn: rusqlite::Connection,
 }
 
 /// Resolve the configured SQLite carrier: the explicit `db`, or
@@ -58,9 +61,9 @@ pub fn resolve_sqlite(
         path: db_path,
         rel_path,
         probe: probed,
+        conn,
     }))
 }
-
 
 impl Reader {
     pub fn generation(&self) -> &'static str {
@@ -88,7 +91,9 @@ impl Reader {
         match self {
             Reader::V1(reader) => reader.parts_for_session(session_id, max_object_bytes, health),
             Reader::V2(reader) => reader.parts_for_session(session_id, max_object_bytes, health),
-            Reader::Legacy(reader) => reader.parts_for_session(session_id, max_object_bytes, health),
+            Reader::Legacy(reader) => {
+                reader.parts_for_session(session_id, max_object_bytes, health)
+            }
         }
     }
 
@@ -123,21 +128,27 @@ pub fn resolve(
         )));
     }
     if let Some(carrier) = resolve_sqlite(root, root_str, db)? {
-        return match carrier.probe.generation {
+        let SqliteCarrier {
+            rel_path,
+            probe,
+            conn,
+            ..
+        } = carrier;
+        return match probe.generation {
             SCHEMA_SQLITE_V2 => Ok(Resolved {
-                reader: Reader::V2(V2Reader::open(
-                    &carrier.path,
-                    &carrier.rel_path,
-                    carrier.probe.parent_id_available,
+                reader: Reader::V2(V2Reader::from_connection(
+                    conn,
+                    &rel_path,
+                    probe.parent_id_available,
                 )?),
                 generation: SCHEMA_SQLITE_V2,
                 session_v2_state: None,
-                parent_id_available: carrier.probe.parent_id_available,
+                parent_id_available: probe.parent_id_available,
             }),
             _ => Ok(Resolved {
-                reader: Reader::V1(V1Reader::open(&carrier.path, &carrier.rel_path)?),
+                reader: Reader::V1(V1Reader::from_connection(conn, &rel_path)),
                 generation: SCHEMA_SQLITE_V1,
-                session_v2_state: carrier.probe.session_v2_state,
+                session_v2_state: probe.session_v2_state,
                 parent_id_available: false,
             }),
         };
@@ -376,7 +387,6 @@ fn rel_from_strings(root: &str, child: &str) -> Option<String> {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -396,7 +406,11 @@ mod tests {
                 too_long: true
             }
         );
-        assert_eq!(buffer.len(), 1025, "the rest of the line is drained, not buffered");
+        assert_eq!(
+            buffer.len(),
+            1025,
+            "the rest of the line is drained, not buffered"
+        );
         assert_eq!(cursor.position(), 100_000);
         assert_eq!(
             read_line_bounded(&mut cursor, &mut buffer, 1024, true).expect("eof"),
@@ -473,5 +487,4 @@ mod tests {
         );
         assert_eq!(rel_from_root("C:/Root", Path::new("C:/Other/db")), None);
     }
-
 }

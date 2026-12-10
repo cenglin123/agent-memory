@@ -16,9 +16,7 @@ use agent_memory::recall::contract::{codes, status};
 use agent_memory::recall::hash::{root_sha256, sha256_hex};
 use agent_memory::recall::read::{memory_read, ReadRequest, ReadResponse};
 use agent_memory::recall::search::{memory_search, SearchRequest, SearchResponse};
-use agent_memory::recall::semantic::model::{
-    EmbeddingBackend, EmbeddingModelSpec, Normalization,
-};
+use agent_memory::recall::semantic::model::{EmbeddingBackend, EmbeddingModelSpec, Normalization};
 use agent_memory::replay::{
     replay, replay_with_generator, replay_with_plan, ReplayIdentity, RetrievalGenerator,
     RETRIEVAL_INDEX_SCHEMA, RETRIEVAL_UNIT_PARSER,
@@ -67,7 +65,13 @@ fn capture(fixture: &Fixture, path: &Path, domain: &str) {
     assert_eq!(report.status, "captured", "{report:?}");
 }
 
-fn v2_config(env: &support::TestEnv, name: &str, sources: Vec<Value>, order: Vec<&str>, domain: &str) -> PathBuf {
+fn v2_config(
+    env: &support::TestEnv,
+    name: &str,
+    sources: Vec<Value>,
+    order: Vec<&str>,
+    domain: &str,
+) -> PathBuf {
     let value = json!({
         "version": 2,
         "sources": sources,
@@ -81,7 +85,9 @@ fn v2_config(env: &support::TestEnv, name: &str, sources: Vec<Value>, order: Vec
     env.write_json(name, &value)
 }
 
-fn load_config_value(value: &Value) -> Result<agent_memory::recall::RecallConfig, agent_memory::recall::contract::RecallError> {
+fn load_config_value(
+    value: &Value,
+) -> Result<agent_memory::recall::RecallConfig, agent_memory::recall::contract::RecallError> {
     agent_memory::recall::RecallConfig::from_value(value)
 }
 
@@ -116,7 +122,11 @@ fn archive_and_live_source_hit_and_read_back_independently() {
     capture(&fixture, &path, "default");
 
     let notes = env.root("device-notes");
-    std::fs::write(notes.join("2026-10-29_note.md"), format!("{NEEDLE} device body\n")).unwrap();
+    std::fs::write(
+        notes.join("2026-10-29_note.md"),
+        format!("{NEEDLE} device body\n"),
+    )
+    .unwrap();
 
     let config = v2_config(
         &env,
@@ -130,7 +140,12 @@ fn archive_and_live_source_hit_and_read_back_independently() {
     );
 
     let response = search(&config, json!({"query": NEEDLE}));
-    assert_eq!(response.exit_code, 0, "{}", serde_json::to_string(&response).unwrap());
+    assert_eq!(
+        response.exit_code,
+        0,
+        "{}",
+        serde_json::to_string(&response).unwrap()
+    );
     assert_eq!(response.results.len(), 2);
     let archive_hit = response
         .results
@@ -197,7 +212,10 @@ fn same_content_captured_twice_keeps_hit_id_and_range_sha() {
     let second = search(&config, json!({"query": NEEDLE}));
     assert_eq!(second.results.len(), 1, "identical content is one hit");
     assert_eq!(second.results[0].hit_id, hit_id);
-    assert_eq!(second.results[0].reference.fingerprint.range_sha256, range_sha);
+    assert_eq!(
+        second.results[0].reference.fingerprint.range_sha256,
+        range_sha
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -266,7 +284,11 @@ fn domain_labels_gate_archive_records_but_never_live_sources() {
     capture(&fixture, &path, "work");
 
     let notes = env.root("device-domain");
-    std::fs::write(notes.join("2026-10-29_domain.md"), format!("{NEEDLE} live\n")).unwrap();
+    std::fs::write(
+        notes.join("2026-10-29_domain.md"),
+        format!("{NEEDLE} live\n"),
+    )
+    .unwrap();
 
     let config = v2_config(
         &env,
@@ -306,7 +328,10 @@ fn domain_labels_gate_archive_records_but_never_live_sources() {
         .iter()
         .find(|hit| hit.source_kind == "archive")
         .unwrap();
-    let back = read(&config, json!({"ref": archive_hit.reference, "domain": "work"}));
+    let back = read(
+        &config,
+        json!({"ref": archive_hit.reference, "domain": "work"}),
+    );
     assert!(back.ok);
 
     // A different explicit domain is denied, not silently emptied.
@@ -482,7 +507,10 @@ fn missing_object_and_generation_mismatch_are_explicit() {
     )
     .unwrap();
     let mismatch = search(&config, json!({"query": NEEDLE}));
-    assert_eq!(mismatch.source_status[0].code, Some(codes::SCHEMA_UNSUPPORTED));
+    assert_eq!(
+        mismatch.source_status[0].code,
+        Some(codes::SCHEMA_UNSUPPORTED)
+    );
     assert_eq!(
         mismatch.source_status[0].detail.as_ref().unwrap()["reason"],
         json!("archive_schema_generation_mismatch")
@@ -509,7 +537,10 @@ fn session_mapping_is_unmapped_until_the_derived_layer_says_otherwise() {
     );
 
     // No derived layer: a filter cannot be satisfied and is never guessed.
-    let unmapped = search(&config, json!({"query": NEEDLE, "session_id": "rollout-session"}));
+    let unmapped = search(
+        &config,
+        json!({"query": NEEDLE, "session_id": "rollout-session"}),
+    );
     assert!(unmapped.results.is_empty());
     assert_eq!(unmapped.exit_code, 0);
     assert_eq!(unmapped.source_status[0].status, status::EMPTY);
@@ -526,8 +557,16 @@ fn session_mapping_is_unmapped_until_the_derived_layer_says_otherwise() {
     let identity = ReplayIdentity::current();
     let report = replay(&fixture.archive, &identity, "default").unwrap();
     assert!(report.ok, "{report:?}");
-    let mapped = search(&config, json!({"query": NEEDLE, "session_id": "rollout-session"}));
-    assert_eq!(mapped.results.len(), 1, "{}", serde_json::to_string(&mapped).unwrap());
+    let mapped = search(
+        &config,
+        json!({"query": NEEDLE, "session_id": "rollout-session"}),
+    );
+    assert_eq!(
+        mapped.results.len(),
+        1,
+        "{}",
+        serde_json::to_string(&mapped).unwrap()
+    );
     assert_eq!(
         mapped.source_status[0].detail.as_ref().unwrap()["archive"]["session_mapping"],
         json!("ok")
@@ -538,7 +577,10 @@ fn session_mapping_is_unmapped_until_the_derived_layer_says_otherwise() {
     let mut state: Value = serde_json::from_slice(&std::fs::read(&derived_state).unwrap()).unwrap();
     state["generations"][0]["identity"]["parserVersion"] = json!("9.9.9");
     std::fs::write(&derived_state, serde_json::to_vec(&state).unwrap()).unwrap();
-    let stale = search(&config, json!({"query": NEEDLE, "session_id": "rollout-session"}));
+    let stale = search(
+        &config,
+        json!({"query": NEEDLE, "session_id": "rollout-session"}),
+    );
     assert!(stale.results.is_empty());
     assert_eq!(
         stale.source_status[0].detail.as_ref().unwrap()["archive"]["session_mapping"],
@@ -583,10 +625,15 @@ fn retrieval_index_carries_generator_identity_and_rebuilds_identically() {
     let entry = first.retrieval.clone().expect("retrieval index");
     assert!(entry.path.starts_with("derived/generations/g1/retrieval/"));
     assert!(entry.units >= 2, "{entry:?}");
-    assert!(entry.vectors.is_some(), "embedding generation writes vectors");
+    assert!(
+        entry.vectors.is_some(),
+        "embedding generation writes vectors"
+    );
     assert_eq!(first.semantic.as_ref().unwrap().status, "available");
 
-    let index_path = fixture.root.join(entry.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let index_path = fixture
+        .root
+        .join(entry.path.replace('/', std::path::MAIN_SEPARATOR_STR));
     let first_bytes = std::fs::read(&index_path).unwrap();
     let document: Value = serde_json::from_slice(&first_bytes).unwrap();
     assert_eq!(document["schema"], json!(RETRIEVAL_INDEX_SCHEMA));
@@ -617,7 +664,9 @@ fn retrieval_index_carries_generator_identity_and_rebuilds_identically() {
     );
     let rows = agent_memory::recall::semantic::index::decode_unit_table(&units_bytes).unwrap();
     assert_eq!(rows.len() as u64, entry.units);
-    assert!(rows.iter().all(|unit| unit.access == vec!["default".to_string()]));
+    assert!(rows
+        .iter()
+        .all(|unit| unit.access == vec!["default".to_string()]));
     assert!(rows.iter().any(|unit| unit.turn >= 1));
     assert!(rows.iter().all(|unit| unit.unit_sha256.len() == 64));
     // The index never stores a timestamp, capture id or generation number, so
@@ -627,9 +676,14 @@ fn retrieval_index_carries_generator_identity_and_rebuilds_identically() {
     assert!(!text.contains("capturedAtMs"));
     assert!(!text.contains("captureId"));
 
-    let vectors_path = fixture
-        .root
-        .join(entry.vectors.as_ref().unwrap().path.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let vectors_path = fixture.root.join(
+        entry
+            .vectors
+            .as_ref()
+            .unwrap()
+            .path
+            .replace('/', std::path::MAIN_SEPARATOR_STR),
+    );
     let first_vectors = std::fs::read(&vectors_path).unwrap();
 
     std::fs::remove_dir_all(fixture.root.join("derived")).unwrap();
@@ -649,6 +703,92 @@ fn retrieval_index_carries_generator_identity_and_rebuilds_identically() {
     assert_eq!(
         first_vectors, second_vectors,
         "fake vectors must be byte-identical after a rebuild"
+    );
+}
+
+/// RPL-03 regression: rebuilding an existing generation used to overwrite the
+/// previous generation's artifact files in place, BEFORE the retrieval index
+/// was built. A failure after those writes restored the old state.json entry
+/// (with the old hashes) but the files themselves were already new — every
+/// readback of the old generation died on the hash check. The whole rebuild
+/// must run in staging and publish only after everything succeeded.
+#[test]
+fn a_failed_rebuild_keeps_the_previous_generation_byte_for_byte() {
+    let fixture = fixture();
+    let path = write_jsonl(
+        &fixture,
+        "rollout-rebuild.jsonl",
+        &codex_lines(&[support::codex_assistant(&format!("{NEEDLE} answer"))]),
+    );
+    capture(&fixture, &path, "default");
+
+    let identity = ReplayIdentity::current();
+    let spec = embedding_spec();
+    let plan = agent_memory::recall::semantic::EmbeddingPlan::for_spec(spec.clone());
+    let first = replay_with_plan(&fixture.archive, &identity, "default", &plan).unwrap();
+    assert_eq!(first.generation, 1, "{first:?}");
+
+    let key = agent_memory::replay::source_key(&path.to_string_lossy());
+    let reference = format!("derived:1:{key}");
+    let (bytes_before, meta_before) =
+        agent_memory::replay::read_derived(&fixture.archive, &reference, "default")
+            .expect("read g1 before the failed rebuild");
+    assert!(meta_before.verified);
+
+    // Update the source content and capture the delta, then force the rebuild
+    // to fail in `build_retrieval_index` (an embedding generator without the
+    // required plan). The failure lands AFTER the source artifacts were built.
+    let mut lines = codex_lines(&[support::codex_assistant(&format!("{NEEDLE} answer"))]);
+    lines.push(support::codex_assistant(&format!("{NEEDLE} follow-up")));
+    std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+    capture(&fixture, &path, "default");
+    let failed = replay_with_generator(
+        &fixture.archive,
+        &identity,
+        "default",
+        &RetrievalGenerator::embedding(&spec),
+    );
+    assert!(
+        matches!(
+            &failed,
+            Err(agent_memory::archive::ArchiveError::Embedding(_))
+        ),
+        "the rebuild must fail loudly: {failed:?}"
+    );
+
+    // The previous generation is 100% intact: same artifact bytes, same hash,
+    // same state entry.
+    let (bytes_after, meta_after) =
+        agent_memory::replay::read_derived(&fixture.archive, &reference, "default")
+            .expect("read g1 after the failed rebuild");
+    assert_eq!(
+        bytes_before, bytes_after,
+        "artifact bytes must be untouched"
+    );
+    assert_eq!(meta_before.sha256, meta_after.sha256);
+    let state = agent_memory::replay::load_state(&fixture.archive).expect("state");
+    let generation = state
+        .generations
+        .iter()
+        .find(|generation| generation.generation == 1)
+        .expect("generation 1 entry");
+    assert_eq!(generation.status, "complete", "{generation:?}");
+    // No staging leftovers: the failed build's files were cleaned up.
+    let tmp = fixture.root.join("derived").join("tmp");
+    if tmp.is_dir() {
+        let leftovers: Vec<_> = std::fs::read_dir(&tmp)
+            .expect("tmp dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(leftovers.is_empty(), "staging leftovers: {leftovers:?}");
+    }
+
+    // A proper rebuild still works and stays on the same generation.
+    let second = replay_with_plan(&fixture.archive, &identity, "default", &plan).unwrap();
+    assert_eq!(
+        second.generation, 1,
+        "the next replay resumes the same generation"
     );
 }
 
@@ -689,7 +829,10 @@ fn context_max_bytes_stale_and_pagination_follow_the_read_contract() {
     );
     assert!(window.ok, "{:?}", window.code);
     assert_eq!(window.segments.len(), 3, "{window:?}");
-    assert!(window.text.is_none(), "multi-segment omits the shortcut keys");
+    assert!(
+        window.text.is_none(),
+        "multi-segment omits the shortcut keys"
+    );
 
     let narrow = read(&config, json!({"ref": reference, "max_bytes": 8}));
     assert!(narrow.ok);
@@ -738,7 +881,10 @@ fn non_utf8_records_are_reported_as_unresolved() {
     assert!(response.results.is_empty());
     assert_eq!(response.exit_code, 4);
     assert_eq!(response.source_status[0].status, status::PARTIAL);
-    assert_eq!(response.source_status[0].code, Some(codes::CONTENT_UNRESOLVED));
+    assert_eq!(
+        response.source_status[0].code,
+        Some(codes::CONTENT_UNRESOLVED)
+    );
     assert_eq!(
         response.source_status[0].detail.as_ref().unwrap()["CONTENT_UNRESOLVED"],
         json!(1)
@@ -883,7 +1029,11 @@ fn duplicate_record_in_a_second_carrier_reads_back_from_its_own_object() {
     );
 
     let response = search(&config, json!({"query": NEEDLE}));
-    assert_eq!(response.results.len(), 2, "two carriers, two object addresses");
+    assert_eq!(
+        response.results.len(),
+        2,
+        "two carriers, two object addresses"
+    );
     let mut rel_paths: Vec<String> = response
         .results
         .iter()
@@ -956,7 +1106,12 @@ fn out_of_scope_records_are_filtered_and_missing_labels_are_an_anomaly() {
     let (object_sha, _, _) = fixture.archive.put_object(&bytes).unwrap();
     fixture
         .archive
-        .commit_manifest(&manifest_with_access("cap-unlabeled", &bytes, &object_sha, None))
+        .commit_manifest(&manifest_with_access(
+            "cap-unlabeled",
+            &bytes,
+            &object_sha,
+            None,
+        ))
         .unwrap();
     let anomaly = search(&config, json!({"query": NEEDLE}));
     assert_eq!(anomaly.exit_code, 10, "hit + partial record loss");
@@ -1082,7 +1237,10 @@ fn onboarding_writes_and_preserves_an_archive_source() {
         archive.root.replace('\\', "/"),
         archive_root.to_string_lossy().replace('\\', "/")
     );
-    assert!(config.source_order.iter().any(|id| id == &archive.source_id));
+    assert!(config
+        .source_order
+        .iter()
+        .any(|id| id == &archive.source_id));
 
     // Re-running without the flag keeps the existing archive source untouched.
     let output = run(&[]);
@@ -1098,11 +1256,7 @@ fn onboarding_writes_and_preserves_an_archive_source() {
     );
     assert_eq!(
         config.source("archive").map(|source| source.root.clone()),
-        Some(
-            archive_root
-                .to_string_lossy()
-                .replace('\\', "/")
-        )
+        Some(archive_root.to_string_lossy().replace('\\', "/"))
     );
 
     // Synthetic smoke: the generated v2 configuration loads and the Archive
@@ -1114,7 +1268,12 @@ fn onboarding_writes_and_preserves_an_archive_source() {
         .expect("search request");
         agent_memory::recall::memory_search(&config, &request)
     };
-    assert_eq!(response.exit_code, 0, "{}", serde_json::to_string(&response).unwrap());
+    assert_eq!(
+        response.exit_code,
+        0,
+        "{}",
+        serde_json::to_string(&response).unwrap()
+    );
     assert_eq!(response.results.len(), 1);
     assert_eq!(response.results[0].source_kind, "archive");
     let back = read(&recall_path, json!({"ref": response.results[0].reference}));
@@ -1128,8 +1287,8 @@ fn archive_budget_truncation_is_explicit_and_not_an_error() {
     let big = format!("{NEEDLE} {}", "x".repeat(20_000));
     let lines = vec![
         support::codex_meta("s-budget"),
-        support::codex_user(&big),
         support::codex_user(NEEDLE),
+        support::codex_user(&big),
     ];
     let path = write_jsonl(&fixture, "rollout-budget.jsonl", &lines);
     capture(&fixture, &path, "default");
@@ -1160,8 +1319,7 @@ fn archive_budget_truncation_is_explicit_and_not_an_error() {
     assert_eq!(budget["reason"], codes::BUDGET_BYTES);
     assert_eq!(budget["truncated"], true);
     assert!(
-        budget["scanned_records"].as_u64().unwrap()
-            < budget["total_records"].as_u64().unwrap(),
+        budget["scanned_records"].as_u64().unwrap() < budget["total_records"].as_u64().unwrap(),
         "budget must stop before the whole archive: {budget}"
     );
 
@@ -1215,9 +1373,7 @@ fn archive_scan_snippet_masks_a_private_key_window() {
         assert!(!response.results.is_empty(), "{query}: {response:?}");
         let snippet = &response.results[0].snippet;
         assert!(
-            !snippet.contains("BEGIN")
-                && !snippet.contains("END RSA")
-                && !snippet.contains("AAAA"),
+            !snippet.contains("BEGIN") && !snippet.contains("END RSA") && !snippet.contains("AAAA"),
             "{query}: key body leaked: {snippet}"
         );
         if visible {
@@ -1251,4 +1407,374 @@ fn python_exe() -> String {
         }
     }
     "python".to_string()
+}
+
+/// `W1-F33` (audit round 2, item 3): a time budget that expires **during
+/// collection** must not discard the chunk collected before the expiry. The
+/// hook burns the remaining budget between the first and second record, so
+/// the chunk holds exactly one authorized unit; that unit must reach
+/// emission (the free lexical pass always completes for an authorized
+/// chunk) while the scan reports the time stop. Semantic scoring is the
+/// withheld expensive work, not the queued match.
+#[test]
+#[cfg(feature = "test-hooks")]
+fn a_time_budget_expiry_mid_collection_still_emits_the_collected_chunk() {
+    let env = support::TestEnv::new();
+    let fixture = fixture();
+    let lines = vec![
+        support::codex_meta("s-time"),
+        support::codex_user(&format!("{NEEDLE} first")),
+        support::codex_user(&format!("{NEEDLE} second")),
+    ];
+    let path = write_jsonl(&fixture, "rollout-time.jsonl", &lines);
+    capture(&fixture, &path, "default");
+    let config = v2_config(
+        &env,
+        "archive-time.json",
+        vec![archive_source(&fixture)],
+        vec!["ar"],
+        "default",
+    );
+
+    // The first collected record is the rollout meta line; the budget must
+    // survive until a *matching* record is in the chunk, so the hook sleeps
+    // only from the second gap onward (after the first user record is
+    // collected). The then-expired budget stops collection before the second
+    // user record, leaving a chunk of exactly [meta, user-match].
+    let gap = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let gap_for_hook = gap.clone();
+    agent_memory::recall::test_hooks::set_hook(
+        "archive_collect_gap",
+        Some(std::sync::Arc::new(move || {
+            if gap_for_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 1 {
+                std::thread::sleep(std::time::Duration::from_millis(4500));
+            }
+        })),
+    );
+    let response = search(
+        &config,
+        json!({
+            "query": NEEDLE,
+            "sources": ["ar"],
+            "budget": {"max_elapsed_ms_per_source": 4000}
+        }),
+    );
+    agent_memory::recall::test_hooks::set_hook("archive_collect_gap", None);
+
+    let status = source_status(&response, "ar");
+    assert_eq!(
+        status.code,
+        Some(agent_memory::recall::contract::codes::BUDGET_TIME)
+    );
+    let budget = &status.detail.as_ref().unwrap()["budget"];
+    assert_eq!(
+        budget["reason"],
+        agent_memory::recall::contract::codes::BUDGET_TIME
+    );
+    assert_eq!(budget["truncated"], true);
+
+    // The chunk collected before the expiry reached emission: the first
+    // record's match is present. `exit_code` is the truncated-search code
+    // (non-zero by contract); the hits themselves are not discarded.
+    assert!(
+        !response.results.is_empty(),
+        "the collected chunk must still emit its authorized match: exit={:?} hits={} budget={budget}",
+        response.exit_code,
+        response.results.len()
+    );
+    assert_eq!(response.results[0].source_kind, "archive");
+    assert!(
+        response.results[0].snippet.contains(NEEDLE),
+        "the emitted hit must be the queued match"
+    );
+}
+
+/// `W1-F35` (audit round 3, item 1): expiry **during authorization** must
+/// not lose the gated chunk either. The authorize-gap hook burns the
+/// remaining budget before the content gate runs; the chunk collected before
+/// the expiry is still gated, still reaches emission (the phase-3 loop
+/// records the stop at the top and completes its lexical pass), and the
+/// scan reports the time stop.
+#[test]
+#[cfg(feature = "test-hooks")]
+fn expiry_during_authorization_still_emits_the_gated_chunk() {
+    let env = support::TestEnv::new();
+    let fixture = fixture();
+    let lines = vec![
+        support::codex_meta("s-auth"),
+        support::codex_user(&format!("{NEEDLE} first")),
+        support::codex_user(&format!("{NEEDLE} second")),
+    ];
+    let path = write_jsonl(&fixture, "rollout-auth.jsonl", &lines);
+    capture(&fixture, &path, "default");
+    let config = v2_config(
+        &env,
+        "archive-auth.json",
+        vec![archive_source(&fixture)],
+        vec!["ar"],
+        "default",
+    );
+
+    agent_memory::recall::test_hooks::set_hook(
+        "archive_authorize_gap",
+        Some(std::sync::Arc::new(|| {
+            std::thread::sleep(std::time::Duration::from_millis(4500));
+        })),
+    );
+    let response = search(
+        &config,
+        json!({
+            "query": NEEDLE,
+            "sources": ["ar"],
+            "budget": {"max_elapsed_ms_per_source": 4000}
+        }),
+    );
+    agent_memory::recall::test_hooks::set_hook("archive_authorize_gap", None);
+
+    let status = source_status(&response, "ar");
+    assert_eq!(
+        status.code,
+        Some(agent_memory::recall::contract::codes::BUDGET_TIME)
+    );
+    assert!(
+        !response.results.is_empty(),
+        "the gated chunk must still emit its authorized match after the expiry: \
+         exit={:?} hits={}",
+        response.exit_code,
+        response.results.len()
+    );
+    assert_eq!(response.results[0].source_kind, "archive");
+    assert!(
+        response.results[0].snippet.contains(NEEDLE),
+        "the emitted hit must be the queued match"
+    );
+}
+
+/// `W1-F38` (audit round 4, item 1): a decode failure on the FINAL authorized
+/// unit can consume the remaining budget and exit via `continue` — the
+/// end-of-chunk accounting must still record the expiry. The captured
+/// objects are tampered (SHA mismatch -> `Corrupt` on read) and the
+/// collection hook burns the budget before the second record; the single
+/// authorized unit reaches phase 3, its object read fails as corrupt, and
+/// the scan must report `BUDGET_TIME` anyway (round 3 would have finished
+/// with the budget stop unset).
+#[test]
+#[cfg(feature = "test-hooks")]
+fn a_decode_failure_that_crosses_the_deadline_still_records_the_stop() {
+    let env = support::TestEnv::new();
+    let fixture = fixture();
+    let lines = vec![
+        support::codex_meta("s-decode"),
+        support::codex_user(&format!("{NEEDLE} first")),
+        support::codex_user(&format!("{NEEDLE} second")),
+    ];
+    let path = write_jsonl(&fixture, "rollout-decode.jsonl", &lines);
+    capture(&fixture, &path, "default");
+
+    // Tamper every captured object: the record's SHA-256 no longer matches
+    // its bytes, so the object read classifies as `Corrupt`.
+    let objects_dir = fixture.root.join("archive").join("objects");
+    let mut tampered = 0usize;
+    for prefix in std::fs::read_dir(&objects_dir).expect("objects dir") {
+        let prefix = prefix.expect("entry").path();
+        if !prefix.is_dir() {
+            continue;
+        }
+        for shard in std::fs::read_dir(&prefix).expect("shard dir") {
+            let shard = shard.expect("entry").path();
+            if !shard.is_dir() {
+                continue;
+            }
+            for object in std::fs::read_dir(&shard).expect("object dir") {
+                let object = object.expect("entry").path();
+                std::fs::write(&object, b"tampered payload").unwrap();
+                tampered += 1;
+            }
+        }
+    }
+    assert!(tampered > 0, "fixture must have captured objects to tamper");
+
+    let config = v2_config(
+        &env,
+        "archive-decode.json",
+        vec![archive_source(&fixture)],
+        vec!["ar"],
+        "default",
+    );
+
+    agent_memory::recall::test_hooks::set_hook(
+        "archive_collect_gap",
+        Some(std::sync::Arc::new(|| {
+            std::thread::sleep(std::time::Duration::from_millis(4500));
+        })),
+    );
+    let response = search(
+        &config,
+        json!({
+            "query": NEEDLE,
+            "sources": ["ar"],
+            "budget": {"max_elapsed_ms_per_source": 4000}
+        }),
+    );
+    agent_memory::recall::test_hooks::set_hook("archive_collect_gap", None);
+
+    // The decode failure crossed the deadline: the stop is recorded anyway
+    // (the chunk-tail accounting). With every object corrupted no record is
+    // searched, so the status precedence reports the storage damage itself:
+    // `DB_CORRUPT` is the fail-loud code this fixture pins, while the
+    // mixed-outcome fixture (source A's hit + source B's corruption) reports
+    // `BUDGET_TIME` and asserts the corruption detail separately.
+    let status = source_status(&response, "ar");
+    assert_eq!(
+        status.code,
+        Some(agent_memory::recall::contract::codes::DB_CORRUPT)
+    );
+    let budget = status
+        .detail
+        .as_ref()
+        .expect("detail")
+        .get("budget")
+        .cloned()
+        .expect("budget");
+    assert_eq!(
+        budget["reason"],
+        json!(agent_memory::recall::contract::codes::BUDGET_TIME)
+    );
+    assert_eq!(budget["truncated"], json!(true));
+}
+
+/// `W1-F40` (audit round 5, item 1; refined per audit round 6): a final
+/// authorized unit entering phase 3 **within budget**, crossing the deadline
+/// during its object read, and returning corrupt must still record the stop —
+/// it is the LAST unit, so no later loop iteration can run the top-of-loop
+/// checks. Source A carries a match that completes within budget (its hit is
+/// emitted); source B carries only one record whose object is tampered (SHA
+/// mismatch -> `Corrupt`) and whose read crosses the deadline (the
+/// `archive_decode_gap` hook sleeps on the second object read). The corrupted
+/// unit is the last one in the unit list, so the chunk-tail accounting is the
+/// only check that can record the expiry — removing it leaves the scan
+/// finished with the budget stop unset (red demonstrated).
+///
+/// Object selection is by **captured identity** (the set difference between
+/// the object listings after each capture), not by mtime, so the tampered
+/// object is exactly source B's even on a filesystem that stamps both
+/// captures with the same second. The corruption detail is asserted here
+/// (`corrupt_objects >= 1`) because the mixed-outcome status precedence
+/// reports `BUDGET_TIME` when a hit was searched first; the `DB_CORRUPT`
+/// status code is pinned separately by the corrupt-only fixture.
+#[test]
+#[cfg(feature = "test-hooks")]
+fn a_decode_failure_on_the_last_unit_that_crosses_the_deadline_still_records_the_stop() {
+    let env = support::TestEnv::new();
+    let fixture = fixture();
+
+    let objects_dir = fixture.root.join("archive").join("objects");
+    let mut list_objects = |dir: &Path| -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        for prefix in std::fs::read_dir(dir).expect("objects dir") {
+            let prefix = prefix.expect("entry").path();
+            if !prefix.is_dir() {
+                continue;
+            }
+            for shard in std::fs::read_dir(&prefix).expect("shard dir") {
+                let shard = shard.expect("entry").path();
+                if !shard.is_dir() {
+                    continue;
+                }
+                for object in std::fs::read_dir(&shard).expect("object dir") {
+                    let object = object.expect("entry").path();
+                    if object.is_file() {
+                        files.push(object);
+                    }
+                }
+            }
+        }
+        files
+    };
+
+    // Source A: meta + matching record; its object stays intact and its hit
+    // is emitted within budget.
+    let lines_a = vec![
+        support::codex_meta("s-a"),
+        support::codex_user(&format!("{NEEDLE} alpha")),
+    ];
+    let path_a = write_jsonl(&fixture, "rollout-a.jsonl", &lines_a);
+    capture(&fixture, &path_a, "default");
+    let after_a = list_objects(&objects_dir);
+
+    // Source B: one record only (no meta line), so the corrupted unit is the
+    // last entry of the unit list. Its object is identified by the captured
+    // set difference, never by a timestamp.
+    let lines_b = vec![support::codex_user(&format!("{NEEDLE} beta"))];
+    let path_b = write_jsonl(&fixture, "rollout-b.jsonl", &lines_b);
+    capture(&fixture, &path_b, "default");
+    let after_b = list_objects(&objects_dir);
+    let mut b_objects: Vec<PathBuf> = after_b
+        .iter()
+        .filter(|path| !after_a.contains(path))
+        .cloned()
+        .collect();
+    assert_eq!(
+        b_objects.len(),
+        1,
+        "source B must capture exactly one new object"
+    );
+    let tampered_path = b_objects.pop().expect("source B's object");
+    std::fs::write(&tampered_path, b"tampered payload").unwrap();
+
+    let config = v2_config(
+        &env,
+        "archive-decode3.json",
+        vec![archive_source(&fixture)],
+        vec!["ar"],
+        "default",
+    );
+
+    // The FIRST object read (source A) runs within budget; the SECOND (the
+    // tampered source B object) burns the budget immediately before the read.
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_for_hook = calls.clone();
+    agent_memory::recall::test_hooks::set_hook(
+        "archive_decode_gap",
+        Some(std::sync::Arc::new(move || {
+            if calls_for_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 1 {
+                std::thread::sleep(std::time::Duration::from_millis(4500));
+            }
+        })),
+    );
+    let response = search(
+        &config,
+        json!({
+            "query": NEEDLE,
+            "sources": ["ar"],
+            "budget": {"max_elapsed_ms_per_source": 4000}
+        }),
+    );
+    agent_memory::recall::test_hooks::set_hook("archive_decode_gap", None);
+
+    // Source A's completed work is emitted — the hit is A's ("alpha"), not
+    // B's — and the corrupted last unit recorded the budget stop via the
+    // chunk-tail accounting. The corruption detail (`corrupt_objects`) is
+    // asserted here: a regression that misclassified B's corrupt read as
+    // missing would zero this counter while leaving every other assertion
+    // untouched.
+    let status = source_status(&response, "ar");
+    let detail = status.detail.as_ref().expect("detail");
+    let budget = detail.get("budget").cloned().expect("budget");
+    assert_eq!(
+        budget["reason"],
+        json!(agent_memory::recall::contract::codes::BUDGET_TIME),
+        "the chunk-tail accounting must record the expiry: {budget}"
+    );
+    assert_eq!(budget["truncated"], json!(true));
+    assert!(
+        detail["archive"]["corrupt_objects"].as_u64().unwrap_or(0) >= 1,
+        "source B's object must be counted corrupt, not missing: {detail}"
+    );
+    assert_eq!(response.results.len(), 1, "only source A's match emits");
+    assert!(
+        response.results[0].snippet.contains("alpha"),
+        "the emitted hit must belong to source A: {}",
+        response.results[0].snippet
+    );
 }

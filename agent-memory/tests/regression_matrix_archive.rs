@@ -82,9 +82,10 @@ impl Setup {
                 "cache_root": cache.to_string_lossy(),
             })
         };
-        let incremental = load_config(
-            &env.write_json(&format!("{name}-incremental.json"), &value(&pair.incremental_root)),
-        )
+        let incremental = load_config(&env.write_json(
+            &format!("{name}-incremental.json"),
+            &value(&pair.incremental_root),
+        ))
         .expect("config");
         let rebuilt = load_config(
             &env.write_json(&format!("{name}-rebuild.json"), &value(&pair.rebuild_root)),
@@ -112,8 +113,9 @@ impl Setup {
     }
 
     fn round(&self) -> Vec<Value> {
-        let reports = agent_memory::recall::fulltext::build::index_all(&self.incremental, None, false)
-            .expect("incremental index");
+        let reports =
+            agent_memory::recall::fulltext::build::index_all(&self.incremental, None, false)
+                .expect("incremental index");
         serde_json::to_value(&reports)
             .expect("reports")
             .as_array()
@@ -135,7 +137,12 @@ fn archive_only_session_is_projected_and_registered() {
         "proj/a.jsonl",
         &[
             claude_line("u1", "2026-10-25T13:25:00Z", "user", "archive needle one"),
-            claude_line("a1", "2026-10-25T13:26:00Z", "assistant", "archive needle answer"),
+            claude_line(
+                "a1",
+                "2026-10-25T13:26:00Z",
+                "assistant",
+                "archive needle answer",
+            ),
         ],
     );
 
@@ -173,7 +180,10 @@ fn archive_zero_row_session_is_registered_and_not_rescanned() {
     );
 
     let first = setup.round();
-    assert_eq!(first[0]["detail"]["archive"]["archive_only_sessions"], json!(1));
+    assert_eq!(
+        first[0]["detail"]["archive"]["archive_only_sessions"],
+        json!(1)
+    );
     let second = setup.round();
     let detail = &second[0]["detail"]["archive"];
     assert!(
@@ -198,8 +208,18 @@ fn two_carriers(setup: &Setup, empty_first: bool) {
     })
     .to_string()];
     let real = vec![
-        claude_line("u1", "2026-10-25T13:25:00Z", "user", "carrier needle question"),
-        claude_line("a1", "2026-10-25T13:26:00Z", "assistant", "carrier needle answer"),
+        claude_line(
+            "u1",
+            "2026-10-25T13:25:00Z",
+            "user",
+            "carrier needle question",
+        ),
+        claude_line(
+            "a1",
+            "2026-10-25T13:26:00Z",
+            "assistant",
+            "carrier needle answer",
+        ),
     ];
     if empty_first {
         setup.capture_and_remove("proj/a-empty.jsonl", &empty);
@@ -231,7 +251,12 @@ fn archive_multi_carrier_session_projects_every_carrier() {
         );
         // The real content of the later carrier must be present (P2-1).
         let conn = rusqlite::Connection::open(agent_memory::recall::fulltext::index_path(
-            &setup.incremental.cache_root.clone().map(PathBuf::from).expect("cache"),
+            &setup
+                .incremental
+                .cache_root
+                .clone()
+                .map(PathBuf::from)
+                .expect("cache"),
             "cc",
         ))
         .expect("index");
@@ -242,7 +267,10 @@ fn archive_multi_carrier_session_projects_every_carrier() {
                 |row| row.get(0),
             )
             .expect("count");
-        assert!(units >= 2, "{name}: later carrier content is projected: {units}");
+        assert!(
+            units >= 2,
+            "{name}: later carrier content is projected: {units}"
+        );
         drop(conn);
         // Cost: the manifest set is parsed once per manifest, never once per
         // carrier; the two carriers hold exactly two manifests.
@@ -263,7 +291,12 @@ fn archive_lost_rows_are_rebuilt_from_the_frozen_evidence() {
         "proj/a.jsonl",
         &[
             claude_line("u1", "2026-10-25T13:25:00Z", "user", "lost need needle"),
-            claude_line("a1", "2026-10-25T13:26:00Z", "assistant", "lost needle answer"),
+            claude_line(
+                "a1",
+                "2026-10-25T13:26:00Z",
+                "assistant",
+                "lost needle answer",
+            ),
         ],
     );
     setup.round();
@@ -292,7 +325,10 @@ fn archive_lost_rows_are_rebuilt_from_the_frozen_evidence() {
     }
     let reports = setup.round();
     assert!(
-        reports[0]["detail"]["archive"]["added"].as_u64().unwrap_or(0) >= 1,
+        reports[0]["detail"]["archive"]["added"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
         "lost rows are rebuilt: {reports:?}"
     );
     // Cost: rebuilding lost rows re-reads the carrier exactly once, and the

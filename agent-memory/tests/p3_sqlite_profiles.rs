@@ -216,9 +216,10 @@ fn json_value(value: ValueRef<'_>) -> Value {
 
 /// Every live row of `table` as canonical JSON strings (order-independent).
 fn live_rows(db: &Path, table: &str) -> Vec<String> {
-    let conn =
-        Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-    let mut statement = conn.prepare(&format!("SELECT * FROM \"{}\"", table)).unwrap();
+    let conn = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let mut statement = conn
+        .prepare(&format!("SELECT * FROM \"{}\"", table))
+        .unwrap();
     let names: Vec<String> = statement
         .column_names()
         .into_iter()
@@ -246,7 +247,12 @@ fn replay_rows(replay: &SqliteReplay, table: &str) -> Vec<String> {
     out
 }
 
-fn assert_replay_matches_source(archive: &Archive, source: &str, db: &Path, profile: &SqliteCaptureProfile) {
+fn assert_replay_matches_source(
+    archive: &Archive,
+    source: &str,
+    db: &Path,
+    profile: &SqliteCaptureProfile,
+) {
     let replay = replay_sqlite(archive, source, None, DOMAIN).unwrap();
     for table in profile.tables {
         assert_eq!(
@@ -293,7 +299,9 @@ fn assert_sentinel_absent(archive: &Archive, sentinel: &str) {
 }
 
 fn windower_contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.windows(needle.len()).any(|window| window == needle)
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
 }
 
 fn baseline_projection(archive: &Archive) -> SqliteBaseline {
@@ -398,7 +406,8 @@ fn hermes_profile_baseline_delta_and_credential_sentinel() {
             [],
         )
         .unwrap();
-        conn.execute("DELETE FROM messages WHERE id = 1", []).unwrap();
+        conn.execute("DELETE FROM messages WHERE id = 1", [])
+            .unwrap();
     }
     let report = capture(&archive, &db, &HERMES_PROFILE, CaptureOptions::default());
     assert!(report.ok, "{report:?}");
@@ -491,14 +500,16 @@ fn mcode_profile_session_since_baseline_and_credential_sentinel() {
     assert!(rows["local_runtime_sessions"]
         .values()
         .all(|row| row["session_id"] == json!("mvs_a")));
-    assert_eq!(rows["local_runtime_message_rows"].len(), 2 + MCODE_FILLER_ROWS);
+    assert_eq!(
+        rows["local_runtime_message_rows"].len(),
+        2 + MCODE_FILLER_ROWS
+    );
     assert_eq!(rows["local_runtime_messages"].len(), 0);
     // Excluded tables are facts only — including the credential sentinel.
     assert!(info
         .excluded_tables
         .iter()
-        .any(|fact| fact.table == "local_runtime_message_row_migrations"
-            && fact.row_count == 1));
+        .any(|fact| fact.table == "local_runtime_message_row_migrations" && fact.row_count == 1));
     assert!(info
         .excluded_tables
         .iter()
@@ -549,16 +560,14 @@ fn mcode_profile_watermark_delta_insert_update_delete_and_replay() {
         )
         .unwrap();
         // Delete: the newest row (rowid keys must not be reused by this test).
-        conn.execute("DELETE FROM local_runtime_message_rows WHERE id = 3", []).unwrap();
+        conn.execute("DELETE FROM local_runtime_message_rows WHERE id = 3", [])
+            .unwrap();
     }
     let report = capture(&archive, &db, &MCODE_PROFILE, CaptureOptions::default());
     assert!(report.ok, "{report:?}");
     let info = report.sqlite.as_ref().unwrap();
     assert_eq!(info.mode, "delta");
-    assert_eq!(
-        info.rows_inserted, 2,
-        "session c + its row are inserts"
-    );
+    assert_eq!(info.rows_inserted, 2, "session c + its row are inserts");
     assert_eq!(info.rows_updated, 2, "session a + its bumped row");
     assert_eq!(info.rows_deleted, 1);
     assert_eq!(manifest_profile_at_seq(&archive, 2), "mcode-synthetic");
@@ -725,10 +734,7 @@ fn switching_profiles_never_diffs_across_profiles() {
     );
     // The identical evidence unit keeps its original profile id, and the
     // observation state now belongs to the new profile.
-    assert_eq!(
-        baseline_projection(&archive).profile_id,
-        "hermes-synthetic"
-    );
+    assert_eq!(baseline_projection(&archive).profile_id, "hermes-synthetic");
     assert_eq!(observation_profile_id(&archive), "hermes-synthetic-v2");
 
     // The next run under the new profile diffs normally.

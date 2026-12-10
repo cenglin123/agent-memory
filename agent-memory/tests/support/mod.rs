@@ -108,7 +108,11 @@ impl TestEnv {
             }
         }
         let temp = base.to_string_lossy().to_string();
-        let drive = temp.chars().next().map(|ch| ch.to_string()).unwrap_or_default();
+        let drive = temp
+            .chars()
+            .next()
+            .map(|ch| ch.to_string())
+            .unwrap_or_default();
         for key in REDIRECTED_ENV {
             let value = match key {
                 "HOMEDRIVE" => format!("{drive}:"),
@@ -345,7 +349,11 @@ pub fn build_v1(env: &TestEnv) -> V1Fixture {
                 }
             }),
         ),
-        ("p-tool-default", 12, json!({"type": "tool", "tool": "read"})),
+        (
+            "p-tool-default",
+            12,
+            json!({"type": "tool", "tool": "read"}),
+        ),
         ("p-empty-text", 13, json!({"type": "text", "text": ""})),
         (
             "p-crlf",
@@ -377,24 +385,24 @@ pub fn build_v1(env: &TestEnv) -> V1Fixture {
             19,
             json!({"type": "text", "text": format!("{NEEDLE} user-origin"), "origin": "user"}),
         ),
-        ("p-snapshot", 20, json!({"type": "snapshot", "text": NEEDLE})),
+        (
+            "p-snapshot",
+            20,
+            json!({"type": "snapshot", "text": NEEDLE}),
+        ),
         ("p-patch", 21, json!({"type": "patch", "text": NEEDLE})),
         ("p-file", 22, json!({"type": "file", "url": NEEDLE})),
         ("p-agent", 23, json!({"type": "agent", "name": NEEDLE})),
-        ("p-compaction", 24, json!({"type": "compaction", "text": NEEDLE})),
+        (
+            "p-compaction",
+            24,
+            json!({"type": "compaction", "text": NEEDLE}),
+        ),
         ("p-retry", 25, json!({"type": "retry", "text": NEEDLE})),
         ("p-subtask", 26, json!({"type": "subtask", "text": NEEDLE})),
         ("p-widget", 27, json!({"type": "widget", "text": NEEDLE})),
     ];
-    insert_v1(
-        &conn,
-        "s-main",
-        None,
-        "项目讨论",
-        3_000,
-        "m-main",
-        &parts,
-    );
+    insert_v1(&conn, "s-main", None, "项目讨论", 3_000, "m-main", &parts);
 
     insert_v1(
         &conn,
@@ -468,7 +476,12 @@ pub fn build_v1_damaged(env: &TestEnv) -> V1Fixture {
 /// cases. Every part is ~160 bytes so budgets stay predictable.
 /// `parts_per_session` text parts per session, each with a ~350-byte JSON body
 /// (`data` column), used for pagination/budget/scale cases.
-pub fn build_v1_hits(env: &TestEnv, name: &str, sessions: usize, parts_per_session: usize) -> V1Fixture {
+pub fn build_v1_hits(
+    env: &TestEnv,
+    name: &str,
+    sessions: usize,
+    parts_per_session: usize,
+) -> V1Fixture {
     let root = env.root(name);
     let db = root.join("opencode.db");
     let conn = Connection::open(&db).unwrap();
@@ -511,9 +524,11 @@ pub fn build_v1_hits(env: &TestEnv, name: &str, sessions: usize, parts_per_sessi
 /// self-consistent instead of hard-coding an unverified size).
 pub fn v1_data_bytes(db: &Path) -> u64 {
     let conn = Connection::open(db).unwrap();
-    conn.query_row("SELECT COALESCE(SUM(LENGTH(data)), 0) FROM part", [], |row| {
-        row.get::<_, i64>(0)
-    })
+    conn.query_row(
+        "SELECT COALESCE(SUM(LENGTH(data)), 0) FROM part",
+        [],
+        |row| row.get::<_, i64>(0),
+    )
     .unwrap() as u64
 }
 
@@ -965,9 +980,7 @@ pub fn build_state_db(path: &Path, rows: &[(&str, &str, &str)]) {
 pub fn build_session_index(path: &Path, entries: &[(&str, &str)]) {
     let mut text = String::new();
     for (id, title) in entries {
-        text.push_str(
-            &json!({"id": id, "thread_name": title}).to_string(),
-        );
+        text.push_str(&json!({"id": id, "thread_name": title}).to_string());
         text.push('\n');
     }
     std::fs::write(path, text).expect("session index");
@@ -986,8 +999,7 @@ pub fn read_object_file(root: &Path, sha: &str) -> (PathBuf, Vec<u8>) {
     let zstd_path = dir.join(format!("{sha}.zst"));
     if zstd_path.exists() {
         let compressed = std::fs::read(&zstd_path).expect("read zstd object");
-        let decoded = zstd::stream::decode_all(compressed.as_slice())
-            .expect("decode zstd object");
+        let decoded = zstd::stream::decode_all(compressed.as_slice()).expect("decode zstd object");
         (zstd_path, decoded)
     } else {
         let plain_path = dir.join(sha);

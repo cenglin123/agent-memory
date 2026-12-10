@@ -1,40 +1,62 @@
 --- a/agent-memory/src/recall/fulltext/build.rs
 +++ b/agent-memory/src/recall/fulltext/build.rs
-@@ -1894,31 +1894,12 @@
+@@ -4689,52 +4689,18 @@ fn decide_jsonl(
          return CarrierPlan::Rescan("file_identity_changed");
      }
      if size == entry.size {
--        if mtime_ns == entry.mtime_ns {
+-        if mtime_ns == entry.mtime_ns && !change_time_moved(entry.change_time_ns, change_time_ns) {
 -            return CarrierPlan::Unchanged {
 -                fill: entry_needs_fill(
 -                    &entry.head_probe,
 -                    &entry.anchor_probe,
 -                    &entry.file_identity,
 -                    identity,
+-                    entry.change_time_ns,
+-                    change_time_ns,
 -                ),
 -            };
 -        }
--        // Same size, new timestamp: only the probes separate "touched" from
--        // "rewritten in place".
--        return match compare_probes(path, &entry.head_probe, &entry.anchor_probe, entry.offset) {
--            // A round that stopped at a half-written final line left
--            // `offset < size`. Those bytes are outside every probe window, so a
--            // later round that finds them completed has to read them back: from
--            // the committed offset, i.e. the tail only.
--            Probes::Match if entry.offset < size => CarrierPlan::CompleteTail {
--                offset: entry.offset,
--                lines: entry.lines,
--            },
--            Probes::Match => CarrierPlan::MtimeOnly,
--            Probes::Mismatch => CarrierPlan::Rescan("probe_mismatch"),
--            Probes::Absent => CarrierPlan::Rescan("same_size_mtime_changed"),
--        };
+-        // Same size, new timestamp or NTFS change time: only the probes
+-        // separate "touched" from "rewritten in place". The probes never see
+-        // the middle of the file (`W1-F2`), so a same-length verdict also
+-        // needs the stored full-file digest to match — a missing or differing
+-        // digest is a rescan, and the rescan stores a fresh digest.
+-        return match compare_probes(
 +        // Mutation (implementation-004a): any same-size file is judged unchanged,
 +        // even when its mtime moved, a probe window was rewritten in place, or a
 +        // half-written tail was completed. The historical blind spot, widened
 +        // back to every equal-length write.
-+        let _ = compare_probes(path, &entry.head_probe, &entry.anchor_probe, entry.offset);
++        let _ = compare_probes(
+             path,
+             &entry.head_probe,
+             &entry.anchor_probe,
+             entry.offset,
+             opened.as_mut().map(|file| &mut **file),
+-        ) {
+-            // A round that stopped at a half-written final line left
+-            // `offset < size`: verify the committed prefix `0..entry.offset`
+-            // digest before taking `CompleteTail` so a middle-file edit can
+-            // never survive (`W1-F2`).
+-            Probes::Match if entry.offset < size => {
+-                match prefix_digest_matches(&entry.full_sha256, path, entry.offset) {
+-                    FullDigestState::Verified => CarrierPlan::CompleteTail {
+-                        offset: entry.offset,
+-                        lines: entry.lines,
+-                    },
+-                    FullDigestState::Mismatch => CarrierPlan::Rescan("full_digest_mismatch"),
+-                    FullDigestState::Missing => CarrierPlan::Rescan("same_size_mtime_changed"),
+-                }
+-            }
+-            Probes::Match => match full_digest_matches(&entry.full_sha256, path) {
+-                FullDigestState::Verified => CarrierPlan::MtimeOnly,
+-                FullDigestState::Mismatch => CarrierPlan::Rescan("full_digest_mismatch"),
+-                FullDigestState::Missing => CarrierPlan::Rescan("same_size_mtime_changed"),
+-            },
+-            Probes::Mismatch => CarrierPlan::Rescan("probe_mismatch"),
+-            Probes::Absent => CarrierPlan::Rescan("same_size_mtime_changed"),
+-        };
++        );
 +        return CarrierPlan::Unchanged { fill: false };
      }
-     // The file grew. A backwards timestamp still means "appended bytes are not
-     // proven" (restored copy, clock skew, prefix rewrite): that branch is kept.
+     // A compressed carrier never appends: Codex decompresses to `.jsonl` first,
+     // and then `dedupe_siblings` hands over the plain file (a different file

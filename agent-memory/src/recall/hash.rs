@@ -16,13 +16,34 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     to_hex(&hasher.finalize())
 }
 
+/// Lowercase hex digits, indexed by nibble. A lookup write into a stack buffer
+/// renders a 32-byte digest without the per-byte formatting machinery of
+/// `write!(out, "{byte:02x}")`; the output is byte-for-byte identical.
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
 fn to_hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
+    let mut buffer = [0u8; 64];
+    let mut filled = 0usize;
     for byte in bytes {
-        use std::fmt::Write;
-        let _ = write!(out, "{byte:02x}");
+        let (high, low) = (byte >> 4, byte & 0x0f);
+        if filled + 2 > buffer.len() {
+            out.push_str(std::str::from_utf8(&buffer[..filled]).expect("ascii hex"));
+            filled = 0;
+        }
+        buffer[filled] = HEX[high as usize];
+        buffer[filled + 1] = HEX[low as usize];
+        filled += 2;
     }
+    out.push_str(std::str::from_utf8(&buffer[..filled]).expect("ascii hex"));
     out
+}
+
+/// Lowercase hex rendering of `bytes` through the shared lookup table. Used by
+/// the vector cache for its stored row hashes; identical output to
+/// `format!("{byte:02x}")` per byte.
+pub fn hex_lookup(bytes: &[u8]) -> String {
+    to_hex(bytes)
 }
 
 /// Normalize a configured root string for hashing and runtime comparison.
@@ -184,9 +205,17 @@ mod tests {
     fn range_sha_matches_slice_bytes() {
         let bytes = b"hello world";
         let range = TextRange::from_span(bytes, 6, 11);
+        assert_eq!(range_sha256(bytes, &range).unwrap(), sha256_hex(b"world"));
+    }
+
+    #[test]
+    fn hex_lookup_matches_format_for_all_256_bytes() {
+        let all: Vec<u8> = (0u8..=255u8).collect();
+        let expected: String = all.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex_lookup(&all), expected);
         assert_eq!(
-            range_sha256(bytes, &range).unwrap(),
-            sha256_hex(b"world")
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
     }
 }

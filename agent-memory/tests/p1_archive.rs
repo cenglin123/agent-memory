@@ -53,13 +53,21 @@ fn capture_recapture_idempotent_and_unknown_fields_readable() {
     assert_eq!(r1.objects_new, 1);
     assert_eq!(r1.records_new, 3);
     assert_eq!(r1.records_deduped, 0);
-    assert!(r1.parse.error.is_none(), "parse probe: {:?}", r1.parse.error);
+    assert!(
+        r1.parse.error.is_none(),
+        "parse probe: {:?}",
+        r1.parse.error
+    );
 
     let r2 = capture_source(&archive, &src, "codex", DOMAIN, None).unwrap();
     assert_eq!(r2.status, "skipped_unchanged");
     assert_eq!(r2.objects_new, 0);
     assert_eq!(r2.records_new, 0);
-    assert_eq!(archive.manifests().unwrap().len(), 1, "no duplicate manifest");
+    assert_eq!(
+        archive.manifests().unwrap().len(),
+        1,
+        "no duplicate manifest"
+    );
     assert_eq!(archive.reconcile(&[]).unwrap().objects_on_disk, 1);
 
     // The record carrying the unknown field is readable byte-exact.
@@ -70,7 +78,9 @@ fn capture_recapture_idempotent_and_unknown_fields_readable() {
     let back = handle.read_record(&sha).unwrap();
     assert_eq!(&back, unknown_line);
     assert!(
-        String::from_utf8(back).unwrap().contains("\"x_future_field\""),
+        String::from_utf8(back)
+            .unwrap()
+            .contains("\"x_future_field\""),
         "unknown field must survive in the raw record bytes"
     );
 
@@ -135,7 +145,13 @@ fn crash_before_manifest_commit_recovers_and_reports_orphans() {
     let crashed_sha = hex_sha256(&std::fs::read(&src).unwrap());
 
     let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = capture_source(&archive, &src, "codex", DOMAIN, Some(Failpoint::BeforeManifestCommit));
+        let _ = capture_source(
+            &archive,
+            &src,
+            "codex",
+            DOMAIN,
+            Some(Failpoint::BeforeManifestCommit),
+        );
     }));
     assert!(crashed.is_err(), "failpoint must fire");
 
@@ -254,13 +270,23 @@ fn readback_is_fail_closed_on_missing_or_foreign_access_mapping() {
     let unmapped_path = temp
         .path()
         .join("archive/manifests/99999999-cap-tampered-unmapped.json");
-    std::fs::write(&unmapped_path, serde_json::to_string_pretty(&unmapped).unwrap()).unwrap();
-    let err = archive.reader("alpha").read_object(&object_sha).unwrap_err();
+    std::fs::write(
+        &unmapped_path,
+        serde_json::to_string_pretty(&unmapped).unwrap(),
+    )
+    .unwrap();
+    let err = archive
+        .reader("alpha")
+        .read_object(&object_sha)
+        .unwrap_err();
     assert!(matches!(err, ArchiveError::AccessDenied(_)), "got {err:?}");
 
     // Orphan object (on disk, never referenced) denies every domain.
     let (orphan_sha, _, _) = archive.put_object(b"orphan bytes").unwrap();
-    let err = archive.reader("alpha").read_object(&orphan_sha).unwrap_err();
+    let err = archive
+        .reader("alpha")
+        .read_object(&orphan_sha)
+        .unwrap_err();
     assert!(matches!(err, ArchiveError::AccessDenied(_)), "got {err:?}");
 }
 
@@ -279,10 +305,18 @@ fn status_tracks_counters_and_failures_are_explicit() {
     assert!(!r.ok);
     assert_eq!(r.status, "failed");
     let state = archive.load_sources().unwrap();
-    let failed_entry = state.sources.values().find(|s| s.status == "failed").unwrap();
+    let failed_entry = state
+        .sources
+        .values()
+        .find(|s| s.status == "failed")
+        .unwrap();
     assert!(failed_entry.last_error.is_some());
     assert_eq!(failed_entry.captured, 0);
-    assert_eq!(archive.manifests().unwrap().len(), 0, "no fake empty history");
+    assert_eq!(
+        archive.manifests().unwrap().len(),
+        0,
+        "no fake empty history"
+    );
 
     // Successful capture: counters reflect discovered == captured.
     let r = capture_source(&archive, &src, "codex", DOMAIN, None).unwrap();
@@ -340,7 +374,11 @@ fn cli_json_contract_and_exit_codes() {
     assert_eq!(v["status"], "captured");
     let sha = v["sha256"].as_str().unwrap().to_string();
 
-    let out = cli().args(["status", "--root"]).arg(&root).output().unwrap();
+    let out = cli()
+        .args(["status", "--root"])
+        .arg(&root)
+        .output()
+        .unwrap();
     assert_eq!(out.status.code(), Some(0));
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["totals"]["manifests"], 1);
@@ -356,7 +394,10 @@ fn cli_json_contract_and_exit_codes() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0));
-    assert_eq!(std::fs::read(&out_file).unwrap(), std::fs::read(&src).unwrap());
+    assert_eq!(
+        std::fs::read(&out_file).unwrap(),
+        std::fs::read(&src).unwrap()
+    );
 
     // wrong domain -> exit 5
     let out = cli()

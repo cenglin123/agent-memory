@@ -330,15 +330,24 @@ impl RetrievalEvent {
         map.insert("ts", Value::String(self.ts.clone()));
         map.insert(
             "source_id",
-            self.source_id.clone().map(Value::String).unwrap_or(Value::Null),
+            self.source_id
+                .clone()
+                .map(Value::String)
+                .unwrap_or(Value::Null),
         );
         map.insert(
             "session_id",
-            self.session_id.clone().map(Value::String).unwrap_or(Value::Null),
+            self.session_id
+                .clone()
+                .map(Value::String)
+                .unwrap_or(Value::Null),
         );
         map.insert(
             "task_id",
-            self.task_id.clone().map(Value::String).unwrap_or(Value::Null),
+            self.task_id
+                .clone()
+                .map(Value::String)
+                .unwrap_or(Value::Null),
         );
         map.insert(
             "evidence",
@@ -354,7 +363,10 @@ impl RetrievalEvent {
         );
         map.insert(
             "expires_at",
-            self.expires_at.clone().map(Value::String).unwrap_or(Value::Null),
+            self.expires_at
+                .clone()
+                .map(Value::String)
+                .unwrap_or(Value::Null),
         );
         let canonical = serde_json::to_string(&map).expect("canonical event JSON");
         sha256_hex(canonical.as_bytes())
@@ -527,12 +539,14 @@ impl EventsResponse {
         let message = message.into();
         let mut response = EventsResponse::failure(EVENTS_STORAGE_ERROR_CODE, message.clone());
         response.location = path.map(|value| value.to_string());
-        response.error = Some(EventError {
-            path: "storage".to_string(),
-            reason: reason.to_string(),
-            message,
-        }
-        .view());
+        response.error = Some(
+            EventError {
+                path: "storage".to_string(),
+                reason: reason.to_string(),
+                message,
+            }
+            .view(),
+        );
         response
     }
 }
@@ -603,8 +617,7 @@ pub fn record_event(config: Option<&TelemetryConfig>, request: &Value) -> (Event
 
     // External anchor: never trust the caller's claim (§3.4).
     if let Some(error) = event.anchor_error() {
-        let mut response =
-            EventsResponse::failure(EVIDENCE_UNVERIFIED_CODE, error.message.clone());
+        let mut response = EventsResponse::failure(EVIDENCE_UNVERIFIED_CODE, error.message.clone());
         response.location = Some(path_text.clone());
         response.error = Some(error.view());
         return (response, EVENTS_EXIT_USAGE);
@@ -730,10 +743,18 @@ pub fn export_events(
     include_query: bool,
 ) -> (EventsResponse, Vec<String>, u8) {
     let Some(config) = config else {
-        return (EventsResponse::disabled(), Vec::new(), EVENTS_EXIT_UNAVAILABLE);
+        return (
+            EventsResponse::disabled(),
+            Vec::new(),
+            EVENTS_EXIT_UNAVAILABLE,
+        );
     };
     if !config.enabled {
-        return (EventsResponse::disabled(), Vec::new(), EVENTS_EXIT_UNAVAILABLE);
+        return (
+            EventsResponse::disabled(),
+            Vec::new(),
+            EVENTS_EXIT_UNAVAILABLE,
+        );
     }
     let Some(path_text) = config.path.clone() else {
         return (
@@ -862,10 +883,15 @@ pub fn prune_events(config: Option<&TelemetryConfig>) -> (EventsResponse, u8) {
             )
             .map_err(StorageFailure::sqlite)? as u64;
         let deleted = tx
-            .execute("DELETE FROM retrieval_events WHERE ts < ?1", params![cutoff])
+            .execute(
+                "DELETE FROM retrieval_events WHERE ts < ?1",
+                params![cutoff],
+            )
             .map_err(StorageFailure::sqlite)? as u64;
         let remaining: i64 = tx
-            .query_row("SELECT COUNT(*) FROM retrieval_events", [], |row| row.get(0))
+            .query_row("SELECT COUNT(*) FROM retrieval_events", [], |row| {
+                row.get(0)
+            })
             .map_err(StorageFailure::sqlite)?;
         let preserved: i64 = tx
             .query_row("SELECT COUNT(*) FROM retrieval_event_counts", [], |row| {
@@ -873,7 +899,12 @@ pub fn prune_events(config: Option<&TelemetryConfig>) -> (EventsResponse, u8) {
             })
             .map_err(StorageFailure::sqlite)?;
         tx.commit().map_err(StorageFailure::sqlite)?;
-        Ok((blanked, deleted, remaining.max(0) as u64, preserved.max(0) as u64))
+        Ok((
+            blanked,
+            deleted,
+            remaining.max(0) as u64,
+            preserved.max(0) as u64,
+        ))
     })();
 
     match outcome {
@@ -1236,9 +1267,22 @@ fn read_event_lines(
 
     let mut lines = Vec::new();
     for row in rows {
-        let (seq, kind, hit_id, ts, source_id, session_id, task_id, evidence, actor, query, expires_at, idempotency_key) =
-            row.map_err(StorageFailure::sqlite)?;
-        let evidence = serde_json::from_str::<Value>(&evidence).unwrap_or_else(|_| Value::Array(Vec::new()));
+        let (
+            seq,
+            kind,
+            hit_id,
+            ts,
+            source_id,
+            session_id,
+            task_id,
+            evidence,
+            actor,
+            query,
+            expires_at,
+            idempotency_key,
+        ) = row.map_err(StorageFailure::sqlite)?;
+        let evidence =
+            serde_json::from_str::<Value>(&evidence).unwrap_or_else(|_| Value::Array(Vec::new()));
         let mut line = Map::new();
         line.insert("seq".to_string(), Value::Number(seq.into()));
         line.insert("kind".to_string(), Value::String(kind));
@@ -1297,7 +1341,9 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     if haystack.len() < needle.len() {
         return false;
     }
-    haystack.windows(needle.len()).any(|window| window == needle)
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
 }
 
 fn required_string(map: &Map<String, Value>, key: &str) -> Result<String, EventError> {
@@ -1357,7 +1403,8 @@ pub fn is_rfc3339_utc(value: &str) -> bool {
     if !digits_ok {
         return false;
     }
-    let number = |start: usize, end: usize| -> u32 { value[start..end].parse::<u32>().unwrap_or(0) };
+    let number =
+        |start: usize, end: usize| -> u32 { value[start..end].parse::<u32>().unwrap_or(0) };
     let month = number(5, 7);
     let day = number(8, 10);
     let hour = number(11, 13);
@@ -1484,7 +1531,10 @@ mod tests {
 
         event = base("read");
         event.as_object_mut().unwrap().remove("hit_id");
-        assert_eq!(RetrievalEvent::parse(&event).unwrap_err().reason, "missing_key");
+        assert_eq!(
+            RetrievalEvent::parse(&event).unwrap_err().reason,
+            "missing_key"
+        );
     }
 
     #[test]
@@ -1544,10 +1594,7 @@ mod tests {
 
         let conn = Connection::open(&path).unwrap();
         let error = conn
-            .execute(
-                "UPDATE retrieval_events SET kind = 'applied'",
-                [],
-            )
+            .execute("UPDATE retrieval_events SET kind = 'applied'", [])
             .unwrap_err();
         assert!(
             error.to_string().contains("append-only"),

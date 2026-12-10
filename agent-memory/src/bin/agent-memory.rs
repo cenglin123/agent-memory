@@ -56,6 +56,13 @@ use agent_memory::report::ReportConfig;
 use agent_memory::scrub;
 use serde::Serialize;
 
+// V-12 / BLD-02: the CLI binary is the only place the global allocator is
+// declared, so the `agent_memory` library stays linkable by any host binary
+// without an allocator symbol clash. `mimalloc` is gated on the release build's
+// `/Brepro` dual-build reproducibility, static CRT and zero-GUI-DLL checks.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const EX_USAGE: u8 = 2;
 const EX_IO: u8 = 3;
 const EX_LOCK: u8 = 4;
@@ -138,6 +145,8 @@ fn usage_text() -> String {
          [--hook-session-start [--brief [--log <file>] [--host <claude_code|opencode|codex|dsh|workbuddy|kimi_code|pi|hermes>]] [--now <rfc3339>] [--utc-offset <±HH:MM>]]\n       \
          agent-memory index --config <file> [--source <id>] [--rebuild] [--background]\n       \
          agent-memory index-digest --config <file> [--source <id>] [--json]\n       \
+         agent-memory index-health --config <file> [--source <id>] [--json] \
+         [--threshold-hours <n>] [--check-integrity]\n       \
          agent-memory events <record|prune|stats|export> --config <file> \
          [--event <json|@file>] [--hit-id <id>] [--include-query]\n       \
          agent-memory learning <init|ingest|show|list|dedup|reuse|validate> \
@@ -286,11 +295,24 @@ fn strip_bom(text: String) -> String {
 }
 
 fn print_json(value: &impl Serialize) {
-    let value = with_background(serde_json::to_value(value).unwrap_or(serde_json::Value::Null));
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&value).expect("serialize report")
-    );
+    use std::io::Write as _;
+    let stdout = std::io::stdout();
+    let mut out = std::io::BufWriter::new(stdout.lock());
+    if let Some(report) = cost::background_report() {
+        let mut value = serde_json::to_value(value).unwrap_or(serde_json::Value::Null);
+        if let serde_json::Value::Object(map) = &mut value {
+            if let Ok(block) = serde_json::to_value(&report) {
+                map.insert("background".to_string(), block);
+            }
+        }
+        serde_json::to_writer_pretty(&mut out, &value).expect("serialize report");
+    } else {
+        // No DOM round trip: the same `serde_json` pretty writer and
+        // `preserve_order` field order, straight from the report value.
+        serde_json::to_writer_pretty(&mut out, value).expect("serialize report");
+    }
+    out.write_all(b"\n").expect("write report");
+    out.flush().expect("flush report");
 }
 
 fn err_code(e: &ArchiveError) -> u8 {
@@ -1031,7 +1053,17 @@ fn run_learning_inner(args: &[String]) -> Result<u8, LearningError> {
                 LearningError::state(format!("review package cannot be serialized: {error}"))
             })?;
             bytes.push(b'\n');
-            std::fs::write(&path, bytes).map_err(|error| LearningError::io(&path, error))?;
+            // Atomic replace: a reader that opens `--out` mid-export must see
+            // either the previous package or the new one, never a partial one.
+            agent_memory::grounding::write_atomic(&path, &bytes).map_err(|error| {
+                LearningError::io(
+                    &path,
+                    std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        format!("{}: {}", error.code, error.message),
+                    ),
+                )
+            })?;
             Ok(0)
         }
         "show" => {
@@ -2158,11 +2190,14 @@ fn run(args: &[String]) -> CliResult<u8> {
                 })
                 .unwrap_or(agent_memory::eval_pause::PauseState::Absent);
             let mut warnings: Vec<&str> = Vec::new();
-            if matches!(
-                pause_state,
-                agent_memory::eval_pause::PauseState::Stale { .. }
-            ) {
-                warnings.push("stale_eval_pause");
+            match &pause_state {
+                agent_memory::eval_pause::PauseState::Stale { .. } => {
+                    warnings.push("stale_eval_pause");
+                }
+                agent_memory::eval_pause::PauseState::Unreadable { .. } => {
+                    warnings.push("eval_pause_unreadable");
+                }
+                _ => {}
             }
             let pause_report =
                 agent_memory::eval_pause::report(pause_root.as_deref(), &pause_state);
@@ -2345,9 +2380,13 @@ fn run(args: &[String]) -> CliResult<u8> {
         "index-health" => {
             // Read-only freshness report. Recomputes source-side evidence on
             // demand (never trusts the build snapshot) and never writes.
+            // `--check-integrity` additionally runs a read-only
+            // `PRAGMA quick_check` over the selected index (FTS5 included);
+            // every indexable source kind is covered.
             let config_path = required_opt(args, "--config")?;
             let source_id = opt_value(args, "--source")?;
             let as_json = args.iter().any(|arg| arg == "--json");
+            let check_integrity = args.iter().any(|arg| arg == "--check-integrity");
             let mut config = load_config(Path::new(&config_path))
                 .map_err(|error| (EX_USAGE, error.to_string()))?;
             if let Some(hours) = opt_value(args, "--threshold-hours")? {
@@ -2382,16 +2421,45 @@ fn run(args: &[String]) -> CliResult<u8> {
                             agent_memory::recall::config::SourceKind::Opencode
                         )
                     })
-                    .ok_or_else(|| (EX_USAGE, "no opencode source is configured".to_string()))?,
+                    .or_else(|| {
+                        config
+                            .sources
+                            .iter()
+                            .find(|source| source.kind.is_indexable())
+                    })
+                    .filter(|source| source.kind.is_indexable())
+                    .ok_or_else(|| (EX_USAGE, "no indexable source is configured".to_string()))?,
             };
-            let path = agent_memory::recall::fulltext::index_path(&cache_root, &source.source_id);
-            let (status, code, value) =
-                agent_memory::recall::fulltext::freshness::health_report_with_path(
+            let (status, code, value) = match agent_memory::recall::fulltext::resolve_active_index(
+                &cache_root,
+                &source.source_id,
+            ) {
+                Ok(path) => agent_memory::recall::fulltext::freshness::health_report_options(
                     &config,
                     source,
                     &path,
                     Some(Path::new(&config_path)),
-                );
+                    check_integrity,
+                ),
+                Err(reason) => {
+                    let mut out = serde_json::Map::new();
+                    out.insert("source_id".into(), serde_json::json!(source.source_id));
+                    out.insert(
+                        "source_kind".into(),
+                        serde_json::json!(source.kind.as_str()),
+                    );
+                    if let Some(src_reason) = &source.reason {
+                        out.insert("reason".into(), serde_json::json!(src_reason));
+                    }
+                    out.insert("status".into(), serde_json::json!("index_unreadable"));
+                    out.insert("error".into(), serde_json::json!(reason));
+                    (
+                        "index_unreadable".to_string(),
+                        3u8,
+                        serde_json::Value::Object(out),
+                    )
+                }
+            };
             if as_json {
                 print_json(&value);
             } else {

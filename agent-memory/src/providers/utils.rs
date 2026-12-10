@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
@@ -122,18 +122,34 @@ pub fn read_head_tail_lines(
     let reader = BufReader::new(file);
     let head: Vec<String> = reader.lines().take(head_n).map_while(Result::ok).collect();
 
-    // Seek to last ~16 KB for tail lines
+    // Seek to last ~16 KB for tail lines. The seek lands at an arbitrary byte
+    // offset: it can cut the first line in the middle — including in the
+    // middle of a multi-byte UTF-8 character (a Chinese JSONL line is 3 bytes
+    // per code point). Skip forward to the first newline *by raw bytes* and
+    // only then decode, so a partial first line can neither fail the decode
+    // (which silently truncated the whole tail to zero lines) nor leak
+    // replacement characters into the first complete line.
     let seek_pos = file_len.saturating_sub(16_384);
     let mut file2 = File::open(path)?;
     file2.seek(SeekFrom::Start(seek_pos))?;
-    let tail_reader = BufReader::new(file2);
-    let all_tail: Vec<String> = tail_reader.lines().map_while(Result::ok).collect();
+    let mut raw_tail = Vec::new();
+    file2.read_to_end(&mut raw_tail)?;
+    let complete_lines: &[u8] = if seek_pos > 0 {
+        match raw_tail.iter().position(|&byte| byte == b'\n') {
+            Some(pos) => &raw_tail[pos + 1..],
+            // No newline in the window: no complete line to report.
+            None => &[],
+        }
+    } else {
+        &raw_tail[..]
+    };
+    let all_tail: Vec<String> = String::from_utf8_lossy(complete_lines)
+        .lines()
+        .map(str::to_string)
+        .collect();
 
-    // Skip first partial line if we seeked into the middle of a line
-    let skip_first = if seek_pos > 0 { 1 } else { 0 };
-    let usable: Vec<String> = all_tail.into_iter().skip(skip_first).collect();
-    let skip = usable.len().saturating_sub(tail_n);
-    let tail = usable.into_iter().skip(skip).collect();
+    let skip = all_tail.len().saturating_sub(tail_n);
+    let tail = all_tail.into_iter().skip(skip).collect();
 
     Ok((head, tail))
 }
@@ -517,5 +533,69 @@ mod tests {
             extract_text(&json!([{ "type": "toolCall", "name": "read" }])),
             "[Tool: read]"
         );
+    }
+
+    /// 尾部窗口的 seek 落在 3 字节中文字符中间时：先按原始字节跳到第一个
+    /// `\n`，再对完整行做 UTF-8 解码。旧实现按行解码，残缺首行解码失败会
+    /// 把整个尾部静默清空（中文 JSONL 高概率返回 0 行）。
+    #[test]
+    fn read_head_tail_lines_handles_a_seek_that_splits_a_chinese_character() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("zh.jsonl");
+        // 9000 字节 ASCII 首行；之后是 18000 字节的中文行——文件总长超过
+        // 16 KB，尾部分支一定会走到。
+        let head_line = format!("{}{}", "a".repeat(9000), "\n");
+        let chinese_line = format!("{}{}", "汉".repeat(6000), "\n");
+        let marker_line = "最后的标记行\n";
+        let content = format!("{head_line}{chinese_line}{marker_line}");
+        std::fs::write(&path, &content).unwrap();
+
+        // 构造自检：seek 偏移确实落在「汉」三字节的中间（不是边界上）。
+        let file_len = std::fs::metadata(&path).unwrap().len();
+        assert!(file_len >= 16_384, "fixture must take the tail branch");
+        let seek_pos = file_len - 16_384;
+        let chinese_start = head_line.len() as u64;
+        let offset_in_line = (seek_pos - chinese_start) as usize;
+        assert_eq!(
+            offset_in_line % 3,
+            1,
+            "seek must split a 3-byte character mid-way"
+        );
+
+        let (head, tail) = read_head_tail_lines(&path, 1, 5).expect("read");
+        assert_eq!(head, ["a".repeat(9000)]);
+        // 残缺首行被整行丢弃；其后的完整行全部保留——不再是 0 行。
+        assert!(
+            tail.contains(&"最后的标记行".to_string()),
+            "tail = {tail:?}"
+        );
+        assert!(!tail.is_empty(), "the tail must not be silently truncated");
+    }
+
+    /// 窗口内没有任何换行（单行超过 16 KB）：没有完整行，尾部为空，但不得
+    /// 报错或 panic。
+    #[test]
+    fn read_head_tail_lines_with_no_newline_in_the_window_returns_no_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("one-line.jsonl");
+        let long_line = format!("{}{}", "x".repeat(20_000), "\n");
+        std::fs::write(&path, &long_line).unwrap();
+        let (head, tail) = read_head_tail_lines(&path, 3, 3).expect("read");
+        assert_eq!(head.len(), 1);
+        assert!(
+            tail.is_empty(),
+            "no complete line exists in the window: {tail:?}"
+        );
+    }
+
+    /// ASCII 首行被 seek 截断的老行为保持不变：残缺首行被丢弃，其余行完整。
+    #[test]
+    fn read_head_tail_lines_still_drops_an_ascii_partial_first_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ascii.jsonl");
+        let content = format!("{}\n{}\n{}\n", "line-0", "x".repeat(17_000), "line-2-tail");
+        std::fs::write(&path, &content).unwrap();
+        let (_, tail) = read_head_tail_lines(&path, 1, 2).expect("read");
+        assert_eq!(tail, ["line-2-tail"]);
     }
 }

@@ -10,7 +10,8 @@
 
 use agent_memory::recall::config::load_config;
 use agent_memory::recall::fulltext::build::index_all;
-use agent_memory::recall::fulltext::{index_path, vectors_path};
+use agent_memory::recall::fulltext::hybrid::HYBRID_BRANCH_WINDOW;
+use agent_memory::recall::fulltext::{active_index_path, index_path, vectors_path};
 use agent_memory::recall::search::{memory_search, memory_search_with, SearchRequest};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -96,7 +97,12 @@ fn sessions(response: &Value) -> Vec<String> {
         .as_array()
         .expect("results")
         .iter()
-        .map(|hit| hit["ref"]["locator"]["session_id"].as_str().unwrap_or_default().to_string())
+        .map(|hit| {
+            hit["ref"]["locator"]["session_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        })
         .collect()
 }
 
@@ -164,7 +170,14 @@ fn add_message(db: &Path, id: &str, session: &str, seq: i64, ts: i64, kind: &str
     conn.execute(
         "INSERT INTO session_message(id, session_id, seq, type, time_created, time_updated, data) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)",
-        rusqlite::params![id, session, seq, kind, ts, serde_json::to_string(&data).unwrap()],
+        rusqlite::params![
+            id,
+            session,
+            seq,
+            kind,
+            ts,
+            serde_json::to_string(&data).unwrap()
+        ],
     )
     .unwrap();
 }
@@ -250,8 +263,24 @@ fn vectors_are_reused_incrementally_and_reembedded_on_model_change() {
     let cache = env.root(CACHE);
     let oc = opencode(&env, "oc");
     add_session(&oc.db, "s1", "conversation", None, 1_000, 9_000);
-    add_text(&oc.db, "m1", "s1", 1, 1_700_000_000_000, "user", "第一个问题");
-    add_text(&oc.db, "m2", "s1", 2, 1_700_000_001_000, "assistant", "第一个回答");
+    add_text(
+        &oc.db,
+        "m1",
+        "s1",
+        1,
+        1_700_000_000_000,
+        "user",
+        "第一个问题",
+    );
+    add_text(
+        &oc.db,
+        "m2",
+        "s1",
+        2,
+        1_700_000_001_000,
+        "assistant",
+        "第一个回答",
+    );
     add_tool_output(&oc.db, "m3", "s1", 3, 1_700_000_002_000, "tool output text");
     let config_path = env.write_json(
         "vectors-config.json",
@@ -286,7 +315,15 @@ fn vectors_are_reused_incrementally_and_reembedded_on_model_change() {
     assert_eq!(std::fs::read(&path).unwrap(), first_bytes);
 
     // One new unit: only that text is embedded.
-    add_text(&oc.db, "m4", "s1", 4, 1_700_000_003_000, "user", "第二个问题");
+    add_text(
+        &oc.db,
+        "m4",
+        "s1",
+        4,
+        1_700_000_003_000,
+        "user",
+        "第二个问题",
+    );
     let third = index_all(&config, None, false).unwrap();
     let vectors = &third[0].detail.as_ref().unwrap()["vectors"];
     assert_eq!(vectors["status"], json!("updated"), "{vectors}");
@@ -335,7 +372,11 @@ fn deleting_the_vector_cache_and_rebuilding_gives_identical_bytes() {
     let again = index_all(&config, None, false).unwrap();
     let vectors = &again[0].detail.as_ref().unwrap()["vectors"];
     assert_eq!(vectors["status"], json!("built"), "{vectors}");
-    assert_eq!(std::fs::read(&path).unwrap(), first, "rebuild must byte-match");
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        first,
+        "rebuild must byte-match"
+    );
 
     // The full-text index is rebuilt identically too.
     assert!(index_path(&cache, "oc").is_file());
@@ -369,7 +410,10 @@ fn an_unavailable_model_degrades_only_the_vector_report() {
         reason.contains("unavailable"),
         "expected an explicit unavailability reason: {reason}"
     );
-    assert!(!vectors_path(&cache, "oc").exists(), "no partial cache is written");
+    assert!(
+        !vectors_path(&cache, "oc").exists(),
+        "no partial cache is written"
+    );
 
     // The CLI still exits 0: the full-text index succeeded.
     let output = std::process::Command::new(bin())
@@ -423,8 +467,24 @@ fn the_embedding_input_carries_the_title_and_the_preceding_user_turn() {
     let oc = opencode(&env, "oc");
     add_session(&oc.db, "s1", "会话标题一", None, 1_000, 9_000);
     add_text(&oc.db, "u1", "s1", 1, 1_700_000_000_000, "user", "第一问");
-    add_text(&oc.db, "a1", "s1", 2, 1_700_000_001_000, "assistant", "第一答");
-    add_text(&oc.db, "a2", "s1", 3, 1_700_000_002_000, "assistant", "第二答");
+    add_text(
+        &oc.db,
+        "a1",
+        "s1",
+        2,
+        1_700_000_001_000,
+        "assistant",
+        "第一答",
+    );
+    add_text(
+        &oc.db,
+        "a2",
+        "s1",
+        3,
+        1_700_000_002_000,
+        "assistant",
+        "第二答",
+    );
     let config_path = env.write_json(
         "ctx-config.json",
         &v2_config(
@@ -619,7 +679,11 @@ fn the_vector_cache_reports_a_projector_mismatch_on_its_own() {
     let vectors = &report[0].detail.as_ref().unwrap()["vectors"];
     assert_eq!(vectors["status"], json!("built"), "{vectors}");
     assert_eq!(vectors["reused"], json!(0), "{vectors}");
-    assert_eq!(std::fs::read(&path).unwrap(), bytes, "back to the same cache");
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        bytes,
+        "back to the same cache"
+    );
 }
 
 #[test]
@@ -657,7 +721,11 @@ fn coverage_reports_the_index_snapshot_and_marks_a_lagging_source() {
         coverage["stale_since"].as_str().is_some(),
         "a write after the last index makes the source stale: {coverage}"
     );
-    assert_eq!(status_of(&stale, "oc"), "ok", "coverage never changes status");
+    assert_eq!(
+        status_of(&stale, "oc"),
+        "ok",
+        "coverage never changes status"
+    );
 
     // Re-indexing clears it.
     index_all(&config, None, false).unwrap();
@@ -738,7 +806,10 @@ fn hybrid_fuses_both_branches_and_labels_channels() {
 
     // `s-both` is in both branches; `s-sem` only in the semantic one; `s-lex`
     // only in the lexical one (a tool output is never embedded).
-    assert_eq!(channels_of(&response, "s-both"), json!(["lexical", "semantic"]));
+    assert_eq!(
+        channels_of(&response, "s-both"),
+        json!(["lexical", "semantic"])
+    );
     assert_eq!(channels_of(&response, "s-sem"), json!(["semantic"]));
     assert_eq!(channels_of(&response, "s-lex"), json!(["lexical"]));
     // A hit found by both branches outranks a single-branch hit.
@@ -777,7 +848,11 @@ fn hybrid_dedupes_by_session_and_counts_its_candidates() {
     let mut unique = session_ids.clone();
     unique.sort();
     unique.dedup();
-    assert_eq!(unique.len(), session_ids.len(), "one hit per session: {session_ids:?}");
+    assert_eq!(
+        unique.len(),
+        session_ids.len(),
+        "one hit per session: {session_ids:?}"
+    );
     let both = response["results"]
         .as_array()
         .unwrap()
@@ -841,8 +916,14 @@ fn hybrid_applies_filters_before_semantic_candidates() {
             "session_kinds": ["interactive"], "limit": 20
         }),
     );
-    assert!(!sessions(&interactive).contains(&"s-worker".to_string()), "{interactive}");
-    assert!(sessions(&interactive).contains(&"s-main".to_string()), "{interactive}");
+    assert!(
+        !sessions(&interactive).contains(&"s-worker".to_string()),
+        "{interactive}"
+    );
+    assert!(
+        sessions(&interactive).contains(&"s-main".to_string()),
+        "{interactive}"
+    );
 
     let scoped = search_request(
         &config_path,
@@ -861,7 +942,10 @@ fn hybrid_applies_filters_before_semantic_candidates() {
             "roles": ["user"], "limit": 20
         }),
     );
-    assert!(!sessions(&user_only).contains(&"s-worker".to_string()), "{user_only}");
+    assert!(
+        !sessions(&user_only).contains(&"s-worker".to_string()),
+        "{user_only}"
+    );
 }
 
 #[test]
@@ -908,7 +992,10 @@ fn hybrid_degrades_to_the_lexical_branch_explicitly() {
     };
     std::fs::write(&path, &good[..good.len() - 1]).unwrap();
     let response = search_request(&config_path, hybrid_request("缓存 失效 py3"));
-    assert_eq!(detail_of(&response, "oc")["hybrid"]["reason"], json!("vectors_corrupt"));
+    assert_eq!(
+        detail_of(&response, "oc")["hybrid"]["reason"],
+        json!("vectors_corrupt")
+    );
 }
 
 #[test]
@@ -919,10 +1006,16 @@ fn default_mode_switches_to_hybrid_only_when_a_cache_exists() {
     let query = json!({"query": "缓存 失效 py3", "sources": ["oc"], "limit": 20});
 
     let before = serialized(&parsed, &query);
-    let legacy_explicit = serialized(&parsed, &json!({
-        "query": "缓存 失效 py3", "sources": ["oc"], "limit": 20, "mode": "legacy"
-    }));
-    assert_eq!(before, legacy_explicit, "without an index auto is the legacy scan");
+    let legacy_explicit = serialized(
+        &parsed,
+        &json!({
+            "query": "缓存 失效 py3", "sources": ["oc"], "limit": 20, "mode": "legacy"
+        }),
+    );
+    assert_eq!(
+        before, legacy_explicit,
+        "without an index auto is the legacy scan"
+    );
 
     index_all(&parsed, None, false).unwrap();
     let after = serialized(&parsed, &query);
@@ -935,14 +1028,20 @@ fn default_mode_switches_to_hybrid_only_when_a_cache_exists() {
     assert!(response["results"][0].get("channels").is_some());
 
     // `legacy` keeps answering exactly as before the index existed.
-    let legacy_after = serialized(&parsed, &json!({
-        "query": "缓存 失效 py3", "sources": ["oc"], "limit": 20, "mode": "legacy"
-    }));
+    let legacy_after = serialized(
+        &parsed,
+        &json!({
+            "query": "缓存 失效 py3", "sources": ["oc"], "limit": 20, "mode": "legacy"
+        }),
+    );
     assert_eq!(before, legacy_after);
     // `exact` stays the pure full-text path: no channels, its own block.
-    let exact = search_request(&config_path, json!({
-        "query": "py3", "mode": "exact", "sources": ["oc"], "limit": 20
-    }));
+    let exact = search_request(
+        &config_path,
+        json!({
+            "query": "py3", "mode": "exact", "sources": ["oc"], "limit": 20
+        }),
+    );
     assert!(exact["results"][0].get("channels").is_none(), "{exact}");
     assert!(detail_of(&exact, "oc").get("exact").is_some());
     assert!(detail_of(&exact, "oc").get("hybrid").is_none());
@@ -1045,7 +1144,10 @@ fn the_default_mode_accepts_filters_and_uses_hybrid() {
         &config_path,
         json!({"query": "缓存失效 py3", "sources": ["oc"], "limit": 20}),
     );
-    assert!(sessions(&unfiltered).contains(&"s-both".to_string()), "{unfiltered}");
+    assert!(
+        sessions(&unfiltered).contains(&"s-both".to_string()),
+        "{unfiltered}"
+    );
     let found = sessions(&response);
     assert!(!found.contains(&"s-both".to_string()), "{found:?}");
     assert!(found.contains(&"s-sem".to_string()), "{found:?}");
@@ -1057,7 +1159,11 @@ fn the_default_mode_degrades_only_the_source_without_an_index() {
     let cache = env.root(CACHE);
     let (oc, _) = channels_fixture(&env);
     let device = env.root("device");
-    std::fs::write(device.join("2026-10-25_note.md"), "缓存失效 py3 的设备笔记\n").unwrap();
+    std::fs::write(
+        device.join("2026-10-25_note.md"),
+        "缓存失效 py3 的设备笔记\n",
+    )
+    .unwrap();
     let config_path = env.write_json(
         "two-source.json",
         &v2_config(
@@ -1091,7 +1197,10 @@ fn the_default_mode_degrades_only_the_source_without_an_index() {
         "{degraded}"
     );
     // The request as a whole still answered from the indexed source.
-    assert!(!response["results"].as_array().unwrap().is_empty(), "{response}");
+    assert!(
+        !response["results"].as_array().unwrap().is_empty(),
+        "{response}"
+    );
     assert_eq!(response["errors"], json!([]), "{response}");
 }
 
@@ -1151,7 +1260,11 @@ fn explicit_legacy_and_hybrid_keep_rejecting_unsupported_keys() {
             json!(true)
         };
         let error = SearchRequest::parse(&request).unwrap_err();
-        assert_eq!(error.detail.unwrap()["reason"], "hybrid_fixed_order", "{key}");
+        assert_eq!(
+            error.detail.unwrap()["reason"],
+            "hybrid_fixed_order",
+            "{key}"
+        );
     }
 
     // The default mode accepts every one of them.
@@ -1278,7 +1391,11 @@ fn mcp_hybrid_search_never_writes_the_cache() {
     assert!(results[0].get("channels").is_some(), "{response}");
     let _ = child.kill();
     let _ = child.wait();
-    assert_eq!(before, support::tree_state(&cache), "MCP must not write the cache");
+    assert_eq!(
+        before,
+        support::tree_state(&cache),
+        "MCP must not write the cache"
+    );
 }
 
 #[test]
@@ -1330,5 +1447,532 @@ fn cli_and_mcp_agree_on_hybrid_envelopes() {
     assert_eq!(
         response["result"]["structuredContent"], cli_value,
         "CLI and MCP must share one contract"
+    );
+}
+
+#[test]
+fn vectors_unchanged_fastpath_skips_valid_and_rebuilds_corrupt() {
+    let env = support::TestEnv::new();
+    let (_oc, config_path) = channels_fixture(&env);
+    let config = load_config(&config_path).unwrap();
+    let first = index_all(&config, None, false).unwrap();
+    assert_eq!(first[0].status, "built");
+    let vpath = vectors_path(
+        std::path::Path::new(config.cache_root.as_deref().unwrap()),
+        "oc",
+    );
+    let good_bytes = std::fs::read(&vpath).unwrap();
+    let stamp_before = agent_memory::recall::fulltext::file_stamp(&vpath).unwrap();
+
+    // Unchanged full-text + valid vectors.bin skips reading/rewriting the cache.
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    let idle = index_all(&config, None, false).unwrap();
+    assert_eq!(idle[0].status, "unchanged", "{:?}", idle[0]);
+    assert_eq!(
+        idle[0].detail.as_ref().unwrap()["vectors"]["status"],
+        json!("unchanged")
+    );
+    assert_eq!(
+        idle[0].cost.counters.get("vectors.unchanged_skip").copied(),
+        Some(1)
+    );
+    assert_eq!(
+        agent_memory::recall::fulltext::file_stamp(&vpath).unwrap(),
+        stamp_before
+    );
+
+    // Corrupting the trailing row hash in-place (preserving file length) must be
+    // caught and repaired on the very next unchanged round.
+    // Quantized row for fake dim=16 is 4 (scale f32) + 16 = 20 bytes, plus 32 input_sha256
+    // = 52 bytes from end, so byte at len - 55 sits inside text_sha256.
+    let mut corrupt_hash = good_bytes.clone();
+    let hash_pos = corrupt_hash.len() - 55;
+    corrupt_hash[hash_pos] ^= 0xff;
+    std::fs::write(&vpath, &corrupt_hash).unwrap();
+
+    let repaired = index_all(&config, None, false).unwrap();
+    assert_eq!(
+        repaired[0]
+            .cost
+            .counters
+            .get("vectors.unchanged_skip")
+            .copied(),
+        None,
+        "corrupt vectors.bin must bypass the unchanged fast path"
+    );
+    assert_eq!(
+        std::fs::read(&vpath).unwrap(),
+        good_bytes,
+        "corrupt vectors.bin must be rebuilt to exact valid bytes"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// E. Deterministic lexical window membership (`W1-F4`)
+// ---------------------------------------------------------------------------
+
+/// Read one built index without writing to it: the `session_id`s in `rowid`
+/// order, how many units the expression matches, and how many *distinct* bm25
+/// values those matches score.
+fn window_probe(index: &Path, expression: &str) -> (Vec<String>, usize, usize) {
+    let conn = rusqlite::Connection::open(index).unwrap();
+    let rowid_order: Vec<String> = {
+        let mut statement = conn
+            .prepare("SELECT session_id FROM units ORDER BY rowid")
+            .unwrap();
+        statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<String>>>()
+            .unwrap()
+    };
+    let matched = conn
+        .query_row(
+            "SELECT COUNT(*) FROM units WHERE units MATCH ?1",
+            [expression],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap() as usize;
+    let distinct_scores = conn
+        .query_row(
+            "SELECT COUNT(*) FROM (SELECT DISTINCT bm25(units) FROM units WHERE units MATCH ?1)",
+            [expression],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap() as usize;
+    (rowid_order, matched, distinct_scores)
+}
+
+/// The lexical branch's candidate window must not depend on how the index was
+/// built. An incremental append assigns `rowid`s at the end while a full rebuild
+/// traverses the host in clock order; when more than `HYBRID_BRANCH_WINDOW`
+/// units tie on bm25, `ORDER BY rank` alone picks the boundary rows by `rowid`
+/// and the two builds answer different pages.
+#[test]
+fn the_lexical_window_selects_the_same_rows_after_an_append_and_a_rebuild() {
+    let env = support::TestEnv::new();
+    let oc = opencode(&env, "oc");
+    let per_half = 130usize;
+    assert!(
+        per_half * 2 > HYBRID_BRANCH_WINDOW,
+        "the corpus must exceed the lexical window"
+    );
+    // The second half is appended after the first index round and carries the
+    // *older* clocks, so an append and a rebuild traverse the same corpus in
+    // opposite orders.
+    let newer = 2_000_000_000_000i64;
+    let older = 1_000_000_000_000i64;
+    // Identical token shape and document length for every unit, so every match
+    // scores the same bm25 and only the tie-break can decide the window.
+    let body = |ordinal: usize| format!("py3 deterministic window fixture {ordinal:04}");
+
+    let write_half = |prefix: &str, base_ts: i64| {
+        let conn = rusqlite::Connection::open(&oc.db).unwrap();
+        conn.execute_batch("BEGIN;").unwrap();
+        for ordinal in 0..per_half {
+            let session = format!("s-{prefix}-{ordinal:03}");
+            let message = format!("m-{prefix}-{ordinal:03}");
+            let ts = base_ts + ordinal as i64;
+            conn.execute(
+                "INSERT INTO session_v2(id, title, directory, time_created, time_updated, parent_id) \
+                 VALUES (?1, ?2, 'C:/work', ?3, ?3, NULL)",
+                rusqlite::params![session, format!("half {prefix} {ordinal:03}"), ts],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session_message(id, session_id, seq, type, time_created, time_updated, data) \
+                 VALUES (?1, ?2, 1, 'user', ?3, ?3, ?4)",
+                rusqlite::params![
+                    message,
+                    session,
+                    ts,
+                    serde_json::to_string(&json!({"text": body(ordinal)})).unwrap()
+                ],
+            )
+            .unwrap();
+        }
+        conn.execute_batch("COMMIT;").unwrap();
+    };
+
+    // No embedding backend: the semantic branch is degraded, so the page comes
+    // from the lexical window alone and the gate cannot mask a membership drift.
+    let cache_appended = env.root("cache-appended");
+    let cache_rebuilt = env.root("cache-rebuilt");
+    let config_appended = env.write_json(
+        "appended-config.json",
+        &v2_config(
+            vec![source("oc", "opencode", &oc.root)],
+            vec!["oc"],
+            Some(&cache_appended),
+            None,
+        ),
+    );
+    let config_rebuilt = env.write_json(
+        "rebuilt-config.json",
+        &v2_config(
+            vec![source("oc", "opencode", &oc.root)],
+            vec!["oc"],
+            Some(&cache_rebuilt),
+            None,
+        ),
+    );
+
+    // (a) incremental: half the corpus, then the rest appended to the host.
+    let appended = load_config(&config_appended).unwrap();
+    write_half("a", newer);
+    let first = index_all(&appended, None, false).unwrap();
+    assert_eq!(first[0].status, "built", "{:?}", first[0]);
+    write_half("b", older);
+    let second = index_all(&appended, None, false).unwrap();
+    assert_eq!(second[0].status, "updated", "{:?}", second[0]);
+    assert!(
+        !second[0].rebuilt,
+        "the second round must append, not rebuild: {:?}",
+        second[0]
+    );
+
+    // (b) from scratch over the full corpus.
+    let rebuilt = load_config(&config_rebuilt).unwrap();
+    let full = index_all(&rebuilt, None, false).unwrap();
+    assert_eq!(full[0].status, "built", "{:?}", full[0]);
+
+    // The premise, asserted rather than assumed: both indexes hold the same
+    // corpus, every match shares one bm25 score, and the two builds really do
+    // assign rowids in different orders (otherwise the case stops exercising
+    // the defect and would pass vacuously).
+    let expression = agent_memory::recall::fulltext::fts_phrase("py3");
+    let (order_appended, matched_appended, scores_appended) =
+        window_probe(&active_index_path(&cache_appended, "oc"), &expression);
+    let (order_rebuilt, matched_rebuilt, scores_rebuilt) =
+        window_probe(&active_index_path(&cache_rebuilt, "oc"), &expression);
+    assert_eq!(matched_appended, per_half * 2, "{matched_appended}");
+    assert_eq!(matched_rebuilt, per_half * 2, "{matched_rebuilt}");
+    assert_eq!(
+        scores_appended, 1,
+        "every matching unit must share one bm25 score"
+    );
+    assert_eq!(
+        scores_rebuilt, 1,
+        "every matching unit must share one bm25 score"
+    );
+    assert_ne!(
+        order_appended, order_rebuilt,
+        "the two builds must assign rowids in different orders"
+    );
+
+    // `SearchRequest` caps `limit` at 100, so the whole 200-row window is read as
+    // two pages. A regression that only moves the boundary group at window
+    // positions 131..=200 would otherwise stay invisible.
+    let page_of = |offset: usize| -> (Vec<String>, Vec<String>) {
+        let request = json!({
+            "query": "py3", "mode": "hybrid", "sources": ["oc"],
+            "limit": 100, "offset": offset
+        });
+        let response_appended = search_request(&config_appended, request.clone());
+        let response_rebuilt = search_request(&config_rebuilt, request);
+        assert_eq!(
+            status_of(&response_appended, "oc"),
+            "ok",
+            "{response_appended}"
+        );
+        assert_eq!(
+            status_of(&response_rebuilt, "oc"),
+            "ok",
+            "{response_rebuilt}"
+        );
+        let detail = &detail_of(&response_appended, "oc")["hybrid"];
+        assert_eq!(detail["semantic"], json!("degraded"), "{detail}");
+        assert_eq!(
+            detail["lexical_candidates"].as_u64(),
+            Some(HYBRID_BRANCH_WINDOW as u64),
+            "the window must be clipped by the corpus: {detail}"
+        );
+        (sessions(&response_appended), sessions(&response_rebuilt))
+    };
+
+    let (head_appended, head_rebuilt) = page_of(0);
+    let (tail_appended, tail_rebuilt) = page_of(100);
+    assert_eq!(head_appended.len(), 100, "{head_appended:?}");
+    assert_eq!(head_rebuilt.len(), 100, "{head_rebuilt:?}");
+    assert_eq!(tail_appended.len(), 100, "{tail_appended:?}");
+    assert_eq!(tail_rebuilt.len(), 100, "{tail_rebuilt:?}");
+    assert_eq!(
+        head_appended.len() + tail_appended.len(),
+        HYBRID_BRANCH_WINDOW,
+        "the two pages must cover the whole lexical window"
+    );
+    assert_eq!(
+        head_appended, head_rebuilt,
+        "page membership and order must not depend on insertion order"
+    );
+    assert_eq!(
+        tail_appended, tail_rebuilt,
+        "the window's boundary group must not depend on insertion order either"
+    );
+}
+
+/// The fusion comparator must not fall back to `rowid` either (`W1-F4`).
+///
+/// A lexical-only candidate and a semantic-only candidate that land on the same
+/// branch rank score identically under reciprocal-rank fusion, so the fused page
+/// order is decided by the tie-break alone. `rowid` differs between an append
+/// and a rebuild, the source-derived order does not.
+#[test]
+fn the_fusion_tie_break_orders_an_equal_rank_pair_by_source_not_rowid() {
+    let env = support::TestEnv::new();
+    let oc = opencode(&env, "oc");
+
+    // One `MATCH` part, so `query_terms == 1` and acceptance rule (b) keeps a
+    // body that merely contains the term.
+    const TERM: &str = "fusiontiebreakfixture";
+    // A strict prefix of the term. It feeds the embedding input — the label
+    // leads that input — so the unit's cosine clears
+    // `SEMANTIC_ACCEPT_SIMILARITY` (0.64) without the body channel or the label
+    // channel ever matching the term.
+    const LABEL: &str = "fusiontiebreakfixtur";
+    const BODY: &str = "quiet body";
+
+    let newer = 2_000_000_000_000i64;
+    let older = 1_000_000_000_000i64;
+
+    let cache_appended = env.root("cache-appended");
+    let cache_rebuilt = env.root("cache-rebuilt");
+    let config_appended = env.write_json(
+        "fusion-appended.json",
+        &v2_config(
+            vec![source("oc", "opencode", &oc.root)],
+            vec!["oc"],
+            Some(&cache_appended),
+            Some(embedding(4096, "fake-hash-v1")),
+        ),
+    );
+    let config_rebuilt = env.write_json(
+        "fusion-rebuilt.json",
+        &v2_config(
+            vec![source("oc", "opencode", &oc.root)],
+            vec!["oc"],
+            Some(&cache_rebuilt),
+            Some(embedding(4096, "fake-hash-v1")),
+        ),
+    );
+
+    // (a) The semantic-only half, indexed first.
+    add_session(&oc.db, "s-sem", LABEL, None, newer, newer);
+    add_text(&oc.db, "m-sem", "s-sem", 1, newer + 1, "user", BODY);
+    let appended = load_config(&config_appended).unwrap();
+    let first = index_all(&appended, None, false).unwrap();
+    assert_eq!(first[0].status, "built", "{:?}", first[0]);
+
+    // (b) The lexical-only half: a tool output is never embedded, so it can
+    // only ever come from the lexical branch.
+    add_session(&oc.db, "s-lex", "lexical half", None, older, older);
+    add_tool_output(
+        &oc.db,
+        "m-lex",
+        "s-lex",
+        1,
+        older + 1,
+        &format!("dump {TERM}"),
+    );
+    let second = index_all(&appended, None, false).unwrap();
+    assert_eq!(second[0].status, "updated", "{:?}", second[0]);
+    assert!(
+        !second[0].rebuilt,
+        "the second round must append, not rebuild: {:?}",
+        second[0]
+    );
+
+    // (c) From scratch over the full corpus.
+    let rebuilt = load_config(&config_rebuilt).unwrap();
+    let full = index_all(&rebuilt, None, false).unwrap();
+    assert_eq!(full[0].status, "built", "{:?}", full[0]);
+
+    // The premise, asserted rather than assumed: exactly one unit carries the
+    // term (the tool output), and the two builds really do assign `rowid`s in
+    // opposite orders for the tied pair.
+    let expression = agent_memory::recall::fulltext::fts_phrase(TERM);
+    let (order_appended, matched_appended, scores_appended) =
+        window_probe(&active_index_path(&cache_appended, "oc"), &expression);
+    let (order_rebuilt, matched_rebuilt, scores_rebuilt) =
+        window_probe(&active_index_path(&cache_rebuilt, "oc"), &expression);
+    assert_eq!(matched_appended, 1, "{order_appended:?}");
+    assert_eq!(matched_rebuilt, 1, "{order_rebuilt:?}");
+    assert_eq!(scores_appended, 1, "{order_appended:?}");
+    assert_eq!(scores_rebuilt, 1, "{order_rebuilt:?}");
+    assert_ne!(
+        order_appended, order_rebuilt,
+        "the two builds must assign rowids in different orders"
+    );
+    assert_eq!(
+        order_appended.first().map(String::as_str),
+        Some("s-sem"),
+        "the append build indexes the newer half first: {order_appended:?}"
+    );
+    assert_eq!(
+        order_rebuilt.first().map(String::as_str),
+        Some("s-lex"),
+        "the rebuild build walks the older half first: {order_rebuilt:?}"
+    );
+
+    let request = json!({"query": TERM, "mode": "hybrid", "sources": ["oc"], "limit": 20});
+    let response_appended = search_request(&config_appended, request.clone());
+    let response_rebuilt = search_request(&config_rebuilt, request);
+    assert_eq!(
+        status_of(&response_appended, "oc"),
+        "ok",
+        "{response_appended}"
+    );
+    assert_eq!(
+        status_of(&response_rebuilt, "oc"),
+        "ok",
+        "{response_rebuilt}"
+    );
+    for response in [&response_appended, &response_rebuilt] {
+        let detail = &detail_of(response, "oc")["hybrid"];
+        assert_eq!(detail["semantic"], json!("available"), "{detail}");
+        // One candidate per branch, both on rank 0, so both score 1/(60+1).
+        assert_eq!(detail["lexical_candidates"], json!(1), "{detail}");
+        assert_eq!(detail["semantic_candidates"], json!(1), "{detail}");
+        assert_eq!(detail["gated_out"], json!(0), "{detail}");
+        assert_eq!(channels_of(response, "s-lex"), json!(["lexical"]));
+        assert_eq!(channels_of(response, "s-sem"), json!(["semantic"]));
+        // The tie-break is source-derived: the newer `ts` leads.
+        assert_eq!(
+            sessions(response),
+            vec!["s-sem".to_string(), "s-lex".to_string()],
+            "{response}"
+        );
+    }
+    assert_eq!(
+        sessions(&response_appended),
+        sessions(&response_rebuilt),
+        "page membership and order must not depend on insertion order"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// N. Release gates for the deterministic lexical window (`W1-F30`)
+// ---------------------------------------------------------------------------
+
+/// Plan pin: the deterministic window must evaluate `bm25(units)` exactly
+/// once per matched row — the SELECT-list alias `score` feeds `ORDER BY`, so
+/// a second spelling of the function in the sorter would double the per-row
+/// cost of every lexical hybrid query.
+#[test]
+fn the_lexical_window_plan_evaluates_bm25_once() {
+    let env = support::TestEnv::new();
+    let oc = opencode(&env, "oc");
+    add_session(&oc.db, "s1", "conversation", None, 1_000, 9_000);
+    add_text(
+        &oc.db,
+        "m1",
+        "s1",
+        1,
+        1_700_000_000_000,
+        "user",
+        "py3 runtime dump marker",
+    );
+    let config = env.write_json(
+        "plan-config.json",
+        &v2_config(
+            vec![source("oc", "opencode", &oc.root)],
+            vec!["oc"],
+            Some(&env.root(CACHE)),
+            Some(embedding(32, "fake-hash-v1")),
+        ),
+    );
+    index_all(&load_config(&config).unwrap(), None, false).unwrap();
+    let conn = rusqlite::Connection::open(active_index_path(&env.root(CACHE), "oc")).unwrap();
+
+    let sql = agent_memory::recall::fulltext::hybrid::lexical_window_sql("");
+    let mut statement = conn.prepare(&format!("EXPLAIN {sql}")).unwrap();
+    let mut bm25_evaluations = 0usize;
+    let mut rows = statement.query(["py3"]).unwrap();
+    while let Some(row) = rows.next().unwrap() {
+        let opcode: String = row.get(1).unwrap_or_default();
+        // EXPLAIN columns: addr(0), opcode(1), p1(2), p2(3), p3(4), p4(5).
+        let p4: Option<String> = row.get(5).unwrap_or(None);
+        if opcode == "Function" && p4.is_some_and(|text| text.contains("bm25")) {
+            bm25_evaluations += 1;
+        }
+    }
+    assert_eq!(
+        bm25_evaluations, 1,
+        "the window plan must evaluate bm25 exactly once (alias feed)"
+    );
+}
+
+/// Release latency gate (`W1-F30`): the deterministic window pays one sort
+/// over every matched row, with full 20-column sorter records that can carry
+/// large `tool_output` bodies. The budget below was measured against this
+/// exact fixture before being written down; a change that pushes the window
+/// past it must either restore the two-phase boundary-tie design
+/// (`ORDER BY rank LIMIT n` + a deterministic boundary-group query) or
+/// consciously re-set the budget in the plan file.
+///
+/// Fixture: 2 000 matched tool-output rows of 8 KiB each, so the sorter
+/// carries ~16 MiB of payload through the top-N sort.
+#[test]
+fn the_lexical_window_sort_stays_within_the_release_budget() {
+    let env = support::TestEnv::new();
+    let oc = opencode(&env, "oc");
+    let sessions_count = 100usize;
+    let rows_per_session = 20usize;
+    let payload = "py3 runtime dump marker ".repeat(348); // ~8 KiB
+    for session_index in 0..sessions_count {
+        let id = format!("s{session_index}");
+        add_session(
+            &oc.db,
+            &id,
+            "conversation",
+            None,
+            1_000,
+            9_000 + session_index as i64,
+        );
+        for row_index in 0..rows_per_session {
+            add_tool_output(
+                &oc.db,
+                &format!("m{session_index}-{row_index}"),
+                &id,
+                row_index as i64,
+                1_700_000_000_000 + (session_index * 1_000 + row_index) as i64,
+                &payload,
+            );
+        }
+    }
+    let config = env.write_json(
+        "perf-config.json",
+        &v2_config(
+            vec![source("oc", "opencode", &oc.root)],
+            vec!["oc"],
+            Some(&env.root(CACHE)),
+            Some(embedding(32, "fake-hash-v1")),
+        ),
+    );
+    index_all(&load_config(&config).unwrap(), None, false).unwrap();
+    let conn = rusqlite::Connection::open(active_index_path(&env.root(CACHE), "oc")).unwrap();
+
+    let sql = agent_memory::recall::fulltext::hybrid::lexical_window_sql("");
+    let started = std::time::Instant::now();
+    let mut statement = conn.prepare(&sql).unwrap();
+    let matched: usize = statement
+        .query_map(["py3"], |row| row.get::<_, f64>(20))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<f64>>>()
+        .unwrap()
+        .len();
+    let elapsed = started.elapsed();
+    assert_eq!(matched, HYBRID_BRANCH_WINDOW, "the window must fill");
+    println!(
+        "W1-F30 window latency: {elapsed:?} for {matched} window rows over {} matched candidates",
+        sessions_count * rows_per_session
+    );
+    // Measured budget (dev profile, this fixture): ~a few tens of ms. The
+    // line stays well above typical dev-mode jitter but far below the
+    // `memory_search` end-to-end budget, so a regression that multiplies the
+    // sort cost cannot hide.
+    assert!(
+        elapsed < std::time::Duration::from_millis(500),
+        "lexical window sort exceeded the release budget: {elapsed:?}"
     );
 }

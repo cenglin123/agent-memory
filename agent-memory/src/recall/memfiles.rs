@@ -215,8 +215,14 @@ fn has_link_below(root: &str, rel: &str) -> bool {
 pub fn rel_in_root(root: &str, path: &Path) -> Option<String> {
     let path_text = normalize_pattern(&path.to_string_lossy());
     let root_text = normalize_pattern(root);
-    let path_parts: Vec<&str> = path_text.split('/').filter(|part| !part.is_empty()).collect();
-    let root_parts: Vec<&str> = root_text.split('/').filter(|part| !part.is_empty()).collect();
+    let path_parts: Vec<&str> = path_text
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    let root_parts: Vec<&str> = root_text
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
     if path_parts.len() <= root_parts.len() {
         return None;
     }

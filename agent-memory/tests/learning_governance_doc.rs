@@ -305,8 +305,7 @@ fn c10_documented_commands_run_on_a_synthetic_root() {
         "documented qualified: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let report_json: Value =
-        serde_json::from_slice(&out.stdout).expect("qualified JSON");
+    let report_json: Value = serde_json::from_slice(&out.stdout).expect("qualified JSON");
     assert_eq!(report_json["ok"], json!(true));
     assert!(report_json["qualified"].is_array());
 

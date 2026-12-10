@@ -38,6 +38,8 @@ use rusqlite::types::Value as SqlValue;
 use rusqlite::Connection;
 use serde::Serialize;
 
+use sha2::{Digest, Sha256};
+
 use crate::recall::hash::sha256_hex;
 use crate::recall::RecallConfig;
 
@@ -152,17 +154,24 @@ fn table_digest(conn: &Connection, table: &str, columns: &str) -> rusqlite::Resu
 
 fn digest_of(mut lines: Vec<String>) -> TableDigest {
     lines.sort();
-    let mut hasher = String::with_capacity(lines.len() * 65);
+    // Streamed: the sorted lines go into the hasher one at a time, so no giant
+    // joined copy of the whole table is built first. The bytes hashed are
+    // exactly the old `lines.join("\n")`.
+    let mut hasher = Sha256::new();
     for line in &lines {
-        hasher.push_str(line);
-        hasher.push('\n');
+        hasher.update(line.as_bytes());
+        hasher.update(b"\n");
     }
     TableDigest {
         count: lines.len() as u64,
-        digest: sha256_hex(hasher.as_bytes()),
+        digest: crate::recall::hash::hex_lookup(&hasher.finalize()),
         rows: BTreeMap::new(),
     }
 }
+
+/// sha256 of the empty input — the digest of an empty table, named so callers
+/// (and audits) can spell it without recomputing it.
+pub const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 /// A per-key map for the small tables: `key → sha256(canonical row)`. One pass
 /// over the table (the key is the first selected column), so no second query
@@ -293,14 +302,7 @@ pub fn source_digest(config: &RecallConfig, source: &SourceConfig) -> SourceDige
             result.sessions = Some(sessions);
             result.archive_sessions = Some(archive_sessions);
         }
-        (
-            units,
-            session_titles,
-            doc_keys,
-            conversation_units,
-            sessions,
-            archive_sessions,
-        ) => {
+        (units, session_titles, doc_keys, conversation_units, sessions, archive_sessions) => {
             result.status = "corrupt".to_string();
             result.reason = [
                 units.err(),
@@ -374,10 +376,7 @@ pub fn diff(left: &SourceDigest, right: &SourceDigest) -> Vec<String> {
         (Some(a), Some(b)) if a == b => {}
         (Some(a), Some(b)) => {
             if a.count != b.count {
-                out.push(format!(
-                    "vectors: row count {} != {}",
-                    a.count, b.count
-                ));
+                out.push(format!("vectors: row count {} != {}", a.count, b.count));
             }
             if a.doc_key_input != b.doc_key_input {
                 let differing = a

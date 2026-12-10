@@ -28,7 +28,7 @@
 
 `tail` 为空或太短：把 `tail_turns` 加到 12–20、仍带 `session_id` 再取一次（OpenCode 尾部只回看最近约 200 条记录，加大 `tail_turns` 无效时直接走下一步）；还不够就用该 `session_id` 检索（见下节）。不要自己去读宿主的原始会话文件或数据库（理由与替代见 `SKILL.md`「结果使用纪律」）。
 
-第 4 步，某一轮要全文时，把它 tail 里的 `ref` 交给 `memory_read`：
+第 4 步，某一轮要全文时，把它 tail 里的 `ref` 交给 `memory_read`（`$REF` 换成真实值）：
 
 ```json am-example:memory_read
 {

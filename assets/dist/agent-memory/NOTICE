@@ -74,9 +74,27 @@ Deliberately not ported (desktop coupling / out of P0-P1 scope)
 
 Direct dependencies of this crate (all crates.io, no Tauri):
 serde, serde_json (preserve_order), log, chrono, toml_edit, regex,
-zstd, rusqlite (bundled+backup), sha2; dev: tempfile, zstd.
+zstd, rusqlite 0.43 (bundled SQLite 3.54.1 + cache + hooks), sha2,
+unicode-normalization; dev: tempfile, zstd, rusqlite (bundled + cache).
 (Upstream's `dirs` is not a dependency here: home-dir resolution is exactly
 the default real-root channel that was removed.)
+
+Bundled SQLite
+--------------
+`rusqlite` links the bundled SQLite amalgamation through `libsqlite3-sys`
+(SQLite 3.54.1, public domain). The release build compiles it with:
+`-DSQLITE_THREADSAFE=1 -DSQLITE_DEFAULT_MEMSTATUS=0
+-DSQLITE_LIKE_DOESNT_MATCH_BLOBS -DSQLITE_OMIT_DEPRECATED -DSQLITE_USE_URI=1
+-DSQLITE_ENABLE_FTS5` (recorded as `libsqlite3Flags` in the distribution
+manifest). SQLite is in the public domain:
+https://www.sqlite.org/copyright.html
+
+Global allocator (CLI binary only)
+----------------------------------
+`src/bin/agent-memory.rs` installs Microsoft `mimalloc` (the `mimalloc` Rust
+bindings, MIT License) as its `#[global_allocator]`. The `agent_memory`
+library does not name an allocator. mimalloc copyright (c) 2018-2021 Microsoft
+Corporation, MIT License: https://github.com/microsoft/mimalloc/blob/master/LICENSE
 
 Recall slice (src/recall/)
 --------------------------

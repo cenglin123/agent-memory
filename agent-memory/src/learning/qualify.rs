@@ -60,7 +60,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 use serde::Serialize;
 use unicode_normalization::UnicodeNormalization;
 
-use crate::archive::{hex_sha256, Archive};
+use crate::archive::Archive;
 
 use super::gate::{E_REF_FORMAT, E_REF_UNRESOLVED, REF_PREFIX};
 use super::model::TASK_TARGET_KIND;
@@ -139,6 +139,81 @@ fn trigrams(value: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// The sorted, deduped character 3-gram set of an already normalized value, as
+/// fixed-size arrays: no per-gram `String` allocation. A value shorter than
+/// three characters keeps the reference convention (the whole value is one
+/// gram) and is padded with `NUL`, which a normalized value can never contain
+/// (`normalize_for_rejection` keeps alphanumerics only).
+pub(crate) fn trigram_arrays(value: &str) -> Vec<[char; 3]> {
+    let chars: Vec<char> = value.chars().collect();
+    if chars.is_empty() {
+        return Vec::new();
+    }
+    if chars.len() < 3 {
+        return vec![[chars[0], chars.get(1).copied().unwrap_or('\0'), '\0']];
+    }
+    let mut grams: Vec<[char; 3]> = chars.windows(3).map(|w| [w[0], w[1], w[2]]).collect();
+    grams.sort_unstable();
+    grams.dedup();
+    grams
+}
+
+/// Intersection size of two sorted, deduped gram arrays in one linear pass.
+pub(crate) fn gram_intersection(left: &[[char; 3]], right: &[[char; 3]]) -> usize {
+    let (mut i, mut j, mut shared) = (0usize, 0usize, 0usize);
+    while i < left.len() && j < right.len() {
+        match left[i].cmp(&right[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                shared += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    shared
+}
+
+/// Character 3-gram Jaccard similarity of two sorted, deduped gram arrays.
+pub(crate) fn gram_jaccard(left: &[[char; 3]], right: &[[char; 3]]) -> f64 {
+    if left.is_empty() && right.is_empty() {
+        return 1.0;
+    }
+    let intersection = gram_intersection(left, right) as f64;
+    let union = (left.len() + right.len()) as f64 - intersection;
+    if union == 0.0 {
+        0.0
+    } else {
+        intersection / union
+    }
+}
+
+/// `(jaccard, containment)` from two gram arrays, with the exact empty-set
+/// conventions of [`jaccard_similarity`] / [`containment_similarity`]:
+/// `|A ∪ B| = |A| + |B| - |A ∩ B|`.
+fn gram_similarities(left: &[[char; 3]], right: &[[char; 3]]) -> (f64, f64) {
+    if left.is_empty() && right.is_empty() {
+        return (1.0, 1.0);
+    }
+    let intersection = gram_intersection(left, right) as f64;
+    let smaller = left.len().min(right.len());
+    let containment = if smaller == 0 {
+        0.0
+    } else {
+        intersection / smaller as f64
+    };
+    (gram_jaccard(left, right), containment)
+}
+
+/// The near-duplicate decision on precomputed gram arrays; see
+/// [`near_rejected_similarity`] for the threshold rationale.
+fn near_rejected_from_grams(left: &[[char; 3]], right: &[[char; 3]]) -> Option<f64> {
+    let (jaccard, containment) = gram_similarities(left, right);
+    let best = jaccard.max(containment);
+    (jaccard >= NEAR_REJECTED_THRESHOLD || containment >= NEAR_REJECTED_CONTAINMENT).then_some(best)
+}
+
 /// Character 3-gram Jaccard similarity of two already normalized values.
 pub fn jaccard_similarity(left: &str, right: &str) -> f64 {
     let left_grams = trigrams(left);
@@ -172,16 +247,19 @@ pub fn containment_similarity(left: &str, right: &str) -> f64 {
     intersection / smaller as f64
 }
 
-/// The near-duplicate test: Jaccard or containment above its threshold.
+/// The near-duplicate test: two independent thresholds, one per metric.
 ///
 /// The OA paraphrase ("容器中心点击" → "容器中间就能点到") measured Jaccard
-/// 0.48 / containment 0.65, so either metric alone misses real rewordings.
+/// 0.48 / containment 0.65, so either metric alone misses real rewordings:
+/// a high containment (one claim mostly a sub-phrase of the other) warns even
+/// when Jaccard stays low, and a high Jaccard warns even when containment
+/// stays low. `NEAR_REJECTED_CONTAINMENT` is deliberately stricter than
+/// "any overlap ≥ [`NEAR_REJECTED_THRESHOLD`]": the containment branch only
+/// fires on its own constant, never via the max of the two scores.
 pub fn near_rejected_similarity(left: &str, right: &str) -> Option<f64> {
-    let jaccard = jaccard_similarity(left, right);
-    let containment = containment_similarity(left, right);
-    let best = jaccard.max(containment);
-    (best >= NEAR_REJECTED_THRESHOLD || containment >= NEAR_REJECTED_CONTAINMENT)
-        .then_some(best)
+    let left_grams = trigram_arrays(left);
+    let right_grams = trigram_arrays(right);
+    near_rejected_from_grams(&left_grams, &right_grams)
 }
 
 /// `archive-record:<64 lowercase hex>` -> the sha, or `None`. This is the
@@ -211,23 +289,27 @@ pub fn verify_counterexample_ref(
             "--counterexample-ref must look like {REF_PREFIX}<64 lowercase hex>, got {reference:?}"
         )));
     };
-    let records = archive.load_records().map_err(|error| {
-        ref_unresolved(format!("committed archive state is unreadable: {error}"))
-    })?;
-    if !records.records.contains_key(&sha) {
-        return Err(ref_unresolved(format!(
-            "counterexample ref {reference:?} is not a committed archive record"
-        )));
+    // One ledger lookup, no whole-map clone. A missing key is the "not
+    // committed" case; a real ledger read failure is the unreadable case.
+    match archive.record_ref(&sha) {
+        Ok(_) => {}
+        Err(crate::archive::ArchiveError::NotFound(_)) => {
+            return Err(ref_unresolved(format!(
+                "counterexample ref {reference:?} is not a committed archive record"
+            )))
+        }
+        Err(error) => {
+            return Err(ref_unresolved(format!(
+                "committed archive state is unreadable: {error}"
+            )))
+        }
     }
-    let bytes = archive
+    // `read_record` already re-hashes the decoded slice and fails closed on a
+    // fingerprint mismatch, so no second SHA-256 pass is needed here.
+    archive
         .reader(domain)
         .read_record(&sha)
         .map_err(|error| ref_unresolved(format!("counterexample ref {reference:?}: {error}")))?;
-    if hex_sha256(&bytes) != sha {
-        return Err(ref_unresolved(format!(
-            "counterexample ref {reference:?} failed its SHA-256 fingerprint check"
-        )));
-    }
     Ok(true)
 }
 
@@ -760,6 +842,17 @@ impl LearningStore {
         query: Option<&str>,
         limit: Option<usize>,
     ) -> Result<QualifiedReport, LearningError> {
+        store::read_snapshot(self.connection(), || {
+            self.qualified_in_snapshot(state, query, limit)
+        })
+    }
+
+    fn qualified_in_snapshot(
+        &self,
+        state: Option<&str>,
+        query: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<QualifiedReport, LearningError> {
         let state = state.map(str::trim).filter(|value| !value.is_empty());
         if let Some(state) = state {
             if !QUALIFY_STATES.contains(&state) {
@@ -786,36 +879,39 @@ impl LearningStore {
 
         let mut stmt = self
             .connection()
-            .prepare("SELECT candidate_id, record_json FROM candidates ORDER BY candidate_id")
-            .map_err(store::db_error)?;
-        let candidates = stmt
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(store::db_error)?
-            .collect::<Result<Vec<_>, _>>()
+            .prepare("SELECT candidate_id, record_json FROM candidates WHERE candidate_id = ?1")
             .map_err(store::db_error)?;
 
         let mut entries = Vec::new();
-        for (candidate_id, record_json) in candidates {
-            let Some(history) = histories.remove(&candidate_id) else {
+        // Point lookups only for candidates that actually carry a qualification,
+        // in the same `candidate_id` order the previous full scan produced.
+        for (candidate_id, history) in histories {
+            let row: Option<(String, String)> = stmt
+                .query_row(params![candidate_id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .optional()
+                .map_err(store::db_error)?;
+            let Some((stored_id, record_json)) = row else {
                 continue;
             };
             let Some(row) = history.last().cloned() else {
                 continue;
             };
             let history_count = history.len();
-            let record = store::parse_record(&record_json)?;
-            if record.target_kind == TASK_TARGET_KIND {
+            let header = store::parse_task_header(&stored_id, &record_json)?;
+            if header.target_kind.as_deref() == Some(TASK_TARGET_KIND) {
                 continue;
             }
+            let record_candidate_id = header.candidate_id.unwrap_or(stored_id);
+            let claim = header.claim.unwrap_or_default();
             if let Some(state) = state {
                 if row.state != state {
                     continue;
                 }
             }
             if let Some(needle) = &normalized_query {
-                let matches_claim = normalize_for_rejection(&record.claim).contains(needle);
+                let matches_claim = normalize_for_rejection(&claim).contains(needle);
                 let matches_history = history.iter().any(|entry| {
                     normalize_for_rejection(&entry.basis).contains(needle)
                         || normalize_for_rejection(&entry.counterexample).contains(needle)
@@ -825,9 +921,9 @@ impl LearningStore {
                 }
             }
             entries.push(QualifiedEntry {
-                candidate_id: record.candidate_id,
-                claim: record.claim,
-                target_kind: record.target_kind,
+                candidate_id: record_candidate_id,
+                claim,
+                target_kind: header.target_kind.unwrap_or_default(),
                 revision: row.revision,
                 state: row.state,
                 basis: row.basis,
@@ -1064,9 +1160,7 @@ pub fn render_qualified_text(report: &QualifiedReport) -> String {
     }
     text.push_str(&format!(
         "qualified: {} shown, {} matching, {} candidate(s) with a qualification\n",
-        report.count,
-        report.total,
-        report.total
+        report.count, report.total, report.total
     ));
     text
 }
@@ -1130,6 +1224,31 @@ pub(crate) struct RejectionCheck {
     pub near: Vec<RejectedMatch>,
 }
 
+/// The candidates whose newest qualification row is `rejected`, with their
+/// stored record JSON. One indexed grouped join: no full `candidates` scan and
+/// no `qualification_history` rows for other states.
+fn rejected_candidate_rows(conn: &Connection) -> Result<Vec<(String, String)>, LearningError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT c.candidate_id, c.record_json FROM candidates c \
+             JOIN (SELECT candidate_id, MAX(seq) AS max_seq FROM qualification_history \
+                   GROUP BY candidate_id) m \
+               ON m.candidate_id = c.candidate_id \
+             JOIN qualification_history q \
+               ON q.candidate_id = m.candidate_id AND q.seq = m.max_seq \
+             WHERE q.state = ?1 ORDER BY c.candidate_id",
+        )
+        .map_err(store::db_error)?;
+    let rows = stmt
+        .query_map(params![STATE_REJECTED], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(store::db_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(store::db_error)?;
+    Ok(rows)
+}
+
 /// Compare the incoming record against the rejected candidates of the store.
 /// Read-only; the caller decides whether to refuse or to write an override.
 pub(crate) fn check_rejection(
@@ -1139,52 +1258,43 @@ pub(crate) fn check_rejection(
     if incoming.target_kind == TASK_TARGET_KIND {
         return Ok(RejectionCheck::default());
     }
+    let rows = rejected_candidate_rows(conn)?;
+    if rows.is_empty() {
+        // No rejected candidate: nothing can block or warn, and no candidate
+        // record is decoded under the caller's `BEGIN IMMEDIATE` write lock.
+        return Ok(RejectionCheck::default());
+    }
     let incoming_normalized = normalize_for_rejection(&incoming.claim);
-    let latest = latest_states(conn)?;
+    // One trigram set for the incoming claim, reused across every comparison.
+    let incoming_grams = trigram_arrays(&incoming_normalized);
     let mut check = RejectionCheck::default();
 
-    let mut stmt = conn
-        .prepare("SELECT candidate_id, record_json FROM candidates ORDER BY candidate_id")
-        .map_err(store::db_error)?;
-    let rows = stmt
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })
-        .map_err(store::db_error)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(store::db_error)?;
-
-    for (candidate_id, record_json) in rows {
-        let Some(state) = latest.get(&candidate_id) else {
-            continue;
-        };
-        if state != STATE_REJECTED {
-            continue;
-        }
+    for (_stored_id, record_json) in rows {
+        // Full typed decode on the selected rejected records so a missing/null
+        // claim or corrupt stored candidate fails closed instead of silently
+        // defaulting to an empty claim (`W1-F26`).
         let record = store::parse_record(&record_json)?;
         if record.target_kind == TASK_TARGET_KIND {
             continue;
         }
-        let normalized = normalize_for_rejection(&record.claim);
+        let candidate_id = record.candidate_id;
+        let claim = record.claim;
+        let normalized = normalize_for_rejection(&claim);
         if candidate_id == incoming.candidate_id || normalized == incoming_normalized {
-            check
-                .blocked
-                .push((record.candidate_id.clone(), record.claim.clone()));
+            check.blocked.push((candidate_id, claim));
             continue;
         }
-        let similarity = near_rejected_similarity(&incoming_normalized, &normalized);
-        if let Some(similarity) = similarity {
+        let grams = trigram_arrays(&normalized);
+        if let Some(similarity) = near_rejected_from_grams(&incoming_grams, &grams) {
             check.near.push(RejectedMatch {
-                candidate_id: record.candidate_id,
-                claim: record.claim,
+                candidate_id,
+                claim,
                 similarity,
-                state: state.clone(),
+                state: STATE_REJECTED.to_string(),
             });
         }
     }
-    check
-        .blocked
-        .sort_by(|left, right| left.0.cmp(&right.0));
+    check.blocked.sort_by(|left, right| left.0.cmp(&right.0));
     check.near.sort_by(|left, right| {
         right
             .similarity
@@ -1193,14 +1303,6 @@ pub(crate) fn check_rejection(
             .then_with(|| left.candidate_id.cmp(&right.candidate_id))
     });
     Ok(check)
-}
-
-fn latest_states(conn: &Connection) -> Result<BTreeMap<String, String>, LearningError> {
-    let mut latest = BTreeMap::new();
-    for row in all_qualification_rows(conn)? {
-        latest.insert(row.candidate_id.clone(), row.state);
-    }
-    Ok(latest)
 }
 
 /// One currently `rejected` non-task knowledge candidate and its normalized
@@ -1223,41 +1325,25 @@ pub(crate) struct ActiveRejectedClaim {
 pub(crate) fn load_active_rejected_claims(
     conn: &Connection,
 ) -> Result<Vec<ActiveRejectedClaim>, LearningError> {
-    let latest = latest_states(conn)?;
-    let rejected_ids: Vec<&str> = latest
-        .iter()
-        .filter_map(|(id, state)| (state == STATE_REJECTED).then_some(id.as_str()))
-        .collect();
-    if rejected_ids.is_empty() {
+    let rows = rejected_candidate_rows(conn)?;
+    if rows.is_empty() {
         return Ok(Vec::new());
     }
 
-    let mut stmt = conn
-        .prepare("SELECT candidate_id, record_json FROM candidates WHERE candidate_id = ?1")
-        .map_err(store::db_error)?;
-
     let mut active = Vec::new();
-    for rejected_id in rejected_ids {
-        let row: Option<(String, String)> = stmt
-            .query_row(params![rejected_id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .optional()
-            .map_err(store::db_error)?;
-        let Some((_, record_json)) = row else {
-            continue;
-        };
+    for (_stored_id, record_json) in rows {
         let record = store::parse_record(&record_json)?;
         if record.target_kind == TASK_TARGET_KIND {
             continue;
         }
-        let normalized = normalize_for_rejection(&record.claim);
+        let claim = record.claim;
+        let normalized = normalize_for_rejection(&claim);
         if normalized.is_empty() {
             continue;
         }
         active.push(ActiveRejectedClaim {
             candidate_id: record.candidate_id,
-            claim: record.claim,
+            claim,
             normalized,
         });
     }
@@ -1347,6 +1433,47 @@ mod tests {
         assert_eq!(containment_similarity(&left, &left), 1.0);
         assert_eq!(containment_similarity("", ""), 1.0);
         assert_eq!(containment_similarity("ab", ""), 0.0);
+    }
+
+    /// The two thresholds are independent: containment below
+    /// [`NEAR_REJECTED_CONTAINMENT`] does not warn even when it is still
+    /// above [`NEAR_REJECTED_THRESHOLD`] (the containment branch fires only
+    /// on its own constant, never via the max of the two scores).
+    #[test]
+    fn containment_between_the_thresholds_does_not_warn_on_its_own() {
+        // 15 chars → 13 trigrams; 17 chars → 15 trigrams; overlap = the 8
+        // trigrams of "fghijklmno". containment = 8/13 ≈ 0.615 (in
+        // [0.6, 0.62)), jaccard = 8/20 = 0.4.
+        let left = "abcdefghijklmno";
+        let right = "fghijklmnopqrstuv";
+        let containment = containment_similarity(left, right);
+        let jaccard = jaccard_similarity(left, right);
+        assert!(
+            (NEAR_REJECTED_THRESHOLD..NEAR_REJECTED_CONTAINMENT).contains(&containment),
+            "fixture drifted: containment = {containment}"
+        );
+        assert!(
+            jaccard < NEAR_REJECTED_THRESHOLD,
+            "fixture drifted: jaccard = {jaccard}"
+        );
+        assert_eq!(near_rejected_similarity(left, right), None);
+    }
+
+    /// The containment threshold fires independently of a low Jaccard.
+    #[test]
+    fn containment_above_its_threshold_warns_even_with_low_jaccard() {
+        // overlap = 8 of the smaller 12-trigram set → containment = 0.667,
+        // jaccard = 8/17 ≈ 0.47.
+        let left = "abcdefghijklmno";
+        let right = "fghijklmnopqrs";
+        let containment = containment_similarity(left, right);
+        let jaccard = jaccard_similarity(left, right);
+        assert!(containment >= NEAR_REJECTED_CONTAINMENT, "{containment}");
+        assert!(jaccard < NEAR_REJECTED_THRESHOLD, "{jaccard}");
+        assert_eq!(
+            near_rejected_similarity(left, right),
+            Some(jaccard.max(containment))
+        );
     }
 
     #[test]

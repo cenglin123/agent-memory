@@ -157,7 +157,11 @@ fn assert_status_shape(response: &SearchResponse) {
         if is_incomplete(entry.status) {
             assert!(entry.code.is_some(), "{} needs a code", entry.source_id);
         } else {
-            assert_eq!(entry.code, None, "{} must not carry a code", entry.source_id);
+            assert_eq!(
+                entry.code, None,
+                "{} must not carry a code",
+                entry.source_id
+            );
         }
     }
 }
@@ -199,7 +203,10 @@ fn kb_ok_hit_carries_score_kind_range_and_round_trips() {
     let read = read_ref(&case.config, &result.reference);
     assert_eq!(read["ok"], json!(true), "read: {read}");
     assert_eq!(read["text"], json!(CHUNK));
-    assert_eq!(read["range_sha256"], json!(result.reference.fingerprint.range_sha256));
+    assert_eq!(
+        read["range_sha256"],
+        json!(result.reference.fingerprint.range_sha256)
+    );
     assert!(read["warnings"].as_array().unwrap().is_empty());
 }
 
@@ -230,7 +237,11 @@ fn kb_degraded_and_fallbacks_only_produce_warnings() {
         assert_eq!(source_status(&response, "kb").code, None, "{stub}");
         assert_eq!(response.exit_code, 0, "{stub}");
         assert!(response.pagination.sources_incomplete.is_empty(), "{stub}");
-        let codes_seen: Vec<&str> = response.warnings.iter().map(|warning| warning.code).collect();
+        let codes_seen: Vec<&str> = response
+            .warnings
+            .iter()
+            .map(|warning| warning.code)
+            .collect();
         assert_eq!(codes_seen, vec![expected], "{stub}");
         assert!(
             SEARCH_WARNING_CODES.contains(&expected),
@@ -263,7 +274,13 @@ fn kb_escalation_is_reported_in_detail_and_maps_to_hybrid() {
 #[test]
 fn kb_failures_map_to_the_documented_codes() {
     let cases = [
-        ("kb-error", "error", codes::DB_UNAVAILABLE, status::UNAVAILABLE, 4),
+        (
+            "kb-error",
+            "error",
+            codes::DB_UNAVAILABLE,
+            status::UNAVAILABLE,
+            4,
+        ),
         (
             "kb-profile",
             "profile",
@@ -271,13 +288,7 @@ fn kb_failures_map_to_the_documented_codes() {
             status::UNSUPPORTED,
             4,
         ),
-        (
-            "kb-auth",
-            "auth",
-            codes::KB_QUERY_FAILED,
-            status::ERROR,
-            4,
-        ),
+        ("kb-auth", "auth", codes::KB_QUERY_FAILED, status::ERROR, 4),
         (
             "kb-unknown-exit",
             "unknown-exit",
@@ -291,8 +302,16 @@ fn kb_failures_map_to_the_documented_codes() {
         let case = kb_case(&env, name, stub);
         let response = search(&case.config, json!({"query": "stub"}));
         assert_status_shape(&response);
-        assert_eq!(source_status(&response, "kb").status, expected_status, "{stub}");
-        assert_eq!(source_status(&response, "kb").code, Some(expected_code), "{stub}");
+        assert_eq!(
+            source_status(&response, "kb").status,
+            expected_status,
+            "{stub}"
+        );
+        assert_eq!(
+            source_status(&response, "kb").code,
+            Some(expected_code),
+            "{stub}"
+        );
         assert_eq!(response.exit_code, expected_exit, "{stub}");
         assert!(response.results.is_empty(), "{stub}");
         assert_eq!(
@@ -370,9 +389,24 @@ fn kb_contract_violations_are_unsupported_or_failed() {
 
     // Non-JSON stdout / two documents / missing mode / root mismatch.
     let cases = [
-        ("kb-text", "plain-text", codes::KB_QUERY_FAILED, status::ERROR),
-        ("kb-two", "two-documents", codes::KB_QUERY_FAILED, status::ERROR),
-        ("kb-mode", "mode-missing", codes::KB_QUERY_FAILED, status::ERROR),
+        (
+            "kb-text",
+            "plain-text",
+            codes::KB_QUERY_FAILED,
+            status::ERROR,
+        ),
+        (
+            "kb-two",
+            "two-documents",
+            codes::KB_QUERY_FAILED,
+            status::ERROR,
+        ),
+        (
+            "kb-mode",
+            "mode-missing",
+            codes::KB_QUERY_FAILED,
+            status::ERROR,
+        ),
         (
             "kb-root",
             "root-mismatch",
@@ -384,8 +418,16 @@ fn kb_contract_violations_are_unsupported_or_failed() {
         let env = support::TestEnv::new();
         let case = kb_case(&env, name, stub);
         let response = search(&case.config, json!({"query": "stub"}));
-        assert_eq!(source_status(&response, "kb").status, expected_status, "{stub}");
-        assert_eq!(source_status(&response, "kb").code, Some(expected_code), "{stub}");
+        assert_eq!(
+            source_status(&response, "kb").status,
+            expected_status,
+            "{stub}"
+        );
+        assert_eq!(
+            source_status(&response, "kb").code,
+            Some(expected_code),
+            "{stub}"
+        );
         assert!(response.results.is_empty(), "{stub}");
         if stub == "mode-missing" {
             assert_eq!(
@@ -414,7 +456,11 @@ fn kb_unresolvable_chunks_are_dropped_and_reported_as_partial() {
         let response = search(&case.config, json!({"query": "stub"}));
         assert_status_shape(&response);
         assert!(response.results.is_empty(), "{stub}: no pseudo range");
-        assert_eq!(source_status(&response, "kb").status, status::PARTIAL, "{stub}");
+        assert_eq!(
+            source_status(&response, "kb").status,
+            status::PARTIAL,
+            "{stub}"
+        );
         assert_eq!(
             source_status(&response, "kb").code,
             Some(codes::CONTENT_UNRESOLVED),
@@ -552,10 +598,11 @@ fn kb_runtime_cache_is_only_a_c_level_side_effect() {
         assert_eq!(effect.level, "C");
         assert_eq!(effect.note, Some("window_only"));
     }
-    assert!(response
-        .side_effects
-        .iter()
-        .all(|effect| !effect.target.as_deref().unwrap_or("").ends_with(".meta/usage-log.jsonl")));
+    assert!(response.side_effects.iter().all(|effect| !effect
+        .target
+        .as_deref()
+        .unwrap_or("")
+        .ends_with(".meta/usage-log.jsonl")));
 }
 
 // ---------------------------------------------------------------------------
@@ -573,11 +620,18 @@ fn device_reads_only_the_dated_whitelist() {
     env.write("device-list/2026-13-01_bad.md", "断电".as_bytes());
     env.write("device-list/README.md", b"not an event");
     env.write("device-list/.hidden-2026-10-25_event.md", b"hidden");
-    env.write("device-list/2026-10-24_nested/2026-10-24_event.md", b"nested body");
+    env.write(
+        "device-list/2026-10-24_nested/2026-10-24_event.md",
+        b"nested body",
+    );
     let config = device_case_from(&env, "device-list-config", &root);
 
     let response = search(&config, json!({"query": "断电"}));
-    assert_eq!(response.results.len(), 1, "invalid date/hidden/nested excluded");
+    assert_eq!(
+        response.results.len(),
+        1,
+        "invalid date/hidden/nested excluded"
+    );
     let result = &response.results[0];
     assert_eq!(result.title, "2026-10-25_断电事件.md");
     assert_eq!(result.source_kind, "device");
@@ -587,7 +641,10 @@ fn device_reads_only_the_dated_whitelist() {
     // Body hit: the line containing the first occurrence, without the newline.
     assert_eq!(result.reference.text_range.line_start, 0);
     assert_eq!(result.reference.text_range.line_end, 1);
-    assert_eq!(result.reference.text_range.byte_end, "今天上午断电了".len() as u64);
+    assert_eq!(
+        result.reference.text_range.byte_end,
+        "今天上午断电了".len() as u64
+    );
     assert_eq!(source_status(&response, "device").status, status::PARTIAL);
     assert_eq!(
         source_status(&response, "device").code,
@@ -827,7 +884,10 @@ fn strict_snapshot_reads_a_copy_and_leaves_the_root_alone() {
         },
     );
     let after = support::tree_state(&root);
-    assert_eq!(before, after, "strict mode must not touch the original root");
+    assert_eq!(
+        before, after,
+        "strict mode must not touch the original root"
+    );
     assert_eq!(strict.results.len(), 1);
     assert_eq!(strict.results[0].reference.root_sha256.len(), 64);
     assert!(
@@ -995,8 +1055,14 @@ fn kb_exact_cjk_terms_require_the_whole_segment() {
     let env = support::TestEnv::new();
     let root = env.root("kb-exact-cjk");
     install_stub(&root);
-    env.write("kb-exact-cjk/notes/alpha.md", "前文统一回忆后文\n".as_bytes());
-    env.write("kb-exact-cjk/notes/beta.md", "只有统一没有回忆\n".as_bytes());
+    env.write(
+        "kb-exact-cjk/notes/alpha.md",
+        "前文统一回忆后文\n".as_bytes(),
+    );
+    env.write(
+        "kb-exact-cjk/notes/beta.md",
+        "只有统一没有回忆\n".as_bytes(),
+    );
     let source = env.md_source("kb", "kb", &root);
     let config = config_with(&env, "kb-exact-cjk", vec![source], vec!["kb"], "bm25-cjk");
 
@@ -1176,7 +1242,8 @@ fn strict_snapshot_serves_legacy_json_search_and_read() {
     let strict = search_strict(&configured.config, request);
     let strict_status = source_status(&strict, "oc").status;
     assert_eq!(
-        strict_status, normal_status,
+        strict_status,
+        normal_status,
         "strict mode must preserve the legacy JSON source status: {:?}",
         source_status(&strict, "oc")
     );
@@ -1216,7 +1283,10 @@ fn memory_read_strict_snapshot_reads_device_without_touching_the_root() {
     let after = support::tree_state(&root);
     assert_eq!(strict_read["ok"], json!(true), "read: {strict_read}");
     assert_eq!(strict_read["text"], json!("strict read body line"));
-    assert_eq!(before, after, "strict read must not modify the original root");
+    assert_eq!(
+        before, after,
+        "strict read must not modify the original root"
+    );
     assert!(
         strict_read["side_effects"].as_array().unwrap().is_empty(),
         "a copy is not an observed root"

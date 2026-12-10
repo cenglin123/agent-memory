@@ -9,9 +9,7 @@
 mod support;
 
 use agent_memory::recall::semantic::embed::{EmbeddingPlan, SemanticQuery, SemanticState};
-use agent_memory::recall::semantic::model::{
-    EmbeddingBackend, EmbeddingModelSpec, Normalization,
-};
+use agent_memory::recall::semantic::model::{EmbeddingBackend, EmbeddingModelSpec, Normalization};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -38,7 +36,7 @@ import json, sys
 open(sys.argv[1], "a", encoding="utf-8").write("call\n")
 request = json.load(sys.stdin)
 vectors = [[0.1, 0.2, 0.3, 0.4] for _ in request["texts"]]
-print(json.dumps({"ok": True, "backend": "ollama", "vectors": vectors}))
+print(json.dumps({"ok": True, "backend": "python", "vectors": vectors}))
 "#;
     std::fs::write(&script, source).expect("stub script");
     script
@@ -50,7 +48,7 @@ fn plan_for(script: std::path::PathBuf) -> EmbeddingPlan {
             model_id: "stub-embed".to_string(),
             dimension: 4,
             normalization: Normalization::L2,
-            backend: EmbeddingBackend::Ollama,
+            backend: EmbeddingBackend::Python,
             model_path: None,
             endpoint: None,
         },

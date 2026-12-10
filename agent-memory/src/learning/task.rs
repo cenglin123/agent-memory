@@ -34,7 +34,7 @@ use chrono::{DateTime, Duration as ChronoDuration, FixedOffset};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use super::inject::INJECT_NOTICE;
 use super::model::{
@@ -251,6 +251,136 @@ pub(crate) fn load_task_events(
     Ok(events)
 }
 
+/// One bulk-loaded unified event view: `candidate_id -> events ordered by
+/// event_seq`. Every consumer that renders more than one task (the inject
+/// block, the anomaly scan, the workspace report) must load the three event
+/// tables once instead of issuing three point queries per task.
+pub(crate) type TaskEventIndex = HashMap<String, Vec<TaskEventView>>;
+
+/// SQLite's default variable limit is 32766 but older builds cap at 999; 400
+/// keeps every `IN (...)` query safely inside both.
+const EVENT_ID_CHUNK: usize = 400;
+
+/// Load `task_events` ∪ `reuse_history` ∪ `validation_history` for exactly the
+/// given candidate ids: three set-based scans per chunk, grouped by
+/// `candidate_id` (`reuse_history` rows are also filed under their `task_id`,
+/// which is how [`load_task_events`] unions them).
+///
+/// Restricting the query to the known task ids is what keeps an unrelated
+/// damaged row (say a knowledge candidate's BLOB timestamp) out of the inject
+/// scan entirely, while a damaged *task* row still fails closed exactly like
+/// the per-task loader.
+pub(crate) fn load_task_events_for(
+    conn: &Connection,
+    ids: &[String],
+) -> Result<TaskEventIndex, LearningError> {
+    let mut index: TaskEventIndex = HashMap::new();
+    for chunk in ids.chunks(EVENT_ID_CHUNK) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+
+        let sql = format!(
+            "SELECT candidate_id, event_kind, event_seq, recorded_at, actor_id, note \
+             FROM task_events WHERE candidate_id IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(store::db_error)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    TaskEventView {
+                        source: "task".to_string(),
+                        kind: row.get(1)?,
+                        event_seq: row.get(2)?,
+                        recorded_at: row.get(3)?,
+                        actor: row.get(4)?,
+                        outcome: String::new(),
+                        note: row.get(5)?,
+                    },
+                ))
+            })
+            .map_err(store::db_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(store::db_error)?;
+        drop(stmt);
+        for (candidate_id, event) in rows {
+            index.entry(candidate_id).or_default().push(event);
+        }
+
+        let sql = format!(
+            "SELECT candidate_id, task_id, event_seq, recorded_at, actor_id, outcome, notes \
+             FROM reuse_history WHERE candidate_id IN ({placeholders}) \
+             OR task_id IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(store::db_error)?;
+        let params: Vec<&String> = chunk.iter().chain(chunk.iter()).collect();
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(params.iter()), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    TaskEventView {
+                        source: "reuse".to_string(),
+                        kind: TASK_EVENT_REUSE.to_string(),
+                        event_seq: row.get(2)?,
+                        recorded_at: row.get(3)?,
+                        actor: row.get(4)?,
+                        outcome: row.get(5)?,
+                        note: row.get(6)?,
+                    },
+                ))
+            })
+            .map_err(store::db_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(store::db_error)?;
+        drop(stmt);
+        for (candidate_id, task_id, event) in rows {
+            index
+                .entry(candidate_id.clone())
+                .or_default()
+                .push(event.clone());
+            if task_id != candidate_id {
+                index.entry(task_id).or_default().push(event);
+            }
+        }
+
+        let sql = format!(
+            "SELECT candidate_id, event_seq, recorded_at, reviewer, verdict, report_ref \
+             FROM validation_history WHERE candidate_id IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(store::db_error)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    TaskEventView {
+                        source: "validation".to_string(),
+                        kind: TASK_EVENT_VALIDATION.to_string(),
+                        event_seq: row.get(1)?,
+                        recorded_at: row.get(2)?,
+                        actor: row.get(3)?,
+                        outcome: row.get(4)?,
+                        note: row.get(5)?,
+                    },
+                ))
+            })
+            .map_err(store::db_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(store::db_error)?;
+        drop(stmt);
+        for (candidate_id, event) in rows {
+            index.entry(candidate_id).or_default().push(event);
+        }
+    }
+    for events in index.values_mut() {
+        if !events.is_sorted_by_key(|event| event.event_seq) {
+            events.sort_by_key(|event| event.event_seq);
+        }
+    }
+    Ok(index)
+}
+
 fn parse_event_time(event: &TaskEventView) -> Option<DateTime<FixedOffset>> {
     // Stored timestamps are validated on write; a hand-edited value is skipped
     // for TTL purposes rather than making the pure projection fallible.
@@ -280,13 +410,17 @@ pub fn project_task_state(
     stale_days: u32,
 ) -> TaskProjection {
     let mut ordered: Vec<&TaskEventView> = events.iter().collect();
-    ordered.sort_by_key(|event| event.event_seq);
+    // The bulk index and the SQL views are already ordered by `event_seq`; the
+    // sort is only needed for hand-built vectors (tests, callers). Checking
+    // costs one linear pass and avoids the O(N log N) reorder per task.
+    if !ordered.is_sorted_by_key(|event| event.event_seq) {
+        ordered.sort_by_key(|event| event.event_seq);
+    }
 
     let mut owner: Option<String> = None;
     let mut created_by: Option<String> = None;
     let mut last_validation: Option<TaskValidationSummary> = None;
     let mut reuse_total = 0usize;
-    let mut newest_time: Option<DateTime<FixedOffset>> = None;
 
     for event in &ordered {
         if event.kind == TASK_EVENT_CLAIM {
@@ -306,11 +440,6 @@ pub fn project_task_state(
         if event.kind == TASK_EVENT_REUSE {
             reuse_total += 1;
         }
-        if let Some(time) = parse_event_time(event) {
-            if newest_time.map(|current| time > current).unwrap_or(true) {
-                newest_time = Some(time);
-            }
-        }
     }
 
     let mut state = if ordered
@@ -329,7 +458,18 @@ pub fn project_task_state(
         TASK_STATE_ACTIVE
     };
 
+    // RFC 3339 parsing is the expensive part of the fold and it only feeds the
+    // `stale` TTL: `done` and `abandoned` never decay, so skip it entirely
+    // unless the preliminary state is `active`.
     if state == TASK_STATE_ACTIVE {
+        let mut newest_time: Option<DateTime<FixedOffset>> = None;
+        for event in &ordered {
+            if let Some(time) = parse_event_time(event) {
+                if newest_time.map(|current| time > current).unwrap_or(true) {
+                    newest_time = Some(time);
+                }
+            }
+        }
         if let Some(newest) = newest_time {
             let ttl = ChronoDuration::days(i64::from(stale_days));
             if now.signed_duration_since(newest) > ttl {
@@ -420,11 +560,20 @@ fn normalize_state_filter(value: Option<&str>) -> Result<Option<String>, Learnin
 /// A dangling origin id is kept as a key: the read side never validates links
 /// (only the ingest write path does), so `show`/`workspace` still report a
 /// knowledge candidate whose origin task has disappeared.
+///
+/// The SQL prefilter is a deliberate superset (`LIKE` matches more than the
+/// exact key, including mixed case), so every row that carries the field is
+/// still parsed and every other row skips the JSON decode entirely.
+const ORIGIN_TASKS_PREFILTER: &str = "WHERE record_json LIKE '%\"origin_tasks\"%'";
+
 pub(crate) fn load_distilled_into(
     conn: &Connection,
 ) -> Result<BTreeMap<String, Vec<String>>, LearningError> {
     let mut stmt = conn
-        .prepare("SELECT candidate_id, record_json FROM candidates ORDER BY candidate_id")
+        .prepare(&format!(
+            "SELECT candidate_id, record_json FROM candidates {ORIGIN_TASKS_PREFILTER} \
+             ORDER BY candidate_id"
+        ))
         .map_err(store::db_error)?;
     let rows = stmt
         .query_map([], |row| {
@@ -460,6 +609,54 @@ pub(crate) fn load_distilled_into(
     Ok(map)
 }
 
+/// The `distilled_into` ids of one task. Same read rule as
+/// [`load_distilled_into`] (dangling links are kept, lists are sorted and
+/// deduped) but only the candidates naming this exact task are decoded.
+pub(crate) fn distilled_into_for(
+    conn: &Connection,
+    task_id: &str,
+) -> Result<Vec<String>, LearningError> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT candidate_id, record_json FROM candidates {ORIGIN_TASKS_PREFILTER} \
+             ORDER BY candidate_id"
+        ))
+        .map_err(store::db_error)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(store::db_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(store::db_error)?;
+
+    let mut ids = Vec::new();
+    for (candidate_id, record_json) in rows {
+        let value: Value = serde_json::from_str(&record_json).map_err(|error| {
+            LearningError::schema_invalid(format!(
+                "stored candidate {candidate_id} is not readable: {error}"
+            ))
+        })?;
+        if value.get("target_kind").and_then(Value::as_str) == Some(TASK_TARGET_KIND) {
+            continue;
+        }
+        let names_task = value
+            .get("origin_tasks")
+            .and_then(Value::as_array)
+            .is_some_and(|list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .any(|origin| origin == task_id)
+            });
+        if names_task {
+            ids.push(candidate_id);
+        }
+    }
+    ids.sort();
+    ids.dedup();
+    Ok(ids)
+}
+
 /// Read-only `learning workspace`: every task candidate in the store, projected
 /// at `now` and ordered by `last_event.event_seq` descending.
 ///
@@ -469,6 +666,18 @@ pub(crate) fn load_distilled_into(
 /// The scan is full-table by design (plan §10: single-machine store, no second
 /// index this stage). Nothing is written: no `event_clock` row, no update.
 pub(crate) fn workspace_report(
+    conn: &Connection,
+    root: &str,
+    state: Option<&str>,
+    now: DateTime<FixedOffset>,
+    stale_days: u32,
+) -> Result<WorkspaceReport, LearningError> {
+    store::read_snapshot(conn, || {
+        workspace_report_in_snapshot(conn, root, state, now, stale_days)
+    })
+}
+
+fn workspace_report_in_snapshot(
     conn: &Connection,
     root: &str,
     state: Option<&str>,
@@ -488,20 +697,27 @@ pub(crate) fn workspace_report(
         .map_err(store::db_error)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(store::db_error)?;
+    drop(stmt);
+
+    // Pass 1: cheap kind test, then the full validated record for tasks only
+    // (a knowledge candidate never pays for the record decode).
+    let mut task_rows = Vec::new();
+    for (stored_id, record_json) in rows {
+        let header = store::parse_task_header(&stored_id, &record_json)?;
+        if header.target_kind.as_deref() == Some(TASK_TARGET_KIND) {
+            task_rows.push((stored_id, store::parse_record(&record_json)?));
+        }
+    }
+    // Pass 2: one bulk load of the three event tables for exactly those tasks.
+    let task_ids: Vec<String> = task_rows.iter().map(|(id, _)| id.clone()).collect();
+    let event_index = load_task_events_for(conn, &task_ids)?;
 
     let mut tasks = Vec::new();
-    for (candidate_id, record_json) in rows {
-        let value: Value = serde_json::from_str(&record_json).map_err(|error| {
-            LearningError::schema_invalid(format!(
-                "stored candidate {candidate_id} is not readable: {error}"
-            ))
-        })?;
-        if value.get("target_kind").and_then(Value::as_str) != Some(TASK_TARGET_KIND) {
-            continue;
-        }
-        let record = store::parse_record(&record_json)?;
-        let events = load_task_events(conn, &candidate_id)?;
-        let projection = project_task_state(&events, now, stale_days);
+    for (stored_id, record) in task_rows {
+        let projection = match event_index.get(&stored_id) {
+            Some(events) => project_task_state(events, now, stale_days),
+            None => project_task_state(&[], now, stale_days),
+        };
         if let Some(wanted) = wanted.as_deref() {
             if projection.state != wanted {
                 continue;
@@ -561,6 +777,17 @@ pub(crate) fn task_show_report(
     now: DateTime<FixedOffset>,
     stale_days: u32,
 ) -> Result<TaskShowReport, LearningError> {
+    store::read_snapshot(conn, || {
+        task_show_report_in_snapshot(conn, candidate_id, now, stale_days)
+    })
+}
+
+fn task_show_report_in_snapshot(
+    conn: &Connection,
+    candidate_id: &str,
+    now: DateTime<FixedOffset>,
+    stale_days: u32,
+) -> Result<TaskShowReport, LearningError> {
     let id = require_candidate_id(candidate_id)?;
     let Some((record, _)) = store::load_current(conn, &id)? else {
         return Err(LearningError::not_found(format!(
@@ -572,10 +799,9 @@ pub(crate) fn task_show_report(
     }
     let events = load_task_events(conn, &id)?;
     let projection = project_task_state(&events, now, stale_days);
-    let distilled_into = load_distilled_into(conn)?
-        .get(&record.candidate_id)
-        .cloned()
-        .unwrap_or_default();
+    // Stage 6 §D: only candidates that actually carry `origin_tasks` are
+    // decoded, and only the ones naming this task survive.
+    let distilled_into = distilled_into_for(conn, &record.candidate_id)?;
     let self_validated = is_self_validated(&projection);
     Ok(TaskShowReport {
         ok: true,

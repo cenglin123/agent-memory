@@ -55,7 +55,12 @@ fn source(id: &str, kind: &str, root: &Path) -> Value {
     })
 }
 
-fn config_value(sources: Vec<Value>, order: Vec<&str>, cache_root: &Path, embedding: bool) -> Value {
+fn config_value(
+    sources: Vec<Value>,
+    order: Vec<&str>,
+    cache_root: &Path,
+    embedding: bool,
+) -> Value {
     let mut value = json!({
         "version": 2,
         "sources": sources,
@@ -181,7 +186,13 @@ fn claude_fixture(env: &support::TestEnv) -> (PathBuf, PathBuf) {
         &path,
         &[
             claude_line(SESSION, "u1", "2026-10-25T13:25:00Z", "user", "needle one"),
-            claude_line(SESSION, "a1", "2026-10-25T13:26:00Z", "assistant", "needle answer one"),
+            claude_line(
+                SESSION,
+                "a1",
+                "2026-10-25T13:26:00Z",
+                "assistant",
+                "needle answer one",
+            ),
         ],
     );
     (root, path)
@@ -510,7 +521,10 @@ fn jsonl_upgrade_round_without_watermark_fields_rebuilds() {
         let conn = rusqlite::Connection::open(&index).expect("open index");
         conn.execute(
             "UPDATE meta SET value = ?2 WHERE key = 'watermark'",
-            rusqlite::params!["watermark", r#"{"files":{"proj/11111111-1111-4111-8111-111111111111.jsonl":{"size":1}}}"#],
+            rusqlite::params![
+                "watermark",
+                r#"{"files":{"proj/11111111-1111-4111-8111-111111111111.jsonl":{"size":1}}}"#
+            ],
         )
         .expect("rewrite watermark");
     }
@@ -547,9 +561,11 @@ fn jsonl_upgrade_round_fills_the_probes_without_a_rescan() {
     let legacy = {
         let conn = rusqlite::Connection::open(&index).expect("open index");
         let raw: String = conn
-            .query_row("SELECT value FROM meta WHERE key = 'watermark'", [], |row| {
-                row.get(0)
-            })
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'watermark'",
+                [],
+                |row| row.get(0),
+            )
             .expect("watermark");
         let mut value: Value = serde_json::from_str(&raw).expect("watermark json");
         let entry = value["files"][&key].clone();
@@ -590,9 +606,11 @@ fn jsonl_upgrade_round_fills_the_probes_without_a_rescan() {
     {
         let conn = rusqlite::Connection::open(&index).expect("open index");
         let raw: String = conn
-            .query_row("SELECT value FROM meta WHERE key = 'watermark'", [], |row| {
-                row.get(0)
-            })
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'watermark'",
+                [],
+                |row| row.get(0),
+            )
             .expect("watermark");
         let value: Value = serde_json::from_str(&raw).expect("watermark json");
         let entry = &value["files"][&key];
@@ -676,7 +694,11 @@ fn jsonl_same_size_same_mtime_replacement_is_detected_and_equivalent() {
         "exactly one carrier is re-read: {cost}"
     );
     m::index_rebuild(&rebuilt);
-    m::assert_equivalent(&incremental, &rebuilt, "jsonl same-size same-mtime replacement");
+    m::assert_equivalent(
+        &incremental,
+        &rebuilt,
+        "jsonl same-size same-mtime replacement",
+    );
 }
 
 #[test]
@@ -699,9 +721,13 @@ fn jsonl_prefix_rewrite_with_growth_is_reread_and_equivalent() {
     let replaced = text.replace("needle answer one", "REWRITTEN prefix!");
     assert_eq!(replaced.len(), text.len(), "the prefix keeps its length");
     let mut grown = replaced;
-    grown.push_str(
-        &claude_line(SESSION, "u9", "2026-10-25T13:40:00Z", "user", "needle tail"),
-    );
+    grown.push_str(&claude_line(
+        SESSION,
+        "u9",
+        "2026-10-25T13:40:00Z",
+        "user",
+        "needle tail",
+    ));
     grown.push('\n');
     std::fs::write(&path, grown.as_bytes()).expect("rewrite + grow");
     m::set_mtime(&path, m::mtime(&path) + std::time::Duration::from_secs(30));
@@ -1006,13 +1032,17 @@ fn opencode_new_row_title_change_and_deletes_are_equivalent() {
         conn.execute(
             "INSERT INTO session_message (id, session_id, seq, type, time_created, data) \
              VALUES ('sm-3', 's-1', 3, 'assistant', 2000, ?1)",
-            rusqlite::params![json!({"content": [{"type": "text", "text": "needle opencode third"}]})
-                .to_string()],
+            rusqlite::params![
+                json!({"content": [{"type": "text", "text": "needle opencode third"}]}).to_string()
+            ],
         )
         .expect("new row");
         // Title change (the title is denormalised into every unit).
-        conn.execute("UPDATE session_v2 SET title = 'renamed session' WHERE id = 's-1'", [])
-            .expect("rename");
+        conn.execute(
+            "UPDATE session_v2 SET title = 'renamed session' WHERE id = 's-1'",
+            [],
+        )
+        .expect("rename");
     }
     let inserted = round(&incremental);
     let cost = cost_of(&inserted, "oc");
@@ -1080,8 +1110,10 @@ fn opencode_rowid_reuse_vacuum_and_touch_are_equivalent() {
         conn.execute(
             "INSERT INTO session_message (rowid, id, session_id, seq, type, time_created, data) \
              VALUES (2, 'sm-4', 's-1', 4, 'user', 3000, ?1)",
-            rusqlite::params![json!({"content": [{"type": "text", "text": "needle opencode reused"}]})
-                .to_string()],
+            rusqlite::params![
+                json!({"content": [{"type": "text", "text": "needle opencode reused"}]})
+                    .to_string()
+            ],
         )
         .expect("reuse rowid");
         conn.execute_batch("VACUUM;").expect("vacuum");
@@ -1160,9 +1192,11 @@ fn downgrade_opencode_watermark(config: &RecallConfig, source_id: &str) {
     let path = index_path_of(config, source_id);
     let conn = rusqlite::Connection::open(&path).expect("index");
     let raw: String = conn
-        .query_row("SELECT value FROM meta WHERE key = 'watermark'", [], |row| {
-            row.get(0)
-        })
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'watermark'",
+            [],
+            |row| row.get(0),
+        )
         .expect("watermark row");
     let mut value: Value = serde_json::from_str(&raw).expect("watermark json");
     let map = value.as_object_mut().expect("watermark object");
@@ -1201,8 +1235,9 @@ fn opencode_tail_insert_is_visible_in_one_round() {
         conn.execute(
             "INSERT INTO session_message (id, session_id, seq, type, time_created, data) \
              VALUES ('sm-new', 's-000', 99, 'user', 1, ?1)",
-            rusqlite::params![json!({"content": [{"type": "text", "text": "needle appended"}]})
-                .to_string()],
+            rusqlite::params![
+                json!({"content": [{"type": "text", "text": "needle appended"}]}).to_string()
+            ],
         )
         .expect("append");
     }
@@ -1301,11 +1336,8 @@ fn opencode_max_rowid_regression_rebuilds_conservatively() {
         let conn = rusqlite::Connection::open(&db).expect("db");
         // The highest rowid goes away: every rowid below it now names a different
         // position than the watermark recorded.
-        conn.execute(
-            "DELETE FROM session_message WHERE id = 'sm-001-001'",
-            [],
-        )
-        .expect("delete the tail row");
+        conn.execute("DELETE FROM session_message WHERE id = 'sm-001-001'", [])
+            .expect("delete the tail row");
     }
     let reports = round(&incremental);
     assert_eq!(
@@ -1412,7 +1444,11 @@ fn opencode_null_data_oversize_and_empty_session_are_equivalent() {
     );
 
     m::index_rebuild(&rebuilt);
-    m::assert_equivalent(&incremental, &rebuilt, "opencode NULL/oversize/empty session");
+    m::assert_equivalent(
+        &incremental,
+        &rebuilt,
+        "opencode NULL/oversize/empty session",
+    );
 }
 
 /// A message emptied **in place** — rowid and clock unchanged, only `data`
@@ -1428,12 +1464,14 @@ fn opencode_in_place_emptied_projection_is_equivalent() {
     // Two rows per session: the emptied row is the one whose unit must go, the
     // sibling keeps the index non-empty (an empty index would compare trivially).
     let (root, db) = opencode_sessions_fixture(&env, "oc-empty-in-place", 4, 2, 64);
-    let (incremental, rebuilt, _pair) =
-        opencode_configs(&env, "oc-empty-in-place", &root, false);
+    let (incremental, rebuilt, _pair) = opencode_configs(&env, "oc-empty-in-place", &root, false);
 
     round(&incremental);
     assert_eq!(
-        m::digest_one(&incremental, "oc").units.expect("units").count,
+        m::digest_one(&incremental, "oc")
+            .units
+            .expect("units")
+            .count,
         8,
         "the fixture indexes eight units before the emptying"
     );
@@ -1477,7 +1515,8 @@ fn opencode_in_place_emptied_projection_is_equivalent() {
         let cost = cost_of(&reports, "oc");
         let units = m::counter(&cost, "index.opencode_unprojectable_units_removed");
         assert_eq!(
-            units, 1,
+            units,
+            1,
             "round {} drops exactly the emptied message's unit: {cost}",
             index + 1
         );
@@ -1580,15 +1619,21 @@ fn opencode_row_grown_oversize_in_place_is_equivalent_and_counted_currently() {
         "a round that reaches another session still reports the oversized row: {other:?}"
     );
     m::index_rebuild(&rebuilt);
-    m::assert_equivalent(&incremental, &rebuilt, "opencode row grown above the ceiling");
+    m::assert_equivalent(
+        &incremental,
+        &rebuilt,
+        "opencode row grown above the ceiling",
+    );
 
     // Shrinking it back in place clears the entry once its session is read.
     {
         let conn = rusqlite::Connection::open(&db).expect("db");
         conn.execute(
             "UPDATE session_message SET data = ?1 WHERE id = 'sm-000-000'",
-            rusqlite::params![json!({"content": [{"type": "text", "text": "needle back under the ceiling"}]})
-                .to_string()],
+            rusqlite::params![
+                json!({"content": [{"type": "text", "text": "needle back under the ceiling"}]})
+                    .to_string()
+            ],
         )
         .expect("shrink in place");
     }
@@ -1612,7 +1657,11 @@ fn opencode_row_grown_oversize_in_place_is_equivalent_and_counted_currently() {
         Some(0),
         "the watermark forgets the row that is no longer above the ceiling"
     );
-    m::assert_equivalent(&incremental, &rebuilt, "opencode row shrunk back under the ceiling");
+    m::assert_equivalent(
+        &incremental,
+        &rebuilt,
+        "opencode row shrunk back under the ceiling",
+    );
 }
 
 /// The prune only ever deletes `origin = 'live'` units. A session that comes back
@@ -1624,15 +1673,13 @@ fn opencode_row_grown_oversize_in_place_is_equivalent_and_counted_currently() {
 fn opencode_prune_never_drops_archive_origin_rows() {
     let env = support::TestEnv::new();
     let (root, db) = opencode_sessions_fixture(&env, "oc-prune-archive", 2, 1, 64);
-    let (incremental, _rebuilt, _pair) =
-        opencode_configs(&env, "oc-prune-archive", &root, false);
+    let (incremental, _rebuilt, _pair) = opencode_configs(&env, "oc-prune-archive", &root, false);
 
     round(&incremental);
     // Stand in for "this session is archive-backed and live again": the index
     // holds archive-origin rows for `s-000`'s message.
     {
-        let conn =
-            rusqlite::Connection::open(index_path_of(&incremental, "oc")).expect("index");
+        let conn = rusqlite::Connection::open(index_path_of(&incremental, "oc")).expect("index");
         for table in ["doc_keys", "units"] {
             let changed = conn
                 .execute(
@@ -1786,14 +1833,16 @@ fn opencode_watermark_upgrade_round_is_conservative_and_equivalent() {
         conn.execute(
             "INSERT INTO session_message (id, session_id, seq, type, time_created, data) \
              VALUES ('sm-upgrade-new', 's-000', 9, 'user', 9000, ?1)",
-            rusqlite::params![json!({"content": [{"type": "text", "text": "needle upgrade append"}]})
-                .to_string()],
+            rusqlite::params![
+                json!({"content": [{"type": "text", "text": "needle upgrade append"}]}).to_string()
+            ],
         )
         .expect("append");
         conn.execute(
             "UPDATE session_message SET data = ?1 WHERE id = 'sm-000-000'",
-            rusqlite::params![json!({"content": [{"type": "text", "text": "needle upgrade edit"}]})
-                .to_string()],
+            rusqlite::params![
+                json!({"content": [{"type": "text", "text": "needle upgrade edit"}]}).to_string()
+            ],
         )
         .expect("in-place edit");
     }
@@ -1927,8 +1976,9 @@ fn opencode_unchanged_round_skips_the_host_and_wal_changes_are_seen() {
         conn.execute(
             "INSERT INTO session_message (id, session_id, seq, type, time_created, data) \
              VALUES ('sm-wal', 's-000', 7, 'user', 7000, ?1)",
-            rusqlite::params![json!({"content": [{"type": "text", "text": "needle wal append"}]})
-                .to_string()],
+            rusqlite::params![
+                json!({"content": [{"type": "text", "text": "needle wal append"}]}).to_string()
+            ],
         )
         .expect("append in wal mode");
     }
@@ -1997,16 +2047,18 @@ fn opencode_rolling_slice_covers_every_session_within_the_window() {
         conn.execute(
             "INSERT INTO session_message (id, session_id, seq, type, time_created, data) \
              VALUES ('sm-rotation', 's-095', 9, 'user', 9000, ?1)",
-            rusqlite::params![json!({"content": [{"type": "text", "text": "needle rotation start"}]})
-                .to_string()],
+            rusqlite::params![
+                json!({"content": [{"type": "text", "text": "needle rotation start"}]}).to_string()
+            ],
         )
         .expect("append");
         // An invisible edit and an invisible delete, in two late sessions, so the
         // window has to be walked to find them.
         conn.execute(
             "UPDATE session_message SET data = ?1 WHERE id = 'sm-090-000'",
-            rusqlite::params![json!({"content": [{"type": "text", "text": "needle rotated edit"}]})
-                .to_string()],
+            rusqlite::params![
+                json!({"content": [{"type": "text", "text": "needle rotated edit"}]}).to_string()
+            ],
         )
         .expect("edit");
         conn.execute("DELETE FROM session_message WHERE id = 'sm-091-000'", [])
@@ -2038,7 +2090,10 @@ fn opencode_rolling_slice_covers_every_session_within_the_window() {
         );
         let tail_rows = m::counter(&cost, "index.opencode_tail_rows");
         if index == 0 {
-            assert_eq!(tail_rows, 1, "the appended row is read in the first round: {cost}");
+            assert_eq!(
+                tail_rows, 1,
+                "the appended row is read in the first round: {cost}"
+            );
         } else {
             assert_eq!(tail_rows, 0, "nothing else was appended: {cost}");
         }
@@ -2105,8 +2160,9 @@ fn opencode_rolling_slice_covers_every_session_within_the_window() {
         conn.execute(
             "INSERT INTO session_message (id, session_id, seq, type, time_created, data) \
              VALUES ('sm-big', 's-000', 9, 'user', 9500, ?1)",
-            rusqlite::params![json!({"content": [{"type": "text", "text": "needle big rotation"}]})
-                .to_string()],
+            rusqlite::params![
+                json!({"content": [{"type": "text", "text": "needle big rotation"}]}).to_string()
+            ],
         )
         .expect("append");
     }
@@ -2171,8 +2227,9 @@ fn opencode_round_cost_depends_on_the_change_not_the_corpus() {
             conn.execute(
                 "INSERT INTO session_message (id, session_id, seq, type, time_created, data) \
                  VALUES ('sm-change', 's-000', 5, 'user', 9000, ?1)",
-                rusqlite::params![json!({"content": [{"type": "text", "text": "needle one change"}]})
-                    .to_string()],
+                rusqlite::params![
+                    json!({"content": [{"type": "text", "text": "needle one change"}]}).to_string()
+                ],
             )
             .expect("append");
         }
@@ -2188,8 +2245,9 @@ fn opencode_round_cost_depends_on_the_change_not_the_corpus() {
         );
         // For contrast: a full rebuild reads the whole host table. The two
         // steady rounds above must stay far below it.
-        let rebuild_reports = agent_memory::recall::fulltext::build::index_all(&rebuilt, None, true)
-            .expect("rebuild");
+        let rebuild_reports =
+            agent_memory::recall::fulltext::build::index_all(&rebuilt, None, true)
+                .expect("rebuild");
         let rebuild_values = serde_json::to_value(&rebuild_reports).expect("reports");
         let rebuild_cost = cost_of(rebuild_values.as_array().expect("array"), "oc");
         idle.push(idle_cost);
@@ -2307,7 +2365,9 @@ fn opencode_child_row_session_migration_is_equivalent() {
 #[test]
 fn no_scenario_is_a_known_gap_anymore() {
     assert!(KNOWN_GAPS.is_empty(), "{KNOWN_GAPS:?}");
-    assert!(!is_known_gap("opencode.in_place_text_update_without_timestamp"));
+    assert!(!is_known_gap(
+        "opencode.in_place_text_update_without_timestamp"
+    ));
 }
 
 /// The closed known gap: an in-place text edit that does not move the row's
@@ -2329,8 +2389,9 @@ fn opencode_in_place_text_update_without_timestamp_is_equivalent() {
         // visible in the second — the rotation bound, stated as a test.
         conn.execute(
             "UPDATE session_message SET data = ?1 WHERE id = 'sm-3'",
-            rusqlite::params![json!({"content": [{"type": "text", "text": "needle beta EDITED"}]})
-                .to_string()],
+            rusqlite::params![
+                json!({"content": [{"type": "text", "text": "needle beta EDITED"}]}).to_string()
+            ],
         )
         .expect("in-place edit");
     }
@@ -2381,7 +2442,10 @@ fn opencode_in_place_text_update_without_timestamp_is_equivalent() {
         )
         .is_empty();
         if index == 0 {
-            assert!(!visible, "the first slice does not include the edited session");
+            assert!(
+                !visible,
+                "the first slice does not include the edited session"
+            );
         }
         if visible {
             converged = Some(index + 1);
@@ -2399,7 +2463,6 @@ fn opencode_in_place_text_update_without_timestamp_is_equivalent() {
     assert_eq!(stale_removed, 0, "an edit removes no row");
     m::assert_equivalent(&incremental, &rebuilt, "opencode in-place text update");
 }
-
 
 // ---------------------------------------------------------------------------
 // Vectors (fake embedding backend)
@@ -2420,7 +2483,14 @@ fn opencode_two_sessions(env: &support::TestEnv, name: &str) -> (PathBuf, PathBu
         .expect("session");
     }
     for (id, session, seq, kind, ts, text) in [
-        ("sm-1", "s-1", 1i64, "user", 1_000i64, "needle alpha question"),
+        (
+            "sm-1",
+            "s-1",
+            1i64,
+            "user",
+            1_000i64,
+            "needle alpha question",
+        ),
         ("sm-2", "s-1", 2, "assistant", 2_000, "needle alpha answer"),
         ("sm-3", "s-2", 1, "user", 3_000, "needle beta question"),
         ("sm-4", "s-2", 2, "assistant", 4_000, "needle beta answer"),
@@ -2492,8 +2562,9 @@ fn vectors_follow_unit_text_title_and_context_changes() {
         let conn = rusqlite::Connection::open(&db).expect("db");
         conn.execute(
             "UPDATE session_message SET data = ?1, time_created = 5000 WHERE id = 'sm-2'",
-            rusqlite::params![json!({"content": [{"type": "text", "text": "needle alpha EDITED"}]})
-                .to_string()],
+            rusqlite::params![
+                json!({"content": [{"type": "text", "text": "needle alpha EDITED"}]}).to_string()
+            ],
         )
         .expect("text update");
     }
@@ -2514,8 +2585,11 @@ fn vectors_follow_unit_text_title_and_context_changes() {
     // 4. A session rename changes the title every one of its inputs leads with.
     {
         let conn = rusqlite::Connection::open(&db).expect("db");
-        conn.execute("UPDATE session_v2 SET title = 'vector title' WHERE id = 's-2'", [])
-            .expect("title");
+        conn.execute(
+            "UPDATE session_v2 SET title = 'vector title' WHERE id = 's-2'",
+            [],
+        )
+        .expect("title");
     }
     let renamed = round(&incremental);
     let cost = vector_cost(&renamed);
@@ -2531,8 +2605,10 @@ fn vectors_follow_unit_text_title_and_context_changes() {
         let conn = rusqlite::Connection::open(&db).expect("db");
         conn.execute(
             "UPDATE session_message SET data = ?1, time_created = 6000 WHERE id = 'sm-1'",
-            rusqlite::params![json!({"content": [{"type": "text", "text": "needle alpha question v2"}]})
-                .to_string()],
+            rusqlite::params![
+                json!({"content": [{"type": "text", "text": "needle alpha question v2"}]})
+                    .to_string()
+            ],
         )
         .expect("context change");
     }
@@ -2602,10 +2678,15 @@ fn vectors_previous_layout_is_upgraded_without_re_embedding() {
         .expect("conversation units")
         .count;
 
-    // Rewrite the cache into the previous layout: same rows, no session block.
-    // That is what a cache written before implementation-004a looks like.
+    // Rewrite the cache into the previous layout: same rows, no session block,
+    // and no v2 `vectors.stamp.json` sidecar (which did not exist before
+    // implementation-004a / Wave 1).
     let path = agent_memory::recall::fulltext::vectors_path(&pair.incremental_root, "oc");
     m::downgrade_vectors_to_previous_layout(&path);
+    let _ = std::fs::remove_file(agent_memory::recall::fulltext::vectors_stamp_path(
+        &pair.incremental_root,
+        "oc",
+    ));
 
     // The upgrade round recomputes every input hash once (no session block to
     // compare) but must not re-embed a single row: rows are content-addressed.
@@ -2665,9 +2746,11 @@ fn index_path_of(config: &RecallConfig, source_id: &str) -> PathBuf {
 fn stored_watermark(config: &RecallConfig, source_id: &str) -> Value {
     let conn = rusqlite::Connection::open(index_path_of(config, source_id)).expect("open index");
     let raw: String = conn
-        .query_row("SELECT value FROM meta WHERE key = 'watermark'", [], |row| {
-            row.get(0)
-        })
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'watermark'",
+            [],
+            |row| row.get(0),
+        )
         .expect("watermark");
     serde_json::from_str(&raw).expect("watermark json")
 }
@@ -2744,7 +2827,9 @@ fn assert_plan_stays_narrow(conn: &rusqlite::Connection, sql: &str) {
         .filter(|token| !token.is_empty())
         .collect();
     assert!(
-        !tokens.iter().any(|token| token.eq_ignore_ascii_case("units")),
+        !tokens
+            .iter()
+            .any(|token| token.eq_ignore_ascii_case("units")),
         "the plan reads the FTS5 table ({sql}): {plan}"
     );
     assert!(
@@ -2820,7 +2905,10 @@ fn index_no_change_round_does_not_read_the_fts5_body() {
 
     let mut idle_costs = Vec::new();
     let mut configs = Vec::new();
-    for (label, root) in [("oc-bulk-small", &small_root), ("oc-bulk-large", &large_root)] {
+    for (label, root) in [
+        ("oc-bulk-small", &small_root),
+        ("oc-bulk-large", &large_root),
+    ] {
         let pair = m::Pair::new(&env, label);
         let (incremental, _rebuilt) = pair_configs(
             &env,
@@ -3777,11 +3865,13 @@ fn dsh_repairs_a_title_an_older_writer_changed_in_place() {
     let rel_dir = format!("{PROJECT}/session-{DSH_SESSION}");
     let rel_path = format!("{PROJECT}/session-{DSH_SESSION}/session.v3.jsonl.zstd");
     // No `session/title` yet: the units carry the session id as their label.
-    assert_eq!(narrow_title_of_rel_path(&incremental, "dsh", &rel_path), DSH_SESSION);
+    assert_eq!(
+        narrow_title_of_rel_path(&incremental, "dsh", &rel_path),
+        DSH_SESSION
+    );
     // The digests of the pre-rename content, to be restored as the stale state.
     let old_digests: Vec<(String, String)> = {
-        let conn = rusqlite::Connection::open(index_path_of(&incremental, "dsh"))
-            .expect("index");
+        let conn = rusqlite::Connection::open(index_path_of(&incremental, "dsh")).expect("index");
         let mut statement = conn
             .prepare("SELECT doc_key, digest FROM doc_keys")
             .expect("digests");
@@ -3807,7 +3897,10 @@ fn dsh_repairs_a_title_an_older_writer_changed_in_place() {
     }
     let reports = round(&incremental);
     assert_eq!(
-        m::counter(&cost_of(&reports, "dsh"), "index.full_rescan.dsh_title_changed"),
+        m::counter(
+            &cost_of(&reports, "dsh"),
+            "index.full_rescan.dsh_title_changed"
+        ),
         1,
         "the rename re-projects the carrier"
     );
@@ -3820,8 +3913,7 @@ fn dsh_repairs_a_title_an_older_writer_changed_in_place() {
     // `units.title` only, so the narrow copy and every digest still describe the
     // old label, and its `meta` write dropped the fingerprint.
     {
-        let conn =
-            rusqlite::Connection::open(index_path_of(&incremental, "dsh")).expect("index");
+        let conn = rusqlite::Connection::open(index_path_of(&incremental, "dsh")).expect("index");
         conn.execute(
             "UPDATE conversation_units SET title = ?1",
             rusqlite::params![DSH_SESSION],
@@ -3946,7 +4038,12 @@ fn index_digest_cli_is_read_only_and_reports_the_same_digest() {
     let before = support::tree_state(&pair.incremental_root);
     let run = m::run(&["index-digest", "--config", &config_path, "--json"]);
     assert_eq!(run.code, 0, "{} {}", run.stdout, run.stderr);
-    assert_eq!(run.report["sources"][0]["status"], json!("ready"), "{}", run.stdout);
+    assert_eq!(
+        run.report["sources"][0]["status"],
+        json!("ready"),
+        "{}",
+        run.stdout
+    );
     assert!(
         run.report["exemptions"]
             .as_array()

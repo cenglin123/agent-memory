@@ -441,6 +441,20 @@ impl RecallConfig {
         let mut sources = Vec::with_capacity(sources_array.len());
         let mut unsupported_sources: Vec<UnsupportedSource> = Vec::new();
         let mut seen = BTreeSet::new();
+        // Case-folded and sanitized cache-directory identities (`FIN-F05`):
+        // `"Work"` and `"work"` collide on Windows's case-insensitive
+        // filesystem, and two ids sanitizing to the same cache directory
+        // would corrupt each other's generations in a parallel `index_all`.
+        let mut seen_cache_ids = BTreeSet::new();
+        let cache_id = |seen: &mut BTreeSet<String>, id: &str| -> bool {
+            let component = crate::recall::fulltext::sanitize_source_id(id);
+            let normalized = if cfg!(windows) {
+                component.trim_end_matches(['.', ' ']).to_ascii_lowercase()
+            } else {
+                component.to_ascii_lowercase()
+            };
+            seen.insert(normalized)
+        };
         for (index, raw) in sources_array.iter().enumerate() {
             // A well-formed entry whose `kind` this binary does not know was
             // written by a newer installer: skip it (and its `source_order`
@@ -458,11 +472,14 @@ impl RecallConfig {
                 continue;
             }
             let source = parse_source(raw, index, v2)?;
-            if !seen.insert(source.source_id.clone()) {
+            if !seen.insert(source.source_id.clone())
+                || !cache_id(&mut seen_cache_ids, &source.source_id)
+            {
                 return Err(RecallError::invalid(
                     &format!("sources[{index}].source_id"),
                     "duplicate_source_id",
-                    "source_id must be unique within the configuration",
+                    "source_id must be unique within the configuration \
+                     (compared case-insensitively and by sanitized cache directory)",
                 ));
             }
             sources.push(source);
@@ -718,6 +735,18 @@ fn parse_freshness(value: Option<&Value>) -> Result<FreshnessConfig, RecallError
             let value = raw.as_u64().ok_or_else(|| {
                 RecallError::invalid("freshness", "invalid_type", "must be an integer")
             })?;
+            // Row ceilings feed SQLite `LIMIT` parameters and `i64` counter
+            // arithmetic. Anything above `(i64::MAX - 1)` cannot be honored
+            // without wrapping negative — and SQLite reads a negative `LIMIT`
+            // as "no limit at all" — so such a ceiling is a configuration
+            // error, not a very patient probe (`FIN-F16`).
+            if matches!(key, "min_kind_rows" | "probe_max_rows") && value > (i64::MAX - 1) as u64 {
+                return Err(RecallError::invalid(
+                    "freshness",
+                    "invalid_value",
+                    format!("{key} must not exceed {}", (i64::MAX - 1) as u64),
+                ));
+            }
             *field = value;
         }
     }
@@ -1058,6 +1087,7 @@ fn parse_carrier_options(
     };
     let carrier_path = format!("{diagnostics_path}.carrier");
     let carrier = as_object(value, &carrier_path)?;
+    #[allow(unused_mut)]
     let mut allowed = vec!["identity_strict", "observe_root", "busy_timeout_ms"];
     #[cfg(feature = "test-hooks")]
     {
@@ -1687,7 +1717,8 @@ mod tests {
             value["interpreter"]["kb"]["timeout_ms"] = serde_json::json!(bad);
             let err = RecallConfig::from_value(&value).unwrap_err();
             assert_eq!(
-                err.detail.unwrap()["reason"], "out_of_range",
+                err.detail.unwrap()["reason"],
+                "out_of_range",
                 "value {bad} must be rejected"
             );
         }

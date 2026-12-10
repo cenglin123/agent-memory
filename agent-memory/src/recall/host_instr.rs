@@ -236,9 +236,7 @@ pub fn resolve(source: &SourceConfig) -> Result<Resolution, ResolveError> {
     // the host key absent and still want those files indexed.
     let mut patterns = match extract_patterns(&value, &key) {
         Ok(patterns) => patterns,
-        Err(error)
-            if error.code == CODE_KEY_MISSING && !source.extra_files.is_empty() =>
-        {
+        Err(error) if error.code == CODE_KEY_MISSING && !source.extra_files.is_empty() => {
             Vec::new()
         }
         Err(error) => return Err(error),

@@ -5,13 +5,12 @@ use crate::recall::budget::Budget;
 use crate::recall::config::{RecallConfig, SourceConfig, SourceKind};
 use crate::recall::contract::{
     codes, is_error_status, is_incomplete, search_exit_code, status, status_priority, ErrorEntry,
-    RecallError,
-    SideEffect, SourceStatus, WarningEntry, CONTRACT_VERSION, RESOLVED_MODE_KB_LEXICAL,
-    SEARCH_MODE_AUTO, SEARCH_MODE_EXACT, SEARCH_MODE_HYBRID, SEARCH_MODE_LEGACY,
-    SEARCH_REQUEST_KEY_GROUP_BY_SESSION, SEARCH_REQUEST_KEY_KINDS, SEARCH_REQUEST_KEY_MODE,
-    SEARCH_REQUEST_KEY_ORDER, SEARCH_REQUEST_KEY_RELATED_HOPS, SEARCH_REQUEST_KEY_ROLES,
-    SEARCH_REQUEST_KEY_SESSION_KINDS, SEARCH_REQUEST_KEY_SINCE, SEARCH_REQUEST_KEY_UNTIL,
-    SHORT_TERMS_FALLBACK,
+    RecallError, SideEffect, SourceStatus, WarningEntry, CONTRACT_VERSION,
+    RESOLVED_MODE_KB_LEXICAL, SEARCH_MODE_AUTO, SEARCH_MODE_EXACT, SEARCH_MODE_HYBRID,
+    SEARCH_MODE_LEGACY, SEARCH_REQUEST_KEY_GROUP_BY_SESSION, SEARCH_REQUEST_KEY_KINDS,
+    SEARCH_REQUEST_KEY_MODE, SEARCH_REQUEST_KEY_ORDER, SEARCH_REQUEST_KEY_RELATED_HOPS,
+    SEARCH_REQUEST_KEY_ROLES, SEARCH_REQUEST_KEY_SESSION_KINDS, SEARCH_REQUEST_KEY_SINCE,
+    SEARCH_REQUEST_KEY_UNTIL, SHORT_TERMS_FALLBACK,
 };
 use crate::recall::fulltext::hybrid::HybridFilters;
 use crate::recall::fulltext::{self, query::ExactFilters, Order};
@@ -684,72 +683,27 @@ pub fn memory_search_with_path_and_request(
         explicit: config.domain_is_explicit(request.domain.as_deref()),
     };
     // Sources are independent and each pays one index read, one vector-cache
-    // read and one FTS query: run them side by side. `slots` keeps the outcomes
-    // in request order, so the merge below cannot see the difference.
-    let mut slots: Vec<Option<SourceOutcome>> = (0..requested.len()).map(|_| None).collect();
-    // Borrow once so each spawned worker can capture the slice.
+    // read and one FTS query: run them side by side on a bounded worker pool
+    // (capped at 4 workers) so fan-out never overwhelms KB reader slots
+    // (`FIN-F08`), while `map_ordered` keeps outcomes in request order.
     let terms: &[String] = &terms;
-    if requested.len() > 1 {
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(requested.len());
-            for (index, source_id) in requested.iter().enumerate() {
-                match config.source(source_id) {
-                    Some(source) if source.enabled => {
-                        let embedding = embedding.as_ref();
-                        let semantic_query = &semantic_query;
-                        handles.push(scope.spawn(move || {
-                            (
-                                index,
-                                run_source(
-                                    config,
-                                    source,
-                                    terms,
-                                    request,
-                                    options,
-                                    domain,
-                                    embedding,
-                                    semantic_query,
-                                    config_path,
-                                ),
-                            )
-                        }));
-                    }
-                    _ => slots[index] = Some(SourceOutcome::unconfigured(source_id)),
-                }
-            }
-            for handle in handles {
-                match handle.join() {
-                    Ok((index, outcome)) => slots[index] = Some(outcome),
-                    // A panicking source is a bug, not a retrieval outcome:
-                    // propagate it exactly as the sequential loop would.
-                    Err(panic) => std::panic::resume_unwind(panic),
-                }
+    let mut outcomes: Vec<SourceOutcome> =
+        crate::parallel::map_ordered(&requested, 4, |_index, source_id| {
+            match config.source(source_id) {
+                Some(source) if source.enabled => run_source(
+                    config,
+                    source,
+                    terms,
+                    request,
+                    options,
+                    domain,
+                    embedding.as_ref(),
+                    &semantic_query,
+                    config_path,
+                ),
+                _ => SourceOutcome::unconfigured(source_id),
             }
         });
-    } else {
-        for (index, source_id) in requested.iter().enumerate() {
-            match config.source(source_id) {
-                Some(source) if source.enabled => {
-                    slots[index] = Some(run_source(
-                        config,
-                        source,
-                        terms,
-                        request,
-                        options,
-                        domain,
-                        embedding.as_ref(),
-                        &semantic_query,
-                        config_path,
-                    ))
-                }
-                _ => slots[index] = Some(SourceOutcome::unconfigured(source_id)),
-            }
-        }
-    }
-    let mut outcomes: Vec<SourceOutcome> = slots
-        .into_iter()
-        .map(|slot| slot.expect("every requested source produced an outcome"))
-        .collect();
     let configured_sources = config.enabled_sources();
     // A retry that keeps only the ids this configuration actually enables.
     let mut corrected_sources: Vec<String> = match &request.sources {
@@ -1111,7 +1065,20 @@ fn run_source_inner(
     } else {
         None
     };
-    let resolution = effective_mode(config, source, request);
+    // Resolve explicit `legacy` mode before touching `fts.sqlite` so a locked
+    // cache never imposes a busy-wait on an explicit legacy scan (`W1-F20`).
+    let explicit_legacy = request.mode == SearchMode::Legacy;
+    let opened: Option<Result<fulltext::OpenedIndex, fulltext::IndexState>> =
+        if source.kind.is_indexable() && !explicit_legacy {
+            Some(fulltext::open_for_query_handle(config, source))
+        } else {
+            None
+        };
+    let index_ready = matches!(
+        &opened,
+        Some(Ok(index)) if index.state == fulltext::IndexState::Ready
+    );
+    let resolution = effective_mode(source, request, index_ready);
     let mode = resolution.mode;
     let mut hermes_health: Option<Value> = None;
     if source.kind == SourceKind::Hermes && matches!(mode, SearchMode::Exact | SearchMode::Hybrid) {
@@ -1128,8 +1095,12 @@ fn run_source_inner(
     // whose ref no longer resolves. Answer from the live scan and report the
     // staleness instead of serving that dead hit.
     let host_instr_stale_index = host_instr_live.is_some()
-        && fulltext::index_ready(config, source)
-        && !fulltext::host_instr_index_matches(config, source);
+        && match &opened {
+            Some(Ok(index)) if index.state == fulltext::IndexState::Ready => {
+                !fulltext::build::host_instr_files_match(source, &index.meta)
+            }
+            _ => false,
+        };
     let mut fallback: Option<fulltext::query::FallbackReason> =
         host_instr_stale_index.then(|| fulltext::query::FallbackReason {
             code: crate::recall::contract::INDEX_REASON_STALE,
@@ -1166,8 +1137,11 @@ fn run_source_inner(
             group_by_session: request.group_by_session,
         };
         match fulltext::query::search(
-            config,
             source,
+            opened
+                .as_ref()
+                .expect("an indexable source always has an opened handle"),
+            embedding,
             &request.query,
             &filters,
             request.limit,
@@ -1202,8 +1176,10 @@ fn run_source_inner(
             session_kinds: request.session_kinds.as_deref(),
         };
         match fulltext::hybrid::search(
-            config,
             source,
+            opened
+                .as_ref()
+                .expect("an indexable source always has an opened handle"),
             &request.query,
             &filters,
             request.limit,
@@ -1222,7 +1198,16 @@ fn run_source_inner(
             fulltext::hybrid::HybridSearch::Fallback(reason) => hybrid_fallback = Some(reason),
         }
     }
-    let mut outcome = scan_source(config, source, terms, request, options, domain, embedding);
+    let mut outcome = scan_source(
+        config,
+        source,
+        terms,
+        request,
+        options,
+        domain,
+        embedding,
+        Some(semantic_query),
+    );
     let mut resolved = mode.as_str();
     if resolution.index_required {
         // The default mode needed the index for the filters/order the request
@@ -1236,7 +1221,15 @@ fn run_source_inner(
             source.kind == SourceKind::Hermes,
             source.kind == SourceKind::Device,
         );
-        annotate_index_required(config, source, &mut outcome, mode, config_path);
+        annotate_index_required(
+            config,
+            source,
+            &mut outcome,
+            mode,
+            config_path,
+            opened.as_ref(),
+            embedding,
+        );
     } else {
         match mode {
             SearchMode::Exact => match fallback {
@@ -1255,7 +1248,16 @@ fn run_source_inner(
                     );
                     let title_hits =
                         merge_title_hits(&mut outcome, reason.title_hits.clone(), request);
-                    annotate_exact_fallback(config, source, &mut outcome, reason, title_hits, filter)
+                    annotate_exact_fallback(
+                        config,
+                        source,
+                        &mut outcome,
+                        reason,
+                        title_hits,
+                        filter,
+                        opened.as_ref(),
+                        embedding,
+                    )
                 }
                 None => {
                     // S5.1: KB answers an explicit exact request through its
@@ -1283,7 +1285,16 @@ fn run_source_inner(
                     );
                     let title_hits =
                         merge_title_hits(&mut outcome, reason.title_hits.clone(), request);
-                    annotate_hybrid_fallback(config, source, &mut outcome, reason, title_hits, filter)
+                    annotate_hybrid_fallback(
+                        config,
+                        source,
+                        &mut outcome,
+                        reason,
+                        title_hits,
+                        filter,
+                        opened.as_ref(),
+                        embedding,
+                    )
                 }
                 None => annotate_hybrid_direct(&mut outcome),
             },
@@ -1350,6 +1361,8 @@ fn annotate_index_required(
     outcome: &mut SourceOutcome,
     mode: SearchMode,
     config_path: Option<&Path>,
+    opened: Option<&Result<fulltext::OpenedIndex, fulltext::IndexState>>,
+    embedding: Option<&crate::recall::semantic::EmbeddingPlan>,
 ) {
     let mut detail = match outcome.detail.take() {
         Some(Value::Object(map)) => map,
@@ -1388,7 +1401,12 @@ fn annotate_index_required(
     }
     // A stale or unreadable index is the same remedy but a different cause:
     // keep the precise one next to the generic reason.
-    if let Some(cause) = fulltext::open_for_query(config, source).2.detail() {
+    let cause = match opened {
+        Some(Ok(index)) => index.state.detail(),
+        Some(Err(state)) => state.detail(),
+        None => None,
+    };
+    if let Some(cause) = cause {
         block["cause"] = Value::String(cause.to_string());
     }
     detail.insert(key.into(), block);
@@ -1399,7 +1417,7 @@ fn annotate_index_required(
             Value::String(crate::recall::contract::INDEX_REQUIRED.to_string()),
         );
     }
-    attach_coverage(&mut detail, config, source);
+    attach_coverage(&mut detail, config, source, opened, embedding);
     outcome.detail = Some(Value::Object(detail));
     if outcome.code.is_none() {
         outcome.code = Some(crate::recall::contract::INDEX_REQUIRED);
@@ -1425,11 +1443,7 @@ struct Resolution {
 ///   `INDEX_REQUIRED`, because the scan cannot apply the filters.
 /// * `auto` with neither — hybrid when the index is readable, otherwise the
 ///   legacy scan, so an environment without a cache keeps its old behavior.
-fn effective_mode(
-    config: &RecallConfig,
-    source: &SourceConfig,
-    request: &SearchRequest,
-) -> Resolution {
+fn effective_mode(source: &SourceConfig, request: &SearchRequest, ready: bool) -> Resolution {
     if request.mode != SearchMode::Auto {
         return Resolution {
             mode: request.mode,
@@ -1443,7 +1457,6 @@ fn effective_mode(
             index_required: false,
         };
     }
-    let ready = fulltext::index_ready(config, source);
     if request.exact_hints {
         return Resolution {
             mode: SearchMode::Exact,
@@ -1654,6 +1667,8 @@ fn annotate_exact_fallback(
     reason: fulltext::query::FallbackReason,
     title_hits: u64,
     filter: ShortTermFilter,
+    opened: Option<&Result<fulltext::OpenedIndex, fulltext::IndexState>>,
+    embedding: Option<&crate::recall::semantic::EmbeddingPlan>,
 ) {
     let short_terms = reason.code == SHORT_TERMS_FALLBACK;
     let mut detail = match outcome.detail.take() {
@@ -1736,7 +1751,7 @@ fn annotate_exact_fallback(
     } else if !detail.contains_key("reason") {
         detail.insert("reason".into(), Value::String(reason.code.to_string()));
     }
-    attach_coverage(&mut detail, config, source);
+    attach_coverage(&mut detail, config, source, opened, embedding);
     outcome.detail = Some(Value::Object(detail));
     if reason.code == crate::recall::contract::INDEX_REASON_STALE && outcome.code.is_none() {
         outcome.code = Some(crate::recall::contract::INDEX_REASON_STALE);
@@ -1753,6 +1768,8 @@ fn annotate_hybrid_fallback(
     reason: fulltext::query::FallbackReason,
     title_hits: u64,
     filter: ShortTermFilter,
+    opened: Option<&Result<fulltext::OpenedIndex, fulltext::IndexState>>,
+    embedding: Option<&crate::recall::semantic::EmbeddingPlan>,
 ) {
     let mut detail = match outcome.detail.take() {
         Some(Value::Object(map)) => map,
@@ -1828,7 +1845,7 @@ fn annotate_hybrid_fallback(
     } else if !detail.contains_key("reason") {
         detail.insert("reason".into(), Value::String(reason.code.to_string()));
     }
-    attach_coverage(&mut detail, config, source);
+    attach_coverage(&mut detail, config, source, opened, embedding);
     outcome.detail = Some(Value::Object(detail));
     if reason.code == crate::recall::contract::INDEX_REASON_STALE && outcome.code.is_none() {
         outcome.code = Some(crate::recall::contract::INDEX_REASON_STALE);
@@ -1861,8 +1878,19 @@ fn annotate_hybrid_direct(outcome: &mut SourceOutcome) {
 /// from the scan, so the two blocks are merged instead of one replacing the
 /// other; field names do not collide (`rows`/`sessions` are index-side,
 /// `total_sessions` is scan-side).
-fn attach_coverage(detail: &mut Map<String, Value>, config: &RecallConfig, source: &SourceConfig) {
-    let Some(coverage) = fulltext::coverage::source_coverage(config, source) else {
+fn attach_coverage(
+    detail: &mut Map<String, Value>,
+    config: &RecallConfig,
+    source: &SourceConfig,
+    opened: Option<&Result<fulltext::OpenedIndex, fulltext::IndexState>>,
+    embedding: Option<&crate::recall::semantic::EmbeddingPlan>,
+) {
+    let coverage = match opened {
+        Some(Ok(index)) => fulltext::coverage::source_coverage_with_open(source, index, embedding),
+        Some(Err(_)) => None,
+        None => fulltext::coverage::source_coverage(config, source),
+    };
+    let Some(coverage) = coverage else {
         return;
     };
     match (detail.get_mut("coverage"), coverage) {
@@ -1916,6 +1944,7 @@ fn scan_source(
     options: &SearchOptions,
     domain: DomainSelection<'_>,
     embedding: Option<&crate::recall::semantic::EmbeddingPlan>,
+    semantic_query: Option<&crate::recall::semantic::SemanticQuery>,
 ) -> SourceOutcome {
     if source.kind == SourceKind::Archive {
         if options.strict_snapshot {
@@ -1948,6 +1977,7 @@ fn scan_source(
             domain,
             read_root: Path::new(&source.root),
             embedding,
+            semantic_query,
             related_hops: request.related_hops,
         });
     }
@@ -1963,6 +1993,7 @@ fn scan_source(
             source.kind != SourceKind::Hermes,
             domain,
             embedding,
+            semantic_query,
             options,
         );
     }
@@ -2110,6 +2141,7 @@ fn scan_source(
         false,
         domain,
         embedding,
+        semantic_query,
         options,
     )
 }
@@ -2124,6 +2156,7 @@ fn dispatch(
     observe_root: bool,
     domain: DomainSelection<'_>,
     embedding: Option<&crate::recall::semantic::EmbeddingPlan>,
+    semantic_query: Option<&crate::recall::semantic::SemanticQuery>,
     options: &SearchOptions,
 ) -> SourceOutcome {
     match source.kind {
@@ -2137,6 +2170,7 @@ fn dispatch(
             domain,
             read_root,
             embedding,
+            semantic_query,
             related_hops: request.related_hops,
         }),
         SourceKind::Opencode => opencode::search_at(

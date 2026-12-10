@@ -2,7 +2,7 @@
 
 use crate::recall::contract::{SCHEMA_SQLITE_V1, SCHEMA_SQLITE_V2};
 use crate::recall::port::model::{map_sqlite_error, PortError};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -41,13 +41,26 @@ pub const V2_COLUMNS: [(&str, &[&str]); 2] = [
 ];
 
 /// Open a database strictly read-only. A missing path fails closed and a
-/// read-only handle never creates a file.
+/// read-only handle never creates a file. A short `busy_timeout` rides along so
+/// a live host's transient write lock (`SQLITE_BUSY`) waits instead of failing
+/// the read outright; the connection stays read-only and never mmaps.
 pub fn open_readonly(path: &Path) -> Result<Connection, PortError> {
     if !path.exists() {
         return Err(PortError::NotFound(path.display().to_string()));
     }
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    Connection::open_with_flags(path, flags).map_err(map_sqlite_error)
+    // Use the non-creating read-only SQLite VFS (`FIN-F14` / `INV-R2`) so
+    // bundled SQLite 3.54.1 never creates or writes host `-shm` or `-wal`
+    // sidecars on either live or offline WAL host databases.
+    let conn = crate::grounding::tcf::open_host_sqlite_readonly(path).map_err(map_sqlite_error)?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+    // Safe read-only settings for a live host database: temporary b-trees in
+    // RAM and a bounded page cache. Never `mmap_size`: the host file must not be
+    // mapped (V-12 / INV-R2). The handle itself is opened `READ_ONLY`, which is
+    // what forbids main-file writes; no `query_only` pragma is needed here (it
+    // would also reject the ephemeral temporary tables the freshness probe
+    // builds in RAM).
+    let _ = conn.execute_batch("PRAGMA temp_store = MEMORY; PRAGMA cache_size = -32768;");
+    Ok(conn)
 }
 
 /// Column names of `table`, or `None` when the table does not exist.

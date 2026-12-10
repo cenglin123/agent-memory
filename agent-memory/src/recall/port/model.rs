@@ -167,8 +167,9 @@ pub fn map_sqlite_error(err: rusqlite::Error) -> PortError {
                 rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked => {
                     PortError::Locked(detail)
                 }
-                rusqlite::ErrorCode::NotADatabase
-                | rusqlite::ErrorCode::DatabaseCorrupt => PortError::Corrupt(detail),
+                rusqlite::ErrorCode::NotADatabase | rusqlite::ErrorCode::DatabaseCorrupt => {
+                    PortError::Corrupt(detail)
+                }
                 rusqlite::ErrorCode::CannotOpen => PortError::NotFound(detail),
                 _ => PortError::Corrupt(detail),
             }

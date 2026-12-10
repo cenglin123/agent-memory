@@ -51,7 +51,7 @@ use crate::recall::search::{
 };
 use serde::Serialize;
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -310,11 +310,11 @@ impl RecentRequest {
             "tail_roles",
         )?
         .unwrap_or_else(|| {
-                vec![
-                    crate::recall::contract::ROLE_USER.to_string(),
-                    crate::recall::contract::ROLE_ASSISTANT.to_string(),
-                ]
-            });
+            vec![
+                crate::recall::contract::ROLE_USER.to_string(),
+                crate::recall::contract::ROLE_ASSISTANT.to_string(),
+            ]
+        });
         let max_chars_per_turn = match map.get("max_chars_per_turn") {
             None => RECENT_DEFAULT_MAX_CHARS,
             Some(value) => {
@@ -632,12 +632,18 @@ pub fn memory_recent_with(
         None => configured_session_sources.clone(),
     };
 
-    let mut outcomes: Vec<Collected> = Vec::with_capacity(requested.len());
-    for source_id in &requested {
+    // Resolve unknown, disabled, and unsupported source IDs inline (zero OS
+    // threads spawned for invalid IDs), then fan out valid enabled session
+    // sources across at most 8 bounded worker threads and merge in exact
+    // request order (`W1-F19`).
+    const MAX_RECENT_WORKERS: usize = 8;
+    let mut slots: Vec<Option<Collected>> = (0..requested.len()).map(|_| None).collect();
+    let mut valid_work: Vec<(usize, &SourceConfig)> = Vec::new();
+    for (index, source_id) in requested.iter().enumerate() {
         match config.source(source_id) {
             Some(source) if source.enabled => {
                 if !RECENT_SOURCE_KINDS.contains(&source.kind.as_str()) {
-                    outcomes.push(Collected::unsupported(
+                    slots[index] = Some(Collected::unsupported(
                         source_id,
                         "not_a_session_source",
                         format!(
@@ -646,27 +652,75 @@ pub fn memory_recent_with(
                             source.kind.as_str()
                         ),
                     ));
-                    continue;
+                } else {
+                    valid_work.push((index, source));
                 }
-                let mut collected = collect_source(source, request);
-                if collected.status == status::OK || collected.status == status::PARTIAL {
-                    let coverage_complete = collected.status == status::OK;
-                    collected.detail = Some(coverage_detail(
-                        &collected.detail,
-                        &collected.sessions,
-                        collected.scanned_candidates,
-                        coverage_complete,
-                    ));
-                    if collected.sessions.is_empty() && coverage_complete {
-                        collected.status = status::EMPTY;
-                    }
-                }
-                outcomes.push(collected);
             }
-            _ => outcomes.push(Collected::unconfigured(
-                source_id,
-                &configured_session_sources,
-            )),
+            _ => {
+                slots[index] = Some(Collected::unconfigured(
+                    source_id,
+                    &configured_session_sources,
+                ));
+            }
+        }
+    }
+    if valid_work.len() <= 1 {
+        for (index, source) in valid_work {
+            slots[index] = Some(collect_source(source, request));
+        }
+    } else {
+        let worker_count = valid_work.len().min(MAX_RECENT_WORKERS);
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let results: std::sync::Mutex<Vec<(usize, Collected)>> =
+            std::sync::Mutex::new(Vec::with_capacity(valid_work.len()));
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for _ in 0..worker_count {
+                let work = &valid_work;
+                let next_idx = &next_idx;
+                let results = &results;
+                handles.push(scope.spawn(move || loop {
+                    let pos = next_idx.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    if pos >= work.len() {
+                        break;
+                    }
+                    let (orig_index, source) = work[pos];
+                    let collected = collect_source(source, request);
+                    results
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push((orig_index, collected));
+                }));
+            }
+            for handle in handles {
+                if let Err(payload) = handle.join() {
+                    std::panic::resume_unwind(payload);
+                }
+            }
+        });
+        for (index, collected) in results
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        {
+            slots[index] = Some(collected);
+        }
+    }
+    let mut outcomes: Vec<Collected> = slots
+        .into_iter()
+        .map(|slot| slot.expect("every requested source resolved"))
+        .collect();
+    for collected in outcomes.iter_mut() {
+        if collected.status == status::OK || collected.status == status::PARTIAL {
+            let coverage_complete = collected.status == status::OK;
+            collected.detail = Some(coverage_detail(
+                &collected.detail,
+                &collected.sessions,
+                collected.scanned_candidates,
+                coverage_complete,
+            ));
+            if collected.sessions.is_empty() && coverage_complete {
+                collected.status = status::EMPTY;
+            }
         }
     }
 
@@ -789,17 +843,15 @@ fn collect_source(source: &SourceConfig, request: &RecentRequest) -> Collected {
         | SourceKind::Docs
         | SourceKind::Memfiles
         | SourceKind::HostInstr
-        | SourceKind::Archive => {
-            Collected::unsupported(
-                &source.source_id,
-                "not_a_session_source",
-                format!(
-                    "source {} has kind {}; memory_recent only enumerates session sources",
-                    source.source_id,
-                    source.kind.as_str()
-                ),
-            )
-        }
+        | SourceKind::Archive => Collected::unsupported(
+            &source.source_id,
+            "not_a_session_source",
+            format!(
+                "source {} has kind {}; memory_recent only enumerates session sources",
+                source.source_id,
+                source.kind.as_str()
+            ),
+        ),
     }
 }
 
@@ -844,6 +896,14 @@ fn collect_opencode(source: &SourceConfig, request: &RecentRequest) -> Collected
     let has_parts = match session_parts::available(&conn) {
         Ok(available) => available,
         Err(error) => return Collected::from_port(&source.source_id, &map_sqlite_error(error)),
+    };
+    // `session_part`'s optional columns are a property of the database, not of
+    // a message: probe them once per connection instead of once per assistant
+    // message.
+    let part_columns = if has_parts {
+        session_parts::columns(&conn).unwrap_or_default()
+    } else {
+        session_parts::Columns::default()
     };
 
     let parent_expr = if carrier.probe.parent_id_available {
@@ -913,6 +973,7 @@ fn collect_opencode(source: &SourceConfig, request: &RecentRequest) -> Collected
             let tail = opencode_tail(
                 &conn,
                 has_parts,
+                part_columns,
                 source,
                 &carrier.rel_path,
                 &session_id,
@@ -988,6 +1049,7 @@ fn opencode_tail_is_indexed(conn: &rusqlite::Connection) -> bool {
 fn opencode_tail(
     conn: &rusqlite::Connection,
     has_parts: bool,
+    part_columns: session_parts::Columns,
     source: &SourceConfig,
     rel_path: &str,
     session_id: &str,
@@ -1049,6 +1111,7 @@ fn opencode_tail(
         {
             if let Some(turn) = opencode_part_turn(
                 conn,
+                part_columns,
                 source,
                 rel_path,
                 session_id,
@@ -1065,6 +1128,11 @@ fn opencode_tail(
             }
             continue;
         }
+        let row_sha256 = if request.fast_scan {
+            String::new()
+        } else {
+            sha256_hex(data.as_bytes())
+        };
         let units = opencode_units(
             session_id,
             &message_id,
@@ -1073,7 +1141,7 @@ fn opencode_tail(
             rel_path,
             time_created,
             message_type.as_deref().unwrap_or(""),
-            &sha256_hex(data.as_bytes()),
+            &row_sha256,
             &value,
             0,
             None,
@@ -1118,6 +1186,7 @@ fn opencode_tail(
 #[allow(clippy::too_many_arguments)]
 fn opencode_part_turn(
     conn: &rusqlite::Connection,
+    part_columns: session_parts::Columns,
     source: &SourceConfig,
     rel_path: &str,
     session_id: &str,
@@ -1129,7 +1198,7 @@ fn opencode_part_turn(
 ) -> Option<RawTurn> {
     let mut turn: Option<RawTurn> = None;
     let mut remaining = max_chars;
-    let cols = session_parts::columns(conn).unwrap_or_default();
+    let cols = part_columns;
     session_parts::visit_message(
         conn,
         cols,
@@ -1137,59 +1206,58 @@ fn opencode_part_turn(
         message_id,
         session_parts::Policy::TextOnly,
         |part| {
-        let Some(unit) = opencode_part_units(
-            session_id,
-            message_id,
-            title,
-            session_kind,
-            rel_path,
-            time_created,
-            &part,
-            "assistant",
-            0,
-            None,
-            None,
-        )
-        .into_iter()
-        .find(|unit| unit.kind == crate::recall::contract::UNIT_KIND_TEXT)
-        else {
-            return true;
-        };
-        // Use the same blank-line separator as SessionMessage's text projection.
-        const SEPARATOR: &str = "\n\n";
-        if let Some(acc) = &mut turn {
-            if remaining <= SEPARATOR.len() {
-                acc.truncated = true;
-                return false;
+            let Some(unit) = opencode_part_units(
+                session_id,
+                message_id,
+                title,
+                session_kind,
+                rel_path,
+                time_created,
+                &part,
+                "assistant",
+                0,
+                None,
+                None,
+            )
+            .into_iter()
+            .find(|unit| unit.kind == crate::recall::contract::UNIT_KIND_TEXT) else {
+                return true;
+            };
+            // Use the same blank-line separator as SessionMessage's text projection.
+            const SEPARATOR: &str = "\n\n";
+            if let Some(acc) = &mut turn {
+                if remaining <= SEPARATOR.len() {
+                    acc.truncated = true;
+                    return false;
+                }
+                let next = raw_turn(
+                    source,
+                    SOURCE_KIND_OPENCODE,
+                    SCHEMA_SQLITE_V2,
+                    rel_path,
+                    &unit,
+                    remaining - SEPARATOR.len(),
+                );
+                remaining -= SEPARATOR.len() + next.text.chars().count();
+                acc.text.push_str(SEPARATOR);
+                acc.text.push_str(&next.text);
+                acc.additional_refs.push(next.reference);
+                acc.truncated = next.truncated;
+                !acc.truncated
+            } else {
+                let first = raw_turn(
+                    source,
+                    SOURCE_KIND_OPENCODE,
+                    SCHEMA_SQLITE_V2,
+                    rel_path,
+                    &unit,
+                    remaining,
+                );
+                remaining -= first.text.chars().count();
+                let keep_reading = !first.truncated;
+                turn = Some(first);
+                keep_reading
             }
-            let next = raw_turn(
-                source,
-                SOURCE_KIND_OPENCODE,
-                SCHEMA_SQLITE_V2,
-                rel_path,
-                &unit,
-                remaining - SEPARATOR.len(),
-            );
-            remaining -= SEPARATOR.len() + next.text.chars().count();
-            acc.text.push_str(SEPARATOR);
-            acc.text.push_str(&next.text);
-            acc.additional_refs.push(next.reference);
-            acc.truncated = next.truncated;
-            !acc.truncated
-        } else {
-            let first = raw_turn(
-                source,
-                SOURCE_KIND_OPENCODE,
-                SCHEMA_SQLITE_V2,
-                rel_path,
-                &unit,
-                remaining,
-            );
-            remaining -= first.text.chars().count();
-            let keep_reading = !first.truncated;
-            turn = Some(first);
-            keep_reading
-        }
         },
     )
     .ok()?;
@@ -1415,7 +1483,11 @@ fn claude_candidate(
             if held.is_empty() && turns.len() >= request.tail_turns {
                 continue;
             }
-            let row_sha256 = sha256_hex(&line.bytes);
+            let row_sha256 = if request.fast_scan {
+                String::new()
+            } else {
+                sha256_hex(&line.bytes)
+            };
             let units = claude_record_units(rel_path, line.index, &value, &row_sha256);
             for unit in units.iter().rev() {
                 // A mid-turn prompt whose text an ordinary user record also
@@ -1671,7 +1743,11 @@ fn workbuddy_candidate(
                 // are collected (the clocks above are already updated).
                 continue;
             }
-            let row_sha256 = sha256_hex(&line.bytes);
+            let row_sha256 = if request.fast_scan {
+                String::new()
+            } else {
+                sha256_hex(&line.bytes)
+            };
             for unit in workbuddy_record_units(rel_path, line.index, &value, &row_sha256, None)
                 .iter()
                 .rev()
@@ -1831,13 +1907,14 @@ fn collect_dsh(source: &SourceConfig, request: &RecentRequest) -> Collected {
                 continue;
             }
         };
+        let meta = dsh::scan_meta_with_header(&header, &log, &dir_name);
         if log.state == dsh::DshReadState::Corrupt {
             // An interior corrupt frame means the tail after it is not the real
             // tail; the session is disclosed as unreadable instead of guessed.
             unreadable += 1;
             continue;
         }
-        let Some(meta) = dsh::scan_meta_with_header(&header, &log, &dir_name) else {
+        let Some(meta) = meta else {
             unsupported += 1;
             continue;
         };
@@ -1864,7 +1941,11 @@ fn collect_dsh(source: &SourceConfig, request: &RecentRequest) -> Collected {
                 let Ok(value) = serde_json::from_slice::<Value>(line.bytes) else {
                     continue;
                 };
-                let row_sha256 = sha256_hex(line.bytes);
+                let row_sha256 = if request.fast_scan {
+                    String::new()
+                } else {
+                    sha256_hex(line.bytes)
+                };
                 let units =
                     dsh_record_units(rel_path.as_str(), line.index, &value, &row_sha256, &meta);
                 for unit in units.iter().rev() {
@@ -2018,8 +2099,21 @@ fn collect_codex(source: &SourceConfig, request: &RecentRequest) -> Collected {
         .max(RECENT_MIN_CANDIDATES * 2)
         .min(400);
     let db = codex_db_path(source, root);
+    // One read-only handle answers both the page query and the rollout
+    // anti-join: reopening the same state database for the id probe paid a
+    // second file open and a second schema read for every relaxed page.
+    let mut db_conn: Option<rusqlite::Connection> = None;
     let threads = match db.as_deref() {
-        Some(db) if db.is_file() => load_codex_threads(db, pool, request.session_id.as_deref()),
+        Some(db) if db.is_file() => match open_readonly(db) {
+            Ok(conn) => {
+                let _ = conn.busy_timeout(Duration::from_millis(250));
+                let _ = conn.execute_batch("PRAGMA query_only = ON;");
+                let loaded = load_codex_threads(&conn, pool, request.session_id.as_deref());
+                db_conn = Some(conn);
+                loaded
+            }
+            Err(error) => Err(error.message()),
+        },
         _ => Err("codex state database is not available".to_string()),
     };
 
@@ -2034,10 +2128,9 @@ fn collect_codex(source: &SourceConfig, request: &RecentRequest) -> Collected {
             if request.session_id.is_none() || threads.is_empty() {
                 // Only pay for the anti-join when the supplement actually runs:
                 // a directed lookup or a full page needs no extra query.
-                let known_ids = db
-                    .as_deref()
-                    .filter(|path| path.is_file())
-                    .map(|path| codex_known_ids(path, by_id.keys()))
+                let known_ids = db_conn
+                    .as_ref()
+                    .map(|conn| codex_known_ids(conn, by_id.keys()))
                     .unwrap_or_default();
                 // A rollout supplement must not be crowded out by DB rows that
                 // sit outside the SQL window: exclude every rollout that has a
@@ -2063,9 +2156,10 @@ fn collect_codex(source: &SourceConfig, request: &RecentRequest) -> Collected {
     // when a missing thread row hides the newest rollout. Stable order keeps
     // the SQL order among ties; rows without any clock sort last instead of
     // failing the source.
-    threads.sort_by(|left, right| {
-        codex_thread_activity(right, &by_id).cmp(&codex_thread_activity(left, &by_id))
-    });
+    // Computing the activity clock once per thread (`sort_by_cached_key`) keeps
+    // the former comparator's `stat` calls out of the O(n log n) comparison
+    // loop; the stable sort still preserves SQL order among equal clocks.
+    threads.sort_by_cached_key(|thread| std::cmp::Reverse(codex_thread_activity(thread, &by_id)));
     // The merged candidate pool stays bounded: two tiers may contribute up to
     // one pool each, so trim back to the advertised window after ranking.
     threads.truncate(pool);
@@ -2134,11 +2228,10 @@ fn is_retired_codex_rel(rel_path: &str) -> bool {
 /// anti-join. Only the ids present on disk are probed, in chunks, so a large
 /// `threads` table is never loaded wholesale; any read failure degrades to an
 /// empty set (the supplement then behaves like the no-DB fallback).
-fn codex_known_ids<'a>(path: &Path, ids: impl Iterator<Item = &'a String>) -> HashSet<String> {
-    let Ok(conn) = open_readonly(path) else {
-        return HashSet::new();
-    };
-    let _ = conn.execute_batch("PRAGMA query_only = ON;");
+fn codex_known_ids<'a>(
+    conn: &rusqlite::Connection,
+    ids: impl Iterator<Item = &'a String>,
+) -> HashSet<String> {
     let all: Vec<&String> = ids.collect();
     let mut known = HashSet::new();
     for chunk in all.chunks(400) {
@@ -2271,7 +2364,11 @@ fn codex_candidate(
             if turns.len() >= request.tail_turns {
                 break;
             }
-            let row_sha256 = sha256_hex(&line.bytes);
+            let row_sha256 = if request.fast_scan {
+                String::new()
+            } else {
+                sha256_hex(&line.bytes)
+            };
             let units =
                 codex_record_units(&rel_path, line.index, &value, &row_sha256, marker.as_ref());
             for unit in units.iter().rev() {
@@ -2320,14 +2417,11 @@ fn read_codex_marker(path: &Path) -> Option<CodexMarker> {
 }
 
 fn load_codex_threads(
-    path: &Path,
+    conn: &rusqlite::Connection,
     limit: usize,
     session_id: Option<&str>,
 ) -> Result<Vec<CodexThread>, String> {
-    let conn = open_readonly(path).map_err(|error| error.message())?;
-    let _ = conn.busy_timeout(Duration::from_millis(250));
-    let _ = conn.execute_batch("PRAGMA query_only = ON;");
-    let columns = table_columns(&conn, "threads")
+    let columns = table_columns(conn, "threads")
         .map_err(|error| error.message())?
         .ok_or_else(|| "codex state database has no threads table".to_string())?;
     if !columns.contains("id") {
@@ -2606,39 +2700,77 @@ fn read_tail_lines_from_file(
     max_bytes: u64,
     need_indices: bool,
 ) -> Result<TailRead, std::io::Error> {
-    file.seek(SeekFrom::Start(0))?;
-    let len = file.metadata()?.len();
+    let keep = max_bytes as usize;
     let mut window: Vec<u8> = Vec::new();
     let mut newlines: u64 = 0;
+    file.seek(SeekFrom::Start(0))?;
+    // Where the retained window starts, tracked from the bytes actually read
+    // instead of a `metadata().len()` snapshot: a live carrier grows or is
+    // rotated while this reader runs, and the stale length would then name the
+    // wrong absolute start (and a shrinking file made `read_exact` fail).
+    let window_start: u64;
     if need_indices {
+        // Bounded ring of read chunks. Popping a whole chunk only when the rest
+        // still covers `keep` keeps at most `keep + one chunk` bytes and turns
+        // the former per-chunk `Vec::drain(..drop)` memmoves (quadratic on a
+        // large growing file) into O(1) front pops plus one final flatten.
+        let mut chunks: VecDeque<Vec<u8>> = VecDeque::new();
+        let mut retained = 0usize;
+        let mut total_read: u64 = 0;
         let mut chunk = vec![0u8; 64 * 1024];
         loop {
             let read = file.read(&mut chunk)?;
             if read == 0 {
                 break;
             }
+            total_read += read as u64;
             newlines += chunk[..read].iter().filter(|byte| **byte == b'\n').count() as u64;
-            window.extend_from_slice(&chunk[..read]);
-            let keep = max_bytes as usize;
-            let hard = keep.saturating_add(chunk.len());
-            if window.len() > hard {
-                let drop = window.len() - keep;
-                window.drain(..drop);
+            retained += read;
+            chunks.push_back(chunk[..read].to_vec());
+            while let Some(front) = chunks.front() {
+                if retained.saturating_sub(front.len()) >= keep {
+                    retained -= front.len();
+                    chunks.pop_front();
+                } else {
+                    break;
+                }
             }
         }
+        window.reserve(retained);
+        for chunk in chunks {
+            window.extend_from_slice(&chunk);
+        }
+        if window.len() > keep {
+            let drop = window.len() - keep;
+            window.drain(..drop);
+        }
+        window_start = total_read.saturating_sub(window.len() as u64);
     } else {
-        // No refs requested: one bounded backwards read is enough.
-        let start = len.saturating_sub(max_bytes);
+        // No refs requested: snapshot EOF once and bound the read strictly to
+        // `[start, eof)` so a continuously growing file can never exceed the
+        // tail window or brief deadline (`W1-F17`).
+        let eof = file.metadata()?.len();
+        let start = eof.saturating_sub(max_bytes);
+        let to_read = eof.saturating_sub(start);
         file.seek(SeekFrom::Start(start))?;
-        window.resize((len - start) as usize, 0);
-        file.read_exact(&mut window)?;
+        let mut chunk = vec![0u8; 64 * 1024];
+        let mut read_total = 0u64;
+        while read_total < to_read {
+            let remaining = (to_read - read_total) as usize;
+            let want = chunk.len().min(remaining);
+            let read = file.read(&mut chunk[..want])?;
+            if read == 0 {
+                break;
+            }
+            read_total += read as u64;
+            window.extend_from_slice(&chunk[..read]);
+        }
+        if window.len() > keep {
+            let drop = window.len() - keep;
+            window.drain(..drop);
+        }
+        window_start = start + read_total.saturating_sub(window.len() as u64);
     }
-    if window.len() > max_bytes as usize {
-        let drop = window.len() - max_bytes as usize;
-        window.drain(..drop);
-    }
-
-    let window_start = len.saturating_sub(window.len() as u64);
     let mut first_is_partial = false;
     if window_start > 0 {
         file.seek(SeekFrom::Start(window_start - 1))?;
@@ -2973,105 +3105,142 @@ fn collect_hermes(source: &SourceConfig, request: &RecentRequest) -> Collected {
             return hermes_db_failure(source, "db_unavailable", &error);
         }
     };
-    let sessions = match hermes::load_sessions(&readonly) {
-        Ok(sessions) => sessions,
+    let _ = readonly.busy_timeout(Duration::from_millis(250));
+    let _ = readonly.execute_batch("PRAGMA query_only = ON;");
+    // Read sessions and turn tails inside ONE `BEGIN DEFERRED` snapshot so
+    // concurrent inserts cannot repeat boundary turns, and stream session
+    // keyset batches until `request.limit` eligible sessions pass (`W1-F18`).
+    let snapshot = match readonly.unchecked_transaction() {
+        Ok(tx) => tx,
         Err(error) => {
             return hermes_db_failure(source, "db_query_failed", &error);
         }
     };
+    let batch_size = (request.limit * RECENT_CANDIDATE_FACTOR).max(RECENT_MIN_CANDIDATES);
     let mut collected = Collected::new(&source.source_id, status::OK);
     let mut accepted = 0usize;
     let mut unreadable = 0u64;
-    for session in &sessions {
-        if accepted >= request.limit && request.session_id.is_none() {
-            break;
-        }
-        collected.scanned_candidates += 1;
-        if !wanted(
-            &session.id,
-            crate::recall::contract::SESSION_KIND_INTERACTIVE,
-            session.last_activity_ms,
-            request,
+    let mut cursor: Option<(f64, String)> = None;
+    'batches: loop {
+        let batch = match hermes::load_sessions_batch(
+            &snapshot,
+            cursor.as_ref().map(|(ts, id)| (*ts, id.as_str())),
+            batch_size,
+            request.session_id.as_deref(),
         ) {
-            continue;
-        }
-        let messages = if request.tail_turns == 0 {
-            Vec::new()
-        } else {
-            match hermes::load_messages(&readonly, &session.id) {
-                Ok(messages) => messages,
-                Err(error) => {
-                    if hermes::db_error_code(&error) == codes::DB_LOCKED {
-                        return hermes_db_failure(source, "db_query_failed", &error);
-                    }
-                    unreadable += 1;
-                    collected.warnings.push(WarningEntry {
-                        scope: "source",
-                        source_id: Some(source.source_id.clone()),
-                        hit_id: None,
-                        code: codes::RECORD_SKIPPED,
-                        detail: Some(json!({"session_id": session.id, "error": error.to_string()})),
-                    });
-                    continue;
-                }
+            Ok(batch) => batch,
+            Err(error) => {
+                return hermes_db_failure(source, "db_query_failed", &error);
             }
         };
-        let mut turns: Vec<RawTurn> = Vec::new();
-        for message in messages.iter().rev() {
-            if turns.len() >= request.tail_turns {
-                break;
+        let fetched = batch.len();
+        if fetched == 0 {
+            break;
+        }
+        for (session, sort_ts) in &batch {
+            cursor = Some((*sort_ts, session.id.clone()));
+            if accepted >= request.limit && request.session_id.is_none() {
+                break 'batches;
             }
-            if !request.wants_role(message.role) {
+            collected.scanned_candidates += 1;
+            if !wanted(
+                &session.id,
+                crate::recall::contract::SESSION_KIND_INTERACTIVE,
+                session.last_activity_ms,
+                request,
+            ) {
                 continue;
             }
-            let reference = HitRef {
-                source_id: source.source_id.clone(),
-                source_kind: SOURCE_KIND_HERMES.to_string(),
-                root_sha256: root_sha256(&source.root),
-                rel_path: source.db.clone().unwrap_or_default().replace('\\', "/"),
-                schema_gen: SCHEMA_HERMES_SQLITE_V1.to_string(),
-                locator: Locator::codex(
-                    &session.id,
-                    Some(&message.id.to_string()),
-                    message.id as u64,
-                    "/content",
-                ),
-                fingerprint: Fingerprint {
-                    range_sha256: sha256_hex(message.content.as_bytes()),
-                    file_sha256: None,
-                    row_sha256: Some(sha256_hex(
-                        format!("{}:{}", message.id, message.content).as_bytes(),
-                    )),
-                },
-                text_range: crate::recall::hash::TextRange::new(
-                    0,
-                    message.content.len() as u64,
-                    0,
-                    message.content.lines().count() as u64,
-                ),
+            let messages = if request.tail_turns == 0 {
+                Vec::new()
+            } else {
+                let roles: Vec<&str> = request.tail_roles.iter().map(String::as_str).collect();
+                match hermes::load_message_tail(&snapshot, &session.id, request.tail_turns, &roles)
+                {
+                    Ok(messages) => messages,
+                    Err(error) => {
+                        if hermes::db_error_code(&error) == codes::DB_LOCKED {
+                            return hermes_db_failure(source, "db_query_failed", &error);
+                        }
+                        unreadable += 1;
+                        collected.warnings.push(WarningEntry {
+                            scope: "source",
+                            source_id: Some(source.source_id.clone()),
+                            hit_id: None,
+                            code: codes::RECORD_SKIPPED,
+                            detail: Some(
+                                json!({"session_id": session.id, "error": error.to_string()}),
+                            ),
+                        });
+                        continue;
+                    }
+                }
             };
-            let (text, truncated) = truncate_chars(&message.content, request.max_chars_per_turn);
-            turns.push(RawTurn {
-                role: message.role,
-                timestamp_ms: message.timestamp_ms,
-                text,
-                truncated,
-                reference,
-                additional_refs: Vec::new(),
+            let mut turns: Vec<RawTurn> = Vec::new();
+            for message in messages.iter() {
+                if turns.len() >= request.tail_turns {
+                    break;
+                }
+                if !request.wants_role(message.role) {
+                    continue;
+                }
+                let reference = HitRef {
+                    source_id: source.source_id.clone(),
+                    source_kind: SOURCE_KIND_HERMES.to_string(),
+                    root_sha256: root_sha256(&source.root),
+                    rel_path: source.db.clone().unwrap_or_default().replace('\\', "/"),
+                    schema_gen: SCHEMA_HERMES_SQLITE_V1.to_string(),
+                    locator: Locator::codex(
+                        &session.id,
+                        Some(&message.id.to_string()),
+                        message.id as u64,
+                        "/content",
+                    ),
+                    fingerprint: Fingerprint {
+                        range_sha256: sha256_hex(message.content.as_bytes()),
+                        file_sha256: None,
+                        row_sha256: Some(sha256_hex(
+                            format!("{}:{}", message.id, message.content).as_bytes(),
+                        )),
+                    },
+                    text_range: crate::recall::hash::TextRange::new(
+                        0,
+                        message.content.len() as u64,
+                        0,
+                        message.content.lines().count() as u64,
+                    ),
+                };
+                let (text, truncated) =
+                    truncate_chars(&message.content, request.max_chars_per_turn);
+                turns.push(RawTurn {
+                    role: message.role,
+                    timestamp_ms: message.timestamp_ms,
+                    text,
+                    truncated,
+                    reference,
+                    additional_refs: Vec::new(),
+                });
+            }
+            turns.reverse();
+            collected.sessions.push(Candidate {
+                source_id: source.source_id.clone(),
+                session_id: session.id.clone(),
+                session_kind: crate::recall::contract::SESSION_KIND_INTERACTIVE,
+                title: session.title.clone(),
+                cwd: session.cwd.clone(),
+                last_activity_ms: session.last_activity_ms,
+                tail: turns,
             });
+            accepted += 1;
         }
-        turns.reverse();
-        collected.sessions.push(Candidate {
-            source_id: source.source_id.clone(),
-            session_id: session.id.clone(),
-            session_kind: crate::recall::contract::SESSION_KIND_INTERACTIVE,
-            title: session.title.clone(),
-            cwd: session.cwd.clone(),
-            last_activity_ms: session.last_activity_ms,
-            tail: turns,
-        });
-        accepted += 1;
+        if request.session_id.is_some()
+            || fetched < batch_size
+            || (accepted >= request.limit && request.session_id.is_none())
+        {
+            break;
+        }
     }
+    drop(snapshot);
     if unreadable > 0 {
         collected.status = status::PARTIAL;
         collected.code = Some(codes::RECORD_SKIPPED);
@@ -3080,4 +3249,39 @@ fn collect_hermes(source: &SourceConfig, request: &RecentRequest) -> Collected {
         ));
     }
     collected
+}
+
+#[cfg(test)]
+mod ring_buffer_tests {
+    use super::*;
+    use std::io::{Seek, SeekFrom, Write as _};
+
+    #[test]
+    fn chunked_ring_keeps_the_same_tail_lines_and_absolute_indices() {
+        let mut file = tempfile::tempfile().expect("temp file");
+        let mut written: Vec<String> = Vec::new();
+        for index in 0..5000usize {
+            let line = format!("line {index} {}", "x".repeat(index % 50));
+            writeln!(file, "{line}").expect("write");
+            written.push(line);
+        }
+        file.seek(SeekFrom::Start(0)).expect("rewind");
+
+        let tail = read_tail_lines_from_file(&mut file, 4096, true).expect("tail");
+        let first = written.len() - tail.lines.len();
+        assert!(tail.window_truncated);
+        for (offset, line) in tail.lines.iter().enumerate() {
+            assert_eq!(line.bytes, written[first + offset].as_bytes());
+            assert_eq!(line.index, (first + offset) as u64);
+        }
+
+        // The no-indices mode reads the same final window, only the ordinals
+        // are window-relative (no refs are emitted in that mode).
+        file.seek(SeekFrom::Start(0)).expect("rewind");
+        let plain = read_tail_lines_from_file(&mut file, 4096, false).expect("tail");
+        let plain_bytes: Vec<Vec<u8>> = plain.lines.iter().map(|line| line.bytes.clone()).collect();
+        let indexed_bytes: Vec<Vec<u8>> =
+            tail.lines.iter().map(|line| line.bytes.clone()).collect();
+        assert_eq!(plain_bytes, indexed_bytes);
+    }
 }
