@@ -4003,17 +4003,26 @@ fn load_object<'a>(
     cache: &'a mut BTreeMap<String, Vec<u8>>,
 ) -> Result<&'a [u8], RecallError> {
     if !cache.contains_key(sha256) {
+        // Admission uses the REMAINING budget as this decode's limit
+        // (`MEDIUM 7` blind audit, round 2 — the first pass rejected entries
+        // that would have fit by reserving the full per-object maximum). A
+        // decode that would not fit evicts the whole cache once and retries
+        // with the full budget; only a carrier past the total budget fails.
         let cached_bytes: usize = cache.values().map(|bytes| bytes.len()).sum();
-        if cached_bytes.saturating_add(crate::archive::MAX_OBJECT_DECODE_BYTES as usize)
-            > READBACK_OBJECT_CACHE_BUDGET
-        {
-            return Err(RecallError::new(
-                codes::REF_READ_FAILED,
-                "archive object cache budget exceeded while assembling context",
-            ));
-        }
-        let bytes =
-            archive_provider::read_object(archive, domain, sha256).map_err(map_archive_error)?;
+        let remaining = READBACK_OBJECT_CACHE_BUDGET.saturating_sub(cached_bytes);
+        let attempt =
+            |limit: u64| archive_provider::read_object_bounded(archive, domain, sha256, limit);
+        let bytes = match attempt(remaining as u64) {
+            Ok(bytes) => bytes,
+            Err(error) if cached_bytes > 0 => {
+                cache.clear();
+                attempt(READBACK_OBJECT_CACHE_BUDGET as u64).map_err(move |e| {
+                    let _ = error;
+                    map_archive_error(e)
+                })?
+            }
+            Err(error) => return Err(map_archive_error(error)),
+        };
         cache.insert(sha256.to_string(), bytes);
     }
     Ok(cache

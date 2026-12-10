@@ -187,8 +187,7 @@ pub(crate) fn decompress_all_bounded(data: &[u8], max_decoded_bytes: usize) -> i
         overflow: &mut overflow,
     };
     {
-        let limited = io::Write::by_ref(&mut limited);
-        decompress_into(data, limited)?;
+        decompress_into(data, &mut limited)?;
     }
     if overflow {
         return Err(io::Error::new(
@@ -235,6 +234,68 @@ pub(crate) fn decompress_into<W: Write>(data: &[u8], writer: &mut W) -> io::Resu
     with_decoder(&mut reader, |decoder| io::copy(decoder, writer).map(|_| ()))
 }
 
+/// Decode `data` while keeping only the byte window `[skip, skip + take)` of
+/// the concatenated decoded output.
+///
+/// Memory is O(`take`) regardless of the carrier size (`MEDIUM 7` blind
+/// audit, round 2): bytes before `skip` are drained and dropped, bytes in the
+/// window are retained, bytes after it are consumed and dropped. Both the
+/// skip and the window boundaries may fall inside a single frame — the
+/// decoder streams through them.
+///
+/// Overflow of `take` is not an error: bytes past the window are consumed
+/// and dropped, so callers that size the window from a record span get
+/// exactly that span back.
+pub(crate) fn decompress_skip_take(data: &[u8], skip: usize, take: usize) -> io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(take.min(64 * 1024));
+    let mut skipped = 0usize;
+    let mut taken = 0usize;
+    let mut window = SkipTakeWriter {
+        out: &mut out,
+        skipped: &mut skipped,
+        taken: &mut taken,
+        skip,
+        take,
+    };
+    {
+        decompress_into(data, &mut window)?;
+    }
+    Ok(out)
+}
+
+/// Streaming sink that keeps only the `[skip, skip + take)` window of the
+/// decoded stream (`MEDIUM 7` round 2).
+struct SkipTakeWriter<'a> {
+    out: &'a mut Vec<u8>,
+    skipped: &'a mut usize,
+    taken: &'a mut usize,
+    skip: usize,
+    take: usize,
+}
+
+impl io::Write for SkipTakeWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut consumed = 0usize;
+        // 1. drain bytes before the window start
+        let to_skip = (self.skip - *self.skipped).min(buf.len() - consumed);
+        *self.skipped += to_skip;
+        consumed += to_skip;
+        // 2. retain the window
+        let to_take = (self.take - *self.taken).min(buf.len() - consumed);
+        self.out
+            .extend_from_slice(&buf[consumed..consumed + to_take]);
+        *self.taken += to_take;
+        consumed += to_take;
+        // 3. bytes past the window are consumed and dropped
+        let _ = consumed;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Run `f` over a streaming decoder that borrows this thread's reusable
 /// `DCtx`. The decoder reads every concatenated frame until EOF.
 ///
@@ -265,6 +326,30 @@ mod tests {
             encoder.finish().expect("finish");
         }
         compressed
+    }
+
+    #[test]
+    fn skip_take_keeps_the_window_across_frames_and_boundaries() {
+        let mut compressed = Vec::new();
+        for chunk in [&b"0123456789"[..], &b"abcdefghij"[..], &b"KLMNOPQRST"[..]] {
+            let mut encoder = zstd::stream::Encoder::new(&mut compressed, 1).expect("encoder");
+            encoder.write_all(chunk).expect("write");
+            encoder.finish().expect("finish");
+        }
+        let window = decompress_skip_take(&compressed, 5, 12).expect("window");
+        assert_eq!(window, b"56789abcdefg".to_vec());
+    }
+
+    #[test]
+    fn skip_take_handles_windows_larger_than_any_single_frame() {
+        let mut compressed = Vec::new();
+        for chunk in [&b"aaaa"[..], &b"bbbb"[..], &b"cccc"[..]] {
+            let mut encoder = zstd::stream::Encoder::new(&mut compressed, 1).expect("encoder");
+            encoder.write_all(chunk).expect("write");
+            encoder.finish().expect("finish");
+        }
+        let window = decompress_skip_take(&compressed, 2, 8).expect("window");
+        assert_eq!(window, b"aabbbbcc".to_vec());
     }
 
     #[test]

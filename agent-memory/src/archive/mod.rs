@@ -1083,6 +1083,29 @@ fn decide_unit(
 /// `providers/archive.rs`.
 pub const MAX_OBJECT_DECODE_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Read exactly len bytes starting at start from a file (short read
+/// tolerated: the caller checks the span against the record length).
+fn read_span_from_file(
+    path: &std::path::Path,
+    start: usize,
+    len: usize,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    file.seek(SeekFrom::Start(start as u64))?;
+    let mut buf = vec![0u8; len];
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        let read = file.read(&mut buf[filled..])?;
+        if read == 0 {
+            break;
+        }
+        filled += read;
+    }
+    buf.truncate(filled);
+    Ok(buf)
+}
+
 pub struct Archive {
     root: PathBuf,
     /// Committed-manifest snapshot (parsed at most once per change) plus the
@@ -3937,9 +3960,21 @@ impl<'a> ReadHandle<'a> {
     /// fail with a clear integrity error instead of materialising unbounded
     /// memory (`MEDIUM 7` blind audit).
     pub fn read_object(&self, sha256: &str) -> Result<Vec<u8>, ArchiveError> {
+        self.read_object_bounded(sha256, Some(MAX_OBJECT_DECODE_BYTES))
+    }
+
+    /// Bounded variant: decode fails past max_decoded_bytes instead of
+    /// materialising unbounded memory. Callers that enforce their own budget
+    /// pass it here (the readback cache admits against its remaining budget,
+    /// \MEDIUM 7\ blind audit round 2).
+    pub fn read_object_bounded(
+        &self,
+        sha256: &str,
+        max_decoded_bytes: Option<u64>,
+    ) -> Result<Vec<u8>, ArchiveError> {
         self.archive.object_accessible(sha256, &self.domain)?;
         self.archive
-            .read_object_bytes_bounded(sha256, Some(MAX_OBJECT_DECODE_BYTES))
+            .read_object_bytes_bounded(sha256, max_decoded_bytes)
     }
 
     /// Read one captured source record (raw source bytes) by record sha256.
@@ -3950,6 +3985,17 @@ impl<'a> ReadHandle<'a> {
     /// such records (N5, stage-2 S5) the payload is decoded before slicing;
     /// every other record slices the decoded object bytes directly. The final
     /// hash verification is unchanged and still fail-closed.
+    /// payload whose object is kept verbatim (`StorageHint::Raw`), while the
+    /// manifest record offsets address the **decompressed** JSONL batch. For
+    /// such records (N5, stage-2 S5) the payload is decoded before slicing;
+    /// every other record slices the decoded object bytes directly. The final
+    /// hash verification is unchanged and still fail-closed.
+    ///
+    /// Memory is O(`rec.len`) regardless of the carrier size (`MEDIUM 7`
+    /// blind audit, round 2): the zstd branch streams through a skip-then-
+    /// take window instead of materialising the whole decoded batch, and the
+    /// plain branch reads the span directly from the object file instead of
+    /// loading the whole object.
     pub fn read_record(&self, record_sha: &str) -> Result<Vec<u8>, ArchiveError> {
         // One ledger lookup (the ledger is loaded at most once per change), one
         // access decision against the shared manifest snapshot.
@@ -3957,50 +4003,67 @@ impl<'a> ReadHandle<'a> {
         let batch_compressed = self
             .archive
             .record_accessible(record_sha, &rec, &self.domain)?;
-        // The batch payload decode is bounded (`MEDIUM 7` blind audit): a
-        // SQLite delta batch can decompress to far more than its stored size,
-        // so the zstd stage fails mid-stream instead of materialising
-        // unbounded memory. The per-record slice that follows is still
-        // hash-verified byte-for-byte.
-        let object = self
-            .archive
-            .read_object_bytes_bounded(&rec.object, Some(MAX_OBJECT_DECODE_BYTES))?;
-        let payload = if batch_compressed {
-            zstd_pool::decompress_all_bounded(
-                object.as_slice(),
-                MAX_OBJECT_DECODE_BYTES as usize,
-            )
-            .map_err(|e| {
-                ArchiveError::Integrity(format!(
-                    "record {record_sha} batch object {} is not valid zstd or exceeds the                      {}-byte decode limit: {e}",
-                    rec.object,
-                    MAX_OBJECT_DECODE_BYTES
-                ))
-            })?
-        } else {
-            object
-        };
         let start = usize::try_from(rec.offset)
             .map_err(|_| ArchiveError::Corrupt("record offset overflows".into()))?;
         let len = usize::try_from(rec.len)
             .map_err(|_| ArchiveError::Corrupt("record len overflows".into()))?;
-        let end = start
-            .checked_add(len)
-            .ok_or_else(|| ArchiveError::Corrupt("record span overflows".into()))?;
-        if end > payload.len() {
+        let payload = if batch_compressed {
+            // The batch payload is zstd whose decoded bytes carry the record
+            // at `[offset, offset+len)`: stream the decode through a skip-
+            // then-take window so memory stays proportional to the record,
+            // never to the whole decoded batch (`MEDIUM 7` blind audit,
+            // round 2).
+            let object = self
+                .archive
+                .read_object_bytes_bounded(&rec.object, Some(MAX_OBJECT_DECODE_BYTES))?;
+            zstd_pool::decompress_skip_take(object.as_slice(), start, len).map_err(|e| {
+                ArchiveError::Integrity(format!(
+                    "record {record_sha} batch object {} is not valid zstd: {e}",
+                    rec.object
+                ))
+            })?
+        } else {
+            // Non-batch carriers are stored under either encoding: read the
+            // record span without loading the whole carrier (`MEDIUM 7`
+            // blind audit, round 2 — plain files are seeked directly, zstd
+            // files stream through a skip-then-take window over the decoded
+            // bytes). Memory is O(`rec.len`) for both.
+            let encoding = self
+                .archive
+                .object_encoding(&rec.object)
+                .ok_or_else(|| ArchiveError::NotFound(format!("object {}", rec.object)))?;
+            match encoding {
+                ObjectEncoding::Plain => {
+                    let path = self.archive.object_path_for(&rec.object, encoding);
+                    read_span_from_file(&path, start, len)
+                        .map_err(|e| ArchiveError::Io(AppError::io(&path.clone(), e)))?
+                }
+                ObjectEncoding::Zstd => {
+                    let path = self.archive.object_path_for(&rec.object, encoding);
+                    let compressed = std::fs::read(&path)
+                        .map_err(|e| ArchiveError::Io(AppError::io(&path.clone(), e)))?;
+                    zstd_pool::decompress_skip_take(&compressed, start, len).map_err(|e| {
+                        ArchiveError::Integrity(format!(
+                            "record {record_sha} carrier object {} is not valid zstd: {e}",
+                            rec.object
+                        ))
+                    })?
+                }
+            }
+        };
+        if payload.len() != len {
             return Err(ArchiveError::Corrupt(format!(
                 "record {record_sha} span exceeds object {}",
                 rec.object
             )));
         }
-        let slice = &payload[start..end];
-        let actual = hex_sha256(slice);
+        let actual = hex_sha256(&payload);
         if actual != record_sha {
             return Err(ArchiveError::Integrity(format!(
                 "record {record_sha} slice hashes to {actual}"
             )));
         }
-        Ok(slice.to_vec())
+        Ok(payload)
     }
 
     /// P4: read the archived bytes behind one ContentRef mapping.

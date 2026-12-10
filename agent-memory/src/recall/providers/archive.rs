@@ -360,6 +360,20 @@ pub(crate) fn read_object(
     archive.reader(domain).read_object(object_sha256)
 }
 
+/// Bounded variant for callers that enforce their own per-request budget
+/// (`MEDIUM 7` blind audit, round 2 — the readback cache admits entries
+/// against its remaining budget instead of a fixed per-object maximum).
+pub(crate) fn read_object_bounded(
+    archive: &Archive,
+    domain: &str,
+    object_sha256: &str,
+    max_decoded_bytes: u64,
+) -> Result<Vec<u8>, ArchiveError> {
+    archive
+        .reader(domain)
+        .read_object_bounded(object_sha256, Some(max_decoded_bytes))
+}
+
 pub(crate) fn is_sha256(value: &str) -> bool {
     value.len() == 64
         && value
