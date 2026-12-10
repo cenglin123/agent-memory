@@ -170,64 +170,6 @@ pub(crate) fn decompress_all(data: &[u8]) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Decode every frame in `data`, refusing to allocate more than
-/// `max_decoded_bytes` of output (`MEDIUM 7` blind-audit fix: the decoder
-/// streams into a counting writer, so an oversized payload fails mid-stream
-/// instead of materialising unbounded memory).
-///
-/// The error is `io::ErrorKind::InvalidData` with a fixed message; callers
-/// map it onto their own integrity/limit errors.
-pub(crate) fn decompress_all_bounded(data: &[u8], max_decoded_bytes: usize) -> io::Result<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut remaining = max_decoded_bytes;
-    let mut overflow = false;
-    let mut limited = LimitedWriter {
-        out: &mut out,
-        remaining: &mut remaining,
-        overflow: &mut overflow,
-    };
-    {
-        decompress_into(data, &mut limited)?;
-    }
-    if overflow {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("decoded output exceeds {max_decoded_bytes} bytes"),
-        ));
-    }
-    Ok(out)
-}
-
-/// Counting sink for [`decompress_all_bounded`]: accepts writes while the
-/// running total stays inside `remaining`, flags `overflow` on the first
-/// excess byte, and drops everything after it (the caller fails closed).
-struct LimitedWriter<'a> {
-    out: &'a mut Vec<u8>,
-    remaining: &'a mut usize,
-    overflow: &'a mut bool,
-}
-
-impl io::Write for LimitedWriter<'_> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if *self.overflow {
-            // Keep consuming so the decoder drains (and errors stay precise),
-            // but stop retaining bytes.
-            return Ok(buf.len());
-        }
-        let take = buf.len().min(*self.remaining);
-        self.out.extend_from_slice(&buf[..take]);
-        *self.remaining -= take;
-        if take < buf.len() {
-            *self.overflow = true;
-        }
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 /// Decode every frame in `data` into `writer`, reusing this thread's `DCtx`.
 pub(crate) fn decompress_into<W: Write>(data: &[u8], writer: &mut W) -> io::Result<()> {
     let mut reader: &[u8] = data;
@@ -246,6 +188,7 @@ pub(crate) fn decompress_into<W: Write>(data: &[u8], writer: &mut W) -> io::Resu
 /// Overflow of `take` is not an error: bytes past the window are consumed
 /// and dropped, so callers that size the window from a record span get
 /// exactly that span back.
+#[cfg(test)]
 pub(crate) fn decompress_skip_take(data: &[u8], skip: usize, take: usize) -> io::Result<Vec<u8>> {
     decompress_skip_take_from(io::Cursor::new(data), skip, take)
 }
