@@ -48,7 +48,7 @@
 - **源级 `reason`**：`recall.json` 接受可选 `reason`（≤200，推荐枚举），`index-health` 与 `source_status[]` 带出；未知键仍拒绝。
 - **统计**：`index --json` 与 `index-health --json` 输出 `redacted_units` / `redacted_fields`，不打印命中内容。
 - **已知限制**：`memory_read` 返回源原文（显式读取）；按密钥原文检索不到（预期）；掩码后相邻普通词仍可检索。
-- 详见 `docs/releases/0.3.3.md` 与 `am-release-0.3.3.md`。
+- 详见 `docs/releases/0.3.3.md` 与 `docs/reports/2026/release-0.3.3.md`。
 
 ### 索引期凭据脱敏
 
@@ -81,7 +81,7 @@
 - **截断不是错误**：`truncated`/`BUDGET_*`/`KB_TIMEOUT` 只进 `source_status` 与 `sources_incomplete`，不进 `errors[]`；KB 超时可用 `interpreter.kb.timeout_ms`（1000–120000）配置；`partial` 且内容未解析仍算错误。
 - **archive 缺口收尾**：空载体标记 `empty_carrier`、仅缓存重建标记 `live_metadata_only`，重复投影为 0。
 - **损坏索引隔离**：非 SQLite 索引先改名为 `.corrupt-<时间戳>` 再重建；`index-health` 给出可执行修复命令。
-- **索引迁移**：`INDEX_SCHEMA_VERSION` 升到 4（`session_titles`），升级后首次 `index` 自动整源重建；详见 `docs/releases/0.3.2.md` 与 `am-release-0.3.2.md`。
+- **索引迁移**：`INDEX_SCHEMA_VERSION` 升到 4（`session_titles`），升级后首次 `index` 自动整源重建；详见 `docs/releases/0.3.2.md` 与 `docs/reports/2026/release-0.3.2.md`。
 - **已知限制**：`scan_fallback` 下工具/思考内容与侧表正文可能漏召；大 reasoning 可能影响预算；`legacy` 不检索 reasoning。
 
 ### 会话标题参与全文检索
@@ -92,7 +92,7 @@
 - 标题不放进 `units` 行：FTS5 的 bm25 用整行 token 数做长度归一，标题列会按标题长度稀释正文分值（实测把 `s-main`/`s-worker` 的顺序反转，权重 0 也避免不了），因此同一正文语料、同一命中行下正文评分与改前一致
 - 短于 trigram 最小长度的词由窄表 `sessions`（每会话一行，索引写入时维护）回答；Claude Code `ai-title`、WorkBuddy AI 标题、Codex 线程标题等宿主标题成为会话标签。标题记录即使不产生 unit 也会刷新标签；无变化轮次不写索引
 - 布局迁移改为单事务 DROP + `migration_state=half_migrated` 标记；v3/half 状态在查询与 `index-health` 中一致报告为需重建，不再出现 `index_meta_missing` 或假健康
-- 审计返工 B1–B5 与逐条回归见 `title-search.md` §7；文档见 `docs/recall.md`「Session labels are searchable」
+- 审计返工 B1–B5 与逐条回归见 `docs/reports/2026/title-search.md` §7；文档见 `docs/recall.md`「Session labels are searchable」
 - R5：`auto` 的全局时间排序只受有命中的源影响，健康空源不再把顺序拉回轮询；标题代表条目按 `roles`/`session_kinds` 分页选取，不再有固定 64 行截断
 - 长/短词回退在索引缺失/损坏/完好三种状态下都遵守 `since`/`until`、`roles`/`kinds`/`session_kinds`；过滤按源记录元数据核验，合规命中保留、违规排除，仅无法核验时披露 `short_terms_unfiltered`/`long_terms_unfiltered`，`partial`/`truncated` 与 `sources_incomplete` 不被改写
 - 扫描元数据与索引投影对齐：V1/legacy 读取真实 `role`（缺失不默认 user），OpenCode 工具通道按 `tool_input`/`tool_output` 分类并区分 `tool_output` 的 tool 角色，V2 `session_part` 工具记录参与回退扫描，title=NULL 顶层会话复用 `interactive` 分类
@@ -104,7 +104,7 @@
 #### 变更内容
 - 新增 `workbuddy` 源与 `workbuddy-jsonl-v1`，支持 message / reasoning / function_call / function_call_result、worker 会话与 `memory_recent`
 - 统一载体受保护 open（symlink/reparse、Windows 句柄路径、Unix dev+ino），回读增加位置/身份/上下文预算加固，旧 ref 超预算返回 `REF_LEGACY_UNBOUNDED`
-- IAD 文档体系与凭据/发布分包闸门文档同步更新；详见 `docs/releases/0.3.1.md` 与 `am-release-0.3.1.md`
+- IAD 文档体系与凭据/发布分包闸门文档同步更新；详见 `docs/releases/0.3.1.md` 与 `docs/reports/2026/release-0.3.1.md`
 
 ### 预算截断与 KB 超时语义
 
@@ -112,7 +112,7 @@
 - `truncated`（`BUDGET_*`、`KB_TIMEOUT`）不再进入 `errors[]`：仍由 `source_status`、`pagination.sources_incomplete` 与退出码 4/10 表达，`isError` 不变；预算截断是覆盖率限制，不是失败。`partial`（如 `CONTENT_UNRESOLVED`）仍保留在 `errors[]`。
 - KB 子进程硬超时上限可配：`interpreter.kb.timeout_ms`（默认 18000，范围 1000–120000），仍受 `max_elapsed_ms_per_source - 2000` 约束；超时 `detail.budget` 带 `truncated`、`retryable`、`retry_after_ms`。
 - archive 预算截断 `detail.budget` 增加 `truncated`、`scanned_records`、`total_records`；默认 32 MiB 与 20 s 预算不变。
-- 实测与取舍记录：`source-noise.md`。
+- 实测与取舍记录：`docs/reports/2026/source-noise.md`。
 
 ## 2026-12-06
 
@@ -124,9 +124,9 @@
 ### WorkBuddy 会话源
 
 #### 变更内容
-- 新增 `workbuddy` 源与 `workbuddy-jsonl-v1`：索引 message / reasoning / function_call / function_call_result，支持 lexical、full-text exact、readback、`memory_recent` 与 worker 会话分类；格式与差异见 `docs/recall.md`，实现与测试矩阵见 `workbuddy-provider.md`
-- 审计修复：统一载体校验（symlink/reparse/布局/worker 文件名），ref 增加 `record_offset`/`record_len` 并直接定位，回读校验 session/message 身份并按 `max_bytes` 限制上下文；详见 `workbuddy-rework1.md`
-- 第二次审计修复：所有读入口共用受保护 open（Windows 句柄最终路径、Unix fstat dev+ino），上下文回读增加累计扫描预算并只读取目标附近区域；详见 `workbuddy-rework2.md`
-- 第三次审计修复：旧格式 ref 的上下文回读同样受累计扫描预算约束，无法在预算内定位返回 `REF_LEGACY_UNBOUNDED`，不退回全文件扫描；详见 `workbuddy-rework3.md`
+- 新增 `workbuddy` 源与 `workbuddy-jsonl-v1`：索引 message / reasoning / function_call / function_call_result，支持 lexical、full-text exact、readback、`memory_recent` 与 worker 会话分类；格式与差异见 `docs/recall.md`，实现与测试矩阵见 `docs/reports/2026/workbuddy-provider.md`
+- 审计修复：统一载体校验（symlink/reparse/布局/worker 文件名），ref 增加 `record_offset`/`record_len` 并直接定位，回读校验 session/message 身份并按 `max_bytes` 限制上下文；详见 `docs/reports/2026/workbuddy-rework1.md`
+- 第二次审计修复：所有读入口共用受保护 open（Windows 句柄最终路径、Unix fstat dev+ino），上下文回读增加累计扫描预算并只读取目标附近区域；详见 `docs/reports/2026/workbuddy-rework2.md`
+- 第三次审计修复：旧格式 ref 的上下文回读同样受累计扫描预算约束，无法在预算内定位返回 `REF_LEGACY_UNBOUNDED`，不退回全文件扫描；详见 `docs/reports/2026/workbuddy-rework3.md`
 
 ---

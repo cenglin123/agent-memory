@@ -1,6 +1,6 @@
 # AM-P0 实施报告（索引覆盖、新鲜度自检、会话导出/恢复）
 
-任务：`AM-P0-INDEXP0-20261203`。计划基线：`docs/plans/active/20261203-index-coverage-and-session-export.md`（已按第三轮评审 5 条冻结项修订）。
+任务：`AM-P0-INDEXP0-20261203`。计划基线：`docs/plans/completed/20261203-index-coverage-and-session-export.md`（已按第三轮评审 5 条冻结项修订）。
 
 本阶段只改 `C:/Project/agent-memory`。源库保持只读；没有升版本、没有打包、没有发布、没有装机、没有推送远端。**没有对真实 live 索引执行全量回补**（原因见 §4）。
 

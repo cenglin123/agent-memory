@@ -1,6 +1,6 @@
 # AM-IMPL-D-20261202 — 实现报告（D-1 ~ D-4）
 
-本报告对应设计稿 `docs/plans/active/20261202-hermes-carrier-observation.md` v6。
+本报告对应设计稿 `docs/plans/completed/20261202-hermes-carrier-observation.md` v6。
 只改了 `C:/Project/agent-memory/agent-memory`；未升版本、未打包、未发布、未推送远端、未写 live 索引、未动套件仓与本机配置。
 
 ## 0. 结论摘要
