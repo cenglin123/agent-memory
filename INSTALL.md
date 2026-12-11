@@ -12,7 +12,7 @@
   获取方式二选一：
   1. 从 [GitHub Release v0.3.4](https://github.com/cenglin123/agent-memory/releases/tag/v0.3.4)
      下载 `agent-memory.exe`，SHA-256 必须为
-     `fad671747e1772474e9bfd4911255157e5bd4849e81cfc619e49afd7ef36d561`（17,835,008 字节）；
+     `ddf42c6d1cc8c761e353d76578accf286a9ecdcb3e303ca9c388aa11df75680b`（18,649,088 字节）；
   2. 从完整套件 `assets/dist/agent-memory/` 复制（哈希须与 build-manifest.json 一致）。
 
 ## 升级与回滚注意（0.3.4 / 0.3.3 / 0.3.2 / 0.3.1 / 0.3.0 / 0.2.6）

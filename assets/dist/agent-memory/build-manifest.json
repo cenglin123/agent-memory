@@ -1,12 +1,12 @@
 {
   "schema": "agent-memory/dist-manifest@1",
   "component": "agent-memory",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "target": "x86_64-pc-windows-msvc",
   "profile": "release",
   "binary": "agent-memory.exe",
-  "binarySha256": "2375b0daba7b069bff1b629d43a1f96f0b67c41bf2b0f18193ae6b3d0dcb0542",
-  "binaryBytes": 18637824,
+  "binarySha256": "ddf42c6d1cc8c761e353d76578accf286a9ecdcb3e303ca9c388aa11df75680b",
+  "binaryBytes": 18649088,
   "peHeader": "MZ",
   "toolchain": {
     "pinnedChannel": "1.99.0",
@@ -18,17 +18,17 @@
   },
   "build": {
     "script": "agent-memory/build/build-release.ps1",
-    "builtAtUtc": "2026-12-10T13:30:54Z",
+    "builtAtUtc": "2026-12-11T01:00:00Z",
     "rustflags": "-C target-feature=+crt-static -C link-arg=/Brepro --remap-path-prefix=<cargo-home>=/cargo --remap-path-prefix=<rustup-home>=/rustup --remap-path-prefix=<user-home>=/user --remap-path-prefix=<repo-root>=/src",
     "libsqlite3Flags": "-DSQLITE_THREADSAFE=1 -DSQLITE_DEFAULT_MEMSTATUS=0 -DSQLITE_LIKE_DOESNT_MATCH_BLOBS -DSQLITE_OMIT_DEPRECATED -DSQLITE_USE_URI=1 -DSQLITE_ENABLE_FTS5",
     "reproducibleDoubleBuild": true
   },
   "source": {
-    "commit": "f2b0b22db85701c7ece7c61cbb820fa7be29d0fd",
-    "baseCommit": "f2b0b22db85701c7ece7c61cbb820fa7be29d0fd",
+    "commit": "27a1c087fad07d8277b497771284a9f1e459b2d4",
+    "baseCommit": "27a1c087fad07d8277b497771284a9f1e459b2d4",
     "treeDirty": false,
     "treeDirtyFiles": 0,
-    "treeSha256": "ef78f4d81d7f4582a6f20eed53c7eff6891d3fdb36de3d76d4c0390d46621b48",
+    "treeSha256": "d117aa54df9afbcf94f4467bb85a5c65751a5e3cf8de343a37936cebeb53ddbd",
     "treeFiles": 134,
     "scope": [
       "agent-memory/Cargo.toml",
