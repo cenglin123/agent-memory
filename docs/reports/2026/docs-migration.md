@@ -5,7 +5,7 @@
 - profile：**large + git**；目标根 `C:/Project/agent-memory`。
 - 范围：文档与脚本；不改 Rust 源码逻辑，不升版本、不发布、不装机。
 - 源：`agent-memory/README.md`（迁移前 5,677 行 / 364,655 B）；根 `README.md`（84 行）；crate `docs/GOVERNANCE.md`、`docs/verification/`。
-- 迁移映射：逐章节起止行见 [migration-map.md](migration-map.md)。
+- 迁移映射：逐章节起止行见 [migration-map.md](../../migration-map.md)。
 
 ## 行数前后
 
@@ -52,7 +52,7 @@
 
 ## 交付版本
 
-`7d8660c`（docs: migrate README into IAD documentation system）。初始化档案已归档到 [plans/completed/initialization.md](plans/completed/initialization.md)。
+`7d8660c`（docs: migrate README into IAD documentation system）。初始化档案已归档到 [plans/completed/initialization.md](../../plans/completed/initialization.md)。
 
 ## 未做项
 
