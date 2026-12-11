@@ -3,6 +3,10 @@ agent-memory/target/
 /target/
 assets/dist/agent-memory/*.exe
 assets/dist/agent-memory/*.zip
+*.exe
+*.zip
+*.sqlite
+*.tmp
 *.pdb
 
 # 运行时/缓存
