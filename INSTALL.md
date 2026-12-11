@@ -10,12 +10,19 @@
 - `assets/dist/agent-memory/agent-memory.exe` 必须本地就位。**exe 不入 Git**
   （.gitignore 排除），fresh clone 只有 build-manifest.json、LICENSE、NOTICE。
   获取方式二选一：
-  1. 从 [GitHub Release v0.3.3](https://github.com/cenglin123/agent-memory/releases/tag/v0.3.3)
+  1. 从 [GitHub Release v0.3.4](https://github.com/cenglin123/agent-memory/releases/tag/v0.3.4)
      下载 `agent-memory.exe`，SHA-256 必须为
      `fad671747e1772474e9bfd4911255157e5bd4849e81cfc619e49afd7ef36d561`（17,835,008 字节）；
   2. 从完整套件 `assets/dist/agent-memory/` 复制（哈希须与 build-manifest.json 一致）。
 
-## 升级与回滚注意（0.3.3 / 0.3.2 / 0.3.1 / 0.3.0 / 0.2.6）
+## 升级与回滚注意（0.3.4 / 0.3.3 / 0.3.2 / 0.3.1 / 0.3.0 / 0.2.6）
+
+- **从 0.3.3 升级至 0.3.4**：`INDEX_SCHEMA_VERSION` 由 5 升至 6，FTS 布局改为
+  代际版本（`fts-g<N>.sqlite` + `current.json`）；首次普通 `index` 会整源重建
+  （`index_schema_changed`），重建完成前需要索引的检索报 `INDEX_REQUIRED` /
+  `INDEX_STALE` 并回落扫描。`contract_version = 4`、`learning.db` 与源文件格式
+  不变。整对象读取上限 `MAX_OBJECT_DECODE_BYTES`（64 MiB）只影响显式
+  `memory_read` / 附件读取；记录窗口读回为流式，不受 carrier 大小限制。
 
 - **从 0.3.2 升级至 0.3.3**：`INDEX_SCHEMA_VERSION` 升至 5，并加入 `redact-2`
   脱敏身份；首次普通 `index` 会整源重建（`index_schema_changed` /

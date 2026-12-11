@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.3.4 — 2026-12-11
+
+Waves 0–3 of the stability/performance plan, their ten-round audit
+remediation, and the bounded read/decode work from the blind-audit MEDIUM 7
+item. `CONTRACT_VERSION` remains `4`; `INDEX_SCHEMA_VERSION` moves from `5`
+to `6`, so the first `index` after upgrading rebuilds the affected sources.
+
+- **Crash/lock fixes (Wave 0).** Lock diagnostics carry the platform errno
+  (`EWOULDBLOCK` on Unix and the Windows equivalent), and the index lock
+  identity includes `(pid, creation_time)` so stale and live locks are
+  distinguished.
+- **Generation-versioned index (Waves 1–2).** FTS moves to `fts-g<N>.sqlite`
+  plus a `current.json` pointer, bundled SQLite 3.54.1, and `mmap_size` that
+  no longer conflicts with the AM cache. The warm MCP runtime keeps the
+  vector cache resident, LRU-bounds query embeddings, and runs one
+  `SnapshotWatcher` thread.
+- **Parallel and vector paths (Wave 3).** `index_all` / `capture_all` /
+  `compact` / `scrub` / `audit_scan` / `replay` use `min(cores, cap)` worker
+  pools; the AVX2 scoring path is bit-identical to the scalar reference and
+  its dispatch decision is observable.
+- **Reproducible release builds.** `lto="fat"`, `codegen-units=1`,
+  `strip="symbols"`, static CRT and `/Brepro`; the dual build produces the
+  same SHA-256.
+- **Audit remediation.** Content-verified batched archive authorization with
+  two-phase chunk gating, deterministic hybrid ordering with the score-alias
+  plan pin, single-transaction V1 mirror projection, variant-aware watermark
+  shape guard with structural stripping, TCF window-boundary token refusal
+  across four boundary geometries, and the hybrid latency gate (40.9 ms
+  measured against a 500 ms budget).
+- **Bounded read/decode memory (blind-audit MEDIUM 7).** Whole-object archive
+  reads are bounded by `MAX_OBJECT_DECODE_BYTES` (64 MiB) with a counting
+  sink. Record readback streams a skip-then-take window directly from the
+  carrier, so memory is O(record length) regardless of carrier size; SQLite
+  delta batches decode the storage layer first and then stream the
+  application-level zstd window. The readback object cache admits against
+  the remaining 128 MiB budget and retries once after a single eviction.
+  Capture borrows the committed span instead of duplicating it.
+
 ## 0.3.3 — 2026-12-08
 
 Credential redaction at index time and on every search-result path, an index
