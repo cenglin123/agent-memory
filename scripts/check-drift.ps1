@@ -162,7 +162,7 @@ foreach ($file in $docScan) {
     $bytes = [System.IO.File]::ReadAllBytes($file.FullName)
     $bad = $false
     foreach ($b in $bytes) {
-        if (($b -lt 9) -or ($b -gt 13 -and $b -lt 32)) { $bad = $true; break }
+        if (($b -lt 9) -or ($b -eq 11) -or ($b -eq 12) -or ($b -gt 13 -and $b -lt 32)) { $bad = $true; break }
     }
     if ($bad) {
         $rel = $file.FullName.Substring($RepoRoot.Length + 1)

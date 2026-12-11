@@ -19,6 +19,7 @@
 - .gitignore 补 *.exe、*.zip、*.sqlite、*.tmp；删除 2 个已合并分支（本地 + 远端）。
 - 新增 docs/governance/DRIFT.md、scripts/check-drift.ps1，并接入 scripts/check_all.py；docs/STRUCTURE.md 登记 reports/completed/governance 入口。
 - 13 个 tag 均已有对应 GitHub Release；0.1.x–0.2.4 的 docs/releases/ 历史说明不补写，以 Release 为权威。
+- 完成后由两个新上下文子代理独立复核：Round 1 AUDIT: FAIL（控制字符/路径/计数等 6 项），修复后 Round 2 AUDIT: PASS。
 
 ## 2026-12-10
 
