@@ -10,7 +10,7 @@
 - Wave 3：`index_all` / `capture_all` / `compact` / `scrub` / `audit_scan` / `replay` 使用 `min(cores, cap)` 工作池；AVX2 打分与标量参考按位一致，dispatch 决策可观测。
 - 可复现构建：`lto="fat"`、`codegen-units=1`、`strip="symbols"`、静态 CRT 与 `/Brepro`，双构建 SHA-256 一致。
 - 审计整改（十轮 codex，PASS）：内容校验的分批 archive 授权与两阶段 chunk 门控、确定性 hybrid 排序与 score-alias 计划钉、单事务 V1 镜像投影、按 watermark variant 的形状守卫与结构剥离、四种边界几何的 TCF 窗口拒绝、hybrid 延迟门（实测 40.9 ms / 500 ms 预算）。
-- 盲审 MEDIUM 7：整对象读取以 `MAX_OBJECT_DECODE_BYTES`（64 MiB）+ 计数 sink 限界；记录读回直接对 carrier 做 skip-then-take 流式窗口，内存为 O(记录长度)，与 carrier 大小无关；SQLite delta batch 先解存储层、再流式解应用层 zstd 窗口；读回对象缓存按剩余 128 MiB 预算准入并在单次驱逐后重试一次；capture 借用 committed span，不再复制。
+- 盲审 MEDIUM 7：显式 `memory_read` 整对象读取以 `MAX_OBJECT_DECODE_BYTES`（64 MiB）+ 计数 sink 限界；记录读回直接对 carrier 做 skip-then-take 流式窗口，内存为 O(记录长度)，与 carrier 大小无关；SQLite delta batch 先解存储层、再流式解应用层 zstd 窗口；读回对象缓存按剩余 128 MiB 预算准入并在单次驱逐后重试一次；capture 借用 committed span，不再复制。
 
 ## 2026-12-10
 

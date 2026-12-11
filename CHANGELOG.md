@@ -29,10 +29,10 @@ to `6`, so the first `index` after upgrading rebuilds the affected sources.
   shape guard with structural stripping, TCF window-boundary token refusal
   across four boundary geometries, and the hybrid latency gate (40.9 ms
   measured against a 500 ms budget).
-- **Bounded read/decode memory (blind-audit MEDIUM 7).** Whole-object archive
-  reads are bounded by `MAX_OBJECT_DECODE_BYTES` (64 MiB) with a counting
-  sink. Record readback streams a skip-then-take window directly from the
-  carrier, so memory is O(record length) regardless of carrier size; SQLite
+- **Bounded read/decode memory (blind-audit MEDIUM 7).** Whole-object
+  `memory_read` reads are bounded by `MAX_OBJECT_DECODE_BYTES` (64 MiB) with a
+  counting sink. Record readback streams a skip-then-take window directly from
+  the carrier, so memory is O(record length) regardless of carrier size; SQLite
   delta batches decode the storage layer first and then stream the
   application-level zstd window. The readback object cache admits against
   the remaining 128 MiB budget and retries once after a single eviction.
