@@ -30,6 +30,10 @@
 | 发布 0.2.6 | [releases/0.2.6.md](releases/0.2.6.md) |
 | 发布 0.2.5 | [releases/0.2.5.md](releases/0.2.5.md) |
 | 计划 | [plans/](plans/) |
+| 已完成计划 | [plans/completed/](plans/completed/) |
+| 防漂移治理 | [governance/DRIFT.md](governance/DRIFT.md) |
+| 治理盘点（2026-12-11） | [governance/inventory-20261211.md](governance/inventory-20261211.md) |
+| 一次性报告 | [reports/](reports/) |
 | Bugfix 模板 | [problems/bugfix/](problems/bugfix/) |
 
 ## 文件治理
@@ -39,6 +43,9 @@
 - 专题按主题聚合（capture/recall/learning/grounding/transports/cli/storage），不按日期堆流水。
 - 删除前确认已迁移；不留“已废弃”标注；历史由 CHANGELOG 与 git log 承担。
 - 每个 docs 文件必须有明确读者问题；无法回答“为什么”的文件不保留。
+- 一次性报告/草稿放 `docs/reports/<year>/`，文件名去掉 `am-`/`suite-` 前缀；根目录只保留白名单文件。
+- 计划完成后立即移入 `docs/plans/completed/`，`docs/plans/active/` 只留未完成项。
+- 版本/发布/交付改动后运行 `scripts/check-drift.ps1`；规则见 [governance/DRIFT.md](governance/DRIFT.md)。
 
 ## 历史追溯
 

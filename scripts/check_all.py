@@ -259,6 +259,31 @@ CHECKS.append(("死链", _check_dead_links,
               "恢复 audit.py 并检查标记 dead 的链接目标是否确实不存在"))
 
 
+def _check_drift():
+    script = ROOT / "scripts" / "check-drift.ps1"
+    if not script.is_file():
+        return False, f"{SCRIPTS_REL}/check-drift.ps1 不存在——无法执行漂移检查"
+    try:
+        proc = subprocess.run(
+            [
+                "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                "-File", str(script), "-RepoRoot", str(ROOT), "-Quiet",
+            ],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except OSError as exc:
+        return False, f"无法启动 check-drift.ps1: {exc}"
+    detail = (proc.stdout + proc.stderr).strip()
+    return proc.returncode == 0, detail or "check-drift.ps1 无输出"
+
+CHECKS.append(("漂移", _check_drift,
+              f"运行 {SCRIPTS_REL}/check-drift.ps1 并修复其中的 FAIL 项"))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="高频完工检查器——无输出即通过")
     ap.add_argument("--quiet", action="store_true",

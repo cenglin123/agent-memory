@@ -409,6 +409,12 @@ def _check_structure() -> list[dict[str, Any]]:
             # Skip plan files — they are transient by design.
             if rel.startswith("docs/plans/"):
                 continue
+            # Skip archived reports — indexed by the docs/reports/ directory row.
+            if rel.startswith("docs/reports/"):
+                continue
+            # Skip one-off cleanup records; DRIFT.md is the current rule source.
+            if rel.startswith("docs/governance/cleanup-"):
+                continue
             # Skip audit-checklist itself.
             if rel == "docs/audit-checklist.md":
                 continue
