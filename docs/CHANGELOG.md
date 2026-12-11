@@ -12,6 +12,14 @@
 - 审计整改（十轮 codex，PASS）：内容校验的分批 archive 授权与两阶段 chunk 门控、确定性 hybrid 排序与 score-alias 计划钉、单事务 V1 镜像投影、按 watermark variant 的形状守卫与结构剥离、四种边界几何的 TCF 窗口拒绝、hybrid 延迟门（实测 40.9 ms / 500 ms 预算）。
 - 盲审 MEDIUM 7：显式 `memory_read` 整对象读取以 `MAX_OBJECT_DECODE_BYTES`（64 MiB）+ 计数 sink 限界；记录读回直接对 carrier 做 skip-then-take 流式窗口，内存为 O(记录长度)，与 carrier 大小无关；SQLite delta batch 先解存储层、再流式解应用层 zstd 窗口；读回对象缓存按剩余 128 MiB 预算准入并在单次驱逐后重试一次；capture 借用 committed span，不再复制。
 
+### 仓库治理与防漂移
+
+- 根目录 32 份一次性报告归档到 docs/reports/2026/，文件名去掉 m- 前缀；删除 0 份。
+- docs/plans/active/ 只保留未完成的全系统盲审；4 个已完成计划移入 docs/plans/completed/，10 份审计报告归档。
+- .gitignore 补 *.exe、*.zip、*.sqlite、*.tmp；删除 2 个已合并分支（本地 + 远端）。
+- 新增 docs/governance/DRIFT.md、scripts/check-drift.ps1，并接入 scripts/check_all.py；docs/STRUCTURE.md 登记 reports/completed/governance 入口。
+- 13 个 tag 均已有对应 GitHub Release；0.1.x–0.2.4 的 docs/releases/ 历史说明不补写，以 Release 为权威。
+
 ## 2026-12-10
 
 ### 审计清单 ①–⑨ 整改（codex `gpt-6.2-sol` 一轮审计后的阻断与要求，含二/三/四轮复审修正）
