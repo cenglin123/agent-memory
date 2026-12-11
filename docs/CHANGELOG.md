@@ -14,7 +14,7 @@
 
 ### 仓库治理与防漂移
 
-- 根目录 32 份一次性报告归档到 docs/reports/2026/，文件名去掉 m- 前缀；删除 0 份。
+- 根目录 32 份一次性报告归档到 docs/reports/2026/，文件名去掉 `am-` 前缀；删除 0 份。
 - docs/plans/active/ 只保留未完成的全系统盲审；4 个已完成计划移入 docs/plans/completed/，10 份审计报告归档。
 - .gitignore 补 *.exe、*.zip、*.sqlite、*.tmp；删除 2 个已合并分支（本地 + 远端）。
 - 新增 docs/governance/DRIFT.md、scripts/check-drift.ps1，并接入 scripts/check_all.py；docs/STRUCTURE.md 登记 reports/completed/governance 入口。

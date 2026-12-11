@@ -25,21 +25,21 @@
 | `am-release-0.3.3.md` | 归档 | 同上。→ `release-0.3.3.md` |
 | `am-release-0.3.4.md` | 归档 | 同上；0.3.4 正式说明在 `docs/releases/0.3.4.md`。→ `release-0.3.4.md` |
 | `archive-gap-close.md` | 归档 | archive 缺口收尾报告；结论已入 `docs/CHANGELOG.md`。→ 同名 |
-| `archive-gap-stats.md` | 归档 | 上文的统计附件；仅被 `archive-gap-close.md` 引用，同目录归档后链接保持。→ 同名 |
+| `archive-gap-stats.md` | 归档 | 归档前未跟踪草稿； 上文的统计附件；仅被 `archive-gap-close.md` 引用，同目录归档后链接保持。→ 同名 |
 | `call-surface.md` | 归档 | 调用面加固单批审计报告；无引用。→ 同名 |
-| `cred-source-reason.md` | 归档 | 凭据/源 reason 诊断；0.3.3 发布说明已覆盖。→ 同名 |
-| `credential-triage.md` | 归档 | 凭据分诊报告；仅被 `am-release-0.3.1.md` 引用，同目录归档后链接保持。→ 同名 |
+| `cred-source-reason.md` | 归档 | 归档前未跟踪草稿； 凭据/源 reason 诊断；0.3.3 发布说明已覆盖。→ 同名 |
+| `credential-triage.md` | 归档 | 归档前未跟踪草稿； 凭据分诊报告；仅被 `am-release-0.3.1.md` 引用，同目录归档后链接保持。→ 同名 |
 | `docs-migration.md` | 归档 | 2026-12-06 文档迁移报告；现行文档为 `docs/migration.md`。→ 同名 |
-| `hermes-sideeffect-diag.md` | 归档 | Hermes side-effect 诊断；被 D 方案计划引用，迁移后更新引用路径。→ 同名 |
+| `hermes-sideeffect-diag.md` | 归档 | 归档前未跟踪草稿； Hermes side-effect 诊断；被 D 方案计划引用，迁移后更新引用路径。→ 同名 |
 | `index-redaction.md` | 归档 | 0.3.3 索引脱敏实现报告；发布说明与 `docs/recall.md` 已覆盖。→ 同名 |
 | `source-noise.md` | 归档 | `KB_TIMEOUT`/`BUDGET_BYTES` 实测报告；`docs/CHANGELOG.md` 有引用。→ 同名 |
-| `target-release-notes.md` | 归档 | 0.2.0 发布草稿；正式记录为 GitHub Release 与 `docs/releases/`。→ 同名 |
+| `target-release-notes.md` | 归档 | 归档前未跟踪草稿； 0.2.0 发布草稿；正式记录为 GitHub Release 与 `docs/releases/`。→ 同名 |
 | `title-search.md` | 归档 | 标题检索实现/审计报告；`docs/CHANGELOG.md` 有引用。→ 同名 |
 | `w1-1-index-fastpath-report.md` | 归档 | W1-1 索引 fastpath 报告；被 perf-stability 计划引用，迁移后更新引用。→ 同名 |
 | `workbuddy-provider.md` | 归档 | 0.3.1 provider 设计与实测；发布说明、`docs/recall.md` 已覆盖。→ 同名 |
 | `workbuddy-rework1..3.md` | 归档 | provider 三轮审计返工记录；`docs/CHANGELOG.md` 有引用。→ 同名 |
 
-**保留（白名单）**：`README.md`、`CHANGELOG.md`、`INSTALL.md`、`AGENTS.md`；许可与声明 `LICENSE`、`NOTICE`。
+**保留（白名单）**：`README.md`、`CHANGELOG.md`、`INSTALL.md`、`AGENTS.md`；根目录只有 `LICENSE`，`NOTICE` 位于 `agent-memory/` 与 `assets/dist/agent-memory/`。
 
 **删除**：本批 0 个。原因：所有报告仍有历史证据价值，且归档成本低；没有一份同时满足
 「内容被完全覆盖」且「无任何引用」。

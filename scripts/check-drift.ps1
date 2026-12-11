@@ -148,6 +148,45 @@ if (Test-Path -LiteralPath $auditPy) {
     Add-Result 'WARN' 'docs' 'scripts/audit.py missing; dead-link check skipped' 'restore the audit script'
 }
 
+# Control characters and real absolute paths in current governance docs.
+$docScan = @()
+$docsDir = Join-Path $RepoRoot 'docs'
+if (Test-Path -LiteralPath $docsDir) {
+    $docScan += Get-ChildItem -LiteralPath $docsDir -Recurse -File -Filter '*.md'
+}
+foreach ($n in @('AGENTS.md', 'README.md', 'INSTALL.md', 'CHANGELOG.md')) {
+    $p = Join-Path $RepoRoot $n
+    if (Test-Path -LiteralPath $p) { $docScan += Get-Item -LiteralPath $p }
+}
+foreach ($file in $docScan) {
+    $bytes = [System.IO.File]::ReadAllBytes($file.FullName)
+    $bad = $false
+    foreach ($b in $bytes) {
+        if (($b -lt 9) -or ($b -gt 13 -and $b -lt 32)) { $bad = $true; break }
+    }
+    if ($bad) {
+        $rel = $file.FullName.Substring($RepoRoot.Length + 1)
+        Add-Result 'FAIL' 'docs' "control character in $rel" 'remove the control byte'
+    }
+}
+
+$privacyFiles = @()
+$govDir = Join-Path $RepoRoot 'docs\governance'
+if (Test-Path -LiteralPath $govDir) {
+    $privacyFiles += Get-ChildItem -LiteralPath $govDir -File -Filter '*.md'
+}
+foreach ($n in @('AGENTS.md', 'README.md', 'INSTALL.md', 'CHANGELOG.md')) {
+    $p = Join-Path $RepoRoot $n
+    if (Test-Path -LiteralPath $p) { $privacyFiles += Get-Item -LiteralPath $p }
+}
+foreach ($file in $privacyFiles) {
+    $text = Get-Content -LiteralPath $file.FullName -Raw -Encoding UTF8
+    if ($text -match '(?<![A-Za-z])[A-Za-z]:[\\/]') {
+        $rel = $file.FullName.Substring($RepoRoot.Length + 1)
+        Add-Result 'FAIL' 'docs' "absolute path in $rel" 'use <repo-root>/<user-home> placeholders'
+    }
+}
+
 $activeDir = Join-Path $RepoRoot 'docs\plans\active'
 if (Test-Path -LiteralPath $activeDir) {
     foreach ($file in Get-ChildItem -LiteralPath $activeDir -File -Filter '*.md') {

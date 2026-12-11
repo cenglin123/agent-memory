@@ -25,7 +25,7 @@
 ```powershell
 # 1) 套件审计（PS 5.1）
 powershell.exe -NoProfile -ExecutionPolicy Bypass `
-  -File C:\Project\agent-suite\assets\scripts\90-audit.ps1 `
+  -File <suite-root>\assets\scripts\90-audit.ps1 `
   -AgentMemoryOnly -AllowArchivedData
 
 # 2) CLI 对象扫描（与 90 使用同一组规则）

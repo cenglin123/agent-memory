@@ -45,6 +45,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-drift.ps1
 - `docs/plans/active/` 不得留下已完成项：状态含 `completed`/`done`/已完成，
   或标题含「完成」即 **FAIL**，应移入 `docs/plans/completed/`。
 - 一次性报告不得留在仓库根；新报告放 `docs/reports/<year>/`。
+- 当前治理文档不得含控制字符或真实绝对路径（`docs/governance/*`、根白名单与
+  `CHANGELOG`）：绝对路径用 `<repo-root>` / `<user-home>` 占位；历史报告按“仅防新增、
+  不改写历史”处理。
 
 ## 3. 仓库卫生
 
@@ -60,11 +63,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-drift.ps1
 同哈希。可复现核对：
 
 ```powershell
-# AM 仓库
-$am = Get-Content C:\Project\agent-memory\assets\dist\agent-memory\build-manifest.json -Raw | ConvertFrom-Json
-(Get-FileHash C:\Project\agent-memory\assets\dist\agent-memory\agent-memory.exe -Algorithm SHA256).Hash
-# 套件仓
-$suite = Get-Content C:\Project\agent-suite\assets\dist\agent-memory\build-manifest.json -Raw | ConvertFrom-Json
+# 将 <repo-root> 换成本仓根，<suite-root> 换成套件仓根
+$amRoot = '<repo-root>'
+$suiteRoot = '<suite-root>'
+$am = Get-Content "$amRoot\assets\dist\agent-memory\build-manifest.json" -Raw | ConvertFrom-Json
+(Get-FileHash "$amRoot\assets\dist\agent-memory\agent-memory.exe" -Algorithm SHA256).Hash
+$suite = Get-Content "$suiteRoot\assets\dist\agent-memory\build-manifest.json" -Raw | ConvertFrom-Json
 $suite.version; $suite.binarySha256
 ```
 

@@ -22,3 +22,4 @@ node_modules/
 # local coordination scratch (never published)
 .hermes/
 handoff/
+.am-context/
