@@ -1,6 +1,6 @@
 # AM-PLAN-EDITABLE-WORKING-CONTEXT-20261204 — 受控可编辑工作态（TCF）与 `audit-tcf` 机械验真（v5 计划稿）
 
-**状态**：v5 计划稿（已收敛，`gpt-6.2-sol` 独立评审 **ACCEPT**，待按授权启动 Stage 3A 试点）。**本阶段只写本文档：未改代码、未升版本、未装机、未写索引、未动套件仓。**
+**状态**：completed（0.3.0 已发布：`audit-tcf` 与 working-context skill）。**本阶段只写本文档：未改代码、未升版本、未装机、未写索引、未动套件仓。**
 
 **源码基线**：`agent-memory` `HEAD 7800295`。Stage 3B 的 Rust 代码落地排在当前索引覆盖/导出批次正式发版之后；Stage 3A 为零 Rust 改动的协议与试点，可先行验证。
 

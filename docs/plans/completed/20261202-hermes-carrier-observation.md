@@ -1,10 +1,10 @@
 # AM-DESIGN-D-20261202 — Hermes 载体级观测（D 方案）设计稿 **v5**
 
-**状态**：v5 设计稿。v4 复审为 **ACCEPT WITH CHANGES**（四组中第 2、3 组已解决，第 1、4 组各剩一条，共 3 个阻断项）。v5 **只**解决这三个阻断项（见 §0.6），不改动已判定解决的部分、不新增章节结构。**本阶段只出设计与文档：未改一行代码、未升版本、未装机、未写索引、未动套件仓。**
+**状态**：completed（0.2.5 已发布；本稿保留 v5 设计基线）。v4 复审为 **ACCEPT WITH CHANGES**（四组中第 2、3 组已解决，第 1、4 组各剩一条，共 3 个阻断项）。v5 **只**解决这三个阻断项（见 §0.6），不改动已判定解决的部分、不新增章节结构。**本阶段只出设计与文档：未改一行代码、未升版本、未装机、未写索引、未动套件仓。**
 
 **范围**：`agent-memory` 的 `hermes` 源在 legacy 扫描下的观测与读回路径。目标不是"让告警消失"，而是把观测对象从"整棵 Hermes home"收敛到"真正被打开的 SQLite 载体"，并把并发、身份、数据库错误三类信号分开处理。
 
-**背景**：0.2.4 的 `hermes` 源报 `SIDE_EFFECT_VIOLATION`（`observed root changed outside the C-level runtime artifacts`）。诊断稿 `hermes-sideeffect-diag.md` 记录了复现与代码路径；独立评议（`gpt-6.2-sol`）否决了诊断稿推荐的 C（取消整树窗口），指出其事实错误，并推荐 D。本稿落实 D，并按评审的五条必修项改到 v3。
+**背景**：0.2.4 的 `hermes` 源报 `SIDE_EFFECT_VIOLATION`（`observed root changed outside the C-level runtime artifacts`）。诊断稿 `../../reports/2026/hermes-sideeffect-diag.md` 记录了复现与代码路径；独立评议（`gpt-6.2-sol`）否决了诊断稿推荐的 C（取消整树窗口），指出其事实错误，并推荐 D。本稿落实 D，并按评审的五条必修项改到 v3。
 
 ## 本期平台承诺（先读这一条）
 

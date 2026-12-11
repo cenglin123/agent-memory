@@ -1,6 +1,6 @@
 # Plan: System-Wide Stability & 100x+ Performance Optimization (Waves 0–3 + 收口)
 
-- **Status**: `audit_passed`（codex `gpt-6.2-sol` 十轮复审 **PASS**——报告见 [20261210-perf-stability-waves-audit-codex-round10-pass.md](20261210-perf-stability-waves-audit-codex-round10-pass.md)，一至九轮迭代记录见同目录 round2/round3/round4/round6/round7 报告；全部阻断项修复并红绿验证；进入统一收口阶段）
+- **Status**: `completed`（0.3.4 已发布；codex `gpt-6.2-sol` 十轮复审 **PASS**——报告见 [20261210-perf-stability-waves-audit-codex-round10-pass.md](../../reports/2026/20261210-perf-stability-waves-audit-codex-round10-pass.md)，一至九轮记录见 `docs/reports/2026/` 的 round2/round3/round4/round6/round7 报告）
 
 ## 审计后的阻断与要求清单（codex `gpt-6.2-sol`，2026-12-10）— 四轮复审 1 项 CLOSED（AVX2 dispatch）、其余 4 项已按四轮要求修复
 
@@ -67,7 +67,7 @@ Waves 0–3 are implemented in the working tree and covered by the mechanical ga
 - [ ] 审计补齐：Wave 2 专项只读审计未落地（worker exit=1、产物缺失），Wave 3 无专项审计；上述批次完成后需一轮新的独立只读复审。
 - [x] **hybrid 词法窗口排序的延迟实测（发布门禁，2026-12-10 完成）**：Batch 2 为保证确定性放弃了 FTS5 的 `ORDER BY rank` 快路径。测量结果：`ORDER BY score` 别名消除 `bm25` 双算（EXPLAIN 断言窗口计划 `bm25` 求值一次，`tests/recall_hybrid.rs::the_lexical_window_plan_evaluates_bm25_once`）；2 000 命中候选 × 8 KiB `tool_output` 载荷、200 窗口行实测 **40.9 ms**（dev profile），通过线 500 ms（`the_lexical_window_sort_stays_within_the_release_budget`）——达标发布，两阶段边界方案无需落地。
 - [ ] 变异补丁锁步：`tests/mutations/*.patch` 必须全部 `git apply --check` 通过；改动 `archive/mod.rs` 等被补丁引用的文件后，需按当前文件重生成对应 hunk 的行号与上下文（变异本身保持逐字节不变）。
-- [ ] 文档：`docs/CHANGELOG.md` 补齐并纠正 `FIN-F19` 表述；`docs/CURRENT.md` 负责人会话指向本会话；根目录游离 `.md`（含落错位置的 `w1-1-index-fastpath-report.md`）归位；`init-kb-harness/tests/test_ask_worker.py` 纳入版本控制。
+- [x] 文档：`docs/CHANGELOG.md` 已补齐；根目录游离 `.md` 已归档到 `docs/reports/2026/`（含 `w1-1-index-fastpath-report.md`）；`init-kb-harness/tests/test_ask_worker.py` 已纳入版本控制。
 - [ ] 提交与推送：需用户确认后执行。
 
 ## Acceptance Criteria

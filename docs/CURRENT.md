@@ -4,21 +4,26 @@
 
 ## 当前任务
 
-系统级稳定性与性能优化（Waves 0–3）：计划、授权范围与验收标准见 [plans/active/20261209-perf-stability-waves.md](plans/active/20261209-perf-stability-waves.md)。
+仓库治理与防漂移（`AM-REPO-GOVERNANCE-20261211`）：一次性报告已归档到
+[docs/reports/2026/](reports/2026/)，已完成计划已移入
+[plans/completed/](plans/completed/)，漂移检查见
+[docs/governance/DRIFT.md](governance/DRIFT.md)。0.3.4 已发布。
 
 ## 当前模式
 
-按 Wave 分包执行（OCSR 派发执行 + Codex 独立只读审计）；每包以定向验证与 `check_all` / `audit` 双门禁收口，全部 Wave 审计通过后计划移入 `plans/completed/`。
+小步提交、每类改动单独 commit；完工以 `cargo test --offline --tests`、
+`python scripts/check_all.py --quiet`、`python scripts/audit.py check` 和
+`scripts/check-drift.ps1` 为准。
 
 ## 当前负责人
 
-本会话 opencode `ses_da4f65371ffe3X3N4UepwH1Q0r`（接手 Antigravity 会话 `373a2c59-2ee5-46b4-824a-bc1267366ca6` 的 Waves 0–3 收口；独立审计由 codex `gpt-6.2-sol` 承担）。
+本会话 opencode `ses_da4f65371ffe3X3N4UepwH1Q0r`。
 
 ## 下一步
 
-1. Wave 3 收尾：文档与 CHANGELOG 同步，定向验证全部退出 0。
-2. Codex `gpt-6.2-sol` 只读审计逐 Wave 出结论；阻断问题修复闭环。
-3. 审计通过后计划移入 `plans/completed/`，状态 `done`。
+1. 全系统盲审剩余 11 项（#1–#6、#8–#12）：见
+   [plans/active/20261210-blind-audit-full-system.md](plans/active/20261210-blind-audit-full-system.md)。
+2. 每次版本/发布/交付变更后跑 `scripts/check-drift.ps1`，FAIL 先修再继续。
 
 ## 系统形态（当前架构事实）
 

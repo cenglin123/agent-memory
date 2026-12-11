@@ -42,5 +42,5 @@ No critical finding was established in this read-only review. The architecture i
 
 ## Remediation status
 
-- **#7 CLOSED.** Archive whole-object reads are bounded by `MAX_OBJECT_DECODE_BYTES` (64 MiB) with a counting sink; record readback streams a skip-then-take window from the carrier (memory O(record length)), including the two-layer SQLite batch pipeline; the readback object cache admits against the remaining 128 MiB budget with a single evict retry; capture borrows the committed span. Commits `5bf9812`, `fdc5f8f`, `6f4a937`, `d9d691a`, `36c5860`; independent `gpt-6.2-sol` audit round 6 `AUDIT: PASS` (report: [20261211-medium7-audit-pass.md](20261211-medium7-audit-pass.md)).
+- **#7 CLOSED.** Archive whole-object reads are bounded by `MAX_OBJECT_DECODE_BYTES` (64 MiB) with a counting sink; record readback streams a skip-then-take window from the carrier (memory O(record length)), including the two-layer SQLite batch pipeline; the readback object cache admits against the remaining 128 MiB budget with a single evict retry; capture borrows the committed span. Commits `5bf9812`, `fdc5f8f`, `6f4a937`, `d9d691a`, `36c5860`; independent `gpt-6.2-sol` audit round 6 `AUDIT: PASS` (report: [20261211-medium7-audit-pass.md](../../reports/2026/20261211-medium7-audit-pass.md)).
 - **#1–#6, #8–#12 OPEN.** No remediation scheduled in this release.
