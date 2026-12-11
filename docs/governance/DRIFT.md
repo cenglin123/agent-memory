@@ -72,6 +72,12 @@ $suite.version; $suite.binarySha256
   否则按交付事故处理。
 - 同步入口：套件仓 `sync-agent-memory.ps1`；不要在 AM 仓直接改套件文件。
 
+## 独立复核（完成门槛）
+
+任何清理、发布、版本变更或漂移修复完成后，必须由**新上下文子代理**按
+[COMPLETION-AUDIT.md](COMPLETION-AUDIT.md) 只读核对当前状态并给出 `PASS`/`FAIL` 与证据。
+执行者自检、`check-drift` 自身 PASS 都不能替代这一步；`FAIL` 修复后重新派新上下文复核。
+
 ## 维护约定
 
 1. 版本 bump、构建、Release、安装、交付后各跑一次 `check-drift.ps1`。

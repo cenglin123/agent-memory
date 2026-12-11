@@ -79,6 +79,10 @@ CHANGELOG 局部操作：`python scripts/changelog.py titles|show|add|recent`；
 
 ## 治理与提交
 
+- **完成门槛：独立子代理复核。** 任何任务完成后，必须由新上下文子代理按对应审计清单
+  （治理/防漂移用 [docs/governance/COMPLETION-AUDIT.md](docs/governance/COMPLETION-AUDIT.md)）
+  只读核对当前状态并给出 `PASS`/`FAIL` 与证据；执行者自检不能替代。`FAIL` 修复后重新派
+  独立复核，直到通过。
 - 文档/规则修改默认一次独立视角审查；结论写 CHANGELOG 或审计清单。
 - Git 提交信息用 Conventional Commits（`feat:` / `fix:` / `chore:` / `docs:` 等）。
 - 不自动 stash、pull、commit 或 push；需要时先确认工作树归属。

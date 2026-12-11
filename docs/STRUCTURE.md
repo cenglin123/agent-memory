@@ -32,6 +32,7 @@
 | 计划 | [plans/](plans/) |
 | 已完成计划 | [plans/completed/](plans/completed/) |
 | 防漂移治理 | [governance/DRIFT.md](governance/DRIFT.md) |
+| 完成审计清单 | [governance/COMPLETION-AUDIT.md](governance/COMPLETION-AUDIT.md) |
 | 治理盘点（2026-12-11） | [governance/inventory-20261211.md](governance/inventory-20261211.md) |
 | 一次性报告 | [reports/](reports/) |
 | Bugfix 模板 | [problems/bugfix/](problems/bugfix/) |
