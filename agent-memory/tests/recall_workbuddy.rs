@@ -1317,3 +1317,85 @@ fn session_filter_uses_record_identity_not_path_substrings() {
         "{recent}"
     );
 }
+
+#[test]
+fn exact_user_decision_survives_cold_and_stale_index() {
+    let env = support::TestEnv::new();
+    let root = env.path().join("data");
+    std::fs::create_dir_all(root.join("proj")).unwrap();
+    let file = root.join("proj/decision.jsonl");
+    let cfg = config(&env, &root, Some(&env.path().join("cache")));
+    let parsed = load_config(&cfg).unwrap();
+    let mut rows = vec![
+        message(
+            "decision",
+            "a",
+            1700000000000,
+            "user",
+            "input_text",
+            "Z42 original",
+        ),
+        message(
+            "decision",
+            "b",
+            1700000001000,
+            "assistant",
+            "output_text",
+            "Z42 advice",
+        ),
+        message(
+            "other",
+            "c",
+            1700000002000,
+            "user",
+            "input_text",
+            "Z42 unrelated",
+        ),
+    ];
+    let check = |query: &str, n: usize| {
+        let other = search(
+            &cfg,
+            json!({"query":"Z42","mode":"exact","sources":["wb"],"session_id":"other","roles":["user"],"group_by_session":false}),
+        );
+        assert_eq!(other["results"].as_array().unwrap().len(), 1, "{other}");
+        assert_eq!(
+            read(&cfg, json!({"ref":other["results"][0]["ref"]}))["text"],
+            "Z42 unrelated"
+        );
+
+        let result = search(
+            &cfg,
+            json!({"query":query,"mode":"exact","sources":["wb"],"session_id":"decision","roles":["user"],"group_by_session":false}),
+        );
+        let hits = result["results"].as_array().unwrap();
+        assert_eq!(hits.len(), n, "{result}");
+        for hit in hits {
+            assert_eq!(hit["ref"]["locator"]["session_id"], "decision");
+            let response = read(&cfg, json!({"ref":hit["ref"]}));
+            assert!(
+                matches!(
+                    response["text"].as_str(),
+                    Some("Z42 original" | "Z42 revised")
+                ),
+                "{response}"
+            );
+        }
+    };
+    std::fs::write(&file, rows.join("\n") + "\n").unwrap();
+    check("Z42", 1);
+    index_all(&parsed, None, false).unwrap();
+    check("Z42", 1);
+    rows.push(message(
+        "decision",
+        "d",
+        1700000003000,
+        "user",
+        "input_text",
+        "Z42 revised",
+    ));
+    std::fs::write(&file, rows.join("\n") + "\n").unwrap();
+    check("Z42", 2);
+    check("revised", 1);
+    index_all(&parsed, None, false).unwrap();
+    check("Z42", 2);
+}

@@ -90,6 +90,20 @@ pub enum ExactSearch {
     Fallback(FallbackReason),
 }
 
+/// Old device indexes could admit non-direct names and invalid dates. Verify
+/// only the bounded candidate prefix. If it is unsafe, refill from the scan
+/// before pagination instead of dropping hits and leaving holes in the page.
+pub(super) fn stale_device_page(
+    source: &SourceConfig,
+    hits: &[SourceHit],
+) -> Option<FallbackReason> {
+    (source.kind == SourceKind::Device
+        && hits.iter().any(|hit| {
+            crate::recall::providers::device::admitted_note_date(&hit.hit.rel_path).is_none()
+        }))
+    .then(|| FallbackReason::of(&super::IndexState::Stale("device_file_set_changed")))
+}
+
 /// Why exact mode had to scan. `code` is the status reason (`INDEX_*` /
 /// `short_terms_fallback`); `detail` names the precise cause.
 #[derive(Debug, Clone)]
@@ -148,6 +162,29 @@ pub fn search(
     offset: usize,
     snippet_bytes: usize,
 ) -> ExactSearch {
+    search_with_coverage(
+        source,
+        opened,
+        super::coverage::QueryCoverage::new(embedding, false),
+        query,
+        filters,
+        limit,
+        offset,
+        snippet_bytes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn search_with_coverage(
+    source: &SourceConfig,
+    opened: &Result<super::OpenedIndex, super::IndexState>,
+    coverage: super::coverage::QueryCoverage<'_>,
+    query: &str,
+    filters: &ExactFilters,
+    limit: usize,
+    offset: usize,
+    snippet_bytes: usize,
+) -> ExactSearch {
     let terms = parse_terms(query);
     if terms.is_empty() {
         return ExactSearch::Fallback(FallbackReason::short_terms());
@@ -167,6 +204,7 @@ pub fn search(
         // enough to scan, so a name that exists only in a title still answers
         // here instead of being lost with the body.
         let rep = RepFilters {
+            scope: &SessionScope::Unrestricted,
             session_id: filters.session_id.as_deref(),
             since_ms: filters.since_ms,
             until_ms: filters.until_ms,
@@ -199,6 +237,9 @@ pub fn search(
             .into_iter()
             .map(|hit| hit.row.into_hit(source, &terms, snippet_bytes, mark_origin))
             .collect();
+        if let Some(reason) = stale_device_page(source, &title_hits) {
+            return ExactSearch::Fallback(reason);
+        }
         let mut reason = FallbackReason::short_terms();
         reason.title_hits = title_hits;
         reason.title_sessions_scanned = title.matched_sessions;
@@ -214,7 +255,7 @@ pub fn search(
         .collect();
     match run_query(
         opened,
-        embedding,
+        coverage,
         source,
         &expression,
         &terms,
@@ -225,7 +266,10 @@ pub fn search(
         snippet_bytes,
         mark_origin,
     ) {
-        Ok(outcome) => ExactSearch::Hits(Box::new(outcome)),
+        Ok(outcome) => match stale_device_page(source, &outcome.hits) {
+            Some(reason) => ExactSearch::Fallback(reason),
+            None => ExactSearch::Hits(Box::new(outcome)),
+        },
         Err(error) => {
             // A read failure after opening (corrupt page, missing table, schema
             // drift) must not pretend the index answered.
@@ -245,7 +289,7 @@ pub fn search(
 #[allow(clippy::too_many_arguments)]
 fn run_query(
     opened: &super::OpenedIndex,
-    embedding: Option<&crate::recall::semantic::embed::EmbeddingPlan>,
+    coverage: super::coverage::QueryCoverage<'_>,
     source: &SourceConfig,
     expression: &str,
     terms: &[Term],
@@ -370,6 +414,7 @@ fn run_query(
     // `needed` window.
     let mut title_kept = 0u64;
     let rep = RepFilters {
+        scope: &SessionScope::Unrestricted,
         session_id: filters.session_id.as_deref(),
         since_ms: filters.since_ms,
         until_ms: filters.until_ms,
@@ -519,7 +564,7 @@ fn run_query(
     outer.insert("exact".into(), Value::Object(detail));
     outer.insert("resolved_mode".into(), json!("exact"));
     let mut warnings = Vec::new();
-    if let Some(coverage) = super::coverage::source_coverage_with_open(source, opened, embedding) {
+    if let Some(coverage) = coverage.with_open(source, opened) {
         if let Some(stale) = coverage
             .get("stale_kinds")
             .and_then(Value::as_array)
@@ -625,6 +670,39 @@ pub(crate) struct TitleChannel {
     pub(crate) sessions_clipped: bool,
 }
 
+/// Automatic pointers may use live rows only. Bind the source-specific id
+/// list as one JSON parameter so its size cannot exhaust SQL placeholders.
+/// The list filters candidates before ranking. FTS5's document-frequency
+/// statistics remain those of the shared index.
+pub(crate) enum SessionScope {
+    Unrestricted,
+    Live,
+    Approved(String),
+}
+
+impl SessionScope {
+    pub(super) fn append_sql(
+        &self,
+        sql: &mut String,
+        values: &mut Vec<Box<dyn ToSql>>,
+        prefix: &str,
+    ) {
+        if matches!(self, Self::Unrestricted) {
+            return;
+        }
+        sql.push_str(&format!(
+            " AND {prefix}session_id NOT IN (SELECT session_id FROM archive_sessions)"
+        ));
+        if let Self::Approved(ids) = self {
+            values.push(Box::new(ids.clone()));
+            sql.push_str(&format!(
+                " AND {prefix}session_id IN (SELECT value FROM json_each(?{}))",
+                values.len()
+            ));
+        }
+    }
+}
+
 /// The request filters that decide which unit represents a session.
 ///
 /// A label hit points at a *session*, so every request filter has to be applied
@@ -632,6 +710,7 @@ pub(crate) struct TitleChannel {
 /// `roles`/`kinds`/`session_kinds` the unit it comes from, and `order` which end
 /// of the session is shown.
 pub(crate) struct RepFilters<'a> {
+    pub(crate) scope: &'a SessionScope,
     pub(crate) session_id: Option<&'a str>,
     pub(crate) since_ms: Option<i64>,
     pub(crate) until_ms: Option<i64>,
@@ -848,7 +927,12 @@ pub(crate) fn title_channel_bounded(
         values.push(Box::new(session_id.to_string()));
         sql.push_str(&format!(" AND session_id = ?{}", values.len()));
     }
-    sql.push_str(" ORDER BY rank");
+    rep.scope.append_sql(&mut sql, &mut values, "");
+    // The FTS rank fast path sorts before SQLite evaluates non-FTS filters.
+    // Scoped queries use the same bounded Rust retention order directly.
+    if matches!(rep.scope, SessionScope::Unrestricted) {
+        sql.push_str(" ORDER BY rank");
+    }
     let mut retention = TitleRetention::new(capacity);
     let mut matched_sessions = 0u64;
     let mut qualified = 0u64;
@@ -938,6 +1022,7 @@ pub(crate) fn session_label_channel_bounded(
             ));
         }
     }
+    rep.scope.append_sql(&mut sql, &mut values, "");
     let mut retention = TitleRetention::new(capacity);
     let mut scanned = 0u64;
     let mut qualified = 0u64;
@@ -1151,6 +1236,7 @@ mod tests {
         session_kinds: Option<&'a [String]>,
     ) -> RepFilters<'a> {
         RepFilters {
+            scope: &SessionScope::Unrestricted,
             session_id: Some("s"),
             since_ms: None,
             until_ms: None,

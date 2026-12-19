@@ -10,6 +10,7 @@
 | 采集 | [capture.md](capture.md) |
 | 召回与索引 | [recall.md](recall.md) |
 | 学习库/任务 | [learning.md](learning.md) |
+| Suite Recall P1–P3 离线经验治理 | [suite-recall.md](suite-recall.md) |
 | Grounding | [grounding.md](grounding.md) |
 | 传输与宿主接线 | [transports.md](transports.md) |
 | 治理实现 | [governance-impl.md](governance-impl.md) |

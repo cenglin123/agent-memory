@@ -2306,6 +2306,25 @@ fn file_id_from_windows_handle(handle: *mut std::ffi::c_void) -> Option<FileId> 
     windows_file_info_from_handle(handle).map(|info| info.id)
 }
 
+/// Verify link count on the same handle used to read a session carrier.
+pub(crate) fn is_single_link_file(file: &std::fs::File) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        windows_file_info_from_handle(file.as_raw_handle() as _).is_some_and(|info| info.links == 1)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        file.metadata().is_ok_and(|meta| meta.nlink() == 1)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = file;
+        false
+    }
+}
+
 /// Hard-link count of a file. A restore target with more than one link would
 /// write through to another directory entry (the classic way a "copy" aliases
 /// a source database or shares its WAL), so callers refuse those.
@@ -3705,6 +3724,7 @@ mod tests {
     fn one_source_config(root: &Path) -> RecallConfig {
         RecallConfig {
             version: 2,
+            automatic_recall: Default::default(),
             sources: vec![SourceConfig {
                 source_id: "oc".to_string(),
                 kind: SourceKind::Opencode,

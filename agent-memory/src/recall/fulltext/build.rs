@@ -48,10 +48,9 @@ use crate::providers::claude::{QueuedDedup, QueuedVerdict};
 use crate::providers::utils::parse_timestamp_to_ms;
 use crate::recall::config::{RecallConfig, SourceConfig, SourceKind};
 use crate::recall::contract::{
-    RecallError, DEVICE_FILE_PATTERN, ROLE_ASSISTANT, ROLE_DOC, ROLE_SYNTHETIC, ROLE_SYSTEM,
-    ROLE_TOOL, ROLE_USER, SCHEMA_HERMES_SQLITE_V1, SCHEMA_SQLITE_V2, SESSION_KIND_INTERACTIVE,
-    SESSION_KIND_UNKNOWN, UNIT_KIND_REASONING, UNIT_KIND_TEXT, UNIT_KIND_TOOL_INPUT,
-    UNIT_KIND_TOOL_OUTPUT,
+    RecallError, ROLE_ASSISTANT, ROLE_DOC, ROLE_SYNTHETIC, ROLE_SYSTEM, ROLE_TOOL, ROLE_USER,
+    SCHEMA_HERMES_SQLITE_V1, SCHEMA_SQLITE_V2, SESSION_KIND_INTERACTIVE, SESSION_KIND_UNKNOWN,
+    UNIT_KIND_REASONING, UNIT_KIND_TEXT, UNIT_KIND_TOOL_INPUT, UNIT_KIND_TOOL_OUTPUT,
 };
 use crate::recall::hash::{sha256_hex, TextRange};
 use crate::recall::port::probe::open_readonly;
@@ -63,12 +62,12 @@ use crate::recall::port::sqlite_v2::session_parts;
 use crate::recall::port::PartOutcome;
 use crate::recall::providers::claude_code::{self, ClaudeRecordOutcome, ClaudeUnit};
 use crate::recall::providers::codex::{self, project_record, RecordOutcome};
+use crate::recall::providers::device::admitted_note_date;
 use crate::recall::providers::dsh::{self, DshEventOutcome, DshSessionMeta};
 use crate::recall::providers::hermes;
 use crate::recall::providers::workbuddy::{self, WorkbuddyRecordOutcome, WorkbuddyUnit};
 use crate::recall::refs::Locator;
 use crate::recall::semantic::embed::EmbeddingPlan;
-use regex::Regex;
 use rusqlite::{params, Connection};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -76,7 +75,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::time::Instant;
 
 /// JSONL line ceiling for indexing: a longer line is skipped and counted.
@@ -4614,7 +4612,7 @@ fn compare_probes(
 /// A different file at the same path (rotation, copy-then-rename, a tool that
 /// writes a new file) is never an append and never a no-op. An identity that is
 /// absent on either side carries no claim.
-fn identity_changed(stored: &str, current: Option<&str>) -> bool {
+pub(super) fn identity_changed(stored: &str, current: Option<&str>) -> bool {
     !stored.is_empty() && current.map(|current| current != stored).unwrap_or(false)
 }
 
@@ -4632,7 +4630,7 @@ fn keep_identity(current: Option<&str>, recorded: &str) -> String {
 /// in-place rewrite with preserved `mtime` advances NTFS `ChangeTime`, so
 /// checking it routes the carrier to content probes instead of trusting
 /// equal `size + mtime`.
-fn change_time_moved(stored: u128, current: u128) -> bool {
+pub(super) fn change_time_moved(stored: u128, current: u128) -> bool {
     stored != 0 && current != 0 && current != stored
 }
 
@@ -6164,7 +6162,7 @@ fn source_marker(value: &Value) -> String {
     }
 }
 
-fn codex_channel(value: &Value) -> (&'static str, &'static str) {
+pub(crate) fn codex_channel(value: &Value) -> (&'static str, &'static str) {
     let top = value.get("type").and_then(Value::as_str).unwrap_or("");
     if top == "event_msg" {
         return (UNIT_KIND_TOOL_OUTPUT, ROLE_TOOL);
@@ -6326,16 +6324,6 @@ pub(crate) fn workbuddy_record_units(
 // Device notes (one markdown file = one unit)
 // ---------------------------------------------------------------------------
 
-fn pattern() -> &'static Regex {
-    static PATTERN: OnceLock<Regex> = OnceLock::new();
-    PATTERN.get_or_init(|| Regex::new(DEVICE_FILE_PATTERN).expect("device pattern compiles"))
-}
-
-/// The device-note filename predicate, shared with the coverage check.
-pub(crate) fn device_pattern() -> &'static Regex {
-    pattern()
-}
-
 fn build_files(
     source: &SourceConfig,
     index_path: &Path,
@@ -6387,9 +6375,9 @@ fn build_files(
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        if name.starts_with('.') || !pattern().is_match(&name) {
+        let Some(date) = admitted_note_date(&name) else {
             continue;
-        }
+        };
         let path = entry.path();
         let Some(current) = super::stamp::file_stamp_full(&path) else {
             continue;
@@ -6416,9 +6404,8 @@ fn build_files(
         writer
             .remove_rel_path(&name)
             .map_err(|error| BuildError::Failed(error.to_string()))?;
-        let timestamp_ms = chrono::NaiveDate::parse_from_str(&name[..10], "%Y-%m-%d")
-            .ok()
-            .and_then(|date| date.and_hms_opt(0, 0, 0))
+        let timestamp_ms = date
+            .and_hms_opt(0, 0, 0)
             .map(|stamp| stamp.and_utc().timestamp_millis())
             .unwrap_or(0);
         let (meta, note_body) = crate::recall::device_meta::split(body);
@@ -7251,7 +7238,7 @@ fn files_unchanged_probe(
         let Ok(name) = entry.file_name().into_string() else {
             return Ok(None);
         };
-        if name.starts_with('.') || !pattern().is_match(&name) {
+        if admitted_note_date(&name).is_none() {
             continue;
         }
         let path = entry.path();

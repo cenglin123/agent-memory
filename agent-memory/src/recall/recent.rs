@@ -462,6 +462,9 @@ struct RawTurn {
 
 #[derive(Debug, Clone)]
 struct Candidate {
+    // File-backed sessions must match the carrier of a pointer hit too.
+    carrier: Option<String>,
+    consistent_identity: bool,
     source_id: String,
     session_id: String,
     session_kind: &'static str,
@@ -605,6 +608,111 @@ pub fn memory_recent_with(
     request: &RecentRequest,
     options: &RecentOptions,
 ) -> RecentResponse {
+    recent_inner(config, request, options, Audience::Manual)
+}
+
+enum Audience<'a> {
+    Manual,
+    Automatic(Option<&'a HitRef>),
+}
+
+pub(crate) fn automatic_recent_with(
+    config: &RecallConfig,
+    request: &RecentRequest,
+    options: &RecentOptions,
+    expected: Option<&HitRef>,
+) -> RecentResponse {
+    if config.version < super::config::CONFIG_VERSION_V3 {
+        return memory_recent_with(config, request, options);
+    }
+    recent_inner(config, request, options, Audience::Automatic(expected))
+}
+
+/// Bounded live inventory. None leaves a trusted local provider unrestricted;
+/// Some(empty) means no session can participate in automatic retrieval.
+pub(crate) fn automatic_session_ids(
+    config: &RecallConfig,
+    source_id: &str,
+) -> Option<std::collections::BTreeSet<String>> {
+    automatic_session_ids_with_budget(config, source_id, DSH_POINTER_BYTES)
+}
+
+fn automatic_session_ids_with_budget(
+    config: &RecallConfig,
+    source_id: &str,
+    dsh_bytes: usize,
+) -> Option<std::collections::BTreeSet<String>> {
+    if config.version < super::config::CONFIG_VERSION_V3 {
+        return None;
+    }
+    let Some(source) = config.source(source_id) else {
+        return Some(Default::default());
+    };
+    if !config.automatic_recall.project_scoped(source_id) && source.kind != SourceKind::Codex {
+        return None;
+    }
+    let mapped_dsh =
+        source.kind == SourceKind::Dsh && !config.automatic_recall.local_pointer(source_id);
+    if mapped_dsh {
+        // A large unrelated project may exhaust the global veto registry.
+        // Fall back to the original project window, never to Live.
+        if let Some(ids) = mapped_dsh_ids(source, &config.automatic_recall, dsh_bytes) {
+            return Some(ids);
+        }
+    }
+    let request = RecentRequest {
+        sources: Some(vec![source_id.to_string()]),
+        session_kinds: crate::recall::contract::ALL_SESSION_KINDS
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+        limit: AUTOMATIC_SCAN_LIMIT,
+        ..RecentRequest::default()
+    };
+    let inventory = automatic_recent_with(config, &request, &RecentOptions::default(), None);
+    // A full scan window cannot prove that an older rival is absent.
+    // Only sources previously searched as Live may fall back to Live.
+    if source.kind != SourceKind::Codex && config.automatic_recall.local_pointer(source_id) {
+        let complete = inventory
+            .source_status
+            .first()
+            .and_then(|s| s.detail.as_ref())
+            .is_some_and(|detail| {
+                detail["coverage_complete"] == true
+                    && detail["scanned_candidates"]
+                        .as_u64()
+                        .is_some_and(|n| n < AUTOMATIC_SCAN_LIMIT as u64)
+            });
+        if !complete {
+            return None;
+        }
+    }
+    if mapped_dsh {
+        let mut remaining = dsh_bytes.saturating_sub(1);
+        for session in &inventory.sessions {
+            if !charge_dsh_id(&mut remaining, &session.session_id) {
+                return Some(Default::default());
+            }
+        }
+    }
+    Some(
+        inventory
+            .sessions
+            .into_iter()
+            .map(|s| s.session_id)
+            .collect(),
+    )
+}
+
+// Upper bound for one automatic inventory, independent of the presentation limit.
+const AUTOMATIC_SCAN_LIMIT: usize = 400;
+
+fn recent_inner(
+    config: &RecallConfig,
+    request: &RecentRequest,
+    options: &RecentOptions,
+    audience: Audience<'_>,
+) -> RecentResponse {
     if options.strict_snapshot {
         return RecentResponse::request_failure(&RecallError::new(
             codes::DB_UNAVAILABLE,
@@ -664,9 +772,10 @@ pub fn memory_recent_with(
             }
         }
     }
+    let automatic = matches!(audience, Audience::Automatic(_)).then_some(&config.automatic_recall);
     if valid_work.len() <= 1 {
         for (index, source) in valid_work {
-            slots[index] = Some(collect_source(source, request));
+            slots[index] = Some(collect_source(source, request, automatic));
         }
     } else {
         let worker_count = valid_work.len().min(MAX_RECENT_WORKERS);
@@ -685,7 +794,7 @@ pub fn memory_recent_with(
                         break;
                     }
                     let (orig_index, source) = work[pos];
-                    let collected = collect_source(source, request);
+                    let collected = collect_source(source, request, automatic);
                     results
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -710,6 +819,38 @@ pub fn memory_recent_with(
         .map(|slot| slot.expect("every requested source resolved"))
         .collect();
     for collected in outcomes.iter_mut() {
+        if let Audience::Automatic(expected) = audience {
+            // Reject ambiguous identities before visibility filtering, so an
+            // unapproved twin cannot borrow an approved session's metadata.
+            let mut ids = HashSet::new();
+            let mut duplicates = HashSet::new();
+            for candidate in &collected.sessions {
+                if !ids.insert(candidate.session_id.clone()) {
+                    duplicates.insert(candidate.session_id.clone());
+                }
+            }
+            collected.sessions.retain_mut(|candidate| {
+                candidate.consistent_identity
+                    && !candidate.session_id.is_empty()
+                    && super::brief::sanitize_fenced_text(&candidate.session_id)
+                        == candidate.session_id
+                    && super::brief::sanitize_fenced_text(&candidate.source_id)
+                        == candidate.source_id
+                    && !duplicates.contains(&candidate.session_id)
+                    && candidate.source_id == collected.source_id
+                    && expected.is_none_or(|hit| {
+                        hit.source_id == candidate.source_id
+                            && hit.locator.session_id.as_ref() == Some(&candidate.session_id)
+                            && candidate
+                                .carrier
+                                .as_ref()
+                                .is_none_or(|path| path == &hit.rel_path)
+                    })
+                    && config
+                        .automatic_recall
+                        .authorize(&candidate.source_id, &mut candidate.cwd)
+            });
+        }
         if collected.status == status::OK || collected.status == status::PARTIAL {
             let coverage_complete = collected.status == status::OK;
             collected.detail = Some(coverage_detail(
@@ -830,14 +971,36 @@ fn coverage_detail(
     Value::Object(detail)
 }
 
-fn collect_source(source: &SourceConfig, request: &RecentRequest) -> Collected {
+fn collect_source(
+    source: &SourceConfig,
+    request: &RecentRequest,
+    automatic: Option<&super::automatic::AutomaticRecall>,
+) -> Collected {
+    let project_policy = automatic.filter(|p| p.project_scoped(&source.source_id));
+    // Keep the provider's scan budget independent of the output quota.
+    // File inventories expose up to 4x this many candidates, bounded at 400.
+    let scan;
+    let request = if project_policy.is_some()
+        && request.session_id.is_none()
+        && matches!(
+            source.kind,
+            SourceKind::ClaudeCode | SourceKind::Dsh | SourceKind::Workbuddy
+        ) {
+        scan = RecentRequest {
+            limit: AUTOMATIC_SCAN_LIMIT / RECENT_CANDIDATE_FACTOR,
+            ..request.clone()
+        };
+        &scan
+    } else {
+        request
+    };
     match source.kind {
-        SourceKind::Opencode => collect_opencode(source, request),
-        SourceKind::Codex => collect_codex(source, request),
+        SourceKind::Opencode => collect_opencode(source, request, project_policy),
+        SourceKind::Codex => collect_codex(source, request, automatic),
         SourceKind::ClaudeCode => collect_claude(source, request),
-        SourceKind::Workbuddy => collect_workbuddy(source, request),
-        SourceKind::Dsh => collect_dsh(source, request),
-        SourceKind::Hermes => collect_hermes(source, request),
+        SourceKind::Workbuddy => collect_workbuddy(source, request, automatic.is_some()),
+        SourceKind::Dsh => collect_dsh(source, request, automatic),
+        SourceKind::Hermes => collect_hermes(source, request, project_policy),
         SourceKind::Kb
         | SourceKind::Device
         | SourceKind::Docs
@@ -859,7 +1022,11 @@ fn collect_source(source: &SourceConfig, request: &RecentRequest) -> Collected {
 // OpenCode (SQLite V2)
 // ---------------------------------------------------------------------------
 
-fn collect_opencode(source: &SourceConfig, request: &RecentRequest) -> Collected {
+fn collect_opencode(
+    source: &SourceConfig,
+    request: &RecentRequest,
+    project_policy: Option<&super::automatic::AutomaticRecall>,
+) -> Collected {
     let root = Path::new(&source.root);
     let carrier = match resolve_sqlite(root, &source.root, source.db.as_deref()) {
         Ok(Some(carrier)) => carrier,
@@ -917,7 +1084,11 @@ fn collect_opencode(source: &SourceConfig, request: &RecentRequest) -> Collected
          ORDER BY time_updated DESC, id ASC LIMIT ?1 OFFSET ?2"
     );
 
-    let page = (request.limit * RECENT_CANDIDATE_FACTOR).max(RECENT_MIN_CANDIDATES);
+    let page = if project_policy.is_some() {
+        AUTOMATIC_SCAN_LIMIT / RECENT_MAX_PAGES
+    } else {
+        (request.limit * RECENT_CANDIDATE_FACTOR).max(RECENT_MIN_CANDIDATES)
+    };
     let mut collected = Collected::new(&source.source_id, status::OK);
     let mut accepted: Vec<Candidate> = Vec::new();
     let mut offset = 0usize;
@@ -970,6 +1141,9 @@ fn collect_opencode(source: &SourceConfig, request: &RecentRequest) -> Collected
             if !wanted(&session_id, session_kind, last_activity_ms, request) {
                 continue;
             }
+            if project_policy.is_some_and(|p| !p.authorize(&source.source_id, &mut cwd.clone())) {
+                continue;
+            }
             let tail = opencode_tail(
                 &conn,
                 has_parts,
@@ -982,6 +1156,8 @@ fn collect_opencode(source: &SourceConfig, request: &RecentRequest) -> Collected
                 request,
             );
             accepted.push(Candidate {
+                carrier: None,
+                consistent_identity: true,
                 source_id: source.source_id.clone(),
                 session_id,
                 session_kind,
@@ -1381,6 +1557,38 @@ fn claude_is_conversation_record(value: &Value) -> bool {
     }
 }
 
+/// A reminder plus a suffix in a single string has no separate authorship
+/// marker. Keep the provider projection unchanged. The brief must neither
+/// quote that suffix nor fall back across it to a possibly obsolete decision.
+fn claude_mixed_reminder_block(value: &Value) -> Option<usize> {
+    fn mixed(text: &str) -> bool {
+        let mut rest = text.trim_start();
+        if !rest.starts_with("<system-reminder>") {
+            return false;
+        }
+        while let Some(body) = rest.strip_prefix("<system-reminder>") {
+            let Some((_, suffix)) = body.split_once("</system-reminder>") else {
+                return true;
+            };
+            rest = suffix.trim_start();
+        }
+        !rest.is_empty()
+    }
+    if value.get("type")?.as_str()? != "user"
+        || value.get("isMeta").and_then(Value::as_bool) == Some(true)
+    {
+        return None;
+    }
+    match value.pointer("/message/content")? {
+        Value::String(text) => mixed(text).then_some(0),
+        Value::Array(items) => items.iter().rposition(|item| {
+            item.get("type").and_then(Value::as_str) == Some("text")
+                && item.get("text").and_then(Value::as_str).is_some_and(mixed)
+        }),
+        _ => None,
+    }
+}
+
 fn claude_candidate(
     source: &SourceConfig,
     rel_path: &str,
@@ -1392,6 +1600,7 @@ fn claude_candidate(
 
     let mut session_id: Option<String> =
         crate::recall::providers::claude_code::infer_session_id(rel_path);
+    let mut consistent_identity = true;
     let mut cwd: Option<String> = None;
     let mut title: Option<String> = None;
     let mut entrypoint: Option<String> = None;
@@ -1399,6 +1608,14 @@ fn claude_candidate(
 
     for (_, value) in &head {
         let meta = crate::recall::providers::claude_code::record_meta(value);
+        consistent_identity &= session_id
+            .as_ref()
+            .zip(meta.session_id.as_ref())
+            .is_none_or(|(a, b)| a == b)
+            && cwd
+                .as_deref()
+                .zip(value.get("cwd").and_then(Value::as_str))
+                .is_none_or(|(a, b)| a == b);
         is_sidechain |= meta.is_sidechain;
         if session_id.is_none() {
             session_id = meta.session_id.clone();
@@ -1434,6 +1651,7 @@ fn claude_candidate(
             request.tail_turns > 0 && !request.fast_scan,
         )?;
         let mut turns: Vec<Option<RawTurn>> = Vec::new();
+        let mut boundary = None;
         let mut held: Vec<(String, usize, RawTurn)> = Vec::new();
         let mut dedup = QueuedDedup::default();
         let mut seen: HashSet<String> = HashSet::new();
@@ -1444,6 +1662,14 @@ fn claude_candidate(
                 continue;
             };
             let meta = crate::recall::providers::claude_code::record_meta(&value);
+            consistent_identity &= session_id
+                .as_ref()
+                .zip(meta.session_id.as_ref())
+                .is_none_or(|(a, b)| a == b)
+                && cwd
+                    .as_deref()
+                    .zip(value.get("cwd").and_then(Value::as_str))
+                    .is_none_or(|(a, b)| a == b);
             is_sidechain |= meta.is_sidechain;
             if let Some(ms) = meta.timestamp_ms {
                 if any_record_ms.is_none() {
@@ -1477,10 +1703,17 @@ fn claude_candidate(
             if request.tail_turns == 0 {
                 continue;
             }
-            // Once the requested turns are collected and no mid-turn prompt is
-            // still waiting for a verdict, older lines cannot change the answer:
-            // skip them (the clocks above are already updated).
+            let mixed = if request.fast_scan && boundary.is_none() {
+                claude_mixed_reminder_block(&value)
+            } else {
+                None
+            };
+            // The title can come from the file head. Even when the tail is
+            // full, a mixed reminder inside this window can invalidate it.
             if held.is_empty() && turns.len() >= request.tail_turns {
+                if mixed.is_some() {
+                    boundary = Some(turns.len());
+                }
                 continue;
             }
             let row_sha256 = if request.fast_scan {
@@ -1490,6 +1723,18 @@ fn claude_candidate(
             };
             let units = claude_record_units(rel_path, line.index, &value, &row_sha256);
             for unit in units.iter().rev() {
+                if let Some(index) = mixed {
+                    let later = unit
+                        .locator
+                        .pointer
+                        .as_deref()
+                        .and_then(|p| p.strip_prefix("/message/content/"))
+                        .and_then(|p| p.parse::<usize>().ok())
+                        .is_some_and(|block| block > index);
+                    if !later {
+                        boundary.get_or_insert(turns.len());
+                    }
+                }
                 // A mid-turn prompt whose text an ordinary user record also
                 // carries is one turn, not two. The verdict is resolved after
                 // the whole window is projected (`held` slots).
@@ -1528,6 +1773,9 @@ fn claude_candidate(
                     turns.push(Some(turn));
                 }
             }
+            if mixed.is_some() {
+                boundary.get_or_insert(turns.len());
+            }
         }
         // Release the held prompts no ordinary user record duplicated, then keep
         // the newest `tail_turns` (the window was walked newest first).
@@ -1536,11 +1784,23 @@ fn claude_candidate(
                 turns[slot] = Some(turn);
             }
         }
-        let mut turns: Vec<RawTurn> = turns.into_iter().flatten().collect();
-        turns.truncate(request.tail_turns);
-        turns.reverse();
-        let short = turns.len() < request.tail_turns || conversation_ms.is_none();
+        // Preserve the normal scan depth for identity checks and queued
+        // deduplication. Only cut the final window, before compacting slots.
+        let short = turns.iter().flatten().take(request.tail_turns).count() < request.tail_turns
+            || conversation_ms.is_none();
         if !short || !tail.window_truncated || window_bytes >= RECENT_TAIL_WINDOW_MAX_BYTES {
+            if let Some(limit) = boundary {
+                if title.is_some() || turns.iter().any(Option::is_some) {
+                    title = Some("部分内容来源不明，需核对原会话".to_string());
+                }
+                turns.truncate(limit);
+            }
+            let mut turns: Vec<RawTurn> = turns
+                .into_iter()
+                .flatten()
+                .take(request.tail_turns)
+                .collect();
+            turns.reverse();
             break (turns, conversation_ms, any_record_ms, tail.window_truncated);
         }
         window_bytes = (window_bytes * RECENT_TAIL_WINDOW_GROWTH).min(RECENT_TAIL_WINDOW_MAX_BYTES);
@@ -1574,6 +1834,8 @@ fn claude_candidate(
 
     Ok(Some((
         Candidate {
+            carrier: Some(rel_path.to_string()),
+            consistent_identity,
             source_id: source.source_id.clone(),
             session_id,
             session_kind,
@@ -1590,7 +1852,7 @@ fn claude_candidate(
 // WorkBuddy (top-level JSONL transcripts)
 // ---------------------------------------------------------------------------
 
-fn collect_workbuddy(source: &SourceConfig, request: &RecentRequest) -> Collected {
+fn collect_workbuddy(source: &SourceConfig, request: &RecentRequest, automatic: bool) -> Collected {
     let root = Path::new(&source.root);
     let all = match crate::recall::providers::workbuddy::transcript_files(root) {
         Ok(files) => files,
@@ -1610,7 +1872,7 @@ fn collect_workbuddy(source: &SourceConfig, request: &RecentRequest) -> Collecte
         if crate::recall::providers::workbuddy::is_subagent_path(&rel_path) {
             continue;
         }
-        if let Some(target) = request.session_id.as_deref() {
+        if let Some(target) = request.session_id.as_deref().filter(|_| !automatic) {
             let id = crate::recall::providers::workbuddy::session_id_hint(root, &rel_path)
                 .or_else(|| crate::recall::providers::workbuddy::infer_session_id(&rel_path));
             if id.as_deref() != Some(target) {
@@ -1629,14 +1891,25 @@ fn collect_workbuddy(source: &SourceConfig, request: &RecentRequest) -> Collecte
     }
     files.sort_by(|left, right| right.2.cmp(&left.2).then_with(|| left.0.cmp(&right.0)));
 
-    let window = (request.limit * RECENT_CANDIDATE_FACTOR)
-        .max(RECENT_MIN_CANDIDATES)
-        .min(files.len());
+    let window = if automatic && request.session_id.is_some() {
+        AUTOMATIC_SCAN_LIMIT.min(files.len())
+    } else {
+        (request.limit * RECENT_CANDIDATE_FACTOR)
+            .max(RECENT_MIN_CANDIDATES)
+            .min(files.len())
+    };
     let mut accepted: Vec<Candidate> = Vec::new();
     let mut unreadable = 0u64;
     let mut collected = Collected::new(&source.source_id, status::OK);
     for (rel_path, path, mtime) in files.into_iter().take(window) {
         collected.scanned_candidates += 1;
+        if let Some(target) = request.session_id.as_deref().filter(|_| automatic) {
+            let id = crate::recall::providers::workbuddy::session_id_hint(root, &rel_path)
+                .or_else(|| crate::recall::providers::workbuddy::infer_session_id(&rel_path));
+            if id.as_deref() != Some(target) {
+                continue;
+            }
+        }
         match workbuddy_candidate(source, &rel_path, &path, mtime, request) {
             Ok(Some((candidate, warnings))) => {
                 if !wanted(
@@ -1678,11 +1951,20 @@ fn workbuddy_candidate(
     let head = read_head_values_from_file(&mut file, RECENT_HEAD_WINDOW_BYTES)?;
 
     let mut session_id: Option<String> = None;
+    let mut consistent_identity = true;
     let mut cwd: Option<String> = None;
     let mut title: Option<String> = None;
 
     for (_, value) in &head {
         let meta = crate::recall::providers::workbuddy::record_meta(value);
+        consistent_identity &= session_id
+            .as_ref()
+            .zip(meta.session_id.as_ref())
+            .is_none_or(|(a, b)| a == b)
+            && cwd
+                .as_deref()
+                .zip(value.get("cwd").and_then(Value::as_str))
+                .is_none_or(|(a, b)| a == b);
         if session_id.is_none() {
             session_id = meta.session_id.clone();
         }
@@ -1714,6 +1996,14 @@ fn workbuddy_candidate(
                 continue;
             };
             let meta = crate::recall::providers::workbuddy::record_meta(&value);
+            consistent_identity &= session_id
+                .as_ref()
+                .zip(meta.session_id.as_ref())
+                .is_none_or(|(a, b)| a == b)
+                && cwd
+                    .as_deref()
+                    .zip(value.get("cwd").and_then(Value::as_str))
+                    .is_none_or(|(a, b)| a == b);
             if session_id.is_none() {
                 session_id = meta.session_id.clone();
             }
@@ -1807,6 +2097,8 @@ fn workbuddy_candidate(
 
     Ok(Some((
         Candidate {
+            carrier: Some(rel_path.to_string()),
+            consistent_identity,
             source_id: source.source_id.clone(),
             session_id,
             session_kind,
@@ -1833,9 +2125,145 @@ fn workbuddy_is_conversation_record(value: &Value) -> bool {
 // DSH (frame-append session logs)
 // ---------------------------------------------------------------------------
 
-fn collect_dsh(source: &SourceConfig, request: &RecentRequest) -> Collected {
+fn same_dsh_header(a: &dsh::DshHeader, b: &dsh::DshHeader) -> bool {
+    a.session_id == b.session_id
+        && a.version == b.version
+        && a.cwd == b.cwd
+        && a.origin == b.origin
+        && a.parent_session == b.parent_session
+}
+
+const DSH_POINTER_IDS: usize = 4096;
+const DSH_POINTER_BYTES: usize = 1024 * 1024;
+
+#[derive(Default)]
+struct MappedDshHeaders {
+    approved: HashMap<String, bool>,
+    unreadable: u64,
+    unsupported: u64,
+    remaining_bytes: Option<usize>,
+    overflow: bool,
+}
+
+fn charge_dsh_id(remaining: &mut usize, id: &str) -> bool {
+    if id.len() > *remaining {
+        return false;
+    }
+    let Some(left) = remaining.checked_sub(json!(id).to_string().len() + 1) else {
+        return false;
+    };
+    *remaining = left;
+    true
+}
+
+impl MappedDshHeaders {
+    fn register(&mut self, id: String) -> bool {
+        if self.overflow {
+            return false;
+        }
+        if let Some(previous) = self.approved.get_mut(&id) {
+            *previous = false;
+            return false;
+        }
+        // Charge vetoes and JSON escaping too. Recent keeps its own window.
+        if let Some(bytes) = &mut self.remaining_bytes {
+            if self.approved.len() >= DSH_POINTER_IDS || !charge_dsh_id(bytes, &id) {
+                self.overflow = true;
+                return false;
+            }
+        }
+        self.approved.insert(id, false);
+        true
+    }
+
+    fn read(
+        &mut self,
+        session: &dsh::DshSessionFile,
+        source_id: &str,
+        policy: &super::automatic::AutomaticRecall,
+        target: Option<&str>,
+        rank_window: bool,
+    ) -> Option<(dsh::DshHeader, Option<i64>)> {
+        let Ok((header, rank_hint_ms)) =
+            dsh::read_header_with_rank_hint(&session.path, &session.rel_path, |header| {
+                rank_window && policy.authorize(source_id, &mut header.cwd.clone())
+            })
+        else {
+            self.unreadable += 1;
+            return None;
+        };
+        // Every readable identity can veto, regardless of project or generation.
+        let unique = self.register(header.session_id.clone());
+        if header.version > dsh::DSH_MAX_GENERATION {
+            self.unsupported += 1;
+            return None;
+        }
+        if !unique
+            || target.is_some_and(|id| id != header.session_id)
+            || !policy.authorize(source_id, &mut header.cwd.clone())
+        {
+            return None;
+        }
+        self.approved.insert(header.session_id.clone(), true);
+        Some((header, rank_hint_ms))
+    }
+}
+
+// Prefilter only. authorized_session still checks the live carrier and exact ref.
+fn mapped_dsh_ids(
+    source: &SourceConfig,
+    policy: &super::automatic::AutomaticRecall,
+    budget: usize,
+) -> Option<std::collections::BTreeSet<String>> {
+    if !source.enabled || super::brief::sanitize_fenced_text(&source.source_id) != source.source_id
+    {
+        return None;
+    }
+    let mut scan = MappedDshHeaders {
+        remaining_bytes: Some(budget.saturating_sub(1)), // opening JSON bracket
+        ..Default::default()
+    };
+    let inventory = dsh::mapped_inventory(Path::new(&source.root), &mut |id| {
+        scan.register(id);
+    })
+    .ok()?;
+    for session in inventory.sessions {
+        if scan.overflow {
+            return None;
+        }
+        scan.read(&session, &source.source_id, policy, None, false);
+    }
+    if scan.overflow {
+        return None;
+    }
+    Some(
+        scan.approved
+            .into_iter()
+            .filter(|(id, approved)| {
+                *approved && !id.is_empty() && super::brief::sanitize_fenced_text(id) == *id
+            })
+            .map(|(id, _)| id)
+            .collect(),
+    )
+}
+
+fn collect_dsh(
+    source: &SourceConfig,
+    request: &RecentRequest,
+    policy: Option<&super::automatic::AutomaticRecall>,
+) -> Collected {
     let root = Path::new(&source.root);
-    let inventory = match dsh::inventory(root) {
+    let mapped = policy
+        .filter(|p| p.project_scoped(&source.source_id) && !p.local_pointer(&source.source_id));
+    let mut headers = MappedDshHeaders::default();
+    let inventory = if mapped.is_some() {
+        dsh::mapped_inventory(root, &mut |id| {
+            headers.register(id);
+        })
+    } else {
+        dsh::inventory(root)
+    };
+    let inventory = match inventory {
         Ok(inventory) => inventory,
         Err(error) => {
             return Collected::unavailable(
@@ -1846,35 +2274,78 @@ fn collect_dsh(source: &SourceConfig, request: &RecentRequest) -> Collected {
             )
         }
     };
-    let mut files: Vec<(String, PathBuf, String, i64)> = Vec::new();
-    for session in &inventory.sessions {
-        if let Some(target) = request.session_id.as_deref() {
-            if session.dir_name != target {
-                // The header id is authoritative; the directory name is a path
-                // encoding of it and may carry a prefix.
-                match dsh::read_header(&session.path, &session.rel_path) {
-                    Ok(header) if header.session_id == target => {}
-                    _ => continue,
+    // The inventory already tells us a local prefilter would saturate.
+    // Avoid opening hundreds of tails only to discard the partial set.
+    if request.session_id.is_none()
+        && inventory.sessions.len() >= AUTOMATIC_SCAN_LIMIT
+        && policy.is_some_and(|p| p.local_pointer(&source.source_id))
+    {
+        return Collected::new(&source.source_id, status::PARTIAL);
+    }
+    let automatic = policy.is_some();
+    let mut unreadable = 0u64;
+    let mut unsupported = inventory.unsupported.len() as u64;
+    let mut files = Vec::new();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    for session in inventory.sessions {
+        let (cached_header, rank_hint_ms) = if let Some(policy) = mapped {
+            let Some((header, rank_hint_ms)) = headers.read(
+                &session,
+                &source.source_id,
+                policy,
+                request.session_id.as_deref(),
+                request.session_id.is_none(),
+            ) else {
+                continue;
+            };
+            (Some(header), rank_hint_ms)
+        } else {
+            if let Some(target) = request.session_id.as_deref().filter(|_| !automatic) {
+                if session.dir_name != target {
+                    // The header id is authoritative; the directory name is a path
+                    // encoding of it and may carry a prefix.
+                    match dsh::read_header(&session.path, &session.rel_path) {
+                        Ok(header) if header.session_id == target => {}
+                        _ => continue,
+                    }
                 }
             }
-        }
+            (None, None)
+        };
         let mtime = mtime_ms(&session.path).unwrap_or(0);
-        if request.session_id.is_none() {
+        // Mapped copies can preserve an old mtime across revisions. Use it for
+        // window ordering and fallback, and let wanted() check activity after the tail read.
+        if mapped.is_none() && request.session_id.is_none() {
             if let Some(floor) = since_mtime_floor(request) {
                 if mtime != 0 && mtime < floor {
                     continue;
                 }
             }
         }
-        files.push((
-            session.rel_path.clone(),
-            session.path.clone(),
-            session.dir_name.clone(),
-            mtime,
-        ));
+        // Creation or the first buffered message is a ranking hint only.
+        let rank_ms = rank_hint_ms
+            .filter(|at| *at <= now_ms)
+            .map_or(mtime, |at| at.max(mtime));
+        files.push((session, mtime, cached_header, rank_ms));
     }
-    files.sort_by(|left, right| right.3.cmp(&left.3).then_with(|| left.0.cmp(&right.0)));
-    let window = if request.session_id.is_some() {
+    if mapped.is_some() {
+        unreadable += headers.unreadable;
+        unsupported += headers.unsupported;
+        files.retain(|(_, _, header, _)| {
+            header
+                .as_ref()
+                .is_some_and(|h| headers.approved[&h.session_id])
+        });
+    }
+    files.sort_by(|left, right| {
+        right
+            .3
+            .cmp(&left.3)
+            .then_with(|| left.0.rel_path.cmp(&right.0.rel_path))
+    });
+    let window = if automatic && request.session_id.is_some() {
+        AUTOMATIC_SCAN_LIMIT.min(files.len())
+    } else if request.session_id.is_some() {
         files.len()
     } else {
         (request.limit * RECENT_CANDIDATE_FACTOR)
@@ -1884,18 +2355,36 @@ fn collect_dsh(source: &SourceConfig, request: &RecentRequest) -> Collected {
 
     let mut collected = Collected::new(&source.source_id, status::OK);
     let mut accepted: Vec<Candidate> = Vec::new();
-    let mut unreadable = 0u64;
-    let mut unsupported = inventory.unsupported.len() as u64;
-    collected.scanned_candidates = unsupported;
-    for (rel_path, path, dir_name, mtime) in files.into_iter().take(window) {
+    if mapped.is_some() && files.len() > window {
+        collected.status = status::PARTIAL;
+    }
+    collected.scanned_candidates = unsupported + unreadable;
+    for (session, mtime, cached_header, _) in files.into_iter().take(window) {
+        let dsh::DshSessionFile {
+            rel_path,
+            path,
+            dir_name,
+            ..
+        } = session;
         collected.scanned_candidates += 1;
-        let header = match dsh::read_header(&path, &rel_path) {
+        let header = match cached_header
+            .map(Ok)
+            .unwrap_or_else(|| dsh::read_header(&path, &rel_path))
+        {
             Ok(header) => header,
             Err(_) => {
                 unreadable += 1;
                 continue;
             }
         };
+        if automatic
+            && request
+                .session_id
+                .as_ref()
+                .is_some_and(|id| id != &header.session_id)
+        {
+            continue;
+        }
         if header.version > dsh::DSH_MAX_GENERATION {
             unsupported += 1;
             continue;
@@ -1907,6 +2396,15 @@ fn collect_dsh(source: &SourceConfig, request: &RecentRequest) -> Collected {
                 continue;
             }
         };
+        // Inventory and tail reads can be separated by a long header scan.
+        // Reject a changed carrier before projecting its tail with stale metadata.
+        if mapped.is_some()
+            && !dsh::read_header(&path, &rel_path)
+                .is_ok_and(|current| same_dsh_header(&current, &header))
+        {
+            unreadable += 1;
+            continue;
+        }
         let meta = dsh::scan_meta_with_header(&header, &log, &dir_name);
         if log.state == dsh::DshReadState::Corrupt {
             // An interior corrupt frame means the tail after it is not the real
@@ -1930,6 +2428,7 @@ fn collect_dsh(source: &SourceConfig, request: &RecentRequest) -> Collected {
         ) {
             continue;
         }
+        let mut incomplete_user = false;
         let mut turns: Vec<RawTurn> = Vec::new();
         if request.tail_turns > 0 {
             let lines: Vec<_> = log.lines().collect();
@@ -1948,6 +2447,64 @@ fn collect_dsh(source: &SourceConfig, request: &RecentRequest) -> Collected {
                 };
                 let units =
                     dsh_record_units(rel_path.as_str(), line.index, &value, &row_sha256, &meta);
+
+                // Only a bound brief needs a full user event. Public tails retain
+                // one independent reference per projected block.
+                if automatic
+                    && request.fast_scan
+                    && value["type"] == "user/message"
+                    && !turns.iter().any(|t| {
+                        t.role == ROLE_USER && super::brief::usable_request_text(&t.text).is_some()
+                    })
+                {
+                    let data = &value["data"];
+                    let nested = &data["message"];
+                    let parts = [data, nested]
+                        .into_iter()
+                        .filter_map(|m| m.get("content")?.as_array())
+                        .find(|a| a.len() > 1);
+                    if let Some(parts) = parts {
+                        let author = if data.get("content").is_some() {
+                            data
+                        } else {
+                            nested
+                        };
+                        let complete = author["role"] == "user"
+                            && author["source"]["kind"] == "user"
+                            && !(data.get("message").is_some()
+                                && (data.get("content").is_some()
+                                    || data.get("role").is_some()
+                                    || data.get("source").is_some()))
+                            && parts.len() <= RECENT_MAX_TAIL_TURNS
+                            && units.len() == parts.len()
+                            && units.iter().all(|u| {
+                                u.role == ROLE_USER && u.kind == UNIT_KIND_TEXT && !u.truncated
+                            });
+                        let combined = complete
+                            .then(|| {
+                                super::brief::dsh_request_parts(
+                                    units.iter().map(|u| u.text.as_str()),
+                                )
+                            })
+                            .flatten();
+                        if let Some(text) = combined {
+                            let mut turn = raw_turn(
+                                source,
+                                SOURCE_KIND_DSH,
+                                SCHEMA_DSH_JSONL,
+                                &rel_path,
+                                &units[0],
+                                request.max_chars_per_turn,
+                            );
+                            turn.text = text;
+                            turns.push(turn);
+                        } else {
+                            incomplete_user = true;
+                            turns.clear();
+                        }
+                        break;
+                    }
+                }
                 for unit in units.iter().rev() {
                     if turns.len() >= request.tail_turns {
                         break;
@@ -1992,10 +2549,14 @@ fn collect_dsh(source: &SourceConfig, request: &RecentRequest) -> Collected {
         }
         collected.warnings.extend(warnings);
         accepted.push(Candidate {
+            carrier: Some(rel_path),
+            consistent_identity: true,
             source_id: source.source_id.clone(),
             session_id: meta.session_id,
             session_kind: meta.session_kind,
-            title: if meta.title.is_empty() {
+            title: if incomplete_user {
+                Some("多段发言需核对原会话".into())
+            } else if meta.title.is_empty() {
                 None
             } else {
                 Some(meta.title)
@@ -2049,12 +2610,59 @@ struct CodexThread {
     rollout_only: bool,
 }
 
-fn collect_codex(source: &SourceConfig, request: &RecentRequest) -> Collected {
+/// Enumerate only plain files below the approved storage, rejecting links
+/// before recursion. No path obtained from the thread DB is opened.
+fn automatic_codex_files(
+    source: &SourceConfig,
+    storage: &Path,
+) -> Result<Vec<(String, PathBuf)>, BuildError> {
+    let mut pending = vec![storage.to_path_buf()];
+    let mut files = Vec::new();
+    let fail = |err: std::io::Error| BuildError::Failed(err.to_string());
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).map_err(fail)? {
+            let path = entry.map_err(fail)?.path();
+            let meta = std::fs::symlink_metadata(&path).map_err(fail)?;
+            if super::port::reader::is_link_or_reparse(&meta) {
+                continue;
+            }
+            if meta.is_dir() {
+                pending.push(path);
+            } else if meta.is_file() && path.extension().is_some_and(|s| s == "jsonl") {
+                if let Some(rel) = rel_from_root(&source.root, &path) {
+                    files.push((rel, path));
+                }
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+fn collect_codex(
+    source: &SourceConfig,
+    request: &RecentRequest,
+    automatic: Option<&super::automatic::AutomaticRecall>,
+) -> Collected {
     let root = Path::new(&source.root);
-    if codex_storage_dir(source, root)
-        .map(|dir| !dir.is_dir())
-        .unwrap_or(true)
-    {
+    let storage = codex_storage_dir(source, root).unwrap_or_default();
+    if automatic.is_some() {
+        let db = source
+            .db
+            .as_ref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| root.join(crate::codex_state_db::CODEX_STATE_DB_FILENAME));
+        if super::host_instr::has_link_on_path(&storage) || super::host_instr::has_link_on_path(&db)
+        {
+            return Collected::unavailable(
+                &source.source_id,
+                codes::SOURCE_ROOT_INVALID,
+                "unsafe_path",
+                "linked Codex carrier".to_owned(),
+            );
+        }
+    }
+    if !storage.is_dir() {
         return Collected::unavailable(
             &source.source_id,
             codes::DB_UNAVAILABLE,
@@ -2065,7 +2673,12 @@ fn collect_codex(source: &SourceConfig, request: &RecentRequest) -> Collected {
             ),
         );
     }
-    let files = match codex_files(source) {
+    let inventory = if automatic.is_some() {
+        automatic_codex_files(source, &storage)
+    } else {
+        codex_files(source)
+    };
+    let files = match inventory {
         Ok(files) => files,
         Err(error) => {
             let code = match error {
@@ -2081,6 +2694,7 @@ fn collect_codex(source: &SourceConfig, request: &RecentRequest) -> Collected {
         }
     };
     let mut by_id: HashMap<String, (String, PathBuf)> = HashMap::new();
+    let mut ambiguous = HashSet::new();
     for (rel_path, path) in &files {
         // Codex keeps rotated/retired carriers under backup directories. They
         // are not live sessions: supplementing from them resurrects history the
@@ -2089,15 +2703,25 @@ fn collect_codex(source: &SourceConfig, request: &RecentRequest) -> Collected {
             continue;
         }
         if let Some(id) = crate::providers::codex::infer_session_id_from_filename(path) {
+            if automatic.is_some() && by_id.contains_key(&id) {
+                ambiguous.insert(id.clone());
+            }
             by_id
                 .entry(id)
                 .or_insert_with(|| (rel_path.clone(), path.clone()));
         }
     }
 
-    let pool = (request.limit * RECENT_CANDIDATE_FACTOR * 2)
-        .max(RECENT_MIN_CANDIDATES * 2)
-        .min(400);
+    for id in ambiguous {
+        by_id.remove(&id);
+    }
+    let pool = if automatic.is_some() {
+        AUTOMATIC_SCAN_LIMIT
+    } else {
+        (request.limit * RECENT_CANDIDATE_FACTOR * 2)
+            .max(RECENT_MIN_CANDIDATES * 2)
+            .min(400)
+    };
     let db = codex_db_path(source, root);
     // One read-only handle answers both the page query and the rollout
     // anti-join: reopening the same state database for the id probe paid a
@@ -2149,6 +2773,28 @@ fn collect_codex(source: &SourceConfig, request: &RecentRequest) -> Collected {
             Some(reason),
         ),
     };
+    if automatic.is_some() {
+        // A database row can confirm a registered path, never nominate a
+        // file. Validate before even the activity-clock metadata probe.
+        threads.retain_mut(|thread| {
+            let Some((_, physical)) = by_id.get(&thread.id) else {
+                return false;
+            };
+            if let Some(path) = thread.rollout_path.as_ref() {
+                let Some(raw) = path.to_str() else {
+                    return false;
+                };
+                if super::config::validate_drive_path(raw, "").is_err()
+                    || super::config::normalize_for_compare(raw)
+                        != super::config::normalize_for_compare(&physical.to_string_lossy())
+                {
+                    return false;
+                }
+            }
+            thread.rollout_path = None;
+            true
+        });
+    }
     // Both tiers form one list on the same normalized activity clock the
     // response ranks by (`updated_ms`, else the rollout mtime, exactly like
     // `codex_candidate`): the accept loop's early `limit` cut then always
@@ -2176,7 +2822,7 @@ fn collect_codex(source: &SourceConfig, request: &RecentRequest) -> Collected {
     let mut unreadable = 0u64;
     let mut seen: HashSet<String> = HashSet::new();
     for thread in threads {
-        if accepted.len() >= request.limit {
+        if automatic.is_none() && accepted.len() >= request.limit {
             break;
         }
         // Dedupe by the session a rollout really carries, not by the filename
@@ -2184,7 +2830,7 @@ fn collect_codex(source: &SourceConfig, request: &RecentRequest) -> Collected {
         // reserving that id before the filters run would hide the real session.
         // Only an accepted candidate consumes its identity.
         collected.scanned_candidates += 1;
-        match codex_candidate(source, root, &by_id, thread, request) {
+        match codex_candidate(source, root, &by_id, thread, request, automatic) {
             Ok(Some(candidate)) => {
                 if !wanted(
                     &candidate.session_id,
@@ -2194,7 +2840,7 @@ fn collect_codex(source: &SourceConfig, request: &RecentRequest) -> Collected {
                 ) {
                     continue;
                 }
-                if !seen.insert(candidate.session_id.clone()) {
+                if automatic.is_none() && !seen.insert(candidate.session_id.clone()) {
                     continue;
                 }
                 accepted.push(candidate);
@@ -2321,6 +2967,7 @@ fn codex_candidate(
     by_id: &HashMap<String, (String, PathBuf)>,
     thread: CodexThread,
     request: &RecentRequest,
+    automatic: Option<&super::automatic::AutomaticRecall>,
 ) -> Result<Option<Candidate>, std::io::Error> {
     let (rel_path, path) = match thread.rollout_path.as_deref() {
         Some(path)
@@ -2339,7 +2986,33 @@ fn codex_candidate(
             None => return Ok(None),
         },
     };
-    let marker = read_codex_marker(&path);
+    // Read marker and tail from one validated handle. Reopening a
+    // pathname after the inventory check could switch the carrier.
+    let mut verified = None;
+    let marker = if automatic.is_some() {
+        let file = std::fs::File::open(&path)?;
+        let Some(storage) = codex_storage_dir(source, root) else {
+            return Ok(None);
+        };
+        #[cfg(windows)]
+        let opened = super::port::reader::final_path_of_open_file(&file)?;
+        #[cfg(not(windows))]
+        let opened = path.clone();
+        if !crate::session_export::is_single_link_file(&file)
+            || !super::port::reader::path_within_root(&storage, &opened)
+            || super::host_instr::has_link_on_path(&path)
+            || super::port::reader::metadata_identity(&file.metadata()?)
+                != super::port::reader::metadata_identity(&std::fs::symlink_metadata(&path)?)
+        {
+            return Ok(None);
+        }
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        let marker = codex_marker_from_reader(&mut reader);
+        verified = Some(reader.into_inner());
+        marker
+    } else {
+        read_codex_marker(&path)
+    };
     let session_id = marker
         .as_ref()
         .and_then(|marker| marker.session_id.clone())
@@ -2348,14 +3021,35 @@ fn codex_candidate(
     let session_kind = codex_session_kind(marker.as_ref().and_then(|m| m.source.as_deref()));
     let file_mtime = mtime_ms(&path).unwrap_or(0);
     let last_activity_ms = thread.updated_ms.or((file_mtime > 0).then_some(file_mtime));
+    let consistent_identity = session_id == thread.id
+        && thread
+            .cwd
+            .as_ref()
+            .zip(marker.as_ref().and_then(|m| m.cwd.as_ref()))
+            .is_none_or(|(a, b)| a == b);
     let cwd = thread
         .cwd
         .or_else(|| marker.as_ref().and_then(|marker| marker.cwd.clone()));
+    if let Some(policy) = automatic {
+        if !consistent_identity
+            || marker
+                .as_ref()
+                .and_then(|m| m.session_id.as_ref())
+                .is_none()
+            || !policy.authorize(&source.source_id, &mut cwd.clone())
+        {
+            return Ok(None);
+        }
+    }
     let title = thread.title.filter(|value| !value.trim().is_empty());
 
     let mut turns: Vec<RawTurn> = Vec::new();
     if request.tail_turns > 0 {
-        let tail = read_tail_lines(&path, RECENT_TAIL_WINDOW_BYTES, !request.fast_scan)?;
+        let tail = if let Some(file) = verified.as_mut() {
+            read_tail_lines_from_file(file, RECENT_TAIL_WINDOW_BYTES, !request.fast_scan)?
+        } else {
+            read_tail_lines(&path, RECENT_TAIL_WINDOW_BYTES, !request.fast_scan)?
+        };
         let mut seen: HashSet<String> = HashSet::new();
         for line in tail.lines.iter().rev() {
             let Ok(value) = serde_json::from_slice::<Value>(&line.bytes) else {
@@ -2400,6 +3094,8 @@ fn codex_candidate(
     }
 
     Ok(Some(Candidate {
+        carrier: Some(rel_path),
+        consistent_identity,
         source_id: source.source_id.clone(),
         session_id,
         session_kind,
@@ -2923,6 +3619,375 @@ mod tests {
     use super::*;
 
     #[cfg(windows)]
+    fn mapped_dsh_view(local: &Path, root: &Path) -> RecallConfig {
+        let config = RecallConfig::from_value(&json!({
+            "version":3,"domain":"default",
+            "sources":[{"source_id":"a","kind":"dsh","root":root,"enabled":true}],
+            "source_order":["a"],"interpreter":{"kb":{"command":"C:/tools/python.exe"}},
+            "automatic_recall":{"sources":[{"source_id":"a","kind":"dsh","root":root,"scope":"mapped",
+                "projects":[{"remote_root":"/approved","local_root":local}]}]}
+        })).unwrap();
+        config.automatic_config(Some(local)).unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mapped_dsh_since_uses_conversation_time_despite_stale_mtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let local = tmp.path().join("repo");
+        let root = tmp.path().join("dsh");
+        std::fs::create_dir_all(&local).unwrap();
+        let since = 1_793_880_000_000_i64;
+        for (id, at) in [("recent", since), ("expired", since - 1)] {
+            let dir = root.join("project").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            let header = json!({"type":"session","id":id,"cwd":"/approved","version":3});
+            let event = json!({"type":"user/message","time":at,"data":{"content":[{"type":"text","text":"hello"}]}});
+            dsh_fixture_at(&dir, &format!("{header}\n{event}\n"), 1_600_000_000);
+        }
+        let view = mapped_dsh_view(&local, &root);
+        let req = RecentRequest {
+            since_ms: Some(since),
+            fast_scan: true,
+            ..RecentRequest::default()
+        };
+        let result = collect_dsh(&view.sources[0], &req, Some(&view.automatic_recall));
+        assert_eq!(result.sessions.len(), 1);
+        assert_eq!(result.sessions[0].session_id, "recent");
+        assert!(collect_dsh(&view.sources[0], &req, None)
+            .sessions
+            .is_empty());
+    }
+
+    #[cfg(windows)]
+    fn dsh_fixture_at(dir: &Path, body: &str, seconds: u64) {
+        use std::io::Write;
+        use std::time::{Duration, UNIX_EPOCH};
+        let mut file = tempfile::NamedTempFile::new_in(dir).unwrap();
+        file.write_all(body.as_bytes()).unwrap();
+        file.as_file()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(seconds))
+            .unwrap();
+        file.persist(dir.join("session.jsonl")).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mapped_dsh_created_at_only_promotes_valid_past_headers_into_window() {
+        let tmp = tempfile::tempdir().unwrap();
+        let local = tmp.path().join("repo");
+        let root = tmp.path().join("dsh");
+        std::fs::create_dir_all(&local).unwrap();
+        let fixture = |id: &str, created: &str, modified: u64| {
+            let dir = root.join("project").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            let header =
+                json!({"type":"session","id":id,"cwd":"/approved","version":3,"createdAt":created});
+            let event = json!({"type":"user/message","time":1_704_067_201_000_i64});
+            dsh_fixture_at(&dir, &format!("{header}\n{event}\n"), modified);
+        };
+        for i in 0..AUTOMATIC_SCAN_LIMIT {
+            fixture(
+                &format!("background-{i}"),
+                "2020-01-01T00:00:00Z",
+                1_700_000_000,
+            );
+        }
+        fixture("revised", "2024-01-01T08:00:00+08:00", 1_690_000_000);
+        fixture("invalid", "2024-02-31T00:00:00Z", 1_690_000_000);
+        fixture("future", "9999-01-01T00:00:00Z", 1_690_000_000);
+        for (id, cwd, time) in [
+            ("undated", "/approved", 1_704_067_202_000_i64),
+            ("unmapped", "/other", 1_704_067_203_000_i64),
+            ("clock-skew", "/approved", 253_402_300_799_000_i64),
+        ] {
+            let dir = root.join("project").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            let header = json!({"type":"session","id":id,"cwd":cwd,"version":3});
+            let event = json!({"type":"user/message","seq":1,"time":time});
+            dsh_fixture_at(&dir, &format!("{header}\n{event}\n"), 1_690_000_000);
+        }
+        let view = mapped_dsh_view(&local, &root);
+        let req = RecentRequest {
+            limit: AUTOMATIC_SCAN_LIMIT / RECENT_CANDIDATE_FACTOR,
+            ..RecentRequest::default()
+        };
+        let result = collect_dsh(&view.sources[0], &req, Some(&view.automatic_recall));
+        assert_eq!(result.status, status::PARTIAL);
+        assert_eq!(result.scanned_candidates, AUTOMATIC_SCAN_LIMIT as u64);
+        assert!(result.sessions.iter().any(|s| s.session_id == "undated"));
+        assert!(!result
+            .sessions
+            .iter()
+            .any(|s| matches!(s.session_id.as_str(), "clock-skew" | "unmapped")));
+        let revised = result
+            .sessions
+            .iter()
+            .find(|s| s.session_id == "revised")
+            .unwrap();
+        assert_eq!(revised.last_activity_ms, Some(1_704_067_201_000));
+        assert!(!result
+            .sessions
+            .iter()
+            .any(|s| matches!(s.session_id.as_str(), "invalid" | "future")));
+    }
+
+    #[test]
+    fn mapped_dsh_pointer_id_limits_include_json_escaping_and_vetoes() {
+        let mut scan = MappedDshHeaders {
+            remaining_bytes: Some(DSH_POINTER_BYTES - 1),
+            ..Default::default()
+        };
+        for i in 0..DSH_POINTER_IDS {
+            assert!(scan.register(i.to_string()));
+        }
+        assert!(!scan.register("overflow".into()));
+        assert!(scan.overflow);
+        assert_eq!(scan.approved.len(), DSH_POINTER_IDS);
+
+        let mut scan = MappedDshHeaders {
+            remaining_bytes: Some(DSH_POINTER_BYTES - 1),
+            ..Default::default()
+        };
+        assert!(scan.register("\"".repeat((DSH_POINTER_BYTES - 4) / 2)));
+        assert_eq!(scan.remaining_bytes, Some(0));
+        assert!(!scan.register("x".into()));
+        assert!(scan.overflow);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mapped_dsh_pointer_rechecks_project_and_filters_invalid_ids() {
+        let tmp = tempfile::tempdir().unwrap();
+        let local = tmp.path().join("repo");
+        let root = tmp.path().join("dsh");
+        std::fs::create_dir_all(&local).unwrap();
+        for (dir, id, cwd) in [
+            ("a", "keep", "/approved"),
+            ("b", "other", "/other"),
+            ("c", "bad\u{200b}id", "/approved"),
+            ("d", "twin", "/approved"),
+            ("e", "twin", "/other"),
+        ] {
+            let path = root.join("project").join(dir);
+            std::fs::create_dir_all(&path).unwrap();
+            let line = json!({"type":"session","id":id,"cwd":cwd,"version":3});
+            crate::recall::automatic::fixture_file(&path, "session.jsonl", &format!("{line}\n"));
+        }
+        let view = mapped_dsh_view(&local, &root);
+        assert_eq!(
+            automatic_session_ids(&view, "a").unwrap(),
+            ["keep".to_string()].into()
+        );
+        // The source exceeds eight bytes, but the project window fits ["keep"].
+        assert!(mapped_dsh_ids(&view.sources[0], &view.automatic_recall, 8).is_none());
+        assert_eq!(
+            automatic_session_ids_with_budget(&view, "a", 8).unwrap(),
+            ["keep".to_string()].into()
+        );
+        assert!(automatic_session_ids_with_budget(&view, "a", 7)
+            .unwrap()
+            .is_empty());
+        let revoked = json!({"type":"session","id":"keep","cwd":"/other","version":3});
+        crate::recall::automatic::fixture_file(
+            &root.join("project/a"),
+            "session.jsonl",
+            &format!("{revoked}\n"),
+        );
+        assert!(automatic_session_ids(&view, "a").unwrap().is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mapped_dsh_tail_budget_reports_incomplete_coverage() {
+        let tmp = tempfile::tempdir().unwrap();
+        let local = tmp.path().join("repo");
+        let root = tmp.path().join("dsh");
+        std::fs::create_dir_all(&local).unwrap();
+        for i in 0..=AUTOMATIC_SCAN_LIMIT {
+            let dir = root.join("project").join(format!("session-{i}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let line = json!({"type":"session","id":i.to_string(),"cwd":"/approved","version":3});
+            crate::recall::automatic::fixture_file(&dir, "session.jsonl", &format!("{line}\n"));
+        }
+        let view = mapped_dsh_view(&local, &root);
+        let ids = automatic_session_ids(&view, "a").unwrap();
+        assert_eq!(ids.len(), AUTOMATIC_SCAN_LIMIT + 1);
+        assert!((0..=AUTOMATIC_SCAN_LIMIT).all(|i| ids.contains(&i.to_string())));
+        let req = RecentRequest {
+            limit: AUTOMATIC_SCAN_LIMIT / RECENT_CANDIDATE_FACTOR,
+            ..RecentRequest::default()
+        };
+        let result = collect_dsh(&view.sources[0], &req, Some(&view.automatic_recall));
+        assert_eq!(result.status, status::PARTIAL);
+        assert_eq!(result.scanned_candidates, AUTOMATIC_SCAN_LIMIT as u64);
+        assert_eq!(result.sessions.len(), AUTOMATIC_SCAN_LIMIT);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mapped_dsh_future_filename_can_veto_but_never_supply_a_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let local = tmp.path().join("repo");
+        let root = tmp.path().join("dsh");
+        std::fs::create_dir_all(&local).unwrap();
+        for id in ["one", "two", "zero", "zeroz", "tie", "keep"] {
+            let path = root.join("a").join(id);
+            std::fs::create_dir_all(&path).unwrap();
+            let line = json!({"type":"session","id":id,"cwd":"/approved","version":3});
+            crate::recall::automatic::fixture_file(&path, "session.jsonl", &format!("{line}\n"));
+        }
+        for (dir, id, version, compressed) in [
+            ("unrelated", "one", 999, false),
+            ("alt", "two", 999, true),
+            ("future", "three", 999, false),
+            ("zero1", "zero", 0, false),
+            ("zero2", "zeroz", 0, true),
+            ("tie", "tie", 1, false),
+        ] {
+            let path = root.join("z").join(dir);
+            std::fs::create_dir_all(&path).unwrap();
+            let line = json!({"type":"session","id":id,"cwd":"/approved","version":version});
+            if version == 1 {
+                let legacy = json!({"type":"session","id":"separate","cwd":"/other","version":1});
+                crate::recall::automatic::fixture_file(
+                    &path,
+                    "session.jsonl",
+                    &format!("{legacy}\n"),
+                );
+            }
+            let data = format!("{line}\n");
+            if compressed {
+                let bytes = zstd::stream::encode_all(data.as_bytes(), 0).unwrap();
+                use std::io::Write;
+                let mut file = tempfile::NamedTempFile::new_in(&path).unwrap();
+                file.write_all(&bytes).unwrap();
+                file.persist(path.join(format!("session.v{version}.jsonl.zstd")))
+                    .unwrap();
+            } else {
+                crate::recall::automatic::fixture_file(
+                    &path,
+                    &format!("session.v{version}.jsonl"),
+                    &data,
+                );
+            }
+        }
+        let view = mapped_dsh_view(&local, &root);
+        assert_eq!(
+            automatic_session_ids(&view, "a").unwrap(),
+            ["keep".to_string()].into()
+        );
+        let request = RecentRequest::default();
+        let result = collect_dsh(&view.sources[0], &request, Some(&view.automatic_recall));
+        assert_eq!(result.status, status::PARTIAL);
+        assert_eq!(
+            result
+                .sessions
+                .iter()
+                .map(|s| s.session_id.as_str())
+                .collect::<Vec<_>>(),
+            ["keep"]
+        );
+        assert_eq!(
+            collect_dsh(&view.sources[0], &request, None).sessions.len(),
+            7
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mapped_dsh_rejects_twin_with_future_header_and_reports_bad_carriers() {
+        use crate::recall::automatic::fixture_file;
+        let temp = tempfile::tempdir().unwrap();
+        let local = temp.path().join("repo");
+        let root = temp.path().join("sessions");
+        std::fs::create_dir_all(local.join(".git")).unwrap();
+        fixture_file(&local.join(".git"), "HEAD", "ref: refs/heads/main\n");
+        for (dir, body) in [
+            (
+                "a",
+                r#"{"type":"session","id":"same","cwd":"/approved","version":3}"#,
+            ),
+            (
+                "b",
+                r#"{"type":"session","id":"same","cwd":"/other","version":999}"#,
+            ),
+            ("c", "invalid"),
+        ] {
+            let path = root.join("project").join(dir);
+            std::fs::create_dir_all(&path).unwrap();
+            fixture_file(&path, "session.jsonl", &format!("{body}\n"));
+        }
+        let view = mapped_dsh_view(&local, &root);
+        assert!(automatic_session_ids(&view, "a").unwrap().is_empty());
+        let request = RecentRequest {
+            session_id: Some("same".into()),
+            ..RecentRequest::default()
+        };
+        let result = collect_dsh(&view.sources[0], &request, Some(&view.automatic_recall));
+        assert!(result.sessions.is_empty());
+        assert_eq!(result.status, status::PARTIAL);
+        assert_eq!(result.code, Some(codes::RECORD_SKIPPED));
+        assert_eq!(
+            result.detail.unwrap()["coverage"]["unsupported_sessions"],
+            1
+        );
+        assert_eq!(result.scanned_candidates, 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn local_opencode_saturated_inventory_keeps_old_sessions_reachable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let db = rusqlite::Connection::open(root.join("opencode.db")).unwrap();
+        db.execute_batch(
+            "
+            CREATE TABLE session_v2 (id TEXT PRIMARY KEY, title TEXT, parent_id TEXT,
+                directory TEXT, time_created INTEGER, time_updated INTEGER);
+            CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, seq INTEGER,
+                type TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+            CREATE INDEX by_session ON session_message(session_id, seq);
+            INSERT INTO session_v2 VALUES ('old', 'first', NULL, 'C:/one/repo', 1, 1),
+                ('rival', 'second', NULL, 'C:/one/repo', 1, 2),
+                ('different', 'third', NULL, 'C:/two/repo', 1, 3);",
+        )
+        .unwrap();
+        let config = RecallConfig::from_value(&json!({
+            "version":3,"domain":"default",
+            "sources":[{"source_id":"a","kind":"opencode","root":root,"enabled":true}],
+            "source_order":["a"],"interpreter":{"kb":{"command":"C:/tools/python.exe"}},
+            "automatic_recall":{"sources":[{"source_id":"a","kind":"opencode","root":root,"scope":"local"}]}
+        })).unwrap();
+        let view = config
+            .pointer_config(Some(Path::new("C:/one/repo")), Some("dsh"))
+            .unwrap();
+        assert_eq!(
+            automatic_session_ids(&view, "a").unwrap(),
+            ["old".into(), "rival".into()].into()
+        );
+        db.execute_batch("WITH RECURSIVE numbers(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM numbers WHERE n<420)
+            INSERT INTO session_v2 SELECT 'new'||n, 'other', NULL, 'C:/two/repo', 1, n+10 FROM numbers;").unwrap();
+        assert!(automatic_session_ids(&view, "a").is_none());
+        let request = RecentRequest {
+            session_id: Some("old".into()),
+            ..RecentRequest::default()
+        };
+        let recent = automatic_recent_with(&view, &request, &RecentOptions::default(), None);
+        assert_eq!(recent.sessions[0].session_id, "old");
+        let request = RecentRequest {
+            session_id: Some("different".into()),
+            ..request
+        };
+        assert!(
+            automatic_recent_with(&view, &request, &RecentOptions::default(), None)
+                .sessions
+                .is_empty()
+        );
+        assert_eq!(memory_recent(&config, &request).sessions.len(), 1);
+    }
+
+    #[cfg(windows)]
     fn make_dir_link(link: &Path, target: &Path) -> bool {
         let status = std::process::Command::new("cmd")
             .args(["/C", "mklink", "/J"])
@@ -2958,6 +4023,78 @@ mod tests {
         fn drop(&mut self) {
             remove_dir_link(&self.0);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn automatic_codex_requires_registered_carrier_and_rejects_linked_or_ambiguous_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("a");
+        let db = root.join("state.sqlite");
+        let storage = root.join("sessions");
+        let outside = temp.path().join("b").join("sessions");
+        let sibling = root.join("other");
+        let id = "11111111-1111-4111-8111-111111111111";
+        let file = format!("rollout-{id}.jsonl");
+        let body =
+            json!({"type":"session_meta","payload":{"id":id,"cwd":"/remote","source":"cli"}});
+        for dir in [&storage, &outside, &sibling] {
+            std::fs::create_dir_all(dir).unwrap();
+            if dir != &storage {
+                crate::recall::automatic::fixture_file(dir, &file, &format!("{body}\n"));
+            }
+        }
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE threads(id TEXT PRIMARY KEY, cwd TEXT, rollout_path TEXT, title TEXT);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO threads VALUES(?1,'/remote',NULL,'synthetic')",
+            [id],
+        )
+        .unwrap();
+        let config = RecallConfig::from_value(&json!({
+            "version":3, "domain":"default", "source_order":["c"],
+            "sources":[{"source_id":"c","kind":"codex","root":root,"db":db,"storage":storage,"enabled":true}],
+            "interpreter":{"kb":{"command":"C:/tools/python.exe"}},
+            "automatic_recall":{"sources":[{"source_id":"c","kind":"codex","root":root,"db":db,"storage":storage,"scope":"local"}]}
+        })).unwrap();
+        let view = config.automatic_config(None).unwrap();
+        let check = |path: &Path, allowed: bool| {
+            conn.execute(
+                "UPDATE threads SET rollout_path=?1",
+                [path.to_str().unwrap()],
+            )
+            .unwrap();
+            let ids = automatic_session_ids(&view, "c").unwrap();
+            assert_eq!(ids.contains(id), allowed, "{:?}", path);
+        };
+        check(&sibling.join(&file), false);
+        check(
+            &root.join("..").join("b").join("sessions").join(&file),
+            false,
+        );
+        let link = storage.join("link");
+        assert!(make_dir_link(&link, &outside));
+        let _guard = DirLink(link.clone());
+        check(&link.join(&file), false);
+        let valid = storage.join(&file);
+        crate::recall::automatic::fixture_file(&storage, &file, &format!("{body}\n"));
+        check(&sibling.join(&file), false);
+        check(&storage.join("..").join("sessions").join(&file), false);
+        check(&valid, true);
+        let alias = outside.join("second-link");
+        std::fs::hard_link(&valid, &alias).unwrap();
+        check(&valid, false);
+        std::fs::remove_file(alias).unwrap();
+        check(&valid, true);
+        crate::recall::automatic::fixture_file(
+            &storage,
+            &format!("copy-{file}"),
+            &format!("{body}\n"),
+        );
+        check(&valid, false);
     }
 
     #[test]
@@ -3070,7 +4207,11 @@ fn hermes_db_failure(
 /// Hermes sessions from the configured `state.db`. Ordering is the sessions
 /// table's own `last_activity_at` (seconds → ms at the projection edge); a
 /// tail is assembled from the projected rows in reverse insertion order.
-fn collect_hermes(source: &SourceConfig, request: &RecentRequest) -> Collected {
+fn collect_hermes(
+    source: &SourceConfig,
+    request: &RecentRequest,
+    policy: Option<&super::automatic::AutomaticRecall>,
+) -> Collected {
     let read_root = Path::new(&source.root);
     let mapped = match crate::recall::read::remap_configured(
         read_root,
@@ -3116,12 +4257,19 @@ fn collect_hermes(source: &SourceConfig, request: &RecentRequest) -> Collected {
             return hermes_db_failure(source, "db_query_failed", &error);
         }
     };
-    let batch_size = (request.limit * RECENT_CANDIDATE_FACTOR).max(RECENT_MIN_CANDIDATES);
+    let batch_size = if policy.is_some() {
+        AUTOMATIC_SCAN_LIMIT / RECENT_MAX_PAGES
+    } else {
+        (request.limit * RECENT_CANDIDATE_FACTOR).max(RECENT_MIN_CANDIDATES)
+    };
     let mut collected = Collected::new(&source.source_id, status::OK);
     let mut accepted = 0usize;
     let mut unreadable = 0u64;
     let mut cursor: Option<(f64, String)> = None;
     'batches: loop {
+        if policy.is_some() && collected.scanned_candidates >= AUTOMATIC_SCAN_LIMIT as u64 {
+            break;
+        }
         let batch = match hermes::load_sessions_batch(
             &snapshot,
             cursor.as_ref().map(|(ts, id)| (*ts, id.as_str())),
@@ -3149,6 +4297,9 @@ fn collect_hermes(source: &SourceConfig, request: &RecentRequest) -> Collected {
                 session.last_activity_ms,
                 request,
             ) {
+                continue;
+            }
+            if policy.is_some_and(|p| !p.authorize(&source.source_id, &mut session.cwd.clone())) {
                 continue;
             }
             let messages = if request.tail_turns == 0 {
@@ -3223,6 +4374,8 @@ fn collect_hermes(source: &SourceConfig, request: &RecentRequest) -> Collected {
             }
             turns.reverse();
             collected.sessions.push(Candidate {
+                carrier: None,
+                consistent_identity: true,
                 source_id: source.source_id.clone(),
                 session_id: session.id.clone(),
                 session_kind: crate::recall::contract::SESSION_KIND_INTERACTIVE,
@@ -3285,3 +4438,7 @@ mod ring_buffer_tests {
         assert_eq!(plain_bytes, indexed_bytes);
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/support/mixed_probe.rs"]
+mod mixed_probe;

@@ -17,6 +17,7 @@
 //! configuration value, and `port/` only contains pure primitives
 //! (`port` never references `providers`).
 
+mod automatic;
 pub mod brief;
 pub mod budget;
 pub mod carrier;
@@ -26,6 +27,7 @@ pub mod device_meta;
 pub mod docs;
 pub mod domain;
 pub mod eval;
+pub mod evidence;
 pub mod fulltext;
 pub mod graph;
 pub mod hash;

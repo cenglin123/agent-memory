@@ -5,10 +5,11 @@
 //! environment variable is ever consulted, and there is no default value for
 //! `interpreter.kb.command`.
 //!
-//! Configuration version 2 is the only writable shape. Version 1 is accepted
+//! Configuration version 3 adds receiver-controlled automatic recall to v2. Version 1 is accepted
 //! and normalized **in memory only** (`domain = "default"`, no archive source,
 //! no telemetry); the file is never rewritten by this crate.
 
+use crate::recall::automatic::AutomaticRecall;
 use crate::recall::contract::RecallError;
 use crate::recall::domain::{parse_domain_value, DEFAULT_DOMAIN};
 use crate::recall::semantic::model::EmbeddingModelSpec;
@@ -19,6 +20,7 @@ use std::path::Path;
 
 pub const CONFIG_VERSION: u32 = 2;
 pub const CONFIG_VERSION_V1: u32 = 1;
+pub(crate) const CONFIG_VERSION_V3: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceKind {
@@ -187,8 +189,9 @@ pub struct InterpreterConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecallConfig {
-    /// The version read from the file: `1` (normalized in memory) or `2`.
+    /// The version read from the file: `1` (normalized in memory), 2 or 3.
     pub version: u32,
+    pub(crate) automatic_recall: AutomaticRecall,
     pub sources: Vec<SourceConfig>,
     pub source_order: Vec<String>,
     pub interpreter: InterpreterConfig,
@@ -337,7 +340,7 @@ impl RecallConfig {
     }
 
     pub fn is_v2(&self) -> bool {
-        self.version == CONFIG_VERSION
+        self.version >= CONFIG_VERSION
     }
 
     pub fn telemetry_enabled(&self) -> bool {
@@ -364,7 +367,29 @@ pub fn load_config(path: &Path) -> Result<RecallConfig, RecallError> {
             format!("configuration file is not valid JSON: {err}"),
         )
     })?;
-    RecallConfig::from_value(&value)
+    let mut config = RecallConfig::from_value(&value)?;
+    if config.version < CONFIG_VERSION_V3 {
+        // A trailing legacy version must never downgrade an ambiguous
+        // receiver policy. Other legacy members keep their previous parser.
+        #[derive(serde::Deserialize)]
+        struct Version {
+            #[serde(rename = "version")]
+            _version: u32,
+        }
+        serde_json::from_str::<Version>(&text).map_err(|_| {
+            RecallError::invalid(
+                "version",
+                "ambiguous_version",
+                "configuration version must appear exactly once",
+            )
+        })?;
+    }
+    // Value keeps the last duplicate member. Never approve a binding
+    // from ambiguous JSON, including duplicate source identity fields.
+    if config.version == CONFIG_VERSION_V3 && !AutomaticRecall::unique_keys(&text) {
+        config.automatic_recall = AutomaticRecall::default();
+    }
+    Ok(config)
 }
 
 impl RecallConfig {
@@ -377,15 +402,15 @@ impl RecallConfig {
                 .ok_or_else(|| invalid_type("version", "integer"))?,
             _ => return Err(invalid_type("version", "integer")),
         };
-        if version_number != CONFIG_VERSION as u64 && version_number != CONFIG_VERSION_V1 as u64 {
+        if !(CONFIG_VERSION_V1 as u64..=CONFIG_VERSION_V3 as u64).contains(&version_number) {
             return Err(RecallError::invalid(
                 "version",
                 "unsupported_version",
-                format!("configuration version must be {CONFIG_VERSION_V1} or {CONFIG_VERSION}"),
+                format!("configuration version must be 1, 2 or 3"),
             ));
         }
         let version = version_number as u32;
-        let v2 = version == CONFIG_VERSION;
+        let v2 = version >= CONFIG_VERSION;
 
         // A top-level key this binary does not know is ignored and disclosed
         // for a v2 file (an older process keeps serving a configuration written
@@ -404,9 +429,24 @@ impl RecallConfig {
             "redact",
             "redact_patterns",
         ];
+        let mut ambiguous_policy = false;
         let mut unsupported_keys: Vec<String> = Vec::new();
         if v2 {
             for key in top.keys() {
+                if fold_config_key(key) == "automatic_recall" {
+                    if version == CONFIG_VERSION_V3 {
+                        if key != "automatic_recall" {
+                            unsupported_keys.push(key.clone());
+                            ambiguous_policy = true;
+                        }
+                        continue;
+                    }
+                    return Err(RecallError::invalid(
+                        key,
+                        "unknown_key",
+                        "automatic_recall requires version 3 and exact spelling",
+                    ));
+                }
                 if V2_TOP_KEYS.contains(&key.as_str()) {
                     continue;
                 }
@@ -629,8 +669,14 @@ impl RecallConfig {
             (true, Vec::new())
         };
 
+        let automatic_recall = top
+            .get("automatic_recall")
+            .filter(|_| !ambiguous_policy)
+            .and_then(|raw| AutomaticRecall::parse(raw, &sources))
+            .unwrap_or_default();
         Ok(RecallConfig {
             version,
+            automatic_recall,
             sources,
             source_order,
             interpreter,

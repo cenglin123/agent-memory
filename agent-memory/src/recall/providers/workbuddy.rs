@@ -39,7 +39,7 @@ use crate::recall::hash::{root_sha256, sha256_hex, TextRange};
 use crate::recall::port::compact_json;
 use crate::recall::port::reader::{read_line_bounded, BoundedLine};
 use crate::recall::port::Health;
-use crate::recall::providers::{rank_hits, SourceHit, SourceOutcome};
+use crate::recall::providers::{rank_hits, ScanMeta, SourceHit, SourceOutcome};
 use crate::recall::refs::{Fingerprint, HitRef, Locator};
 use crate::recall::text::{fold_ascii, lexical_match, snippet};
 use serde_json::{json, Map, Value};
@@ -709,6 +709,26 @@ pub fn search_at(
     session_filter: Option<&str>,
     read_root: &Path,
 ) -> SourceOutcome {
+    search_rows(
+        source,
+        terms,
+        budget,
+        snippet_bytes,
+        session_filter,
+        read_root,
+        false,
+    )
+}
+
+pub(crate) fn search_rows(
+    source: &SourceConfig,
+    terms: &[String],
+    budget: &Budget,
+    snippet_bytes: usize,
+    session_filter: Option<&str>,
+    read_root: &Path,
+    exact: bool,
+) -> SourceOutcome {
     let started = Instant::now();
     let files = match transcript_files(read_root) {
         Ok(files) => files,
@@ -730,18 +750,14 @@ pub fn search_at(
     let files: Vec<(String, PathBuf)> = files
         .into_iter()
         .filter(|(rel, _)| {
-            if is_subagent_path(rel) {
-                return false;
-            }
-            match session_filter {
-                Some(id) => {
-                    session_id_hint(read_root, rel)
-                        .or_else(|| infer_session_id(rel))
-                        .as_deref()
-                        == Some(id)
-                }
-                None => true,
-            }
+            !is_subagent_path(rel)
+                && (exact
+                    || session_filter.is_none_or(|id| {
+                        session_id_hint(read_root, rel)
+                            .or_else(|| infer_session_id(rel))
+                            .as_deref()
+                            == Some(id)
+                    }))
         })
         .collect();
     let total_sessions = files.len() as u64;
@@ -841,6 +857,11 @@ pub fn search_at(
                         .clone()
                         .or_else(|| infer_session_id(rel_path))
                         .unwrap_or_else(|| rel_path.clone());
+                    // A transcript may contain several session IDs. Match the index per row.
+                    if session_filter.is_some_and(|id| id != session_id) {
+                        line_index += 1;
+                        continue;
+                    }
                     for unit in units {
                         let Some(found) = lexical_match(&fold_ascii(&unit.text), terms) else {
                             continue;
@@ -891,7 +912,13 @@ pub fn search_at(
                             sort_id: format!("{}:{:020}", session_id, line_index),
                             related: Vec::new(),
                             exact: None,
-                            scan_meta: None,
+                            scan_meta: Some(ScanMeta {
+                                role: unit.role,
+                                kind: unit.kind,
+                                session_kind: crate::recall::fulltext::workbuddy_session_kind(
+                                    rel_path,
+                                ),
+                            }),
                         };
                         hits.push(hit);
                     }

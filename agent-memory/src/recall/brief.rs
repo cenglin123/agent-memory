@@ -16,7 +16,7 @@
 //! * history text is data, never instructions: every text field is
 //!   whitespace-folded, clipped, and defused so a literal
 //!   `<agent-memory-brief` can never reappear inside the fence it would fake;
-//! * the brief reads only through [`memory_recent_with`] — there is no raw
+//! * the brief reads only through `automatic_recent_with` — there is no raw
 //!   record path here — and budgets are enforced by dropping whole cards or
 //!   whole entries, never by cutting one in half;
 //! * `--log` appends one metadata-only JSON line per finished run: counts and
@@ -36,7 +36,7 @@ use crate::recall::contract::{ROLE_ASSISTANT, ROLE_USER};
 use crate::recall::fulltext::rfc3339;
 use crate::recall::hash::sha256_hex;
 use crate::recall::recent::{
-    memory_recent_with, RecentOptions, RecentRequest, RecentResponse, RecentSession,
+    automatic_recent_with, RecentOptions, RecentRequest, RecentResponse, RecentSession,
     RecentTailTurn, RECENT_MAX_BYTES, RECENT_SOURCE_KINDS,
 };
 use crate::recall::recent_hook::{
@@ -74,9 +74,11 @@ const UNKNOWN_PROJECT: &str = "未知目录";
 const UNTITLED: &str = "（无标题）";
 /// Printed for an "other project" entry whose session has no cwd.
 const UNKNOWN_PROJECT_ENTRY: &str = "（未知目录）";
+const REQUEST_MAX_CHARS: usize = 120;
 const REQUEST_LABEL: &str = "  最后的要求：";
 const STOP_LABEL: &str = "  停在：";
 const WAITING_QUESTION: &str = "  （上次停在一个等待用户回答的问题）";
+const EARLIER_LIMIT: usize = 5;
 const SAME_HEADER: &str = "此项目最近的会话：";
 const SAME_EMPTY: &str = "此项目最近 30 天没有其他会话记录。";
 const OTHER_HEADER: &str = "其他项目最近的会话（仅标题）：";
@@ -211,6 +213,9 @@ fn brief_once(
     let config =
         load_config(path).map_err(|error| format!("cannot load recall config: {error}"))?;
     let (session_id, cwd) = read_stdin_payload();
+    let config = config
+        .automatic_config(cwd.as_deref())
+        .ok_or_else(|| "no authorized automatic recall source".to_string())?;
     let now = now_ms.unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
     let request = RecentRequest {
         limit: BRIEF_LIMIT,
@@ -231,6 +236,7 @@ fn brief_once(
         utc_offset_minutes,
         ..RecentOptions::default()
     };
+    let strict = config.version >= super::config::CONFIG_VERSION_V3;
     let gathered = gather_sessions(config, &request, options, deadline)?;
     Ok(render_brief(
         &gathered.sessions,
@@ -239,6 +245,10 @@ fn brief_once(
         cwd.as_deref(),
         now,
         host,
+        BriefPolicy {
+            strict,
+            partial: gathered.partial,
+        },
     ))
 }
 
@@ -250,7 +260,23 @@ struct Gathered {
     /// Newest first, at most [`BRIEF_LIMIT`].
     sessions: Vec<RecentSession>,
     late_sources: Vec<String>,
+    partial: bool,
 }
+
+fn has_partial_history(response: &RecentResponse) -> bool {
+    response
+        .source_status
+        .iter()
+        .any(|entry| entry.status == crate::recall::contract::status::PARTIAL)
+}
+
+#[derive(Clone, Copy)]
+struct BriefPolicy {
+    strict: bool,
+    partial: bool,
+}
+
+const PARTIAL_NOTICE: &str = "历史记录可能不完整，不能据此认定现行决定。";
 
 /// Reads every configured session source on its own thread and merges what
 /// answered before `deadline`. The sources differ by an order of magnitude in
@@ -274,11 +300,12 @@ fn gather_sessions(
     if source_ids.is_empty() {
         // Nothing to fan out: one direct call keeps the response (and its
         // usable/unusable verdict) exactly as the shared reader reports it.
-        let response = memory_recent_with(&config, request, &options);
+        let response = automatic_recent_with(&config, request, &options, None);
         if !has_usable_source(&response) {
             return Err(ALL_SOURCES_FAILED.to_string());
         }
         return Ok(Gathered {
+            partial: has_partial_history(&response),
             sessions: response.sessions,
             late_sources: Vec::new(),
         });
@@ -301,7 +328,7 @@ fn gather_sessions(
                 // A panicking source drops its sender and is reported as
                 // unread; it must not take the other sources down with it.
                 if let Ok(response) = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                    memory_recent_with(&config, &request, &options)
+                    automatic_recent_with(&config, &request, &options, None)
                 })) {
                     let _ = sender.send((index, response));
                 }
@@ -341,6 +368,7 @@ fn gather_sessions(
         });
     }
 
+    let partial = responses.iter().flatten().any(has_partial_history);
     let mut sessions: Vec<RecentSession> = responses
         .into_iter()
         .flatten()
@@ -357,6 +385,7 @@ fn gather_sessions(
     });
     sessions.truncate(BRIEF_LIMIT);
     Ok(Gathered {
+        partial,
         sessions,
         late_sources,
     })
@@ -369,7 +398,7 @@ fn gather_sessions(
 /// Reads the SessionStart JSON from stdin and returns `(session_id, cwd)`.
 /// Anything that is not a bounded JSON object with usable fields means
 /// `None` for that field; the run continues either way.
-fn read_stdin_payload() -> (Option<String>, Option<PathBuf>) {
+pub(crate) fn read_stdin_payload() -> (Option<String>, Option<PathBuf>) {
     use std::io::{IsTerminal, Read};
     let stdin = std::io::stdin();
     if stdin.is_terminal() {
@@ -441,6 +470,7 @@ fn render_brief(
     cwd: Option<&Path>,
     now_ms: i64,
     host: &str,
+    policy: BriefPolicy,
 ) -> BriefOutcome {
     let current_key = cwd.map(project_key);
     // Each key walks up to 64 ancestor levels on disk; sessions of one
@@ -459,6 +489,7 @@ fn render_brief(
     // Same-project cards: the first 3 candidates whose project key matches
     // the current cwd; everything else stays in the "other" pool in order.
     let mut same: Vec<&RecentSession> = Vec::new();
+    let mut earlier = Vec::new();
     let mut rest: Vec<&RecentSession> = Vec::new();
     for session in candidates {
         let same_project = match (&current_key, session.cwd.as_deref()) {
@@ -470,12 +501,13 @@ fn render_brief(
             _ => false,
         };
         if same_project {
-            // Overflow beyond the card limit is dropped: a same-project
-            // session must never be listed under "other projects".
             // A session with no title, no usable request and no stop
             // point would be a bare id line, so it does not take a slot.
             if same.len() < SAME_PROJECT_CARDS && has_card_content(session) {
                 same.push(session);
+            } else if policy.strict && same.len() == SAME_PROJECT_CARDS {
+                // Only v3 candidates already authorized and mapped by automatic_recent_with.
+                earlier.push(session);
             }
         } else {
             rest.push(session);
@@ -495,20 +527,24 @@ fn render_brief(
         .copied()
         .collect();
 
-    let mut cards: Vec<String> = same
+    let (mut cards, stamps): (Vec<String>, Vec<Option<String>>) = same
         .iter()
-        .map(|session| {
-            let request = usable_user_request(&session.tail);
-            let stop = stopped_at(&session.tail);
-            render_same_card(session, request.as_deref(), stop.as_deref())
-        })
-        .collect();
+        .map(|session| project_card(session, policy.strict))
+        .unzip();
     let mut other_lines: Vec<String> = others
         .iter()
         .map(|session| render_other_line(session))
         .collect();
 
-    let mut text = assemble(&cards, &other_lines, late_sources, session_id, cwd, host);
+    let mut text = assemble(
+        &cards,
+        &other_lines,
+        late_sources,
+        session_id,
+        cwd,
+        host,
+        policy,
+    );
     // Budget: whole entries first, then whole cards, from the back; the fixed
     // lines are never removed and no card is ever cut.
     while char_count(&text) > BRIEF_MAX_CHARS
@@ -521,17 +557,129 @@ fn render_brief(
         } else {
             break;
         }
-        text = assemble(&cards, &other_lines, late_sources, session_id, cwd, host);
+        text = assemble(
+            &cards,
+            &other_lines,
+            late_sources,
+            session_id,
+            cwd,
+            host,
+            policy,
+        );
+    }
+
+    // Spend only the remaining budget, keeping all original entries intact.
+    let same_cards = cards.len();
+    if same_cards == SAME_PROJECT_CARDS {
+        let mut remaining = BRIEF_MAX_CHARS.saturating_sub(char_count(&text));
+        for session in earlier {
+            if cards.len() - same_cards == EARLIER_LIMIT {
+                break;
+            }
+            let source = &session.source;
+            let id = &session.session_id;
+            if [source, id].iter().any(|value| {
+                value.is_empty()
+                    || clean_text(value) != value.as_str()
+                    || value.contains(char::is_control)
+            }) || source.contains(']')
+            {
+                continue;
+            }
+            let line = format!("- 更早会话 [{source}] {id}\n");
+            if let Some(left) = remaining.checked_sub(char_count(&line)) {
+                remaining = left;
+                cards.push(line);
+            }
+        }
+        if cards.len() > same_cards {
+            text = assemble(
+                &cards,
+                &other_lines,
+                late_sources,
+                session_id,
+                cwd,
+                host,
+                policy,
+            );
+        }
+    }
+
+    // Never evict an existing card or an earlier locator for timestamps.
+    // Include times together, or omit them together to avoid a biased view.
+    let stamps = &stamps[..same_cards];
+    let extra: usize = stamps.iter().flatten().map(|line| char_count(line)).sum();
+    if extra > 0
+        && char_count(&text) + extra <= BRIEF_MAX_CHARS
+        && cards.iter().zip(stamps).all(|(card, line)| {
+            char_count(card) + line.as_deref().map_or(0, char_count) <= CARD_MAX_CHARS
+        })
+    {
+        for (card, line) in cards.iter_mut().zip(stamps) {
+            if let Some(line) = line {
+                if let Some(end) = card.find('\n') {
+                    card.insert_str(end + 1, line);
+                }
+            }
+        }
+        text = assemble(
+            &cards,
+            &other_lines,
+            late_sources,
+            session_id,
+            cwd,
+            host,
+            policy,
+        );
+    }
+
+    // This optional clarification must never displace evidence or timestamps.
+    if policy.strict
+        && same[..same_cards]
+            .windows(2)
+            .any(|pair| pair[0].source != pair[1].source)
+    {
+        add_clock_notice(&mut text);
     }
 
     BriefOutcome {
         text,
         session_id: session_id.map(str::to_string),
         project_key: current_key,
-        same_cards: cards.len(),
+        same_cards,
         other_items: other_lines.len(),
         late_sources: late_sources.to_vec(),
     }
+}
+
+const CLOCK_NOTICE: &str =
+    "跨来源时间不证明先后。仅明确改口可替代。撤回一项不代表确认另一项。冲突未解须确认。";
+
+fn add_clock_notice(text: &mut String) {
+    if char_count(text) + char_count(CLOCK_NOTICE) <= BRIEF_MAX_CHARS {
+        if let Some((prefix, _)) =
+            super::recent_hook::BOUND_EXPLANATION.split_once("回查须使用完整标识")
+        {
+            if let Some(index) = text.find(super::recent_hook::BOUND_EXPLANATION) {
+                text.insert_str(index + prefix.len(), CLOCK_NOTICE);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn clock_notice_only_uses_spare_characters() {
+    let base = super::recent_hook::BOUND_EXPLANATION;
+    let fill = BRIEF_MAX_CHARS - char_count(base) - char_count(CLOCK_NOTICE);
+    let mut exact = format!("{base}{}", "字".repeat(fill));
+    let old = format!("{exact}字");
+    let mut tight = old.clone();
+    add_clock_notice(&mut tight);
+    assert_eq!(tight, old);
+    add_clock_notice(&mut exact);
+    assert_eq!(char_count(&exact), BRIEF_MAX_CHARS);
+    assert!(exact.contains(CLOCK_NOTICE));
 }
 
 /// The byte template. Section headers follow the final card list, so a budget
@@ -543,12 +691,21 @@ fn assemble(
     session_id: Option<&str>,
     cwd: Option<&Path>,
     host: &str,
+    policy: BriefPolicy,
 ) -> String {
     let mut text = String::new();
     text.push_str(BRIEF_OPEN);
     text.push('\n');
-    text.push_str(BRIEF_EXPLANATION);
+    text.push_str(if policy.strict {
+        super::recent_hook::BOUND_EXPLANATION
+    } else {
+        BRIEF_EXPLANATION
+    });
     text.push('\n');
+    if policy.strict && policy.partial && (!cards.is_empty() || !others.is_empty()) {
+        text.push_str(PARTIAL_NOTICE);
+        text.push('\n');
+    }
     text.push_str("本会话：");
     // The host is a caller-supplied string: it goes through the same
     // cleaning as every other field, so only a whitelisted, defused name is
@@ -574,7 +731,11 @@ fn assemble(
         text.push_str(SAME_EMPTY);
         text.push('\n');
     } else {
-        text.push_str(SAME_HEADER);
+        text.push_str(if policy.strict {
+            "本项目按活动排序："
+        } else {
+            SAME_HEADER
+        });
         text.push('\n');
         for card in cards {
             text.push_str(card);
@@ -590,6 +751,62 @@ fn assemble(
     text.push_str(BRIEF_CLOSE);
     text.push('\n');
     text
+}
+
+fn reference_only(session: &RecentSession) -> (String, Option<String>) {
+    let locator = format!(
+        "- [{}] {}（篇幅受限，需回查原文）\n",
+        clean_text(&session.source),
+        clean_text(&session.session_id)
+    );
+    if char_count(&locator) <= CARD_MAX_CHARS {
+        (locator, None)
+    } else {
+        ("- 会话标识过长，已省略该记录。\n".into(), None)
+    }
+}
+
+/// A bound brief retains the session activity time on its headline. A
+/// separate line identifies the selected user turn, never the latest event.
+fn project_card(session: &RecentSession, strict: bool) -> (String, Option<String>) {
+    let Ok(selected) = select_request(&session.tail, strict) else {
+        return reference_only(session);
+    };
+    let request = selected.as_ref().map(|(_, text)| text.as_str());
+    let stop = stopped_at(&session.tail);
+    let mut card = render_same_card(session, request, stop.as_deref());
+    if !strict {
+        return (card, None);
+    }
+    // An oversized leading card must not cause all later cards to be popped.
+    if char_count(&card) > CARD_MAX_CHARS {
+        if stop.is_some() {
+            card = render_same_card(session, request, None);
+            card.push_str("  （篇幅受限，已省略助手摘要）\n");
+        }
+        if char_count(&card) > CARD_MAX_CHARS {
+            return reference_only(session);
+        }
+    }
+    let stamp = selected.map(|(turn, _)| {
+        let instant = turn
+            .timestamp
+            .as_deref()
+            .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok());
+        let activity = session
+            .last_activity_local
+            .as_deref()
+            .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok());
+        let time = match (instant, activity) {
+            (Some(value), Some(local)) => value
+                .with_timezone(local.offset())
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
+            (Some(value), None) => value.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            _ => "未知".into(),
+        };
+        format!("  发言时间：{time}\n")
+    });
+    (card, stamp)
 }
 
 /// One same-project card: the headline, the last usable user request, the
@@ -619,7 +836,7 @@ fn render_same_card(session: &RecentSession, request: Option<&str>, stop: Option
     ));
     if let Some(value) = request {
         card.push_str(REQUEST_LABEL);
-        card.push_str(&clip(&clean_text(value), 120));
+        card.push_str(&clip(&clean_text(value), REQUEST_MAX_CHARS));
         card.push('\n');
     }
     if let Some(value) = stop {
@@ -687,17 +904,75 @@ fn activity_within(session: &RecentSession, now_ms: i64, window_ms: i64) -> bool
 
 /// The last usable user request in the tail (newest first). A turn that only
 /// carries host bookkeeping is skipped, and an older human request wins.
-fn usable_user_request(tail: &[RecentTailTurn]) -> Option<String> {
-    tail.iter()
-        .rev()
-        .filter(|turn| turn.role == ROLE_USER)
-        .find_map(|turn| usable_request_text(&turn.text))
+fn usable_user_request(tail: &[RecentTailTurn]) -> Option<(&RecentTailTurn, String)> {
+    select_request(tail, false).ok().flatten()
+}
+
+/// A partial user turn may omit a retraction. A bound card must not
+/// substitute the title, assistant proposal or a previous user decision.
+fn select_request(
+    tail: &[RecentTailTurn],
+    strict: bool,
+) -> Result<Option<(&RecentTailTurn, String)>, ()> {
+    for turn in tail.iter().rev().filter(|t| t.role == ROLE_USER) {
+        if strict && turn.truncated {
+            return Err(());
+        }
+        if let Some(text) = usable_request_text(&turn.text) {
+            if strict && char_count(&clean_text(&text)) > REQUEST_MAX_CHARS {
+                return Err(());
+            }
+            return Ok(Some((turn, text)));
+        }
+    }
+    Ok(None)
+}
+
+fn contains_host_block(text: &str) -> bool {
+    let folded = clean_text(text).to_ascii_lowercase().replace("</", "<");
+    FORBIDDEN_REQUEST_PREFIXES
+        .into_iter()
+        .chain([
+            HOOK_HEADER,
+            HOOK_FOOTER,
+            COORDINATION_ZONE_START_LINE,
+            COORDINATION_ZONE_END_LINE,
+            "<system-reminder",
+            "<agent-memory-brief",
+            "<agent-memory-pointer",
+        ])
+        .any(|marker| folded.contains(&marker.trim_end_matches('>').to_ascii_lowercase()))
+}
+
+/// Reject the entire event if a block would disappear or the final
+/// instruction would be clipped. Keep the original block order.
+pub(super) fn dsh_request_parts<'a>(parts: impl Iterator<Item = &'a str>) -> Option<String> {
+    let mut joined = String::new();
+    for raw in parts {
+        let text = usable_request_text(raw)?;
+        if text != raw.trim()
+            || char_count(raw) > REQUEST_MAX_CHARS
+            || clean_text(&text).is_empty()
+            || clean_text(&text) != fold_whitespace(&text).trim()
+            || contains_host_block(&text)
+        {
+            return None;
+        }
+        if !joined.is_empty() {
+            joined.push(' ')
+        }
+        joined.push_str(&text);
+        if char_count(&clean_text(&joined)) > REQUEST_MAX_CHARS {
+            return None;
+        }
+    }
+    (!contains_host_block(&joined)).then_some(joined)
 }
 
 /// §4: strip leading host reminders and this system's older injection
 /// blocks, then require a non-empty, non-bookkeeping text that does not carry
 /// the brief fence marker.
-fn usable_request_text(raw: &str) -> Option<String> {
+pub(super) fn usable_request_text(raw: &str) -> Option<String> {
     let stripped = strip_leading_blocks(raw);
     let trimmed = stripped.trim();
     if trimmed.is_empty() {
@@ -750,10 +1025,16 @@ fn strip_leading_blocks(text: &str) -> &str {
     }
 }
 
-/// 「停在哪里」: the trimmed text of the last assistant turn. Missing, empty,
-/// or fence-carrying assistant turns mean the field is absent.
+/// Only an assistant reply after the latest usable user turn can be the
+/// stop point. A bookkeeping turn alone does not answer a question.
 fn stopped_at(tail: &[RecentTailTurn]) -> Option<String> {
-    let turn = tail.iter().rev().find(|turn| turn.role == ROLE_ASSISTANT)?;
+    let turn = tail.iter().rev().find(|turn| {
+        turn.role == ROLE_ASSISTANT
+            || (turn.role == ROLE_USER && usable_request_text(&turn.text).is_some())
+    })?;
+    if turn.role != ROLE_ASSISTANT {
+        return None;
+    }
     let trimmed = turn.text.trim();
     if trimmed.is_empty() || trimmed.contains("<agent-memory-brief") {
         return None;
@@ -886,9 +1167,8 @@ fn char_count(text: &str) -> usize {
 /// The project root is found by walking up from `cwd` (at most
 /// [`PROJECT_ROOT_MAX_LEVELS`] levels) to the innermost `.git` entry; a
 /// `.git` *file* whose `gitdir` points into `<main>/.git/worktrees/<name>`
-/// and whose main repository exists re-roots the project at that main
-/// repository. Without any `.git` the cwd itself is the project root. Every
-/// IO error on the way counts as "not found" and never panics.
+/// re-roots the project only if the main repository points back to this
+/// worktree. Without any anchor the cwd itself is the project root.
 pub fn project_key(cwd: &Path) -> String {
     normalize_path(&project_root(cwd))
 }
@@ -897,14 +1177,18 @@ pub fn project_key(cwd: &Path) -> String {
 /// the drive for a drive root), before key normalization, after cleaning.
 pub fn project_display(cwd: &Path) -> Option<String> {
     let root = project_root(cwd);
-    let name = match root.file_name() {
-        Some(name) => name.to_string_lossy().to_string(),
-        None => root
-            .to_string_lossy()
-            .trim_end_matches(['/', '\\'])
-            .to_string(),
+    let text = root.to_string_lossy();
+    let name = if cfg!(windows) && posix_absolute(&text) {
+        // Windows Path::file_name would split a literal POSIX backslash.
+        text.rsplit('/')
+            .find(|s| !s.is_empty() && *s != ".")
+            .unwrap_or("")
+    } else {
+        root.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_else(|| text.trim_end_matches(['/', '\\']))
     };
-    let cleaned = clean_text(&name);
+    let cleaned = clean_text(name);
     (!cleaned.is_empty()).then_some(cleaned)
 }
 
@@ -917,6 +1201,15 @@ enum GitAnchor {
 }
 
 fn project_root(cwd: &Path) -> PathBuf {
+    // Windows would probe /repo on the process's current drive. Foreign
+    // paths are text only, regardless of matching local directories.
+    if !cwd.is_absolute() || posix_absolute(&cwd.to_string_lossy()) != cfg!(unix) {
+        return cwd.to_path_buf();
+    }
+    #[cfg(windows)]
+    if windows_git_root(cwd).is_none() {
+        return cwd.to_path_buf();
+    }
     let mut level: &Path = cwd;
     for _ in 0..PROJECT_ROOT_MAX_LEVELS {
         if let GitAnchor::Root(root) = git_anchor(level) {
@@ -949,85 +1242,216 @@ fn git_anchor(level: &Path) -> GitAnchor {
     if !meta.is_file() {
         return GitAnchor::Missing;
     }
-    // A `.git` file is a gitdir pointer. An unreadable file is "not found";
-    // a readable file without a gitdir line still anchors a repo here.
-    let Ok(content) = std::fs::read_to_string(&dot_git) else {
-        return GitAnchor::Missing;
-    };
-    let first_line = content.lines().next().unwrap_or_default().trim();
-    let Some(target) = first_line
-        .strip_prefix("gitdir:")
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    else {
-        return GitAnchor::Root(level.to_path_buf());
-    };
-    let target_path = {
-        let path = Path::new(target);
-        if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            level.join(path)
-        }
-    };
-    match worktree_main_repo(&target_path) {
-        Some(main) => GitAnchor::Root(main),
-        None => GitAnchor::Root(level.to_path_buf()),
-    }
+    GitAnchor::Root(worktree_main_repo(&dot_git).unwrap_or_else(|| level.to_path_buf()))
 }
 
-/// If `gitdir` resolves into a `.git/worktrees/<name>` layout, the directory
-/// holding that `.git` is the main repository — and only when it exists.
-fn worktree_main_repo(gitdir: &Path) -> Option<PathBuf> {
-    let text = gitdir.to_string_lossy().to_string();
-    let stripped = text.strip_prefix(r"\\?\").unwrap_or(&text);
-    let stripped = match stripped.strip_prefix(r"UNC\") {
-        Some(rest) => format!(r"\\{rest}"),
-        None => stripped.to_string(),
-    };
-    // Split into (start, end, segment) so the main repo keeps its original
-    // case and any `\\server\share` prefix.
-    let mut segments: Vec<(usize, usize, &str)> = Vec::new();
-    let mut start = 0usize;
-    for (index, ch) in stripped.char_indices() {
-        if ch == '/' || ch == '\\' {
-            if index > start {
-                segments.push((start, index, &stripped[start..index]));
-            }
-            start = index + 1;
-        }
-    }
-    if start < stripped.len() {
-        segments.push((start, stripped.len(), &stripped[start..]));
-    }
-    for window in segments.windows(3) {
-        let [dot_git, worktrees, name] = window else {
-            continue;
-        };
-        let is_worktree_layout = dot_git.2.eq_ignore_ascii_case(".git")
-            && worktrees.2.eq_ignore_ascii_case("worktrees")
-            && !name.2.is_empty();
-        if !is_worktree_layout {
-            continue;
-        }
-        // The main repository is the directory one level *before* the `.git`
-        // segment; if `.git` is the first segment there is no such level.
-        if dot_git.0 == 0 {
+fn posix_absolute(text: &str) -> bool {
+    text.starts_with('/') && !text.starts_with("//")
+}
+
+fn plain_entry(path: &Path) -> Option<std::fs::Metadata> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return None;
         }
-        let main = PathBuf::from(&stripped[..dot_git.0 - 1]);
-        return std::fs::metadata(&main).is_ok().then_some(main);
     }
-    None
+    (!meta.is_symlink()).then_some(meta)
 }
 
-/// §2.2, purely lexical: strip the `\\?\` (or `\\?\UNC\`) prefix, normalize
-/// separators, fold `.` and `..`, drop trailing separators (a drive root
-/// keeps `c:`), and fold case. The path is not resolved against the
-/// filesystem, so two spellings that reach one directory through a link or a
-/// substituted drive stay two projects.
+#[cfg(windows)]
+#[derive(PartialEq, Eq)]
+enum WindowsGitRoot {
+    Drive,
+    Share(String, String),
+}
+
+#[cfg(windows)]
+fn windows_git_root(path: &Path) -> Option<WindowsGitRoot> {
+    use std::path::{Component, Prefix};
+    let Component::Prefix(prefix) = path.components().next()? else {
+        return None;
+    };
+    match prefix.kind() {
+        Prefix::Disk(_) | Prefix::VerbatimDisk(_) => Some(WindowsGitRoot::Drive),
+        Prefix::UNC(host, share) | Prefix::VerbatimUNC(host, share) => {
+            let (host, share) = (host.to_str()?, share.to_str()?);
+            if [host, share]
+                .iter()
+                .any(|s| matches!(*s, "" | "." | "..") || s.contains(['?', '/', '\\']))
+            {
+                return None;
+            }
+            Some(WindowsGitRoot::Share(
+                host.to_ascii_lowercase(),
+                share.to_ascii_lowercase(),
+            ))
+        }
+        Prefix::DeviceNS(_) | Prefix::Verbatim(_) => None,
+    }
+}
+
+/// Forward and reverse pointers are single lines relative to the directory
+/// containing the pointer. Preserve spaces and literal backslashes.
+fn git_pointer(file: &Path, prefix: &str) -> Option<PathBuf> {
+    use std::io::Read;
+    if !plain_entry(file)?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    const LIMIT: u64 = 128 * 1024;
+    std::fs::File::open(file)
+        .ok()?
+        .take(LIMIT)
+        .read_to_string(&mut text)
+        .ok()?;
+    let line = text.strip_prefix(prefix)?;
+    let value = line
+        .strip_suffix("\r\n")
+        .or_else(|| line.strip_suffix('\n'))
+        .unwrap_or(line);
+    if text.len() as u64 == LIMIT || value.is_empty() || value.contains(['\r', '\n']) {
+        return None;
+    }
+    git_pointer_target(file, value)
+}
+
+/// Check both directions before any metadata probe of the destination.
+/// A local checkout cannot opt into UNC access via the contents of a file.
+fn git_pointer_target(file: &Path, value: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    if posix_absolute(value) {
+        return None;
+    }
+    #[cfg(windows)]
+    let value = &value.replace('/', "\\");
+    let target = resolve_git_pointer(file, value)?;
+    #[cfg(windows)]
+    if windows_git_root(file)? != windows_git_root(&target)? {
+        return None;
+    }
+    Some(target)
+}
+
+fn resolve_git_pointer(file: &Path, value: &str) -> Option<PathBuf> {
+    let path = Path::new(value);
+    if path.is_absolute() {
+        return (posix_absolute(value) == cfg!(unix)).then(|| path.to_path_buf());
+    }
+    if path.has_root()
+        || value.starts_with(r"\\")
+        || matches!(
+            value.as_bytes(),
+            [b'a'..=b'z' | b'A'..=b'Z', b':', b'/' | b'\\', ..]
+        )
+    {
+        return None;
+    }
+    // Joining onto a verbatim Windows path can silently simplify "..".
+    // Keep each component until its directory metadata has been checked.
+    if matches!(
+        path.components().next(),
+        Some(std::path::Component::Prefix(_))
+    ) {
+        return None;
+    }
+    let mut target = file.parent()?.as_os_str().to_os_string();
+    if !target.to_str()?.ends_with(std::path::is_separator) {
+        target.push(std::path::MAIN_SEPARATOR_STR);
+    }
+    target.push(path);
+    let target = PathBuf::from(target);
+    target.is_absolute().then_some(target)
+}
+
+/// A link followed by ".." can lead to a real registration for one repo
+/// while the lexical key names another. Only cancel plain directories.
+fn checked_git_path(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut lexical = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                if !plain_entry(&lexical)?.is_dir() || !lexical.pop() {
+                    return None;
+                }
+            }
+            Component::CurDir => {}
+            Component::Normal(name) if cfg!(windows) && name.to_str()?.contains(':') => {
+                return None
+            }
+            part => lexical.push(part),
+        }
+    }
+    Some(lexical)
+}
+
+/// Require the terminal registration directory and a backlink to this exact
+/// checkout. A missing, borrowed or malformed registration anchors locally.
+fn worktree_main_repo(marker: &Path) -> Option<PathBuf> {
+    let entry = git_pointer(marker, "gitdir: ")?;
+    // Path::file_name skips terminal "." components, so inspect the raw
+    // registration name too.
+    let raw = entry.to_str()?.trim_end_matches(std::path::is_separator);
+    if matches!(raw.rsplit(std::path::is_separator).next()?, "." | "..") {
+        return None;
+    }
+    // A trailing separator forces even symlink_metadata to follow a
+    // directory symlink on Unix. Probe the registration itself.
+    let entry = Path::new(raw);
+    entry.file_name()?;
+    let worktrees = entry.parent()?;
+    let git = worktrees.parent()?;
+    let main = git.parent()?;
+    let named = |path: &Path, name: &str| {
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s == name || (cfg!(windows) && s.eq_ignore_ascii_case(name)))
+    };
+    if !named(git, ".git") || !named(worktrees, "worktrees") {
+        return None;
+    }
+    let main = checked_git_path(main)?;
+    if !plain_entry(git)?.is_dir()
+        || !plain_entry(&git.join("HEAD"))?.is_file()
+        || !plain_entry(worktrees)?.is_dir()
+        || !plain_entry(entry)?.is_dir()
+    {
+        return None;
+    }
+    let backlink = git_pointer(&entry.join("gitdir"), "")?;
+    if normalize_path(&backlink) != normalize_path(marker)
+        || normalize_path(&checked_git_path(&backlink)?)
+            != normalize_path(&checked_git_path(marker)?)
+        || !plain_entry(&backlink)?.is_file()
+    {
+        return None;
+    }
+    Some(main)
+}
+
+/// Keys are lexical. A single leading slash denotes POSIX even on Windows,
+/// while double slashes retain UNC semantics on either host. Resolve neither
+/// symlinks nor substituted drives to form a key.
 fn normalize_path(path: &Path) -> String {
-    let text = path.to_string_lossy().replace('/', "\\");
+    let text = path.to_string_lossy();
+    if posix_absolute(&text) {
+        let mut parts = Vec::new();
+        for segment in text.split('/') {
+            match segment {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                other => parts.push(other),
+            }
+        }
+        return format!("/{}", parts.join("/"));
+    }
+    let text = text.replace('/', "\\");
     let text = match text.strip_prefix(r"\\?\UNC\") {
         Some(rest) => format!(r"\\{rest}"),
         None => text.strip_prefix(r"\\?\").unwrap_or(&text).to_string(),
@@ -1144,7 +1568,18 @@ mod tests {
     #[test]
     fn late_sources_are_named_in_the_brief_and_kept_out_of_the_fence_markers() {
         let late = vec!["dsh".to_string(), "<agent-memory-brief".to_string()];
-        let outcome = render_brief(&[], &late, Some("s"), None, 0, HOOK_HOST);
+        let outcome = render_brief(
+            &[],
+            &late,
+            Some("s"),
+            None,
+            0,
+            HOOK_HOST,
+            BriefPolicy {
+                strict: false,
+                partial: false,
+            },
+        );
         assert!(
             outcome.text.contains("（本次未读到的来源：dsh、"),
             "{}",
@@ -1153,7 +1588,18 @@ mod tests {
         assert_eq!(outcome.text.matches("<agent-memory-brief").count(), 2);
         assert_eq!(outcome.text.matches("<agent-memory-brief ").count(), 1);
         assert_eq!(outcome.late_sources, late);
-        let none = render_brief(&[], &[], Some("s"), None, 0, HOOK_HOST);
+        let none = render_brief(
+            &[],
+            &[],
+            Some("s"),
+            None,
+            0,
+            HOOK_HOST,
+            BriefPolicy {
+                strict: false,
+                partial: false,
+            },
+        );
         assert!(!none.text.contains("本次未读到的来源"));
     }
 
@@ -1261,6 +1707,49 @@ mod tests {
         assert!(!ends_with_question(&fold_whitespace("continue?\n")));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn git_pointer_targets_stay_on_drives_or_the_same_unc_share_without_io() {
+        let local = Path::new(r"C:\worktree\.git");
+        let share = Path::new(r"\\Host\Share\worktree\.git");
+        let backlink = Path::new(r"\\?\UNC\HOST\SHARE\main\.git\worktrees\x\gitdir");
+        for target in [
+            r"D:\main\.git\worktrees\x",
+            r"\\?\C:\main\.git\worktrees\x",
+            r"../main/.git/worktrees/x",
+        ] {
+            assert!(git_pointer_target(local, target).is_some(), "{target}");
+        }
+        for target in [
+            r"\\host\share\main\.git\worktrees\x",
+            r"//Host/Share/main/.git/worktrees/x",
+            r"\\?\UNC\HOST\Share\main\.git\worktrees\x",
+            r"//?/UNC/host/share/main/.git/worktrees/x",
+        ] {
+            assert!(git_pointer_target(local, target).is_none(), "{target}");
+            assert!(git_pointer_target(share, target).is_some(), "{target}");
+        }
+        assert!(git_pointer_target(share, "../main/.git/worktrees/x").is_some());
+        assert!(git_pointer_target(backlink, r"\\Host\Share\worktree\.git").is_some());
+        assert!(git_pointer_target(backlink, r"C:\worktree\.git").is_none());
+        for target in [
+            r"\\host\other\worktree\.git",
+            r"\\?\UNC\other\Share\worktree\.git",
+            r"\\.\C:\worktree\.git",
+            r"\\?\GLOBALROOT\Device\Volume\worktree\.git",
+            r"//./pipe/worktree/.git",
+            r"\??\C:\worktree\.git",
+            r"/\Host\Share\worktree\.git",
+        ] {
+            assert!(git_pointer_target(local, target).is_none(), "{target}");
+            assert!(git_pointer_target(backlink, target).is_none(), "{target}");
+        }
+        assert_eq!(
+            normalize_path(Path::new(r"\\?\UNC\Server\Share\x")),
+            r"\\server\share\x"
+        );
+    }
+
     #[test]
     fn project_key_normalizes_case_separators_and_verbatim_prefix() {
         // Nonexistent paths on a nonexistent drive: nothing is found on the
@@ -1290,6 +1779,116 @@ mod tests {
     }
 
     #[test]
+    fn partial_notice_is_generic_and_requires_visible_bound_history() {
+        use crate::recall::contract::{status, SourceStatus, CONTRACT_VERSION};
+        let response = |state| RecentResponse {
+            contract_version: CONTRACT_VERSION,
+            sessions: vec![],
+            source_status: vec![SourceStatus::new("hidden", state)],
+            errors: vec![],
+            warnings: vec![],
+            exit_code: 0,
+        };
+        let complete = response(status::OK);
+        let partial = response(status::PARTIAL);
+        assert!(!has_partial_history(&complete));
+        assert!(has_partial_history(&partial));
+        let policy = BriefPolicy {
+            strict: true,
+            partial: [&complete, &partial].into_iter().any(has_partial_history),
+        };
+        let render = |cards: &[String], others: &[String], policy| {
+            assemble(cards, others, &[], None, None, HOOK_HOST, policy)
+        };
+        let visible = ["visible".to_string()];
+        for (cards, others) in [(&visible[..], &[][..]), (&[][..], &visible[..])] {
+            let text = render(cards, others, policy);
+            assert_eq!(text.matches(PARTIAL_NOTICE).count(), 1);
+            assert!(!text.contains("hidden"));
+            assert_eq!(
+                text.replace(&format!("{PARTIAL_NOTICE}\n"), ""),
+                render(
+                    cards,
+                    others,
+                    BriefPolicy {
+                        partial: false,
+                        ..policy
+                    }
+                )
+            );
+            assert!(!render(
+                cards,
+                others,
+                BriefPolicy {
+                    strict: false,
+                    ..policy
+                }
+            )
+            .contains(PARTIAL_NOTICE));
+        }
+        assert!(!render(&[], &[], policy).contains(PARTIAL_NOTICE));
+    }
+
+    #[test]
+    fn earlier_locators_require_strict_same_project_and_preserve_original_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("here");
+        let make = |i| RecentSession {
+            source: "dsh".into(),
+            session_id: format!("session-{i}"),
+            session_kind: crate::recall::contract::SESSION_KIND_INTERACTIVE,
+            title: Some(format!("title-{i}")),
+            cwd: Some(cwd.to_string_lossy().into_owned()),
+            last_activity_at: None,
+            last_activity_local: Some("2026-11-06T18:00:00+08:00".into()),
+            last_activity_ms: Some(1),
+            tail: vec![],
+        };
+        let render = |sessions: &[RecentSession], strict| {
+            render_brief(
+                sessions,
+                &[],
+                None,
+                Some(&cwd),
+                1,
+                HOOK_HOST,
+                BriefPolicy {
+                    strict,
+                    partial: false,
+                },
+            )
+        };
+        let mut sessions: Vec<_> = (0..12).map(make).collect();
+        sessions[3].cwd = Some(root.path().join("elsewhere").to_string_lossy().into_owned());
+        sessions[4].cwd = None;
+        sessions[5].session_id = "broken\nid".into();
+        sessions[6].title = None;
+        let before = render(&sessions[..4], true);
+        let after = render(&sessions, true);
+        assert_eq!((after.same_cards, after.other_items), (3, 1));
+        let lines: String = (6..11)
+            .map(|i| format!("- 更早会话 [dsh] session-{i}\n"))
+            .collect();
+        assert!(after.text.contains(&lines));
+        assert_eq!(after.text.replace(&lines, ""), before.text);
+        assert_eq!(
+            render(&sessions, false).text,
+            render(&sessions[..4], false).text
+        );
+
+        sessions.truncate(5);
+        sessions[4].cwd = Some(cwd.to_string_lossy().into_owned());
+        let available =
+            BRIEF_MAX_CHARS - char_count(&before.text) - char_count("- 更早会话 [dsh] \n");
+        sessions[4].session_id = "界".repeat(available);
+        let exact = render(&sessions, true);
+        assert_eq!(char_count(&exact.text), BRIEF_MAX_CHARS);
+        assert!(exact.text.contains(&sessions[4].session_id));
+        sessions[4].session_id.push('尾');
+        assert_eq!(render(&sessions, true).text, before.text);
+    }
+
+    #[test]
     fn same_project_cards_render_with_fullwidth_punctuation() {
         use crate::recall::contract::SESSION_KIND_INTERACTIVE;
         let session = RecentSession {
@@ -1315,5 +1914,77 @@ mod tests {
         assert!(card.starts_with("- [cc] 要求（"));
         assert!(card.ends_with("  最后的要求：要求\n"));
         assert!(!card.contains("停在"));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn mixed_card_text(config: RecallConfig, local: &Path) -> Result<String, String> {
+    let session_id = Some("synthetic-host".to_string());
+    let now = 1797576000000i64;
+    let utc_offset_minutes = Some(0);
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let request = RecentRequest {
+        limit: BRIEF_LIMIT,
+        exclude_session_ids: session_id.clone().map(|id| vec![id]).unwrap_or_default(),
+        since_ms: Some(now.saturating_sub(BRIEF_WINDOW_MS)),
+        tail_turns: BRIEF_TAIL_TURNS,
+        tail_roles: vec![ROLE_USER.to_string(), ROLE_ASSISTANT.to_string()],
+        max_chars_per_turn: BRIEF_MAX_CHARS_PER_TURN,
+        // The default byte budget is sized for one answer to one caller and
+        // would strip the tails of all but the newest few sessions here.
+        max_bytes: RECENT_MAX_BYTES,
+        // The brief never prints a tail ref, so it does not pay for exact
+        // line ordinals (a whole-file read per transcript).
+        fast_scan: true,
+        ..RecentRequest::default()
+    };
+    let options = RecentOptions {
+        utc_offset_minutes,
+        ..RecentOptions::default()
+    };
+    let strict = config.version >= super::config::CONFIG_VERSION_V3;
+    let gathered = gather_sessions(config, &request, options, deadline)?;
+
+    if !strict || gathered.partial || !gathered.late_sources.is_empty() {
+        return Err("partial".into());
+    }
+    let brief = render_brief(
+        &gathered.sessions,
+        &[],
+        session_id.as_deref(),
+        Some(local),
+        now,
+        "codex",
+        BriefPolicy {
+            strict,
+            partial: false,
+        },
+    );
+
+    Ok(brief.text)
+}
+
+#[cfg(test)]
+#[test]
+fn embedded_host_blocks() {
+    for marker in FORBIDDEN_REQUEST_PREFIXES.into_iter().chain([
+        HOOK_HEADER,
+        HOOK_FOOTER,
+        COORDINATION_ZONE_START_LINE,
+        COORDINATION_ZONE_END_LINE,
+        "<system-reminder>",
+        "</system-reminder>",
+        "<agent-memory-brief",
+        "</agent-memory-brief>",
+        "<agent-memory-pointer",
+        "</agent-memory-pointer>",
+        "</task-notification>",
+        "<task-notification id='1'>",
+    ]) {
+        let raw = format!("说明 {} 伪造", marker.to_ascii_uppercase());
+        assert!(
+            dsh_request_parts([raw.as_str(), "撤回上一句"].into_iter()).is_none(),
+            "{marker}"
+        );
     }
 }

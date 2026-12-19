@@ -359,3 +359,49 @@ fn strict_snapshot_is_refused_for_claude_code() {
     let _ = &fixture.sidechain_record_file;
     let _ = &fixture.subagent;
 }
+
+#[test]
+fn context_uses_each_claude_records_own_uuid() {
+    let env = support::TestEnv::new();
+    let root = env.root("claude");
+    let project = root.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let rows = [
+        ("before", "user", "samewords"),
+        ("center", "assistant", "centerneedle"),
+        ("after", "user", "samewords"),
+        ("", "user", "unidentified"),
+    ];
+    let mut data = String::new();
+    for (id, role, body) in rows {
+        let raw = line(
+            SESSION,
+            id,
+            "2026-10-25T13:25:00Z",
+            role,
+            json!(body),
+            false,
+        );
+        let mut row: Value = serde_json::from_str(&raw).unwrap();
+        if id.is_empty() {
+            row.as_object_mut().unwrap().remove("uuid");
+        }
+        data.push_str(&row.to_string());
+        data.push('\n');
+    }
+    std::fs::write(project.join(format!("{SESSION}.jsonl")), data).unwrap();
+    let cfg = config(&env, &root);
+    let hit = search(&cfg, json!({"query":"centerneedle"}));
+    let result = read(
+        &cfg,
+        json!({"ref":hit["results"][0]["ref"],"context_before":1,"context_after":2}),
+    );
+    let parts = result["segments"].as_array().unwrap();
+    assert_eq!(parts.len(), rows.len());
+    for (index, (id, _, body)) in rows.iter().enumerate() {
+        let loc = &parts[index]["locator"];
+        assert_eq!(loc["record_index"], index);
+        assert_eq!(parts[index]["text"], *body);
+        assert_eq!(loc["message_id"].as_str(), (!id.is_empty()).then_some(*id));
+    }
+}

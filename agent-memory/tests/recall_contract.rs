@@ -277,7 +277,7 @@ fn config_rejects_unknown_and_missing_keys_with_paths() {
 #[test]
 fn config_rejects_versions_order_roots_and_source_shapes() {
     let mut value = base_config();
-    value["version"] = json!(3);
+    value["version"] = json!(4);
     let error = RecallConfig::from_value(&value).unwrap_err();
     assert_eq!(detail_path(&error), "version");
 

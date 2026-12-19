@@ -139,6 +139,7 @@ fn usage_text() -> String {
          agent-memory compact --root <runtime-root> [--dry-run]\n       \
          agent-memory compact-records --root <runtime-root> [--dry-run]\n       \
          agent-memory audit-scan --root <runtime-root> --patterns <json|@file>\n       \
+         agent-memory evidence --config <file>  (JSON on stdin)
          agent-memory pointer --config <file> [--request <json|@file>]
        agent-memory <memory_search|memory_read|memory_recent> --config <file> \
          [--strict-snapshot] [--request <json|@file>] \
@@ -2117,6 +2118,46 @@ fn run(args: &[String]) -> CliResult<u8> {
             };
             print_json(&executed.value);
             Ok(executed.exit_code as u8)
+        }
+        "evidence" => {
+            use std::io::Read;
+            #[derive(serde::Deserialize, serde::Serialize)]
+            #[serde(deny_unknown_fields)]
+            struct Input {
+                cwd: String,
+                host: String,
+                query: String,
+            }
+            if args.len() != 3 || args[1] != "--config" {
+                return Err(usage());
+            }
+            let mut raw = Vec::new();
+            std::io::stdin()
+                .take(8193)
+                .read_to_end(&mut raw)
+                .map_err(|_| (EX_IO, "unreadable request".into()))?;
+            let empty = serde_json::json!({"evidence":[]});
+            let execute = || -> Option<serde_json::Value> {
+                if raw.len() > 8192 {
+                    return None;
+                }
+                let input: Input = serde_json::from_slice(&raw).ok()?;
+                let path = Path::new(&args[2]);
+                let stamp = || {
+                    let meta = std::fs::metadata(path).ok()?;
+                    Some((meta.modified().ok()?, meta.len(), std::fs::read(path).ok()?))
+                };
+                let initial = stamp()?;
+                let config = load_config(path).ok()?;
+                if stamp()? != initial {
+                    return None;
+                }
+                let request = serde_json::to_value(input).ok()?;
+                let result = agent_memory::recall::evidence::run(&config, &request);
+                (stamp()? == initial).then_some(result)
+            };
+            print_json(&execute().unwrap_or(empty));
+            Ok(0)
         }
         "pointer" => {
             // implementation-005B: one bounded, model-free pointer decision.

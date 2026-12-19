@@ -2648,3 +2648,64 @@ fn a_single_read_transaction_pins_the_v1_mirror_projection() {
     drop(rw);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[cfg(any(windows, unix))]
+#[test]
+fn scoped_exact_rechecks_equal_size_rewrite_with_restored_mtime() {
+    let env = support::TestEnv::new();
+    let cache = cache_of(&env);
+    let root = env.root("rewrite");
+    let project = root.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let session = "55555555-5555-4555-8555-555555555555";
+    let path = project.join(format!("{session}.jsonl"));
+    let line = claude_line(
+        session,
+        "u1",
+        "2026-10-25T13:25:00Z",
+        "user",
+        json!("oldclaim"),
+        false,
+    );
+    std::fs::write(&path, format!("{line}\n")).unwrap();
+    let config = env.write_json(
+        "rewrite.json",
+        &v2_config(
+            vec![source("cc", "claude_code", &root)],
+            vec!["cc"],
+            Some(&cache),
+        ),
+    );
+    let parsed = load_config(&config).unwrap();
+    let query = |q: &str| {
+        search(
+            &config,
+            json!({"mode":"exact","session_id":session,"sources":["cc"],"roles":["user"],"query":q,"group_by_session":false}),
+        )
+    };
+    index_all(&parsed, None, false).unwrap();
+    let (code, before) = query("oldclaim");
+    assert_eq!(code, 0, "{before}");
+    assert_eq!(before["results"].as_array().unwrap().len(), 1);
+    let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    std::fs::write(&path, format!("{}\n", line.replace("oldclaim", "newclaim"))).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    let (code, changed) = query("newclaim");
+    assert_eq!(code, 10, "{changed}");
+    assert_eq!(changed["results"].as_array().unwrap().len(), 1);
+    assert_eq!(detail_of(&changed, "cc")["exact"]["mode"], "scan_fallback");
+    assert!(query("oldclaim").1["results"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    index_all(&parsed, None, false).unwrap();
+    let (code, updated) = query("newclaim");
+    assert_eq!(code, 0, "{updated}");
+    assert_eq!(updated["results"].as_array().unwrap().len(), 1);
+}

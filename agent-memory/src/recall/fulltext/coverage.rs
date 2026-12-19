@@ -41,20 +41,46 @@ pub fn source_coverage_with_open(
     opened: &super::OpenedIndex,
     plan: Option<&EmbeddingPlan>,
 ) -> Option<Value> {
-    let meta = &opened.meta;
-    if meta.source_id != source.source_id || meta.source_root != source.root {
-        return None;
+    QueryCoverage::new(plan, false).with_open(source, opened)
+}
+
+/// Keep the source access policy with the embedding plan for both query
+/// paths and scan fallback. Index diagnostics retain their live checks.
+#[derive(Clone, Copy)]
+pub(crate) struct QueryCoverage<'a> {
+    plan: Option<&'a EmbeddingPlan>,
+    strict_snapshot: bool,
+}
+
+impl<'a> QueryCoverage<'a> {
+    pub(crate) fn new(plan: Option<&'a EmbeddingPlan>, strict_snapshot: bool) -> Self {
+        Self {
+            plan,
+            strict_snapshot,
+        }
     }
-    if meta.source_kind != source.kind.as_str() {
-        return None;
+
+    pub(crate) fn with_open(
+        self,
+        source: &SourceConfig,
+        opened: &super::OpenedIndex,
+    ) -> Option<Value> {
+        let meta = &opened.meta;
+        if meta.source_id != source.source_id || meta.source_root != source.root {
+            return None;
+        }
+        if meta.source_kind != source.kind.as_str() {
+            return None;
+        }
+        Some(coverage_block(
+            &opened.cache_root,
+            source,
+            &opened.conn,
+            meta,
+            self.plan,
+            self.strict_snapshot,
+        ))
     }
-    Some(coverage_block(
-        &opened.cache_root,
-        source,
-        &opened.conn,
-        meta,
-        plan,
-    ))
 }
 
 fn coverage_block(
@@ -63,6 +89,7 @@ fn coverage_block(
     conn: &Connection,
     meta: &IndexMeta,
     plan: Option<&EmbeddingPlan>,
+    strict_snapshot: bool,
 ) -> Value {
     let mut block = Map::new();
     if let Some(indexed_at) = rfc3339(meta.built_at_ms) {
@@ -103,7 +130,13 @@ fn coverage_block(
         );
         block.insert("archive_root".into(), json!(fallback.archive_root));
     }
-    let stale_since = stale_since(source, meta);
+    // A strict Device response may describe its configured index but must
+    // not list or stat the original notes, even on an empty result page.
+    let stale_since = if strict_snapshot && source.kind == SourceKind::Device {
+        None
+    } else {
+        stale_since(source, meta)
+    };
     if let Some(stale) = stale_since {
         if let Some(label) = rfc3339(stale) {
             block.insert("stale_since".into(), Value::String(label));
@@ -187,15 +220,23 @@ fn jsonl_stale_since(source: &SourceConfig, meta: &IndexMeta) -> Option<i64> {
         if watermark.files.contains_key(rel_path) {
             matched_recorded.insert(rel_path.as_str());
         }
-        let Some((size, mtime_ns)) = file_stamp(path) else {
+        let Some(stamp) = super::stamp::file_stamp_full(path) else {
             continue;
         };
         let changed = match watermark.files.get(rel_path) {
             None => true,
-            Some(entry) => size != entry.size || mtime_ns != entry.mtime_ns,
+            Some(entry) => {
+                entry.size != stamp.size
+                    || entry.mtime_ns != stamp.mtime_ns
+                    || super::build::identity_changed(
+                        &entry.file_identity,
+                        stamp.identity.as_deref(),
+                    )
+                    || super::build::change_time_moved(entry.change_time_ns, stamp.change_time_ns)
+            }
         };
         if changed {
-            newest = Some(newest.unwrap_or(0).max(ms_from_ns(mtime_ns)));
+            newest = Some(newest.unwrap_or(0).max(ms_from_ns(stamp.mtime_ns)));
         }
     }
     // A file that disappeared makes the index stale too, but it has no mtime:
@@ -219,17 +260,24 @@ fn dsh_stale_since(source: &SourceConfig, meta: &IndexMeta) -> Option<i64> {
         if watermark.files.contains_key(&session.rel_dir) {
             matched_recorded.insert(session.rel_dir.as_str());
         }
-        let Some((size, mtime_ns)) = file_stamp(&session.path) else {
+        let Some(stamp) = super::stamp::file_stamp_full(&session.path) else {
             continue;
         };
         let changed = match watermark.files.get(&session.rel_dir) {
             None => true,
             Some(entry) => {
-                entry.file != session.rel_path || entry.size != size || entry.mtime_ns != mtime_ns
+                entry.file != session.rel_path
+                    || entry.size != stamp.size
+                    || entry.mtime_ns != stamp.mtime_ns
+                    || super::build::identity_changed(
+                        &entry.file_identity,
+                        stamp.identity.as_deref(),
+                    )
+                    || super::build::change_time_moved(entry.change_time_ns, stamp.change_time_ns)
             }
         };
         if changed {
-            newest = Some(newest.unwrap_or(0).max(ms_from_ns(mtime_ns)));
+            newest = Some(newest.unwrap_or(0).max(ms_from_ns(stamp.mtime_ns)));
         }
     }
     let deleted = matched_recorded.len() < watermark.files.len();
@@ -264,7 +312,7 @@ fn files_stale_since(source: &SourceConfig, meta: &IndexMeta) -> Option<i64> {
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        if name.starts_with('.') || !super::build::device_pattern().is_match(&name) {
+        if crate::recall::providers::device::admitted_note_date(&name).is_none() {
             continue;
         }
         if watermark.files.contains_key(&name) {

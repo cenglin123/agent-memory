@@ -253,6 +253,91 @@ fn hybrid_request(query: &str) -> Value {
     json!({"query": query, "mode": "hybrid", "sources": ["oc"], "limit": 20})
 }
 
+#[test]
+fn mapped_pointer_filters_siblings_before_branch_windows_and_fusion() {
+    use agent_memory::recall::pointer::{run, PointerRequest};
+
+    let env = support::TestEnv::new();
+    let oc = opencode(&env, "oc");
+    let local = env.root("local");
+    let body = "incremental pagination boundary";
+    let title = "deterministic checkpoint protocol";
+    let db = rusqlite::Connection::open(&oc.db).unwrap();
+    // More than either branch can retain. The approved row is older and
+    // sorts last on equal vector similarities and equal lexical scores.
+    db.execute(
+        "WITH RECURSIVE n(i) AS (
+            SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i < ?1
+         )
+         INSERT INTO session_v2(id, title, directory, time_created, time_updated)
+         SELECT 'aaa-' || i, ?2, '/remote/sibling', 1000, 9000+i FROM n",
+        rusqlite::params![HYBRID_BRANCH_WINDOW as i64, title],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_v2(id, title, directory, time_created, time_updated)
+         VALUES ('zzz-approved', ?1, '/remote/approved', 1000, 2000)",
+        [title],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_message(id, session_id, seq, type, time_created, time_updated, data)
+         SELECT 'm-' || id, id, 1, 'user', time_updated, time_updated, ?1 FROM session_v2",
+        [json!({"text":body}).to_string()],
+    )
+    .unwrap();
+
+    let mut raw = v2_config(
+        vec![source("oc", "opencode", &oc.root)],
+        vec!["oc"],
+        Some(&env.root(CACHE)),
+        Some(embedding(32, "fake-hash-v1")),
+    );
+    raw["version"] = json!(3);
+    raw["automatic_recall"] = json!({"sources":[{
+        "source_id":"oc", "kind":"opencode", "root":oc.root, "scope":"mapped",
+        "projects":[{"remote_root":"/remote/approved", "local_root":local}]
+    }]});
+    let path = env.write_json("mapped.json", &raw);
+    let config = load_config(&path).unwrap();
+    let pointer = |query| {
+        run(
+            &config,
+            &PointerRequest::parse(&json!({
+                "query":query, "cwd":local
+            }))
+            .unwrap(),
+        )
+    };
+    assert_eq!(pointer(body).candidates, 0);
+    index_all(&config, None, false).unwrap();
+    for query in [body, title] {
+        let manual = search_request(&path, hybrid_request(query));
+        let ids = sessions(&manual);
+        assert!(ids.len() >= 6, "{manual}");
+        assert!(ids[..6].iter().all(|id| id.starts_with("aaa-")));
+        let response = pointer(query);
+        assert_eq!(response.candidates, 1, "{response:?}");
+        assert_eq!(
+            response.pointer.as_ref().unwrap().session_id,
+            "zzz-approved"
+        );
+    }
+    // A two-character title uses the narrow label scan. Its one candidate
+    // must still fail the calibrated trigram threshold.
+    let short = pointer("de");
+    assert_eq!(short.candidates, 1, "{short:?}");
+    assert_eq!(short.reason, "below_threshold");
+    // Moving the approved session invalidates its old index eligibility.
+    db.execute(
+        "UPDATE session_v2 SET directory = '/remote/sibling' WHERE id = 'zzz-approved'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(pointer(body).candidates, 0);
+    assert_eq!(pointer(title).candidates, 0);
+}
+
 // ---------------------------------------------------------------------------
 // A. Vector cache
 // ---------------------------------------------------------------------------
@@ -1975,4 +2060,92 @@ fn the_lexical_window_sort_stays_within_the_release_budget() {
         elapsed < std::time::Duration::from_millis(500),
         "lexical window sort exceeded the release budget: {elapsed:?}"
     );
+}
+
+#[test]
+fn stale_session_verification_keeps_literal_and_user_scope() {
+    let env = support::TestEnv::new();
+    let (oc, path) = channels_fixture(&env);
+    let config = load_config(&path).unwrap();
+    add_text(
+        &oc.db,
+        "old",
+        "s-both",
+        10,
+        1_700_000_010_000,
+        "user",
+        "批准印刷",
+    );
+    index_all(&config, None, false).unwrap();
+    let query = json!({"query":"撤销印刷", "mode":"exact", "sources":["oc"], "session_id":"s-both", "roles":["user"]});
+    assert!(search_request(&path, query.clone())["results"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    add_text(
+        &oc.db,
+        "new",
+        "s-both",
+        11,
+        1_700_000_011_000,
+        "user",
+        "撤销印刷",
+    );
+    add_text(
+        &oc.db,
+        "other",
+        "s-sem",
+        12,
+        1_700_000_012_000,
+        "user",
+        "撤销印刷其他",
+    );
+    add_text(
+        &oc.db,
+        "guess",
+        "s-both",
+        13,
+        1_700_000_013_000,
+        "assistant",
+        "撤销印刷建议",
+    );
+    let result = search_request(&path, query.clone());
+    assert_eq!(
+        detail_of(&result, "oc")["exact"]["reason"],
+        "INDEX_STALE",
+        "{result}"
+    );
+    assert_eq!(result["results"].as_array().unwrap().len(), 1, "{result}");
+    assert_eq!(result["results"][0]["snippet"], "撤销印刷");
+    index_all(&config, None, false).unwrap();
+    let fresh = search_request(&path, query);
+    assert_eq!(detail_of(&fresh, "oc")["exact"]["mode"], "index");
+    assert_eq!(fresh["results"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn stale_session_title_only_hit_keeps_the_index_channel() {
+    let env = support::TestEnv::new();
+    let (oc, path) = channels_fixture(&env);
+    let config = load_config(&path).unwrap();
+    index_all(&config, None, false).unwrap();
+    let query = json!({"query":"branches","mode":"exact","sources":["oc"],"session_id":"s-both","roles":["user"]});
+    let before = search_request(&path, query.clone());
+    assert_eq!(
+        detail_of(&before, "oc")["exact"]["title_hits"],
+        1,
+        "{before}"
+    );
+    add_text(
+        &oc.db,
+        "later",
+        "s-sem",
+        15,
+        1_700_000_015_000,
+        "user",
+        "unrelated",
+    );
+    let after = search_request(&path, query);
+    assert!(detail_of(&after, "oc")["coverage"]["stale_since"].is_string());
+    assert_eq!(after["results"], before["results"]);
 }

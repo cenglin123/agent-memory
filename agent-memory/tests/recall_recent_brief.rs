@@ -478,6 +478,11 @@ fn project_key_unifies_repo_root_subdir_and_worktree() {
     let wt = tmp.path().join("wt");
     std::fs::create_dir_all(&wt).unwrap();
     std::fs::write(
+        git_dir.join("worktrees/x/gitdir"),
+        format!("{}\n", wt.join(".git").display()),
+    )
+    .unwrap();
+    std::fs::write(
         wt.join(".git"),
         format!(
             "gitdir: {}\n",
@@ -488,7 +493,13 @@ fn project_key_unifies_repo_root_subdir_and_worktree() {
     // Worktree with a relative gitdir pointer.
     let wt_rel = tmp.path().join("wt-rel");
     std::fs::create_dir_all(&wt_rel).unwrap();
-    std::fs::write(wt_rel.join(".git"), "gitdir: ../main/.git/worktrees/x\n").unwrap();
+    std::fs::create_dir_all(git_dir.join("worktrees/y")).unwrap();
+    std::fs::write(
+        git_dir.join("worktrees/y/gitdir"),
+        "../../../../wt-rel/.git\n",
+    )
+    .unwrap();
+    std::fs::write(wt_rel.join(".git"), "gitdir: ../main/.git/worktrees/y\n").unwrap();
 
     let expected = project_key(&main);
     assert_eq!(project_key(&deep), expected, "subdirectory joins the repo");
@@ -498,6 +509,124 @@ fn project_key_unifies_repo_root_subdir_and_worktree() {
         expected,
         "relative worktree pointer joins the main repo"
     );
+    assert_eq!(project_key(&wt_rel.join("sub")), expected);
+    assert_eq!(project_display(&wt_rel).as_deref(), Some("main"));
+}
+
+#[test]
+fn project_key_requires_a_matching_worktree_registration() {
+    let tmp = support::stable_tempdir();
+    let main = tmp.path().join("main");
+    let git = main.join(".git");
+    let entry = git.join("worktrees/x");
+    std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
+    std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    let wt = tmp.path().join("wt");
+    std::fs::create_dir_all(&wt).unwrap();
+    let marker = wt.join(".git");
+    let check_local = |target: &Path| {
+        std::fs::write(&marker, format!("gitdir: {}\n", target.display())).unwrap();
+        assert_ne!(project_key(&wt), project_key(&main), "{}", target.display());
+        assert_eq!(project_key(&wt.join("sub")), project_key(&wt));
+        assert_eq!(project_display(&wt).as_deref(), Some("wt"));
+    };
+    check_local(&entry); // no registration
+    std::fs::create_dir_all(&entry).unwrap();
+    check_local(&entry); // empty registration
+    let owner = tmp.path().join("owner");
+    std::fs::create_dir_all(&owner).unwrap();
+    std::fs::write(owner.join(".git"), format!("gitdir: {}\n", entry.display())).unwrap();
+    let backlink = entry.join("gitdir");
+    std::fs::write(&backlink, format!("{}\n", owner.join(".git").display())).unwrap();
+    assert_eq!(project_key(&owner), project_key(&main));
+    check_local(&entry); // registration belongs to another checkout
+
+    let nested = entry.join("extra");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(nested.join("gitdir"), marker.to_str().unwrap()).unwrap();
+    check_local(&nested);
+    std::fs::write(&backlink, format!("{}\nextra\n", marker.display())).unwrap();
+    check_local(&entry);
+    std::fs::write(&backlink, marker.to_str().unwrap()).unwrap();
+    assert_eq!(project_key(&wt), project_key(&main));
+    std::fs::write(&marker, format!("gitdir: {}/\n", entry.display())).unwrap();
+    assert_eq!(project_key(&wt), project_key(&main));
+    std::fs::write(&backlink, format!("{}/missing/../.git\n", wt.display())).unwrap();
+    check_local(&entry);
+    std::fs::write(&backlink, marker.to_str().unwrap()).unwrap();
+    check_local(&main.join("missing/../.git/worktrees/x"));
+    check_local(&entry.join("."));
+    check_local(&entry.join(".."));
+    std::fs::remove_file(git.join("HEAD")).unwrap();
+    check_local(&entry);
+}
+
+#[cfg(unix)]
+#[test]
+fn project_key_checks_the_real_main_behind_a_relative_worktree_pointer() {
+    let tmp = support::stable_tempdir();
+    let wt = tmp.path().join("checkout");
+    let real = tmp.path().join(r"real/Main\Repo");
+    let other = tmp.path().join(r"Main\Repo");
+    for root in [&real, &other] {
+        std::fs::create_dir_all(root.join(".git/worktrees/x")).unwrap();
+        std::fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    }
+    std::fs::create_dir_all(&wt).unwrap();
+    let marker = wt.join(".git");
+    std::fs::write(
+        real.join(".git/worktrees/x/gitdir"),
+        marker.to_str().unwrap(),
+    )
+    .unwrap();
+    std::fs::write(&marker, r"gitdir: ../real/Main\Repo/.git/worktrees/x").unwrap();
+    assert_eq!(project_key(&wt.join("sub")), project_key(&real));
+    std::fs::create_dir_all(tmp.path().join("real/sub")).unwrap();
+    std::os::unix::fs::symlink("real/sub", tmp.path().join("link")).unwrap();
+    std::fs::write(&marker, r"gitdir: ../link/../Main\Repo/.git/worktrees/x").unwrap();
+    assert_ne!(project_key(&wt), project_key(&other));
+    assert_eq!(project_display(&wt).as_deref(), Some("checkout"));
+
+    // Even lstat follows a directory symlink when the operand ends in '/'.
+    std::os::unix::fs::symlink("x", real.join(".git/worktrees/alias")).unwrap();
+    std::fs::write(&marker, r"gitdir: ../real/Main\Repo/.git/worktrees/alias/").unwrap();
+    assert_eq!(project_display(&wt).as_deref(), Some("checkout"));
+    std::fs::write(&marker, r"gitdir: ../real/Main\Repo/.git/worktrees/x").unwrap();
+    std::fs::write(
+        real.join(".git/worktrees/x/gitdir"),
+        format!("{}/link/../checkout/.git", tmp.path().display()),
+    )
+    .unwrap();
+    assert_eq!(project_display(&wt).as_deref(), Some("checkout"));
+}
+
+#[test]
+fn project_key_preserves_posix_case_and_literal_backslashes() {
+    let tmp = support::stable_tempdir();
+    let main = tmp.path().join("Main");
+    std::fs::create_dir_all(main.join(".git")).unwrap();
+    std::fs::write(main.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let path = main.to_string_lossy().replace('\\', "/");
+    #[cfg(windows)]
+    let path = path[2..].to_string(); // Looks like a directory on the current drive.
+    let key = |s: &str| project_key(Path::new(s));
+    assert_eq!(key(&path), path);
+    assert_ne!(key(&path), key(&path.replace("/Main", "/main")));
+    assert_ne!(key(&path), key(&path.replace("/Main", r"\Main")));
+    assert_eq!(key(&format!("{path}/./../Main//")), path);
+    let literal = path.replace("/Main", r"/Part\Main");
+    assert_eq!(key(&literal), literal);
+    assert_eq!(
+        project_display(Path::new(&literal)).as_deref(),
+        Some(r"Part\Main")
+    );
+    #[cfg(windows)]
+    {
+        assert_eq!(key(&format!("{path}/sub")), format!("{path}/sub"));
+        assert_eq!(key(r"/\Part\Main"), r"/\Part\Main");
+    }
+    #[cfg(unix)]
+    assert_eq!(key(&format!("{path}/sub")), path);
 }
 
 #[test]
@@ -621,6 +750,9 @@ fn project_key_folds_separators_case_and_verbatim_prefix() {
 ",
     )
     .unwrap();
+    // A verbatim Windows path needs a Windows drive even on Unix.
+    #[cfg(not(windows))]
+    let dir = PathBuf::from("Q:/MixedCaseDir");
     let forward = dir.to_string_lossy().replace('\\', "/");
     let verbatim = format!(r"\\?\{}", dir.display());
     assert_eq!(project_key(Path::new(&forward)), project_key(&dir));
@@ -2184,4 +2316,205 @@ fn host_without_brief_is_a_usage_error_even_with_an_invalid_now() {
         .expect("run invalid now with host but no brief");
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn a_later_user_turn_supersedes_the_assistant_stop_in_the_same_session() {
+    let env = support::TestEnv::new();
+    let proj = project_dir(&env, "answered", "proj");
+    let fixture = build(
+        &env,
+        "answered",
+        &[
+            SessionSpec::new(MAIN, "2026-11-06T11:58:00Z", cwd_string(&proj)).user("MAIN"),
+            SessionSpec::new(A, "2026-11-06T11:50:00Z", cwd_string(&proj))
+                .title("格式")
+                .user("交接表格式")
+                .assistant("继续使用 CSV 吗？")
+                .user("停用旧格式，改用 XLSX。"),
+            SessionSpec::new(B, "2026-11-06T11:40:00Z", cwd_string(&proj))
+                .title("地点")
+                .user("会议地点")
+                .assistant("地点已定为二号室。")
+                .user_blocks(&["<system-reminder>noise</system-reminder>", "改在三号室。"])
+                .user("<system-reminder>noise</system-reminder>"),
+            SessionSpec::new(C, "2026-11-06T11:30:00Z", cwd_string(&proj))
+                .title("日期")
+                .user("周一")
+                .assistant("周一已安排。")
+                .user("改成周二")
+                .assistant("周二几点？")
+                .user("<system-reminder>noise</system-reminder>"),
+        ],
+    );
+    let text = stdout(&run_brief(
+        &fixture,
+        Some(payload(MAIN, Some(&cwd_string(&proj))).as_bytes()),
+        &[],
+    ));
+    for (id, latest) in [(A, "改用 XLSX"), (B, "改在三号室")] {
+        let card = block_for(&text, id).unwrap().join("\n");
+        assert!(card.contains(latest), "{text}");
+        assert!(
+            !card.contains("停在") && !card.contains("等待用户回答"),
+            "{text}"
+        );
+    }
+    let current = block_for(&text, C).unwrap().join("\n");
+    assert!(
+        current.contains("周二几点？") && current.contains("等待用户回答"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("CSV") && !text.contains("二号室") && !text.contains("周一"),
+        "{text}"
+    );
+}
+
+#[test]
+fn mixed_reminder_does_not_promote_a_suffix_or_revive_a_prior_decision() {
+    let env = support::TestEnv::new();
+    let proj = project_dir(&env, "mixed", "proj");
+    let mixed = " <system-reminder>HOST_NOISE</system-reminder>\nUNATTRIBUTED";
+    let fixture = build(
+        &env,
+        "mixed",
+        &[
+            SessionSpec::new(MAIN, "2026-11-06T11:58:00Z", cwd_string(&proj)).user("MAIN"),
+            SessionSpec::new(A, "2026-11-06T11:50:00Z", cwd_string(&proj))
+                .title("OLD_TITLE")
+                .user("OLD_REQUEST")
+                .assistant("OLD_STOP?")
+                .user(mixed),
+            SessionSpec::new(B, "2026-11-06T11:40:00Z", cwd_string(&proj))
+                .title("OLD_B")
+                .user("OLD_PLAN")
+                .assistant("OLD_REPLY")
+                .user_blocks(&["OLD_BLOCK", mixed, "NEW_BLOCK"]),
+            SessionSpec::new(C, "2026-11-06T11:30:00Z", cwd_string(&proj))
+                .title("KEEP_TITLE")
+                .user("KEEP_REQUEST")
+                .assistant("KEEP_QUESTION?")
+                .user("<system-reminder>x</system-reminder> <system-reminder>y</system-reminder>"),
+        ],
+    );
+    let text = stdout(&run_brief(
+        &fixture,
+        Some(payload(MAIN, Some(&cwd_string(&proj))).as_bytes()),
+        &[],
+    ));
+    for forbidden in ["OLD_", "HOST_NOISE", "UNATTRIBUTED"] {
+        assert!(!text.contains(forbidden), "{text}");
+    }
+    let a = block_for(&text, A).unwrap().join("\n");
+    assert!(
+        a.contains("来源不明") && !a.contains("等待用户回答"),
+        "{text}"
+    );
+    assert!(
+        block_for(&text, B)
+            .unwrap()
+            .join("\n")
+            .contains("NEW_BLOCK"),
+        "{text}"
+    );
+    let c = block_for(&text, C).unwrap().join("\n");
+    for expected in [
+        "KEEP_TITLE",
+        "KEEP_REQUEST",
+        "KEEP_QUESTION?",
+        "等待用户回答",
+    ] {
+        assert!(c.contains(expected), "{text}");
+    }
+}
+
+#[test]
+fn mixed_reminder_still_invalidates_the_title_after_six_later_turns() {
+    let env = support::TestEnv::new();
+    let proj = project_dir(&env, "fulltail", "proj");
+    let fixture = build(
+        &env,
+        "fulltail",
+        &[
+            SessionSpec::new(MAIN, "2026-11-06T11:58:00Z", cwd_string(&proj)).user("MAIN"),
+            SessionSpec::new(A, "2026-11-06T11:50:00Z", cwd_string(&proj))
+                .title("OLD_TITLE")
+                .user("<system-reminder>noise</system-reminder>UNKNOWN_SUFFIX")
+                .user("one")
+                .assistant("two")
+                .user("three")
+                .assistant("four")
+                .user("NEW_REQUEST")
+                .assistant("NEW_STOP?"),
+        ],
+    );
+    let text = stdout(&run_brief(
+        &fixture,
+        Some(payload(MAIN, Some(&cwd_string(&proj))).as_bytes()),
+        &[],
+    ));
+    for forbidden in ["OLD_TITLE", "UNKNOWN_SUFFIX"] {
+        assert!(!text.contains(forbidden), "{text}");
+    }
+    for expected in ["NEW_REQUEST", "NEW_STOP?", "等待用户回答", "来源不明"] {
+        assert!(text.contains(expected), "{text}");
+    }
+}
+
+#[test]
+fn mapped_brief_distinguishes_user_time_and_preserves_a_revision_behind_a_large_card() {
+    let env = support::TestEnv::new();
+    let local = project_dir(&env, "clocks", "local");
+    let remote = project_dir(&env, "clocks", "remote");
+    let long = "x".repeat(180);
+    let fixture = build(
+        &env,
+        "clocks",
+        &[
+            SessionSpec::new(A, "2026-11-06T11:50:00Z", cwd_string(&remote))
+                .title(&long)
+                .user(format!("CSV {}", "x".repeat(116)))
+                .assistant(format!("OLD_STOP {long}"))
+                .user("<task-notification>NOISE</task-notification>"),
+            SessionSpec::new(B, "2026-11-06T11:49:00Z", cwd_string(&remote))
+                .title("revision")
+                .user("XLSX"),
+        ],
+    );
+    let mut config: Value =
+        serde_json::from_slice(&std::fs::read(&fixture.config).unwrap()).unwrap();
+    config["version"] = json!(3);
+    config["domain"] = json!("default");
+    config["telemetry"] = json!({"enabled":false});
+    config["automatic_recall"] = json!({"sources":[{
+        "source_id":"cc","kind":"claude_code","root":config["sources"][0]["root"],
+        "scope":"mapped","projects":[{"remote_root":cwd_string(&remote),"local_root":cwd_string(&local)}]
+    }]});
+    std::fs::write(&fixture.config, config.to_string()).unwrap();
+    let text = stdout(&run_brief(
+        &fixture,
+        Some(payload(MAIN, Some(&cwd_string(&local))).as_bytes()),
+        &[],
+    ));
+    assert_output_within_budget(&text);
+    assert!(text.contains(A), "brief={text}");
+    let a = block_for(&text, A).expect("large card").join("\n");
+    let b = block_for(&text, B).expect("revision").join("\n");
+    assert!(
+        a.contains("11:50:00+00:00") && a.contains("发言时间：2026-11-06T11:48:00+00:00"),
+        "{text}"
+    );
+    assert!(
+        a.contains("CSV") && a.contains("已省略助手摘要") && !a.contains("OLD_STOP"),
+        "{text}"
+    );
+    assert!(
+        b.contains("发言时间：2026-11-06T11:49:00+00:00") && b.contains("XLSX"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("NOISE") && text.find(A) < text.find(B),
+        "{text}"
+    );
 }

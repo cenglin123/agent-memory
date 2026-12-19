@@ -160,7 +160,7 @@ fn v2_requires_domain_and_freezes_the_top_level_key_set() {
     }
 
     let mut unsupported = v2_config(&root);
-    unsupported["version"] = json!(3);
+    unsupported["version"] = json!(4);
     let error = RecallConfig::from_value(&unsupported).unwrap_err();
     assert_eq!(detail_reason(&error), "unsupported_version");
 }

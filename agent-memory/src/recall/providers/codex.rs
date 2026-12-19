@@ -19,10 +19,12 @@ use crate::providers::utils::{
 use crate::recall::budget::Budget;
 use crate::recall::config::SourceConfig;
 use crate::recall::contract::{codes, status, RANK_BASIS_LEXICAL_WINDOW, SCORE_KIND_NONE};
+use crate::recall::fulltext::build::{codex_channel, codex_marker_from_value};
+use crate::recall::fulltext::codex_session_kind;
 use crate::recall::hash::{root_sha256, sha256_hex, TextRange};
 use crate::recall::port::compact_json;
 use crate::recall::port::{read_line_bounded, BoundedLine, Health};
-use crate::recall::providers::{rank_hits, SourceHit, SourceOutcome};
+use crate::recall::providers::{rank_hits, ScanMeta, SourceHit, SourceOutcome};
 use crate::recall::refs::{Fingerprint, HitRef, Locator};
 use crate::recall::text::{fold_ascii, lexical_match, snippet};
 use serde_json::{json, Map, Value};
@@ -305,7 +307,6 @@ struct CodexSession {
     path: PathBuf,
     session_id: String,
     title: String,
-    last_active: i64,
 }
 
 pub(crate) fn codex_storage_dir(source: &SourceConfig, read_root: &Path) -> Option<PathBuf> {
@@ -461,7 +462,6 @@ pub fn search_at(
                     path,
                     session_id: meta.session_id,
                     title,
-                    last_active: meta.last_active_at.unwrap_or(0),
                 });
             }
             Ok(None) => {}
@@ -499,6 +499,7 @@ pub fn search_at(
         let mut reader = reader;
         let mut buffer: Vec<u8> = Vec::new();
         let mut index: u64 = 0;
+        let mut session_kind = codex_session_kind(None);
         // Decompressed offset inside this carrier: readback starts from byte 0,
         // so a record ending past the shared ceiling cannot produce a readable
         // ref.
@@ -581,9 +582,15 @@ pub fn search_at(
                     continue;
                 }
             };
+            if index == 0 {
+                let marker = codex_marker_from_value(&value);
+                session_kind =
+                    codex_session_kind(marker.as_ref().and_then(|m| m.source.as_deref()));
+            }
             match project_record(&value) {
                 RecordOutcome::Text(record) if !record.text.is_empty() => {
                     if let Some(found) = lexical_match(&fold_ascii(&record.text), terms) {
+                        let (kind, role) = codex_channel(&value);
                         let text_bytes = record.text.as_bytes();
                         let line_time = value
                             .get("timestamp")
@@ -625,15 +632,15 @@ pub fn search_at(
                             rank_basis: RANK_BASIS_LEXICAL_WINDOW,
                             distinct_terms: found.distinct_terms,
                             first_byte: found.first_byte,
-                            sort_time: if line_time != 0 {
-                                line_time
-                            } else {
-                                session.last_active
-                            },
+                            sort_time: line_time,
                             sort_id: format!("{}:{:020}", session.session_id, index),
                             related: Vec::new(),
                             exact: None,
-                            scan_meta: None,
+                            scan_meta: Some(ScanMeta {
+                                role,
+                                kind,
+                                session_kind,
+                            }),
                         });
                     }
                 }

@@ -34,7 +34,7 @@ use crate::recall::contract::{
 use crate::recall::hash::{root_sha256, sha256_hex, TextRange};
 use crate::recall::port::reader::rel_from_root;
 use crate::recall::port::Health;
-use crate::recall::providers::{rank_hits, SourceHit, SourceOutcome};
+use crate::recall::providers::{rank_hits, ScanMeta, SourceHit, SourceOutcome};
 use crate::recall::refs::{Fingerprint, HitRef, Locator};
 use crate::recall::text::{fold_ascii, lexical_match, snippet};
 use serde_json::{Map, Value};
@@ -148,6 +148,22 @@ fn is_dir_entry(entry: &std::fs::DirEntry) -> bool {
 /// Enumerate every `<root>/<project>/<session-dir>` and select its highest
 /// readable generation. Symlinks are never followed.
 pub fn inventory(root: &Path) -> Result<DshInventory, String> {
+    inventory_inner(root, None)
+}
+
+/// Only the mapped automatic projection needs to detect collisions with
+/// unsupported carriers. Such headers can veto an ID but never grant access.
+pub(in crate::recall) fn mapped_inventory(
+    root: &Path,
+    veto: &mut dyn FnMut(String),
+) -> Result<DshInventory, String> {
+    inventory_inner(root, Some(veto))
+}
+
+fn inventory_inner(
+    root: &Path,
+    mut veto: Option<&mut dyn FnMut(String)>,
+) -> Result<DshInventory, String> {
     let entries = std::fs::read_dir(root)
         .map_err(|error| format!("dsh root cannot be enumerated: {error}"))?;
     let mut projects: Vec<PathBuf> = Vec::new();
@@ -183,6 +199,7 @@ pub fn inventory(root: &Path) -> Result<DshInventory, String> {
             };
             let mut best: Option<(DshGeneration, String)> = None;
             let mut future: Option<u32> = None;
+            let mut unsupported_names = Vec::new();
             for file in files.flatten() {
                 let Ok(file_type) = file.file_type() else {
                     continue;
@@ -202,6 +219,9 @@ pub fn inventory(root: &Path) -> Result<DshInventory, String> {
                         }
                     }
                     Some(DshFilename::Unsupported(version)) => {
+                        if veto.is_some() {
+                            unsupported_names.push((version, name));
+                        }
                         future = Some(future.unwrap_or(0).max(version));
                     }
                     None => {}
@@ -210,7 +230,22 @@ pub fn inventory(root: &Path) -> Result<DshInventory, String> {
             let rel_dir = format!("{project_name}/{dir_name}");
             let supported_version = best.as_ref().map(|(g, _)| g.version()).unwrap_or(0);
             if let Some(version) = future {
-                if version > supported_version {
+                // Collision evidence is independent of normal generation
+                // selection. Include v0 alone and v1 tied with a legacy log.
+                if version >= supported_version {
+                    if let Some(reject) = veto.as_mut() {
+                        for (generation, name) in unsupported_names {
+                            if generation == version {
+                                if let Ok(header) =
+                                    read_header(&dir.join(&name), &format!("{rel_dir}/{name}"))
+                                {
+                                    reject(header.session_id);
+                                }
+                            }
+                        }
+                    }
+                }
+                if version > supported_version || (veto.is_some() && best.is_none()) {
                     unsupported.push(rel_dir);
                     continue;
                 }
@@ -730,7 +765,10 @@ pub struct DshHeader {
 }
 
 pub fn parse_header(line: &[u8]) -> Option<DshHeader> {
-    let value: Value = serde_json::from_slice(line).ok()?;
+    header_from_value(&serde_json::from_slice(line).ok()?)
+}
+
+fn header_from_value(value: &Value) -> Option<DshHeader> {
     if value.get("type").and_then(Value::as_str) != Some("session") {
         return None;
     }
@@ -796,26 +834,40 @@ fn is_conversation_event(value: &Value) -> bool {
 /// or decompresses the whole session: a compressed carrier contributes only its
 /// first frame, decoded until the first newline or the header size bound.
 pub fn read_header(path: &Path, rel_path: &str) -> Result<DshHeader, String> {
+    read_header_with_rank_hint(path, rel_path, |_| false).map(|(header, _)| header)
+}
+
+pub(crate) fn read_header_with_rank_hint(
+    path: &Path,
+    rel_path: &str,
+    allow_event: impl FnOnce(&DshHeader) -> bool,
+) -> Result<(DshHeader, Option<i64>), String> {
     let compressed = path
         .file_name()
         .and_then(|name| name.to_str())
         .map(|name| name.ends_with(".zstd"))
         .unwrap_or(false);
-    let mut buffer: Vec<u8> = Vec::new();
     if compressed {
-        let frame = read_first_frame(path, rel_path)?;
-        let mut decoder = zstd::stream::Decoder::new(frame.as_slice())
+        let (bytes, end) = read_first_frame(path, rel_path)?;
+        let (frame, extra) = bytes.split_at(end);
+        let decoder = zstd::stream::Decoder::new(frame)
             .map_err(|_| format!("{rel_path}: header frame is unreadable"))?;
-        read_header_bytes(&mut decoder, &mut buffer)
-            .map_err(|error| format!("{rel_path}: header frame is unreadable: {error}"))?;
+        parse_ranked_header(decoder, rel_path, allow_event, extra)
     } else {
         let file = std::fs::File::open(path).map_err(|error| format!("{rel_path}: {error}"))?;
-        let mut limited = file.take(HEADER_DECODE_LIMIT_BYTES as u64);
-        limited
-            .read_to_end(&mut buffer)
-            .map_err(|error| format!("{rel_path}: {error}"))?;
+        parse_ranked_header(file, rel_path, allow_event, &[])
     }
-    buffer.truncate(HEADER_DECODE_LIMIT_BYTES);
+}
+
+fn parse_ranked_header(
+    mut source: impl Read,
+    rel_path: &str,
+    allow_event: impl FnOnce(&DshHeader) -> bool,
+    compressed_remainder: &[u8],
+) -> Result<(DshHeader, Option<i64>), String> {
+    let mut buffer = Vec::new();
+    let mut reader = read_header_bytes(&mut source, &mut buffer)
+        .map_err(|error| format!("{rel_path}: {error}"))?;
     let end = buffer
         .iter()
         .position(|byte| *byte == b'\n')
@@ -824,30 +876,80 @@ pub fn read_header(path: &Path, rel_path: &str) -> Result<DshHeader, String> {
     while line.last() == Some(&b'\r') {
         line = &line[..line.len() - 1];
     }
-    parse_header(line).ok_or_else(|| format!("{rel_path}: header line is not a session header"))
+    let invalid = || format!("{rel_path}: header line is not a session header");
+    let value: Value = serde_json::from_slice(line).map_err(|_| invalid())?;
+    let header = header_from_value(&value).ok_or_else(invalid)?;
+    let created_ms = value
+        .get("createdAt")
+        .and_then(Value::as_str)
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|time| time.timestamp_millis());
+    // A copied file can lack creation metadata and have an old mtime.
+    // Only the approved ranking path may inspect an adjacent event.
+    let hint = if value.get("createdAt").is_none()
+        && header.version <= DSH_MAX_GENERATION
+        && allow_event(&header)
+    {
+        if !compressed_remainder.is_empty() && reader.buffer().is_empty()
+            && reader.get_ref().limit() > 0
+            // The decoder sees only the in-memory first frame. Do not skip a
+            // byte of a preceding event or mistake a capped read for EOF.
+            && matches!(reader.get_mut().read(&mut [0]), Ok(0))
+        {
+            adjacent_frame_time(compressed_remainder, reader.get_ref().limit() as usize)
+        } else {
+            buffered_conversation_time(reader.buffer())
+        }
+    } else {
+        created_ms
+    };
+    Ok((header, hint))
+}
+
+// Independent best-effort hint. A missing or corrupt second frame never
+// invalidates a readable session identity, including a duplicate veto.
+fn adjacent_frame_time(extra: &[u8], remaining: usize) -> Option<i64> {
+    const CAP: usize = 8 * 1024;
+    let input = &extra[..extra.len().min(CAP)];
+    let size = zstd::zstd_safe::find_frame_compressed_size(input).ok()?;
+    let frame = input.get(..size)?;
+    let mut out = [0u8; CAP];
+    let n = zstd::bulk::decompress_to_buffer(frame, &mut out[..remaining.min(CAP)]).ok()?;
+    buffered_conversation_time(&out[..n])
+}
+
+fn buffered_conversation_time(bytes: &[u8]) -> Option<i64> {
+    #[derive(serde::Deserialize)]
+    struct Stamp<'a> {
+        #[serde(rename = "type")]
+        kind: &'a str,
+        time: i64,
+        seq: u64,
+    }
+    let end = bytes.iter().position(|&b| b == b'\n')?;
+    let stamp: Stamp<'_> = serde_json::from_slice(&bytes[..end]).ok()?;
+    (stamp.seq > 0 && stamp.time > 0 && matches!(stamp.kind, "user/message" | "assistant/message"))
+        .then_some(stamp.time)
 }
 
 /// Read bytes until the first newline or the header bound, whichever comes
 /// first. The decoder is dropped right after, so a high-ratio first frame can
 /// never be materialized in full.
-fn read_header_bytes(reader: &mut impl Read, buffer: &mut Vec<u8>) -> std::io::Result<()> {
-    let mut chunk = [0u8; 8192];
-    while buffer.len() < HEADER_DECODE_LIMIT_BYTES {
-        let read = reader.read(&mut chunk)?;
-        if read == 0 {
-            break;
-        }
-        buffer.extend_from_slice(&chunk[..read]);
-        if buffer.contains(&b'\n') {
-            break;
-        }
-    }
-    Ok(())
+fn read_header_bytes<'a, R: Read>(
+    reader: &'a mut R,
+    buffer: &mut Vec<u8>,
+) -> std::io::Result<std::io::BufReader<std::io::Take<&'a mut R>>> {
+    use std::io::{BufRead, BufReader};
+    // Place the cap below buffering so a short or missing line cannot
+    // cause reads past the bound, even with fragmented input.
+    let mut buffered = BufReader::new(reader.take(HEADER_DECODE_LIMIT_BYTES as u64));
+    buffered.read_until(b'\n', buffer)?;
+    Ok(buffered)
 }
 
-/// The first complete Zstandard frame of a carrier, read from disk without
-/// touching the rest of the file (a large or sparse tail costs nothing).
-fn read_first_frame(path: &Path, rel_path: &str) -> Result<Vec<u8>, String> {
+/// Return the bytes fetched to locate the first frame and its exact end.
+/// Never issue a read to obtain bytes beyond that frame for ranking.
+fn read_first_frame(path: &Path, rel_path: &str) -> Result<(Vec<u8>, usize), String> {
     let mut file = std::fs::File::open(path).map_err(|error| format!("{rel_path}: {error}"))?;
     let mut buffer: Vec<u8> = Vec::new();
     let mut chunk = vec![0u8; 64 * 1024];
@@ -866,8 +968,7 @@ fn read_first_frame(path: &Path, rel_path: &str) -> Result<Vec<u8>, String> {
                         file.read_exact(&mut buffer[start..])
                             .map_err(|error| format!("{rel_path}: {error}"))?;
                     }
-                    buffer.truncate(size);
-                    return Ok(buffer);
+                    return Ok((buffer, size));
                 }
             }
         }
@@ -1198,6 +1299,7 @@ enum StopReason {
 
 #[derive(Debug)]
 struct PendingHit {
+    scan_meta: ScanMeta,
     line_index: u64,
     event_seq: Option<u64>,
     pointer: String,
@@ -1303,6 +1405,11 @@ pub fn search_at(
                         }
                         if lexical_match(&fold_ascii(&unit.text), terms).is_some() {
                             pending.push(PendingHit {
+                                scan_meta: ScanMeta {
+                                    role: unit.role,
+                                    kind: unit.kind,
+                                    session_kind: meta.session_kind,
+                                },
                                 line_index: line.index,
                                 event_seq: seq,
                                 pointer: unit.pointer,
@@ -1365,15 +1472,12 @@ pub fn search_at(
                 rank_basis: crate::recall::contract::RANK_BASIS_LEXICAL_WINDOW,
                 distinct_terms: found.distinct_terms,
                 first_byte: found.first_byte,
-                sort_time: if hit.time != 0 {
-                    hit.time
-                } else {
-                    hit.line_index as i64
-                },
+                // Only event times can prove time filters. Keep line order in sort_id.
+                sort_time: hit.time,
                 sort_id: format!("{}:{:020}", session_id, hit.line_index),
                 related: Vec::new(),
                 exact: None,
-                scan_meta: None,
+                scan_meta: Some(hit.scan_meta),
             });
         }
     }
@@ -1507,6 +1611,105 @@ pub fn ensure_inside_root(source: &SourceConfig, read_root: &Path, carrier: &Pat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_scan_stops_at_first_line_and_never_reads_past_cap() {
+        let mut bytes = vec![b'x'; HEADER_DECODE_LIMIT_BYTES + 1];
+        bytes[15] = b'\n';
+        let mut source = std::io::Cursor::new(&bytes);
+        let mut buf = Vec::new();
+        read_header_bytes(&mut source, &mut buf).unwrap();
+        assert_eq!(buf, bytes[..16]);
+        assert!(source.position() < HEADER_DECODE_LIMIT_BYTES as u64);
+
+        bytes[15] = b'x';
+        bytes[HEADER_DECODE_LIMIT_BYTES] = b'\n';
+        let mut source = std::io::Cursor::new(&bytes);
+        buf.clear();
+        read_header_bytes(&mut source, &mut buf).unwrap();
+        assert_eq!(source.position(), HEADER_DECODE_LIMIT_BYTES as u64);
+        assert!(!buf.contains(&b'\n'));
+    }
+
+    #[test]
+    fn rank_hint_uses_only_the_already_buffered_first_event() {
+        let header = "{\"type\":\"session\",\"id\":\"a\",\"version\":4,\"cwd\":\"/ok\"}\n";
+        let event =
+            "{\"type\":\"user/message\",\"time\":123,\"seq\":1,\"data\":{\"content\":\"test\"}}\n";
+        let data = format!("{header}{event}");
+        let mut cursor = std::io::Cursor::new(&data);
+        let hint = parse_ranked_header(&mut cursor, "fixture", |_| true, &[])
+            .unwrap()
+            .1;
+        assert_eq!(hint, Some(123));
+        assert_eq!(
+            parse_ranked_header(data.as_bytes(), "fixture", |_| false, &[])
+                .unwrap()
+                .1,
+            None
+        );
+        let fragmented = std::io::Cursor::new(header.as_bytes()).chain(event.as_bytes());
+        assert_eq!(
+            parse_ranked_header(fragmented, "fixture", |_| true, &[])
+                .unwrap()
+                .1,
+            None
+        );
+        for invalid in [
+            event.trim_end().to_owned(),
+            event.replace("user/message", "session/title"),
+            event.replace("123", "-1"),
+            event.replace("123", "123,\"time\":456"),
+            format!("bad\n{event}"),
+            event.replace("\"seq\":1", "\"seq\":null"),
+        ] {
+            assert_eq!(buffered_conversation_time(invalid.as_bytes()), None);
+        }
+        let same = write_frames(&[data.as_bytes()]);
+        let separate = write_frames(&[header.as_bytes(), event.as_bytes()]);
+        for (file, want) in [(same, Some(123)), (separate, Some(123))] {
+            assert_eq!(
+                read_header_with_rank_hint(file.path(), "fixture", |_| true)
+                    .unwrap()
+                    .1,
+                want
+            );
+        }
+    }
+
+    #[test]
+    fn adjacent_frame_hint_preserves_header_and_never_skips_a_record() {
+        let header = b"{\"type\":\"session\",\"id\":\"a\",\"version\":4,\"cwd\":\"/ok\"}\n";
+        let event = b"{\"type\":\"user/message\",\"time\":123,\"seq\":1}\n";
+        let frame = zstd::stream::encode_all(&event[..], 0).unwrap();
+        assert_eq!(adjacent_frame_time(&frame, event.len()), Some(123));
+        assert_eq!(adjacent_frame_time(&frame, event.len() - 1), None);
+        assert_eq!(adjacent_frame_time(&frame[..frame.len() - 1], 8192), None);
+        assert_eq!(adjacent_frame_time(b"not a frame", 8192), None);
+        let mut big = event.to_vec();
+        big.resize(16384, b'x');
+        let zipped = zstd::stream::encode_all(&big[..], 0).unwrap();
+        assert_eq!(adjacent_frame_time(&zipped, usize::MAX), None);
+        let header_with_prefix = [&header[..], b"partial"].concat();
+        let first_title = b"{\"type\":\"session/title\",\"time\":321,\"seq\":1}\n";
+        for file in [
+            write_frames(&[header, first_title, event]),
+            write_frames(&[&header_with_prefix, event]),
+            write_frames(&[header, &big, event]),
+        ] {
+            let (h, time) = read_header_with_rank_hint(file.path(), "fixture", |_| true).unwrap();
+            assert_eq!(h.session_id, "a");
+            assert_eq!(time, None);
+        }
+        let file = write_frames(&[header, event]);
+        assert_eq!(
+            read_header_with_rank_hint(file.path(), "fixture", |_| false)
+                .unwrap()
+                .1,
+            None
+        );
+        assert_eq!(read_header(file.path(), "fixture").unwrap().session_id, "a");
+    }
 
     fn write_frames(frames: &[&[u8]]) -> tempfile::NamedTempFile {
         use std::io::Write as _;

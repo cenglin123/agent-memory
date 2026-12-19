@@ -12,7 +12,9 @@ use crate::recall::contract::{
     SEARCH_REQUEST_KEY_ROLES, SEARCH_REQUEST_KEY_SESSION_KINDS, SEARCH_REQUEST_KEY_SINCE,
     SEARCH_REQUEST_KEY_UNTIL, SHORT_TERMS_FALLBACK,
 };
+use crate::recall::fulltext::coverage::QueryCoverage;
 use crate::recall::fulltext::hybrid::HybridFilters;
+use crate::recall::fulltext::query::SessionScope;
 use crate::recall::fulltext::{self, query::ExactFilters, Order};
 use crate::recall::host_instr;
 use crate::recall::memfiles;
@@ -655,6 +657,26 @@ pub fn memory_search_with_path_and_request(
     config_path: Option<&Path>,
     raw_request: Option<&Value>,
 ) -> SearchResponse {
+    search_inner(config, request, options, config_path, raw_request, false)
+}
+
+/// Only called with the cwd-specific projection returned by automatic_config.
+/// This is an internal entry point, never a caller-controlled request flag.
+pub(crate) fn automatic_pointer_search(
+    config: &RecallConfig,
+    request: &SearchRequest,
+) -> SearchResponse {
+    search_inner(config, request, &SearchOptions::default(), None, None, true)
+}
+
+fn search_inner(
+    config: &RecallConfig,
+    request: &SearchRequest,
+    options: &SearchOptions,
+    config_path: Option<&Path>,
+    raw_request: Option<&Value>,
+    automatic: bool,
+) -> SearchResponse {
     let terms = tokenize(&request.query);
     if terms.is_empty() {
         return SearchResponse::request_failure(&RecallError::invalid(
@@ -687,7 +709,7 @@ pub fn memory_search_with_path_and_request(
     // (capped at 4 workers) so fan-out never overwhelms KB reader slots
     // (`FIN-F08`), while `map_ordered` keeps outcomes in request order.
     let terms: &[String] = &terms;
-    let mut outcomes: Vec<SourceOutcome> =
+    let (mut outcomes, device_pages): (Vec<_>, Vec<_>) =
         crate::parallel::map_ordered(&requested, 4, |_index, source_id| {
             match config.source(source_id) {
                 Some(source) if source.enabled => run_source(
@@ -700,10 +722,13 @@ pub fn memory_search_with_path_and_request(
                     embedding.as_ref(),
                     &semantic_query,
                     config_path,
+                    automatic,
                 ),
-                _ => SourceOutcome::unconfigured(source_id),
+                _ => (SourceOutcome::unconfigured(source_id), None),
             }
-        });
+        })
+        .into_iter()
+        .unzip();
     let configured_sources = config.enabled_sources();
     // A retry that keeps only the ids this configuration actually enables.
     let mut corrected_sources: Vec<String> = match &request.sources {
@@ -836,6 +861,20 @@ pub fn memory_search_with_path_and_request(
         .copied()
         .collect();
 
+    // Only returned indexed notes need a status check. Scans already used
+    // the same bytes for presentation and retrieval inside their read root.
+    for (index, pending) in device_pages.into_iter().enumerate() {
+        if let Some(pending) = pending {
+            let ranks: Vec<_> = page
+                .iter()
+                .filter_map(|&(i, rank)| (i == index).then_some(rank))
+                .collect();
+            if let Some(source) = config.source(&requested[index]) {
+                pending.finish(source, &mut outcomes[index], &ranks);
+            }
+        }
+    }
+
     let results: Vec<SearchResult> = {
         // A snippet, title or related label is shown to the caller; mask every
         // one of them, for the index path and every scan/fallback path alike.
@@ -942,6 +981,20 @@ pub fn memory_search_with_path_and_request(
     }
 }
 
+fn empty_pointer_source(source: &SourceConfig) -> SourceOutcome {
+    SourceOutcome {
+        source_id: source.source_id.clone(),
+        status: status::EMPTY,
+        code: None,
+        detail: None,
+        hits: Vec::new(),
+        warnings: Vec::new(),
+        error_message: None,
+        side_effects: Vec::new(),
+        violations: Vec::new(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_source(
     config: &RecallConfig,
@@ -953,11 +1006,13 @@ fn run_source(
     embedding: Option<&crate::recall::semantic::EmbeddingPlan>,
     semantic_query: &crate::recall::semantic::SemanticQuery,
     config_path: Option<&Path>,
-) -> SourceOutcome {
+    automatic: bool,
+) -> (SourceOutcome, Option<device::IndexedPage>) {
     // Search providers build display snippets from full source text; the
     // active redactor lets `text::snippet` check the chosen window against the
     // credential spans of that full text.
     let _redaction = crate::recall::fulltext::redact::activate_for_thread(config);
+    let started = std::time::Instant::now();
     let mut outcome = run_source_inner(
         config,
         source,
@@ -968,11 +1023,23 @@ fn run_source(
         embedding,
         semantic_query,
         config_path,
+        automatic,
     );
-    if source.kind == SourceKind::Device {
-        crate::recall::providers::device::enrich(source, &mut outcome);
-    }
-    outcome
+    let pending = (source.kind == SourceKind::Device
+        && outcome
+            .hits
+            .first()
+            .is_some_and(|hit| hit.scan_meta.is_none()))
+    .then(|| {
+        device::IndexedPage::prepare(
+            source,
+            &mut outcome,
+            &request.budget,
+            started,
+            options.strict_snapshot,
+        )
+    });
+    (outcome, pending)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -986,6 +1053,7 @@ fn run_source_inner(
     embedding: Option<&crate::recall::semantic::EmbeddingPlan>,
     semantic_query: &crate::recall::semantic::SemanticQuery,
     config_path: Option<&Path>,
+    automatic: bool,
 ) -> SourceOutcome {
     if options.strict_snapshot && source.kind == SourceKind::Memfiles {
         // Readback refuses a memfiles snapshot (the root can be a shared config
@@ -1078,6 +1146,10 @@ fn run_source_inner(
         &opened,
         Some(Ok(index)) if index.state == fulltext::IndexState::Ready
     );
+    if automatic && (request.mode != SearchMode::Hybrid || !index_ready) {
+        return empty_pointer_source(source);
+    }
+    let coverage = QueryCoverage::new(embedding, options.strict_snapshot);
     let resolution = effective_mode(source, request, index_ready);
     let mode = resolution.mode;
     let mut hermes_health: Option<Value> = None;
@@ -1121,6 +1193,7 @@ fn run_source_inner(
             title_sessions_clipped: false,
             title_scan_clipped: false,
         });
+    let mut verification_term = None;
     if mode == SearchMode::Exact
         && source.kind.is_indexable()
         && !resolution.index_required
@@ -1136,12 +1209,12 @@ fn run_source_inner(
             order: request.order,
             group_by_session: request.group_by_session,
         };
-        match fulltext::query::search(
+        match fulltext::query::search_with_coverage(
             source,
             opened
                 .as_ref()
                 .expect("an indexable source always has an opened handle"),
-            embedding,
+            coverage,
             &request.query,
             &filters,
             request.limit,
@@ -1150,11 +1223,53 @@ fn run_source_inner(
         ) {
             fulltext::query::ExactSearch::Hits(outcome) => {
                 let mut outcome = *outcome;
-                attach_carrier_health(&mut outcome, hermes_health.as_ref());
-                return match &host_instr_live {
-                    Some(resolution) => attach_host_instr_detail(outcome, resolution),
-                    None => outcome,
-                };
+                // A scoped verification must not certify an obsolete session.
+                // Only retry the literal user-body case supported by live scans.
+                if !automatic
+                    && matches!(outcome.status, status::OK | status::EMPTY)
+                    && request.mode == SearchMode::Exact
+                    && request.session_id.is_some()
+                    && !request.group_by_session
+                    && request.order == Order::Newest
+                    && request
+                        .roles
+                        .as_deref()
+                        .is_some_and(|roles| roles == ["user"])
+                    && request.kinds.is_none()
+                    && request.session_kinds.is_none()
+                    && request.since_ms.is_none()
+                    && request.until_ms.is_none()
+                    && request.query.chars().all(char::is_alphanumeric)
+                    // A live body scan cannot replace the title channel.
+                    && outcome.detail.as_ref().is_some_and(|v| v.pointer("/exact/title_sessions_scanned").is_none())
+                    && matches!(
+                        source.kind,
+                        SourceKind::Codex
+                            | SourceKind::ClaudeCode
+                            | SourceKind::Dsh
+                            | SourceKind::Opencode
+                            | SourceKind::Hermes
+                            | SourceKind::Workbuddy
+                    )
+                    && outcome
+                        .detail
+                        .as_ref()
+                        .and_then(|v| v.pointer("/coverage/stale_since"))
+                        .is_some_and(Value::is_string)
+                {
+                    // Legacy tokenization adds CJK bigrams. Retain the exact
+                    // literal so shared fragments cannot create extra hits.
+                    verification_term = Some([crate::recall::text::fold_ascii(&request.query)]);
+                    fallback = Some(fulltext::query::FallbackReason::of(
+                        &fulltext::IndexState::Stale("source_changed"),
+                    ));
+                } else {
+                    attach_carrier_health(&mut outcome, hermes_health.as_ref());
+                    return match &host_instr_live {
+                        Some(resolution) => attach_host_instr_detail(outcome, resolution),
+                        None => outcome,
+                    };
+                }
             }
             fulltext::query::ExactSearch::Fallback(reason) => fallback = Some(reason),
         }
@@ -1175,7 +1290,16 @@ fn run_source_inner(
             kinds: request.kinds.as_deref(),
             session_kinds: request.session_kinds.as_deref(),
         };
-        match fulltext::hybrid::search(
+        let scope = if automatic {
+            match super::recent::automatic_session_ids(config, &source.source_id) {
+                Some(ids) if ids.is_empty() => return empty_pointer_source(source),
+                Some(ids) => SessionScope::Approved(serde_json::json!(ids).to_string()),
+                None => SessionScope::Live,
+            }
+        } else {
+            SessionScope::Unrestricted
+        };
+        match fulltext::hybrid::search_with_coverage(
             source,
             opened
                 .as_ref()
@@ -1186,6 +1310,8 @@ fn run_source_inner(
             request.offset,
             request.snippet_bytes,
             semantic_query,
+            coverage,
+            &scope,
         ) {
             fulltext::hybrid::HybridSearch::Hits(outcome) => {
                 let mut outcome = *outcome;
@@ -1198,6 +1324,13 @@ fn run_source_inner(
             fulltext::hybrid::HybridSearch::Fallback(reason) => hybrid_fallback = Some(reason),
         }
     }
+    // Legacy scans have neither session authorization nor dual-channel hits.
+    if automatic {
+        return empty_pointer_source(source);
+    }
+    let terms = verification_term
+        .as_ref()
+        .map_or(terms, |one| one.as_slice());
     let mut outcome = scan_source(
         config,
         source,
@@ -1228,7 +1361,7 @@ fn run_source_inner(
             mode,
             config_path,
             opened.as_ref(),
-            embedding,
+            coverage,
         );
     } else {
         match mode {
@@ -1256,7 +1389,7 @@ fn run_source_inner(
                         title_hits,
                         filter,
                         opened.as_ref(),
-                        embedding,
+                        coverage,
                     )
                 }
                 None => {
@@ -1293,7 +1426,7 @@ fn run_source_inner(
                         title_hits,
                         filter,
                         opened.as_ref(),
-                        embedding,
+                        coverage,
                     )
                 }
                 None => annotate_hybrid_direct(&mut outcome),
@@ -1362,7 +1495,7 @@ fn annotate_index_required(
     mode: SearchMode,
     config_path: Option<&Path>,
     opened: Option<&Result<fulltext::OpenedIndex, fulltext::IndexState>>,
-    embedding: Option<&crate::recall::semantic::EmbeddingPlan>,
+    coverage: QueryCoverage<'_>,
 ) {
     let mut detail = match outcome.detail.take() {
         Some(Value::Object(map)) => map,
@@ -1417,7 +1550,7 @@ fn annotate_index_required(
             Value::String(crate::recall::contract::INDEX_REQUIRED.to_string()),
         );
     }
-    attach_coverage(&mut detail, config, source, opened, embedding);
+    attach_coverage(&mut detail, config, source, opened, coverage);
     outcome.detail = Some(Value::Object(detail));
     if outcome.code.is_none() {
         outcome.code = Some(crate::recall::contract::INDEX_REQUIRED);
@@ -1560,11 +1693,10 @@ struct ShortTermFilter {
 /// Apply the request filters the legacy scan does not receive.
 ///
 /// `since`/`until` are checked on the hit's `sort_time` (milliseconds), which
-/// every provider sets. `roles`/`kinds`/`session_kinds` are not carried by a
-/// scan hit (`exact: None`), so a body hit under those filters is discarded and
-/// flagged `short_terms_unfiltered` / `long_terms_unfiltered`; a title hit
-/// (`exact: Some`) has already been filtered by the label channel and may
-/// survive.
+/// every provider sets. A body hit must prove every requested metadata
+/// filter through source facts or provider-side filtering. Unprovable hits
+/// are discarded with a coverage warning. The label channel prefilters its
+/// representatives independently.
 fn apply_short_term_filters(
     outcome: &mut SourceOutcome,
     request: &SearchRequest,
@@ -1593,6 +1725,20 @@ fn apply_short_term_filters(
         }
     };
     outcome.hits.retain(|hit| {
+        // DSH directory aliases and WorkBuddy file hints are not row IDs. Indexed requests
+        // scope by the session header ID, including when the scan takes over.
+        if matches!(
+            hit.hit.source_kind.as_str(),
+            crate::recall::contract::SOURCE_KIND_DSH
+                | crate::recall::contract::SOURCE_KIND_WORKBUDDY
+        ) && request
+            .session_id
+            .as_deref()
+            .is_some_and(|id| hit.hit.locator.session_id.as_deref() != Some(id))
+        {
+            removed += 1;
+            return false;
+        }
         if has_metadata_filter && !metadata_provable {
             if let Some(meta) = &hit.scan_meta {
                 let mut unknown = false;
@@ -1668,7 +1814,7 @@ fn annotate_exact_fallback(
     title_hits: u64,
     filter: ShortTermFilter,
     opened: Option<&Result<fulltext::OpenedIndex, fulltext::IndexState>>,
-    embedding: Option<&crate::recall::semantic::EmbeddingPlan>,
+    coverage: QueryCoverage<'_>,
 ) {
     let short_terms = reason.code == SHORT_TERMS_FALLBACK;
     let mut detail = match outcome.detail.take() {
@@ -1710,8 +1856,8 @@ fn annotate_exact_fallback(
     };
     if filter.unfiltered {
         // A scan body hit cannot be proved against roles/kinds/session kinds;
-        // returning it would silently violate the request. Only title hits
-        // (already filtered by the label channel) may survive.
+        // returning it would silently violate the request. Other verified
+        // body hits and filtered label representatives may survive.
         block["reason"] = Value::String(unfiltered_reason.to_string());
         block["unfiltered"] = Value::Bool(true);
         block["hint"] = Value::String(if filter.short_query {
@@ -1751,7 +1897,7 @@ fn annotate_exact_fallback(
     } else if !detail.contains_key("reason") {
         detail.insert("reason".into(), Value::String(reason.code.to_string()));
     }
-    attach_coverage(&mut detail, config, source, opened, embedding);
+    attach_coverage(&mut detail, config, source, opened, coverage);
     outcome.detail = Some(Value::Object(detail));
     if reason.code == crate::recall::contract::INDEX_REASON_STALE && outcome.code.is_none() {
         outcome.code = Some(crate::recall::contract::INDEX_REASON_STALE);
@@ -1769,7 +1915,7 @@ fn annotate_hybrid_fallback(
     title_hits: u64,
     filter: ShortTermFilter,
     opened: Option<&Result<fulltext::OpenedIndex, fulltext::IndexState>>,
-    embedding: Option<&crate::recall::semantic::EmbeddingPlan>,
+    coverage: QueryCoverage<'_>,
 ) {
     let mut detail = match outcome.detail.take() {
         Some(Value::Object(map)) => map,
@@ -1845,7 +1991,7 @@ fn annotate_hybrid_fallback(
     } else if !detail.contains_key("reason") {
         detail.insert("reason".into(), Value::String(reason.code.to_string()));
     }
-    attach_coverage(&mut detail, config, source, opened, embedding);
+    attach_coverage(&mut detail, config, source, opened, coverage);
     outcome.detail = Some(Value::Object(detail));
     if reason.code == crate::recall::contract::INDEX_REASON_STALE && outcome.code.is_none() {
         outcome.code = Some(crate::recall::contract::INDEX_REASON_STALE);
@@ -1883,12 +2029,14 @@ fn attach_coverage(
     config: &RecallConfig,
     source: &SourceConfig,
     opened: Option<&Result<fulltext::OpenedIndex, fulltext::IndexState>>,
-    embedding: Option<&crate::recall::semantic::EmbeddingPlan>,
+    coverage: QueryCoverage<'_>,
 ) {
     let coverage = match opened {
-        Some(Ok(index)) => fulltext::coverage::source_coverage_with_open(source, index, embedding),
+        Some(Ok(index)) => coverage.with_open(source, index),
         Some(Err(_)) => None,
-        None => fulltext::coverage::source_coverage(config, source),
+        None => fulltext::open_for_query_handle(config, source)
+            .ok()
+            .and_then(|index| coverage.with_open(source, &index)),
     };
     let Some(coverage) = coverage else {
         return;
@@ -2206,13 +2354,14 @@ fn dispatch(
             request.session_id.as_deref(),
             read_root,
         ),
-        SourceKind::Workbuddy => workbuddy::search_at(
+        SourceKind::Workbuddy => workbuddy::search_rows(
             source,
             terms,
             &request.budget,
             request.snippet_bytes,
             request.session_id.as_deref(),
             read_root,
+            request.mode == SearchMode::Exact,
         ),
         SourceKind::Docs => {
             if request.session_id.is_some() {
@@ -2508,7 +2657,39 @@ fn build_result(
                 .map(|channels| channels.iter().map(|c| c.to_string()).collect()),
             exact.origin,
         ),
-        None => (None, None, None, None, None, None, None),
+        None => {
+            // A proven body match can replace the title representative.
+            // Keep its source facts visible on exact scans without claiming
+            // indexed channels.
+            let facts = hit.scan_meta.as_ref().filter(|_| {
+                outcome.detail.as_ref().is_some_and(|detail| {
+                    detail.get("resolved_mode").and_then(Value::as_str) == Some("exact")
+                })
+            });
+            let known = |value: &str| (!value.is_empty()).then(|| value.to_owned());
+            // Only these body scanners store the original record time in
+            // milliseconds (zero if absent). Other adapters may rank by file,
+            // session or document time, which cannot date a conversation turn.
+            let event_time = match hit.hit.source_kind.as_str() {
+                crate::recall::contract::SOURCE_KIND_DSH
+                | crate::recall::contract::SOURCE_KIND_CODEX
+                | crate::recall::contract::SOURCE_KIND_CLAUDE_CODE
+                    if facts.is_some_and(|m| !m.role.is_empty() && !m.kind.is_empty()) =>
+                {
+                    timestamp_label(hit.sort_time)
+                }
+                _ => None,
+            };
+            (
+                event_time,
+                facts.and_then(|m| known(m.role)),
+                facts.and_then(|m| known(m.kind)),
+                facts.and_then(|m| known(m.session_kind)),
+                None,
+                None,
+                None,
+            )
+        }
     };
     let deleted_at = hit
         .hit

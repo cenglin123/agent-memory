@@ -20,7 +20,7 @@
 //! semantic branch the gate is skipped and the lexical branch answers alone
 //! (`detail.hybrid.semantic = "degraded"`).
 
-use super::query::{source_tie_cmp, FallbackReason, TitleHit};
+use super::query::{source_tie_cmp, FallbackReason, SessionScope, TitleHit};
 use super::row::{Row, ROW_COLUMNS};
 use super::vectors::{Similarity, VectorCache};
 use super::{parse_terms, IndexState, Order, Term};
@@ -237,13 +237,15 @@ fn lexical_branch(
     conn: &Connection,
     parts: &[String],
     filters: &HybridFilters<'_>,
+    scope: &SessionScope,
 ) -> rusqlite::Result<Vec<Row>> {
     let Some(expression) = or_expression(parts) else {
         return Ok(Vec::new());
     };
     let body_expression = expression.clone();
     let mut values: Vec<Box<dyn ToSql>> = vec![Box::new(body_expression)];
-    let filter = filter_sql(&mut values, filters, "", true);
+    let mut filter = filter_sql(&mut values, filters, "", true);
+    scope.append_sql(&mut filter, &mut values, "");
     // Deterministic window *membership* wins over the FTS5 rank fast path:
     // `ORDER BY rank` alone decides which `HYBRID_BRANCH_WINDOW` rows come back,
     // and for equal bm25 scores FTS5 falls back to `rowid` — which an incremental
@@ -297,8 +299,10 @@ fn title_branch(
     parts: &[String],
     terms: &[Term],
     filters: &HybridFilters<'_>,
+    scope: &SessionScope,
 ) -> rusqlite::Result<Option<super::query::TitleChannel>> {
     let rep = super::query::RepFilters {
+        scope,
         session_id: filters.session_id,
         since_ms: filters.since_ms,
         until_ms: filters.until_ms,
@@ -348,6 +352,7 @@ fn semantic_branch(
     query: &[f32],
     query_norm: f32,
     filters: &HybridFilters<'_>,
+    scope: &SessionScope,
 ) -> rusqlite::Result<(
     Vec<SemanticCandidate>,
     u64,
@@ -362,7 +367,8 @@ fn semantic_branch(
         return Ok((Vec::new(), 0, BTreeMap::new()));
     }
     let mut values: Vec<Box<dyn ToSql>> = Vec::new();
-    let filter = filter_sql(&mut values, filters, "c.", false);
+    let mut filter = filter_sql(&mut values, filters, "c.", false);
+    scope.append_sql(&mut filter, &mut values, "c.");
     let sql = format!(
         "SELECT c.rowid, c.doc_key, c.text_sha256, c.session_id, c.message_id \
          FROM conversation_units c WHERE 1 = 1{filter}"
@@ -482,6 +488,33 @@ pub fn search(
     snippet_bytes: usize,
     semantic_query: &SemanticQuery,
 ) -> HybridSearch {
+    search_with_coverage(
+        source,
+        opened,
+        query,
+        filters,
+        limit,
+        offset,
+        snippet_bytes,
+        semantic_query,
+        super::coverage::QueryCoverage::new(semantic_query.plan(), false),
+        &SessionScope::Unrestricted,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn search_with_coverage(
+    source: &SourceConfig,
+    opened: &Result<super::OpenedIndex, IndexState>,
+    query: &str,
+    filters: &HybridFilters<'_>,
+    limit: usize,
+    offset: usize,
+    snippet_bytes: usize,
+    semantic_query: &SemanticQuery,
+    coverage: super::coverage::QueryCoverage<'_>,
+    scope: &SessionScope,
+) -> HybridSearch {
     let terms = parse_terms(query);
     let lexical = lexical_parts(&terms);
     // A docs chunk has no semantic branch and the trigram index needs three
@@ -510,7 +543,7 @@ pub fn search(
     let conn = &opened.conn;
     let meta = Some(opened.meta.clone());
 
-    let lexical_rows = match lexical_branch(&conn, &lexical.parts, filters) {
+    let lexical_rows = match lexical_branch(&conn, &lexical.parts, filters, scope) {
         Ok(rows) => rows,
         Err(error) => {
             return HybridSearch::Fallback(FallbackReason {
@@ -525,7 +558,7 @@ pub fn search(
         }
     };
     let lexical_count = lexical_rows.len();
-    let title = match title_branch(&conn, &lexical.parts, &terms, filters) {
+    let title = match title_branch(&conn, &lexical.parts, &terms, filters, scope) {
         Ok(channel) => channel,
         Err(error) => {
             return HybridSearch::Fallback(FallbackReason {
@@ -564,7 +597,7 @@ pub fn search(
                             semantic_reason = Some(reason.clone())
                         }
                         SemanticState::Ready { vector, norm } => {
-                            match semantic_branch(&conn, &cache, vector, *norm, filters) {
+                            match semantic_branch(&conn, &cache, vector, *norm, filters, scope) {
                                 Ok((rows, stale, turns)) => {
                                     semantic_rows = rows;
                                     turn_sims = turns;
@@ -770,6 +803,9 @@ pub fn search(
         })
         .collect();
 
+    if let Some(reason) = super::query::stale_device_page(source, &hits) {
+        return HybridSearch::Fallback(reason);
+    }
     let mut detail = Map::new();
     detail.insert("mode".into(), json!("hybrid"));
     detail.insert(
@@ -827,10 +863,11 @@ pub fn search(
     let mut outer = Map::new();
     outer.insert("hybrid".into(), Value::Object(detail));
     outer.insert("resolved_mode".into(), json!("hybrid"));
-    if let Some(coverage) =
-        super::coverage::source_coverage_with_open(source, opened, semantic_query.plan())
-    {
-        outer.insert("coverage".into(), coverage);
+    // Automatic pointers do not need source-wide counts or live file probes.
+    if matches!(scope, SessionScope::Unrestricted) {
+        if let Some(coverage) = coverage.with_open(source, opened) {
+            outer.insert("coverage".into(), coverage);
+        }
     }
     HybridSearch::Hits(Box::new(SourceOutcome {
         source_id: source.source_id.clone(),

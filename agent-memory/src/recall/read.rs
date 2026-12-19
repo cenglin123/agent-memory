@@ -416,6 +416,17 @@ pub fn memory_read_with(
             Vec::new(),
         );
     }
+    if source.kind == SourceKind::Device
+        && !crate::recall::providers::device::direct_file_name(&reference.rel_path)
+    {
+        return ReadResponse::failure(
+            &RecallError::new(
+                codes::REF_LOCATOR_MISSING,
+                "not-admitted: device ref must name a direct file",
+            ),
+            Vec::new(),
+        );
+    }
     if request.context == ContextMode::Turn && source.kind != SourceKind::Archive {
         // Only Archive records have a proven intra-source order; a live source
         // would have to guess which records form a turn.
@@ -2592,6 +2603,7 @@ pub(crate) fn scan_claude_stream(
             ));
         } else if target.is_none() {
             if request.context_before > 0 {
+                let meta = claude_code::record_meta(&value);
                 for unit in &units {
                     if unit.text.trim().is_empty() {
                         continue;
@@ -2600,28 +2612,19 @@ pub(crate) fn scan_claude_stream(
                         preceding.pop_front();
                     }
                     preceding.push_back((
-                        Locator::codex(
-                            session_id,
-                            locator.message_id.as_deref(),
-                            index,
-                            &unit.pointer,
-                        ),
+                        Locator::codex(session_id, meta.uuid.as_deref(), index, &unit.pointer),
                         unit.text.clone(),
                     ));
                 }
             }
         } else {
+            let meta = claude_code::record_meta(&value);
             for unit in &units {
                 if unit.text.trim().is_empty() {
                     continue;
                 }
                 following.push((
-                    Locator::codex(
-                        session_id,
-                        locator.message_id.as_deref(),
-                        index,
-                        &unit.pointer,
-                    ),
+                    Locator::codex(session_id, meta.uuid.as_deref(), index, &unit.pointer),
                     unit.text.clone(),
                 ));
                 if following.len() >= request.context_after {
@@ -4901,6 +4904,16 @@ fn rel_under_root(canonical_root: &Path, resolved: &Path) -> Option<String> {
         return None;
     }
     Some(parts.join("/"))
+}
+
+/// Share the readback containment and handle checks with device note reads.
+pub(super) fn open_regular_text(read_root: &Path, rel_path: &str) -> Option<(File, u64)> {
+    let path = safe_join(read_root, rel_path)?;
+    if !std::fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let (_, _, file, len) = open_text_at_root(read_root, rel_path).ok()?;
+    file.metadata().ok()?.is_file().then_some((file, len))
 }
 
 /// Resolve and open one text carrier without leaving the configured root.

@@ -25,12 +25,12 @@ use crate::recall::contract::{
     codes, status, ROLE_ASSISTANT, ROLE_TOOL, ROLE_USER, SCHEMA_CLAUDE_JSONL_V1, SCORE_KIND_NONE,
     UNIT_KIND_TEXT, UNIT_KIND_TOOL_INPUT, UNIT_KIND_TOOL_OUTPUT,
 };
-use crate::recall::fulltext::CLAUDE_SIDECHAIN_FIELD;
+use crate::recall::fulltext::{claude_session_kind, CLAUDE_SIDECHAIN_FIELD};
 use crate::recall::hash::{root_sha256, sha256_hex, TextRange};
 use crate::recall::port::compact_json;
 use crate::recall::port::reader::{read_line_bounded, rel_from_root, BoundedLine};
 use crate::recall::port::Health;
-use crate::recall::providers::{rank_hits, SourceHit, SourceOutcome};
+use crate::recall::providers::{rank_hits, ScanMeta, SourceHit, SourceOutcome};
 use crate::recall::refs::{Fingerprint, HitRef, Locator};
 use crate::recall::text::{fold_ascii, lexical_match, snippet};
 use serde_json::{json, Map, Value};
@@ -659,6 +659,11 @@ pub fn search_at(
                         .clone()
                         .or_else(|| infer_session_id(rel_path))
                         .unwrap_or_else(|| rel_path.clone());
+                    if session_filter.is_some_and(|id| id != session_id) {
+                        line_index += 1;
+                        continue;
+                    }
+                    let session_kind = claude_session_kind(rel_path, meta.is_sidechain);
                     for unit in units {
                         if unit.text.is_empty() {
                             continue;
@@ -710,15 +715,15 @@ pub fn search_at(
                             rank_basis: crate::recall::contract::RANK_BASIS_LEXICAL_WINDOW,
                             distinct_terms: found.distinct_terms,
                             first_byte: found.first_byte,
-                            sort_time: if line_time != 0 {
-                                line_time
-                            } else {
-                                line_index as i64
-                            },
+                            sort_time: line_time,
                             sort_id: format!("{}:{:020}", session_id, line_index),
                             related: Vec::new(),
                             exact: None,
-                            scan_meta: None,
+                            scan_meta: Some(ScanMeta {
+                                role: unit.role,
+                                kind: unit.kind,
+                                session_kind,
+                            }),
                         };
                         if verdict == QueuedVerdict::Hold {
                             held.push((unit.text.trim().to_string(), hit));

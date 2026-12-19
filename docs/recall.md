@@ -3,24 +3,50 @@
 > 迁移自 `agent-memory/README.md`；正文保持原语义。
 > 导航：[docs/overview.md](overview.md) · [docs/STRUCTURE.md](STRUCTURE.md) · [项目 README](../README.md)
 
+## 接收端自动回忆与项目引文
+
+配置 `version: 3` 在 v2 基础上增加 `automatic_recall.sources`。该列表约束 brief、recent hook、pointer 和 evidence 可自动使用的来源。手动调用 `memory_search`、`memory_recent`、`memory_read` 仍受完整来源配置和各自的访问检查约束。v1、v2 沿用各自的自动回忆行为，不允许写入该字段。切换前应先更新读取配置的进程并备份旧配置，回滚程序时一起恢复旧配置。
+
+以下是顶层配置的局部示例。假设已在 `sources` 中显式启用相同的 DSH 根，接收端只批准一个项目映射。
+
+```json
+{
+  "version": 3,
+  "automatic_recall": {
+    "sources": [{
+      "source_id": "ds",
+      "kind": "dsh",
+      "root": "D:/example/imported-dsh",
+      "scope": "mapped",
+      "projects": [{"remote_root": "/work/demo", "local_root": "C:/work/demo"}]
+    }]
+  }
+}
+```
+
+- 每个绑定必须匹配已启用且支持最近会话的来源，核对 `source_id`、`kind`、`root` 及显式声明的 `db`、`storage`。同一载体只允许批准一次。v3 缺少策略、绑定失配或远端映射范围重叠时，自动回忆不使用任何来源。重复的配置版本字段会使加载失败。
+- `mapped` 按当前项目筛选映射。远端路径只作字符串比较，不在接收机打开。单独批准本地来源可写 `"scope": "local"` 并省略 `projects`。DSH 的 pointer 和所有 evidence 请求还会按当前项目限制本地来源。
+- `agent-memory evidence --config <file>` 从标准输入读取最多 8192 字节的 UTF-8 JSON，例如 `{"cwd":"C:/work/demo","host":"codex","query":"青鸟口径"}`。需在该目录运行，使用 v3 和可用的新鲜索引。项目定位使用进程工作目录。请求路径仅参与字符串核对，Windows 允许盘符路径的 ASCII 大小写、分隔符和扩展盘符前缀差异，拒绝 UNC、相对段及其他目录。host 可选 `codex`、`opencode`、`workbuddy`、`dsh`、`hermes`、`claude_code`。query 接受 3–24 个汉字，或 2–8 个英文字母加 2–15 个汉字，中间可有一个空格。
+- 返回 `evidence` 数组，元素含 `source_id`、`session_id`、`query`、`quote`。引文来自原文回读，表示历史陈述。配置变动、索引过期或证据不足等情形可返回空数组。需要独立核对时，用查询词和会话限定重新搜索，再将命中的 ref 交给 `memory_read`。
+- 索引覆盖检查结合文件身份、变更时间、大小和修改时间。WorkBuddy 和 DSH 在定向检索时还需核对行内会话标识，文件名或目录提示不足以确定归属。
+
 ## Recall slice (`src/recall/`, P0/P1/P2)
 
 Read-only unified recall core for the "最小统一回忆" contract:
 
-- **Configuration**: one explicit JSON file (`version = 2`, required keys,
-  unknown keys rejected, `source_order` must cover every enabled source,
+- **Configuration**: one explicit JSON file (`version = 2` or `3`, required keys, `source_order` must cover every enabled source,
   drive-absolute paths only). Version 1 is accepted and normalized **in
   memory only** (`domain = "default"`, no Archive source, no telemetry); the
   file is never rewritten. There is no discovery: no `$HOME`, `%APPDATA%`,
   XDG, binding file or environment override is ever consulted. The KB
   interpreter command is mandatory and never defaults to `PATH`.
-  `domain` is required in v2; `telemetry`, `interpreter.embedding`,
-  `interpreter.kb.timeout_ms` and `cache_root` are optional. `archive` sources are accepted only in v2, and
+  `domain` is required in v2 and v3; `telemetry`, `interpreter.embedding`,
+  `interpreter.kb.timeout_ms` and `cache_root` are optional. `archive` sources are accepted in v2 and v3, and
   the root must be an explicitly configured, initialized archive
   (`state/schema.json` present). `cache_root` is the explicit root of the
   deletable live full-text cache (see "Live full-text index and exact mode");
   it may not sit inside an Archive `archive/` or `derived/` area.
-  **Forward compatibility (v2):** a *top-level* key this binary does not know
+  **Forward compatibility (v2 and v3):** a *top-level* key this binary does not know
   is ignored and disclosed as one `WARN_CONFIG_KEY_UNSUPPORTED`
   (`detail.keys`) on every `memory_search` / `memory_recent` response, so an
   older still-running MCP process keeps serving a configuration written by a
@@ -615,6 +641,35 @@ store: a read-only search cannot create an `applied` or `confirmed` event.
   body would have an empty range, which is not readable: it is dropped and
   counted as `CONTENT_UNRESOLVED` (`partial`) instead of emitting a `ref` that
   `memory_read` has to reject.
+  Search and related-note titles display lifecycle warnings from top-level
+  fields in flat frontmatter. Indented examples cannot declare a status or
+  a successor. `status: superseded` adds `[已替代]`, `status: deprecated`
+  adds `[已弃用]`, a valid `review_after: YYYY-MM-DD` on or before the local
+  calendar day adds `[需复核]`, and explicit `verified_at: null` adds
+  `[尚未核验]`. A plain title carries no assurance of validity. The generated
+  labels have no effect on matching, ranking, or source byte ranges.
+  When the current file differs from the indexed fingerprint, the cached
+  title and excerpt carry `[索引已过期]` on the title with any live warnings.
+  The stale hit has no live related links. If the note cannot be checked
+  within the read allowance, or strict snapshot mode serves an index hit
+  without touching the original, `[状态未知]` signals the gap. Read the
+  supplied ref before citing it. On `REF_STALE`, refresh the index and
+  repeat the search and read. A ref authenticates the recorded byte range.
+  Appending outside that range can leave the ref readable, while truncating
+  the file inside that range can cause `REF_OUT_OF_RANGE`.
+  Never use a ref rejected with `REF_ROOT_MISMATCH` on another device.
+
+  A superseded note may name a successor with a single scalar such as
+  `superseded_by: 2026-01-11_new_decision`. When available in the same
+  device's bounded note set, this nonempty target appears first in the existing
+  one-hop related links with `[替代指向]` and its own lifecycle warnings.
+  Related links cover at most the first 20 hits per source and three links
+  per hit. The graph is limited to 512 notes and 8 MiB, subject to the
+  request budget. Strict indexed results skip the live graph and the
+  directory freshness check, so missing `stale_since` does not prove freshness.
+  Read the target's ref and check its applicability. The link asserts
+  neither approval nor validity. A missing link does not reinstate the
+  superseded note.
 - **Docs**: `kind = "docs"` with `root` = a process-documentation tree (manuals,
   playbooks). Enumeration is recursive: hidden directories are skipped, then
   `include` (default `["**/*.md"]`) and `exclude` globs decide the set (`**`
@@ -2069,14 +2124,22 @@ hook error (exit 0, empty stdout, one stderr line).
 
 - Project identity: the project root is found by walking up from `cwd` to the
   innermost `.git` that is a directory containing `HEAD`; a `.git` *file*
-  whose `gitdir:` points into `<main>/.git/worktrees/<name>` re-roots the
-  project at that main repository (a worktree counts as its main repo's
-  project). Without any `.git` the cwd itself is the root. The key is the
-  root path normalized as text only (separators, case, the verbatim prefix,
-  `.` and `..`), so two spellings of one path are the same project; it is not
-  resolved on disk, so one directory reached through a link or a substituted
-  drive is two projects. Keys, never raw strings, are compared. A missing or unusable `cwd`
+  may link a worktree to `<main>/.git/worktrees/<name>`. AM checks the
+  main repository's HEAD, the registration directory and its `gitdir`
+  backlink to this checkout. Missing or borrowed registration keeps the
+  checkout separate. Without a Git anchor the cwd itself is the root.
+  A single leading slash denotes an absolute POSIX path, preserving case
+  and literal backslashes. Drive and UNC keys retain Windows case and
+  separator normalization. Foreign absolute paths are compared as text
+  without probing repositories on the local drive. Keys are lexical, so
+  aliases such as substituted drives can remain distinct. Equal paths on
+  two devices provide no evidence of a shared project or approval.
+  A missing or unusable `cwd`
   renders `当前项目：未知目录`.
+- To check a pointer, use the complete session identifier as `session_id`
+  with keywords in `memory_search`. If the visible identifier was clipped,
+  search by keywords and confirm the source and session first. Only pass
+  the returned hit's `ref` object to `memory_read`.
 - Output template (angle brackets are placeholders; the comment column names
   the conditional lines, and section headers follow the final card list, so a
   budget trim that empties a section also removes or rewrites its header):

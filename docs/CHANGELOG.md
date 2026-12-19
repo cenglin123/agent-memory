@@ -1,5 +1,70 @@
 # 变更记录
 
+## 2026-12-19
+
+### Windows RC23b 项目映射、自动回忆与历史引文
+
+#### 变更内容
+- 纳入接收端 v3 来源批准、项目映射和 evidence CLI，补充 DSH、WorkBuddy 等来源的会话过滤与索引覆盖检查。项目引文使用进程工作目录，避免解析请求提供的任意物理路径。配置示例见 [召回与索引](recall.md)，构建谱系和验收边界见 [分发计划](plans/active/20261217-distributable-memory.md)。
+- 独立复核通过。Windows 路径确认对实际目录和请求目录均拒绝尾点、尾空格和保留设备名，工作目录边界回归测试通过。
+
+---
+
+## 2026-12-17
+
+### 设备事件有效性、替代依据与隔离分发验收
+
+#### 变更内容
+- 设备搜索和关联标题提示已替代、已弃用、到期复核、尚未核验、索引过期或状态未知。显式 superseded_by 通过同根单跳关联提供可回读的后继依据。严格查询隔离原目录，索引补读受分页和预算限制。分发验收脚本见 docs/deployment.md。独立新上下文静态复审 PASS，覆盖旧索引非法名称、严格快照、补读限制、缩进示例、零字节目标及回滚重查。仅涉及本地源码与隔离验证，未发布或装机。
+
+### 本地项目边界与原文回读指引
+
+#### 变更内容
+- AM 以路径语义区分 POSIX 和 Windows 项目键。工作树仅在主仓结构、登记目录、反链及共享范围均匹配时归并。会话指针按标识是否完整提示使用 memory_search，随后用命中 ref 调 memory_read。与套件 DSH 协同的独立静态复审通过。全量语义候选重排及短查询诊断见核心召回研究报告，未放宽注入阈值。跨设备授权仅在隔离副本开发。
+
+
+---
+
+## 2026-12-16
+
+### Suite Recall P1–P3 离线经验治理
+
+#### 变更内容
+- 新增 scripts/suite_recall.py、suite_recall_engine.py、suite_recall_ui.py：严格版本化输入 v1、显式抽取与跳过原因、真实 Learning init/ingest/qualify/qualified 通道、状态/冲突/过期/替代解释查询。
+- 新增本地回环管理界面（CSRF+Cookie、Host/Origin 校验、CSP、全量转义），支持项目场景浏览、证据/冲突查看、审批决定持久化与重建保护。
+- 新增默认关闭的可选偏好画像：仅汇总已批准明确偏好，支持显式启用、纠正、单项撤回与整体撤回，权威规则不可覆盖。
+- 新增合成样例 examples/suite-recall/input.json、用户文档 docs/suite-recall.md 与 tests/suite_recall 端到端/交互测试。
+- P1 独立审计整改：输入引用限定显式 `synthetic://` 并以 `provenance_verified=false` 标明自报来源边界；抽取拒绝无问号中英文问句及 actor/owner 标签矛盾；替代关系无环校验。
+- 跨项目/场景同规范化声明的本地 `reject`/`clear` 按统一序号裁决；批准绑定 `learning show` 资格事件基线，外部拒绝/清除后旧批准失效并要求重新批准；Learning 幂等重复但字段不一致返回 `REVIEW_CONFLICT`。
+- 重建沿用首次 `created_at` 与当前 `revision`，原始内容变化提交 `current+1` 且 `updated_at` 不倒退；同步单次读取输入并写 `sync_in_progress.json` 哨兵，失败后旧状态以 `SYNC_IN_PROGRESS` 拒绝，重跑 `sync` 恢复；新增对应回归测试。
+- 本地界面响应改为 `Referrer-Policy: same-origin`，同源浏览器表单 POST 携带真实 `Origin`；POST 仍拒绝 `null`、跨源及与 `Host` 不一致的源并保留 CSRF 校验；新增可选 Playwright + Edge/Chrome 真实浏览器回归（缺失自动跳过），覆盖批准、启用、纠正、撤回与刷新持久化。
+- 界面证据边界整改（最终独立只读审计 `auditlearn.md` 的唯一阻断 B1）：总览页、项目页、候选卡片与偏好画像页（关闭与启用两种状态）在非折叠可见区域统一声明“输入仅声明来源”：`owner / interactive / 无召回污染` 等来源标签仅是显式合成输入的自报声明，未对归档或 Learning gate 独立核验，`provenance_verified=false`；移除“显式用户来源（owner / interactive / 无召回污染）”与“从显式、可追溯的用户来源抽取候选”等超出材料的表述。来源证据区、可解释轨迹、审核操作（批准/延期/拒绝/解除）与画像操作（启用/纠正/单项撤回/整体撤回）均附未验证提示，画像来源保留 `synthetic://` 引用；既有 `Referrer-Policy: same-origin`、精确同源 `Origin` 校验、CSRF/Cookie 与真实浏览器回归保持不变。`TestUiInteraction` 与 `TestUiRealBrowserOptional` 增加折叠外可见文本、操作表单提示及操作/刷新后边界持续可见的断言。
+- 交付收口与独立审计证据：`auditlearn.md` 总体 FAIL 仅剩界面 B1，`auditone2.md` 原列第 4、5、8、11、12、13、14、15 项在机器输出/真实 Learning/账本/测试层面已实质修复；非阻断残留为 actor 矛盾词表覆盖不完整、整体撤回实为停用开关（再次显式启用会恢复未单项撤回的已批准偏好）、多进程并发/崩溃持久性未验证（UNCERTAIN）、真实浏览器回归可选、P0 主动召回/评测/宿主接线不在 AM 本实现内。本次修复后实测 `python -B -m unittest discover -s tests/suite_recall -v`：`Ran 22 tests in 28.265s` / `OK`（退出码 0），其中 `TestUiInteraction... ok`、`TestUiRealBrowserOptional.test_real_browser_approve_enable_correct_withdraw_reload... ok` 均实际运行非跳过；仓内文档门禁结果见交付报告。计划已归档至 `docs/plans/completed/20261216-suite-recall.md`（仅移本次计划，保留原历史内容）。本记录是执行者整改与自测证据，最终独立复审尚未执行（`UNCERTAIN`），不宣称最终复审已通过；未改 Rust、Cargo、schema、MCP、索引契约、用户配置或真实数据，未部署、未提交、未推送。
+- **非阻断收口：独立复审 PASS（补丁前快照）与数字同步**：`finalaudit.md` 对审计时点 `2026-12-15T18:21:58Z` 的最终快照（AM HEAD `72d77014a76e67637103eff16dee05ee9ef89f0f`）给出总体 PASS：AM 完整 unittest `Ran 22 tests in 28.684s` / `OK`（真实 Learning 与真实浏览器非跳过），独立探针合计 166/166（p0-independent 34/34、dir-safety-independent 28/28、am-independent 93/93、browser-reject-clear 11/11）；套件侧 Node 插件测试 `tests 141 / pass 141 / fail 0 / skipped 0`、PowerShell 宿主回归 `PASS all 259 assertions (24 cases)`、真实 AM 隔离 E2E exit 0（正确指针 4/12：h01/h09/h14/h15；漏召回 8；误注入 0；重复 0；注入字符 `[358,359,360,362]`；插件耗时 `[35,34,35,34]` ms）。该独立 PASS 是本次非阻断收口补丁（actor 词表、画像停用/撤回文案与说明、套件夹具路径前缀、计划/变更记录同步）前的快照，不冒充对补丁后状态的独立复审；历史条目原文保留，本项仅追加收口记录。
+- **actor 矛盾标签回归**：`NON_OWNER_ACTOR_TOKENS` 增加 `ai`、`llm`、`model`、`helper`，并增加中文子串标记 `助手`；`synthetic-ai`、`synthetic-llm`、`synthetic-model`、`synthetic-helper`、`助手` 以及大小写/下划线组合均归为 `contradictory_source_labels` 跳过负例，owner 正例与原有判定顺序不变。
+- **画像停用/单项撤回界面与说明**：不改后端语义——整体 `profile disable` 仍是可再次启用的停用开关，重新启用恢复未单项撤回的已批准偏好；单项 `profile withdraw` 持久移除，重新启用和刷新后仍不恢复。界面按钮/标题/通知/正文改为“停用整个画像（可再次启用）”并同时明示两种语义，原动作名、通知代码与存储契约不变；同步 `docs/suite-recall.md` 与 `TestProfile`、`TestUiInteraction`、`TestUiRealBrowserOptional`。真实浏览器回归新增第二项合成已批准偏好，实跑确认停用后重新启用恢复未单项撤回项、单项撤回项持续不恢复。
+- **本次补丁后执行者自测（非独立复审）**：隔离合成临时根下 `python -B -m unittest discover -s tests/suite_recall -v` -> `Ran 22 tests in 28.850s` / `OK`（退出码 0，`TestUiRealBrowserOptional... ok` 实际运行）；仓内文档门禁 `python -B scripts/check_all.py --quiet`、`audit.py check`、`maintain.py --check`（`memory index up to date`、`维护完成：无异常`）、`changelog.py titles --limit 5`（首条 `2026-12-16 / Suite Recall P1–P3 离线经验治理`）均退出码 0；未改 Rust、Cargo、schema、MCP、索引契约、用户配置或真实数据，未部署、未提交、未推送。
+
+### DSH 后续轮本机 BGE 配对验收
+
+#### 变更内容
+- 真实向量合成测试固定集 5/12 → 8/12，留出集 0/12 → 1/12。独立回归 57/57，限定范围通过。实现位于 agent-suite，未部署。
+
+#### 迁移影响
+- docs/plans/active/20261216-real-vector.md → docs/plans/completed/20261216-real-vector.md
+
+### AM 核心指针候选与评分对照研究
+
+#### 变更内容
+- 真实 BGE 合成实验与独立复核完成。项目优先和评分校准均出现新增误注入，未采纳。见 docs/reports/2026/20261216-core-recall-study.md。
+
+#### 迁移影响
+- docs/plans/active/20261216-core-study.md → docs/plans/completed/20261216-core-study.md
+
+
+
+---
+
 ## 2026-12-11
 
 ### 0.3.4 发布：稳定性/性能整改与读回内存上界
