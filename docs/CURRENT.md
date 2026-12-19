@@ -4,7 +4,7 @@
 
 ## 当前任务
 
-[跨宿主决策与经验回忆](plans/active/20261217-distributable-memory.md)已纳入 Windows RC23b 的 AM 实现，并限制 evidence 的目录检查只使用进程工作目录。接收端通过 [v3 自动回忆配置](recall.md)控制来源和项目映射。组件版本为 0.3.4，区分同版本构建须核对分发清单的源码和程序摘要。三台设备的隔离回读有测试记录，宿主真实模型与非 Windows 接收端仍需单独验证。
+[跨宿主决策与经验回忆](plans/active/20261217-distributable-memory.md)已纳入 Windows RC23b 的 AM 实现，并限制 evidence 的目录检查只使用进程工作目录。接收端通过 [v3 自动回忆配置](recall.md)控制来源和项目映射。RC23b 组件版本为 0.3.4。当前源码版本为 0.3.5，Windows 分发遵循[版本与构建规则](deployment.md)。三台设备的隔离回读有测试记录，宿主真实模型与非 Windows 接收端仍需单独验证。
 
 仓库治理与防漂移（`AM-REPO-GOVERNANCE-20261211`）：一次性报告已归档到
 [docs/reports/2026/](reports/2026/)，已完成计划已移入

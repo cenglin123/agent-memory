@@ -32,9 +32,13 @@ powershell -ExecutionPolicy Bypass -File assets/scripts/61-install-agent-memory.
 
 ## 发布构建
 
+每个 Windows 分发版本唯一对应一份 AM 构建。若源码树、编译参数、工具链或程序字节有变化，先递增 `agent-memory/Cargo.toml` 的包版本并同步 `Cargo.lock`，提交构建输入后再打包。仅在同一构建复验或原样分发时复用版本，禁止用同版本替换选项发布不同程序。套件单独更新且 AM 构建不变时保留 AM 版本。
+
 ```powershell
 powershell -ExecutionPolicy Bypass -File agent-memory/build/build-release.ps1
 ```
+
+若先编译后提交，提交后用同一脚本加 `-RefreshLineage`，仅在源码树与二进制摘要均匹配时刷新提交记录。交付前核对清单版本与程序自报版本、`source.treeDirty=false`、可复现构建结果及 AM 仓库的提交谱系。向套件同步同批清单和程序，若套件本地存在 AM 源码副本，也要同步构建输入。套件的 `82-package-suite.ps1` 会核对程序摘要和可用的源码树，未跟踪 AM 源码时跳过提交祖先检查。
 
 产物：`assets/dist/agent-memory/agent-memory.exe` + `build-manifest.json`（记录源码提交、哈希与构建参数）。谱系校验要求构建输入一致且 `source.commit` 是当前 HEAD 的祖先（允许发布记录提交在构建提交之后）；发布说明放 `docs/releases/`。
 
