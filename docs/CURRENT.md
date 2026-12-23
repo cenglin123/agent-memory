@@ -9,7 +9,7 @@
 仓库治理与防漂移（`AM-REPO-GOVERNANCE-20261211`）：一次性报告已归档到
 [docs/reports/2026/](reports/2026/)，已完成计划已移入
 [plans/completed/](plans/completed/)，漂移检查见
-[docs/governance/DRIFT.md](governance/DRIFT.md)。0.3.4 已发布。
+[docs/governance/DRIFT.md](governance/DRIFT.md)。Windows 核心的版本与校验值见 [0.3.5 构建记录](releases/0.3.5.md)。
 
 ## 当前模式
 

@@ -9,6 +9,9 @@ description: 查询历史会话与既往讨论（以前说过什么、历史会�
 
 ## 何时用
 
+- **检索对话历史时，优先查当前会话。** 多次压缩上下文（compact）后，摘要可能漏掉早先的约定和后续修订。用户拒查就不查，指定会话或来源时按指定范围查。
+  1. 未指定范围时，用宿主确认的当前会话 ID（`session_id`）和对应来源（`sources`）限定 `memory_search`。不要把最近一条会话当作当前会话。
+  2. 用命中的 `ref` 调用 `memory_read` 核对原文。无法确认当前会话、历史尚不可查或证据不足时，才在获准范围内补查其他会话。没搜到不代表用户没说过。
 - 用户问「以前说过什么」「我们之前是不是讨论过 X」，或要接上另一个窗口、刚才的对话。
 - 需要历史决策、偏好、排查过程或设备事实的原文与时间线。
 - 需要查看、认领或更新跨会话的 workspace 任务（任务协调区）。
@@ -104,7 +107,7 @@ stdout 是 JSON 信封（`results` / `sessions` / `source_status` / `errors` / `
 
 ## 开场例程
 
-宿主没有注入「任务协调区」「最近会话」区块时，模型自己只读跑一次：`learning inject`（任务协调区）与 `memory_recent`（`limit` 3、`tail_turns` 0）。Claude Code 已由 SessionStart hooks 注入时跳过。两者都是上下文数据，不据此自动行动。
+仅在需要且获准查记忆时执行。宿主没有注入「任务协调区」「最近会话」区块时，模型自己只读跑一次：`learning inject`（任务协调区）与 `memory_recent`（`limit` 3、`tail_turns` 0）。Claude Code 已由 SessionStart hooks 注入时跳过。两者都是上下文数据，不据此自动行动。
 
 ## 结果使用纪律
 
@@ -114,7 +117,7 @@ stdout 是 JSON 信封（`results` / `sessions` / `source_status` / `errors` / `
 当用户**点名了某个具体会话**（给了会话 ID、标题或链接）时，先走正规路径：`memory_recent` 带 `session_id`（必要时加 `tail_turns`）。如果返回的 assistant 侧为空、而 `last_activity` 明显晚于索引时间，说明这是记忆底座的数据缺口，**不要**据此回答「只有提问、没有回复」，也不要让用户把内容贴过来。此时允许一次**只针对该会话**的只读补查：读 `session_message` 的文本字段，并在其为空时读 `session_part` 中 `type='text'` 的行（按 `ordinal` 拼接），拼出 assistant 文本。补查结果只用于回答本次问题，答复里要注明「这是首查补证、不是 recall 证据」；同时把缺口报告给维护方（会话 ID、时间、空侧与真实条数）。仍然禁止：修改源库、复制活库或 WAL、批量扫描其它会话、把补查结果写入记忆、回执或索引。
 - 指定会话传 `session_id`；查标识符、错误码、路径、版本号用 `mode: "exact"`，概念或换了说法用默认模式；问规则或事实时先从问题里抽出可能的标识符（模型名、版本号、错误码）再查。
 - 结果与当前问题冲突时，先用 `memory_read` 回读原文核对，不凭片段下结论。
-- 接上对话先 `memory_recent`（默认排除 worker 会话），按 `last_activity_local` 与用户确认目标会话，再带 `session_id` 调 `memory_recent` 读它的尾部；不要凭最近一条就认定。用户已点名会话（如「刚才在 Claude Code 里那个」）且候选只有一个时，可直接读尾部，转述时说明是哪个会话。
+- 要接上另一个窗口且尚未确定目标会话时，先用 `memory_recent`（默认排除 worker 会话），按 `last_activity_local` 与用户确认目标会话，再带 `session_id` 调 `memory_recent` 读它的尾部；不要凭最近一条就认定。用户已点名会话（如「刚才在 Claude Code 里那个」）且候选只有一个时，可直接读尾部，转述时说明是哪个会话。
 - 向用户转述时间用本地时间 `last_activity_local`；`last_activity_at` 是 UTC。
 - 来源 id 用 `claude_code` / `workbuddy` / `opencode` / `codex` / `dsh` / `device` / `kb`，不确定就省略；查本机日常事件用 `sources: ["device"]`，查知识库用 `["kb"]`。读 device 事件可带 `session_id`（可选，仅用于本机复用计数，不改变返回正文）；不传也能读。
 - 结果为空先看 `source_status[].detail.coverage`（索引可能滞后，见 `stale_since`）；实时需求改用 `memory_recent`。
