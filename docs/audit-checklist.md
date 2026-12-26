@@ -31,6 +31,8 @@
 
 ## 审计记录
 
+- [0.3.6 Windows 构建](releases/0.3.6.md)的公开源码范围和向导核心升级路径通过独立只读复核。测试复核发现 Windows 进程可能提前返回，回归用例要求 PowerShell 和 Bash 都返回完整的索引成功报告。
+
 - 2026-12-06：IAD 文档迁移完成机械检查与独立入口测试；独立复查 **PASS**，结论与哈希证据见 [docs/migration.md](migration.md)。
 
 - OpenCode 索引健康检查的时差、时间缺失、探测超限和恢复通过独立源码复核。合成数据和三机验收范围见[验收记录](plans/completed/20261226-index-health.md)。

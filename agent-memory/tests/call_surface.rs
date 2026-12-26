@@ -377,10 +377,32 @@ fn assert_native_bash(env: &support::TestEnv, command: &str, expected: &[String]
     assert_eq!(echoed_argv(&output), expected, "{script}");
 }
 
+// TestEnv strips PATHEXT. Without .EXE, Windows PowerShell may hand the
+// file to the shell and exit before the writer finishes. Require the index
+// result itself so a detached launch cannot pass as a completed command.
+#[cfg(windows)]
+fn index_command_succeeded(output: &Output) -> bool {
+    let text = String::from_utf8_lossy(&output.stdout);
+    let Ok(report) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) else {
+        return false;
+    };
+    let source = &report["sources"][0];
+    output.status.success()
+        && report["ok"] == true
+        && report["sources"].as_array().is_some_and(|s| s.len() == 1)
+        && source["source_id"] == "cc"
+        && matches!(
+            source["status"].as_str(),
+            Some("built" | "updated" | "unchanged")
+        )
+        && source["rows"].as_u64().is_some_and(|rows| rows > 0)
+}
+
 #[cfg(windows)]
 fn run_powershell(script: &str, drive: &str) -> Output {
     Command::new("powershell")
         .env("SystemDrive", drive)
+        .env("PATHEXT", ".COM;.EXE;.BAT;.CMD")
         .args([
             "-NoProfile",
             "-ExecutionPolicy",
@@ -398,6 +420,7 @@ fn run_powershell(script: &str, drive: &str) -> Output {
 fn run_pwsh(script: &str, drive: &str) -> Option<Output> {
     Command::new("pwsh")
         .env("SystemDrive", drive)
+        .env("PATHEXT", ".COM;.EXE;.BAT;.CMD")
         .args([
             "-NoProfile",
             "-ExecutionPolicy",
@@ -1358,6 +1381,31 @@ fn quoted_config_path_hint_is_executable_in_both_shells() {
         assert_native_pwsh(&env, command_pwsh, &args);
         assert_native_bash(&env, command_sh, &args);
 
+        // Keep the cache shared and give each shell a new, unique index entry.
+        // A previous successful command cannot answer the next probe.
+        let add_probe = |index: u8| {
+            let record = json!({
+                "type": "user",
+                "message": {"role": "user", "content": format!("shellprobe{index}token")},
+                "timestamp": format!("2026-12-07T0{index}:00:00Z"),
+                "sessionId": format!("{index}1111111-1111-4111-8111-111111111111"),
+                "uuid": format!("u{index}")
+            });
+            env.write(
+                &format!("call-surface/cc/proj/session{index}.jsonl"),
+                format!("{record}\n").as_bytes(),
+            );
+        };
+        let check_probe = |index: u8| {
+            let (code, reply) = run_request(
+                "memory_search",
+                &quoted_config,
+                json!({"query": format!("shellprobe{index}token"), "sources": ["cc"], "order": "newest"}),
+            );
+            assert_eq!(code, 0, "{reply}");
+            assert_eq!(reply["results"].as_array().unwrap().len(), 1, "{reply}");
+        };
+
         let drive = quoted_config
             .to_string_lossy()
             .chars()
@@ -1367,34 +1415,41 @@ fn quoted_config_path_hint_is_executable_in_both_shells() {
 
         let rest = command_ps.strip_prefix("agent-memory --%").unwrap();
         let script = format!("& \"{}\" --%{}", bin(), rest);
+        add_probe(7);
         let output = run_powershell(&script, &drive);
         assert!(
-            output.status.success(),
+            index_command_succeeded(&output),
             "real PS 5.1 run failed for {script}: {}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
 
+        check_probe(7);
+
         let rest = command_pwsh.strip_prefix("agent-memory").unwrap();
         let script = format!("& \"{}\"{}", bin(), rest);
+        add_probe(8);
         if let Some(output) = run_pwsh(&script, &drive) {
             assert!(
-                output.status.success(),
+                index_command_succeeded(&output),
                 "real PS 7 run failed for {script}: {}\n{}",
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );
+            check_probe(8);
         }
 
         let rest = command_sh.strip_prefix("agent-memory").unwrap();
         let script = format!("{} {}", sh_quote(&posix_path(Path::new(bin()))), rest);
+        add_probe(9);
         let output = run_bash(&script);
         assert!(
-            output.status.success(),
+            index_command_succeeded(&output),
             "bash failed for {script}: {}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+        check_probe(9);
     }
 }
 
@@ -1778,7 +1833,7 @@ fn curly_quote_and_cjk_paths_survive_powershell() {
                     let script = format!("& \"{}\" --%{}", bin(), rest);
                     let output = run_powershell(&script, "C:");
                     assert!(
-                        output.status.success(),
+                        index_command_succeeded(&output),
                         "{name} real PS 5.1 run failed: {}",
                         String::from_utf8_lossy(&output.stderr)
                     );
@@ -1787,7 +1842,7 @@ fn curly_quote_and_cjk_paths_survive_powershell() {
                     let script = format!("& \"{}\"{}", bin(), rest);
                     if let Some(output) = run_pwsh(&script, "C:") {
                         assert!(
-                            output.status.success(),
+                            index_command_succeeded(&output),
                             "{name} real PS 7 run failed: {}",
                             String::from_utf8_lossy(&output.stderr)
                         );
