@@ -10,6 +10,14 @@
 #### 迁移影响
 - 构建与检查命令见 [部署说明](deployment.md)。字段、默认值和宿主调用方式从 agent-memory surface --json 获取，适用条件见技能的 references/requests.md。按需参考和模板经过合成夹具回读，旧范例可在 4b5cd98 核对。[计划](plans/completed/20261224-context-budget.md) 已归档。
 
+### 区分源库领先时间与索引内时间差
+
+#### 变更内容
+- 按 [#2](https://github.com/cenglin123/agent-memory/issues/2) 在各类型的健康报告与搜索覆盖快照中提供可空的 source_lag_seconds。明确实时探测、构建快照、缺少时间和预算耗尽的差别，见 [索引健康说明](recall.md)。
+
+#### 迁移影响
+- 向后兼容。现有索引可直接读取，保留 lag_seconds、原退出码和可配置的探测预算。未发布新二进制。
+
 ---
 
 ## 2026-12-24

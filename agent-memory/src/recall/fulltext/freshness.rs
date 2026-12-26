@@ -672,8 +672,8 @@ fn compute_one(
     stat
 }
 
-/// Apply the whole-chain file-stamp signal: when the host file moved and the
-/// index did not follow, every kind is stale regardless of channel balance.
+/// A changed host stamp is a hint. Preserve both observed clocks and any
+/// stronger per-kind evidence so the hint alone never adds a confirmed gap.
 pub fn apply_source_stale(stats: &mut BTreeMap<String, KindStat>, stale_since: Option<i64>) {
     let Some(_stamp) = stale_since else {
         return;
@@ -698,9 +698,18 @@ pub fn kinds_value(stats: &BTreeMap<String, KindStat>) -> Value {
     let mut stale = Vec::new();
     for (kind, stat) in stats {
         let mut block = Map::new();
+        // Derive the source gap at render time, including for existing snapshots.
+        // A missing clock or a clipped probe cannot establish a zero gap.
+        let newest_ts = rfc3339(stat.newest_ts);
+        let source_newest_ts = rfc3339(stat.source_newest_ts);
+        let source_lag_seconds = (newest_ts.is_some()
+            && source_newest_ts.is_some()
+            && stat.reason != "probe_budget_exceeded")
+            .then(|| stat.source_newest_ts.saturating_sub(stat.newest_ts).max(0) / 1000);
         block.insert("rows".into(), json!(stat.rows));
-        block.insert("newest_ts".into(), json!(rfc3339(stat.newest_ts)));
+        block.insert("newest_ts".into(), json!(newest_ts));
         block.insert("lag_seconds".into(), json!(stat.lag_seconds));
+        block.insert("source_lag_seconds".into(), json!(source_lag_seconds));
         block.insert("state".into(), json!(stat.state));
         if !stat.reason.is_empty() {
             block.insert("reason".into(), json!(stat.reason));
@@ -708,10 +717,7 @@ pub fn kinds_value(stats: &BTreeMap<String, KindStat>) -> Value {
         block.insert("confirmed".into(), json!(stat.confirmed));
         block.insert("evidence".into(), json!(stat.evidence));
         block.insert("source_rows".into(), json!(stat.source_rows));
-        block.insert(
-            "source_newest_ts".into(),
-            json!(rfc3339(stat.source_newest_ts)),
-        );
+        block.insert("source_newest_ts".into(), json!(source_newest_ts));
         if let Some(affected) = stat.affected_sessions {
             block.insert("affected_sessions".into(), json!(affected));
             block.insert("sample_sessions".into(), json!(stat.sample_sessions));

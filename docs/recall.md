@@ -1924,6 +1924,46 @@ them added cost and noise without recall). The cache sits next to the index:
   answers: the index is keyed by the configured source identity, exactly as in
   exact mode.
 
+### OpenCode 索引落后源库多久
+
+运行 `agent-memory index-health --config <recall.json> --source <id> --json`，
+查看 `kinds.<类型>`。健康检查会重新探测源库。`memory_search` 的
+`detail.coverage.kinds` 使用上次构建保存的时间戳，只额外检查文件变化。
+如果文件已变，搜索快照中的 0 也不能证明当前已追平。
+
+| 字段 | 读法 |
+|---|---|
+| `source_lag_seconds` | 用同一类型的 `source_newest_ts` 减 `newest_ts`，负差按 0 算，毫秒差向下取整到秒。任一时间未知或探测超限时为 `null`。 |
+| `lag_seconds` | 索引内所有类型的最新时间与该类型最新时间的差，单位为秒。该值为 0 时，源库仍可能领先数天。 |
+| `indexed_at`（顶层） | 索引元数据中的构建时间。没有变化时，快速检查可能保留原值。上次任务执行时间应查调度器和刷新报告。 |
+
+健康检查对 `text` 取 `session_message.time_created` 的最大值。
+搜索快照里的 `text` 源时间取构建时的 `max_ts`，消息表有 `time_updated` 列时优先用该列。
+推理和工具的源时间取探测窗口内相应的 `session_part.time_created`，
+索引时间取所属消息的 `session_message.time_created`。同一条消息的工具结果可能稍后才产生，
+即使完整收录也可能出现正差。判断漏收或停更时要结合确认状态和刷新记录。
+结构检查通过后，按以下顺序判断结果。
+
+1. `stale_kinds` 只列 `confirmed=true` 且 `state=stale` 的类型。
+   列表非空时返回 `status=stale`，退出码 8。超过 `kind_lag_seconds`
+   （默认 259200 秒）可触发 `source_lag`。即使时间差为 0，
+   缺少特定会话中的记录也可触发 `source_sessions_missing_kind`。
+2. 没有已确认的过期类型，但有 `reason=probe_budget_exceeded` 时，
+   返回 `status=probe_budget_exceeded`，退出码 8。超限类型的状态为 `unknown`。
+3. 仅有 `evidence=file_stamp`、`reason=source_changed` 时，
+   类型可显示 `state=stale`，但 `confirmed=false`，整体仍为 `ok`，退出码 0。
+   例如源库领先 707 秒时，`source_lag_seconds` 可为 707，`lag_seconds` 可为 0。
+
+在 v2 或 v3 的 `recall.json` 顶层 `freshness` 中可调整探测预算。以下为默认值。
+
+```json
+{"freshness":{"probe_window_days":30,"probe_max_rows":200000,"probe_max_ms":2000}}
+```
+
+推理和工具分别计算预算，工具输入和输出共用一次扫描。调大预算会增加大库的
+探测成本，可在健康检查的 `thresholds` 中核对配置。时间预算由 SQLite 的进度
+回调检查，不限定整条命令的运行时间。
+
 ### Degradation (never silent)
 
 If the index is missing, stale (another root/kind/schema generation) or

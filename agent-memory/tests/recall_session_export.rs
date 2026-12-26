@@ -591,6 +591,10 @@ fn freshness_confirms_source_rows_missing_from_the_index() {
         "{value}"
     );
     assert_eq!(value["kinds"]["tool_input"]["confirmed"], true);
+    assert_eq!(
+        value["kinds"]["tool_input"].get("source_lag_seconds"),
+        Some(&Value::Null)
+    );
 
     // A pure-chat corpus has no source tool rows and must not be confirmed.
     let chat = Fixture::new(&env, false);
@@ -601,10 +605,117 @@ fn freshness_confirms_source_rows_missing_from_the_index() {
     let (status, code, value) = freshness::health_report(&config, source, &path);
     assert_eq!(status, "ok", "{value}");
     assert_eq!(code, 0);
+    assert_eq!(
+        value["kinds"]["tool_input"].get("source_lag_seconds"),
+        Some(&Value::Null)
+    );
     assert!(
         value["stale_kinds"].as_array().unwrap().is_empty(),
         "{value}"
     );
+}
+
+#[test]
+fn source_lag_distinguishes_live_clocks_from_index_and_search_snapshot() {
+    let env = TestEnv::new();
+    let fixture = Fixture::new(&env, true);
+    let config = load_config(&fixture.config).unwrap();
+    let source = resolve_source(&config, Some("oc")).unwrap();
+    let base = chrono::Utc::now().timestamp_millis() - 15 * 86_400_000;
+    let db = Connection::open(&fixture.db).unwrap();
+    db.execute("UPDATE session_message SET time_created=?1", [base])
+        .unwrap();
+    db.execute("UPDATE session_part SET time_created=?1", [base])
+        .unwrap();
+    agent_memory::recall::fulltext::build::index_all(&config, Some("oc"), false).unwrap();
+    let path = index_path(&fixture.cache, "oc");
+    let before = fs::read(&path).unwrap();
+    // The added message also grows the file on filesystems with coarse mtimes.
+    db.execute(
+        "INSERT INTO session_message (id, session_id, seq, type, time_created, data)
+         VALUES ('new', 'ses_x', 3, 'user', ?1, ?2)",
+        params![base + 707_999, json!({"text":"x".repeat(8192)}).to_string()],
+    )
+    .unwrap();
+    let (status, code, value) = freshness::health_report(&config, source, &path);
+    assert_eq!((status.as_str(), code), ("ok", 0), "{value}");
+    let text = &value["kinds"]["text"];
+    assert_eq!(text["evidence"], "file_stamp");
+    assert_eq!(text["confirmed"], false);
+    assert_eq!(text["lag_seconds"], 0);
+    assert_eq!(text["source_lag_seconds"], 707);
+    assert_eq!(value["stale_kinds"], json!([]));
+    let coverage =
+        agent_memory::recall::fulltext::coverage::source_coverage(&config, source).unwrap();
+    assert_eq!(coverage["kinds"]["text"]["evidence"], "file_stamp");
+    assert_eq!(coverage["kinds"]["text"]["source_lag_seconds"], 0);
+
+    db.execute(
+        "UPDATE session_message SET time_created=?1 WHERE id='new'",
+        [base + 346 * 3_600_000],
+    )
+    .unwrap();
+    drop(db);
+    let (status, code, value) = freshness::health_report(&config, source, &path);
+    assert_eq!((status.as_str(), code), ("stale", 8), "{value}");
+    let text = &value["kinds"]["text"];
+    assert_eq!(text["reason"], "source_lag");
+    assert_eq!(text["lag_seconds"], 0);
+    assert_eq!(text["source_lag_seconds"], 346 * 3600);
+    assert_eq!(value["stale_kinds"], json!(["text"]));
+    assert!(fs::read(&path).unwrap() == before);
+
+    agent_memory::recall::fulltext::build::index_all(&config, Some("oc"), false).unwrap();
+    let (status, code, value) = freshness::health_report(&config, source, &path);
+    assert_eq!((status.as_str(), code), ("ok", 0), "{value}");
+    assert_eq!(value["kinds"]["text"]["source_lag_seconds"], 0);
+    assert_eq!(value["kinds"]["reasoning"]["lag_seconds"], 346 * 3600);
+    assert_eq!(value["kinds"]["reasoning"]["source_lag_seconds"], 0);
+}
+
+#[test]
+fn source_lag_is_null_when_the_configured_probe_budget_is_exhausted() {
+    let env = TestEnv::new();
+    let fixture = Fixture::new(&env, true);
+    let config = load_config(&fixture.config).unwrap();
+    agent_memory::recall::fulltext::build::index_all(&config, Some("oc"), false).unwrap();
+    Connection::open(&fixture.db)
+        .unwrap()
+        .execute(
+            "INSERT INTO session_part (message_id, session_id, ordinal, type, time_created, data)
+             SELECT message_id, session_id, 3, type, time_created + 694000, data
+             FROM session_part WHERE type='reasoning'",
+            [],
+        )
+        .unwrap();
+    let mut settings: Value = serde_json::from_slice(&fs::read(&fixture.config).unwrap()).unwrap();
+    for rows in [1, 2] {
+        settings["freshness"]["probe_max_rows"] = json!(rows);
+        settings["freshness"]["probe_max_ms"] = json!(5000);
+        let path = env.write_json("budget.json", &settings);
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_agent-memory"))
+            .args(["index-health", "--config"])
+            .arg(path)
+            .args(["--source", "oc", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(8), "{output:?}");
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["thresholds"]["probe_max_rows"], rows);
+        assert_eq!(value["thresholds"]["probe_max_ms"], 5000);
+        let reasoning = &value["kinds"]["reasoning"];
+        if rows == 1 {
+            assert_eq!(value["status"], "probe_budget_exceeded", "{value}");
+            assert_eq!(value["stale_kinds"], json!([]));
+            assert_eq!(reasoning["reason"], "probe_budget_exceeded");
+            assert_eq!(reasoning.get("source_lag_seconds"), Some(&Value::Null));
+        } else {
+            assert_eq!(value["status"], "stale", "{value}");
+            assert_eq!(value["stale_kinds"], json!(["reasoning"]));
+            assert_eq!(reasoning["reason"], "source_sessions_missing_kind");
+            assert_eq!(reasoning["source_lag_seconds"], 694);
+        }
+    }
 }
 
 #[test]
