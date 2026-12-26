@@ -5,9 +5,8 @@
 //! binary it documents:
 //!
 //! * frontmatter parses and `name` equals the directory name;
-//! * the field table under each `<!-- am-fields: <op> -->` marker equals the
-//!   `inputSchema.properties` of the matching MCP tool (the same schema the CLI
-//!   validates against);
+//! * linked references exist inside the skill; request fields come from the
+//!   running binary (see call_surface.rs for the CLI/MCP schema comparison);
 //! * every ```` ```json am-example:<op> ```` request really runs with
 //!   `--request @file` on a synthetic recall.json fixture (exit 0, JSON stdout,
 //!   empty `errors[]`), and every `am-example:learning` argv runs against a
@@ -16,9 +15,8 @@
 //! * files are UTF-8 without BOM, LF, and carry no real user path.
 
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 mod support;
 
@@ -154,12 +152,14 @@ fn frontmatter_name_is_the_directory_name() {
         .map(|(_, value)| value.clone())
         .expect("frontmatter description");
     assert!(!description.is_empty(), "description must not be empty");
-    for trigger in ["以前说过什么", "历史会话", "memory_search", "recall"] {
-        assert!(
-            description.contains(trigger),
-            "description is missing the trigger {trigger}"
-        );
-    }
+    assert!(
+        description.trim().chars().count() <= 125,
+        "keep the discovery text short; usage details belong in references"
+    );
+    assert!(
+        text.chars().count() <= 1200,
+        "keep the loaded skill short and link to runnable examples"
+    );
     assert!(
         text.lines().count() <= 150,
         "SKILL.md must stay within 150 lines, got {}",
@@ -168,165 +168,31 @@ fn frontmatter_name_is_the_directory_name() {
 }
 
 // ---------------------------------------------------------------------------
-// Field-set guard: references/requests.md vs MCP tools/list
-// ---------------------------------------------------------------------------
-
-/// Parses `<!-- am-fields: <op> -->` followed by a markdown table whose first
-/// column is the field name. The header row and the `|---|---|` separator are
-/// skipped; parsing stops at the first non-table line after the body.
-fn marker_tables(text: &str) -> Vec<(String, Vec<String>)> {
-    let mut tables: Vec<(String, Vec<String>)> = Vec::new();
-    let mut current: Option<(String, bool)> = None;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("<!-- am-fields:") {
-            let name = rest
-                .trim_end_matches("-->")
-                .trim()
-                .trim_end_matches("-->")
-                .trim()
-                .to_string();
-            current = Some((name, false));
-            continue;
-        }
-        let Some((name, started)) = current.take() else {
-            continue;
-        };
-        is_table_line(trimmed, &name, started, &mut tables, &mut current);
-    }
-    tables
-}
-
-fn is_table_line(
-    trimmed: &str,
-    name: &str,
-    started: bool,
-    tables: &mut Vec<(String, Vec<String>)>,
-    current: &mut Option<(String, bool)>,
-) {
-    if !trimmed.starts_with('|') {
-        // A blank line or prose after a started table closes it.
-        return;
-    }
-    if !started {
-        // Header row.
-        *current = Some((name.to_string(), true));
-        return;
-    }
-    let cells: Vec<&str> = trimmed
-        .trim_matches('|')
-        .split('|')
-        .map(str::trim)
-        .collect();
-    if cells
-        .iter()
-        .all(|cell| cell.chars().all(|ch| ch == '-' || ch == ':' || ch == ' '))
-    {
-        *current = Some((name.to_string(), true));
-        return;
-    }
-    let field = cells[0].trim_matches('`').trim().to_string();
-    if let Some(index) = tables.iter().position(|(existing, _)| existing == name) {
-        tables[index].1.push(field);
-    } else {
-        tables.push((name.to_string(), vec![field]));
-    }
-    *current = Some((name.to_string(), true));
-}
-
-fn mcp_schemas(config: &Path) -> Value {
-    let mut child = Command::new(bin())
-        .arg("mcp")
-        .arg("--config")
-        .arg(config)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("start mcp");
-    let mut stdin = child.stdin.take().unwrap();
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
-    writeln!(
-        stdin,
-        "{}",
-        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-    )
-    .unwrap();
-    writeln!(
-        stdin,
-        "{}",
-        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
-    )
-    .unwrap();
-    stdin.flush().unwrap();
-    let mut line = String::new();
-    stdout.read_line(&mut line).unwrap();
-    line.clear();
-    stdout.read_line(&mut line).unwrap();
-    let response: Value = serde_json::from_str(&line).expect("tools/list response");
-    let _ = child.kill();
-    let _ = child.wait();
-    response["result"].clone()
-}
-
-fn code_field_sets(tools: &Value) -> Vec<(String, Vec<String>)> {
-    let mut sets = Vec::new();
-    for tool in tools["tools"].as_array().expect("tools array") {
-        let name = tool["name"].as_str().expect("tool name").to_string();
-        let mut fields: Vec<String> = tool["inputSchema"]["properties"]
-            .as_object()
-            .expect("properties")
-            .keys()
-            .cloned()
-            .collect();
-        fields.sort();
-        sets.push((name.clone(), fields));
-        if name == "memory_search" {
-            let mut budget: Vec<String> = tool["inputSchema"]["properties"]["budget"]["properties"]
-                .as_object()
-                .expect("budget properties")
-                .keys()
-                .cloned()
-                .collect();
-            budget.sort();
-            sets.push(("budget".to_string(), budget));
-        }
-    }
-    sets
-}
-
+// All details outside the entry must remain reachable without a repository.
 #[test]
-fn documented_field_sets_match_the_accepted_request_fields() {
-    let env = support::TestEnv::new();
-    let fixture = build_fixture(&env);
-    let documented = marker_tables(&read_skill_file(
-        &skill_dir().join("references/requests.md"),
-    ));
-    let coded = code_field_sets(&mcp_schemas(&fixture.config));
-
-    for (name, code_fields) in &coded {
-        let (_, doc_fields) = documented
-            .iter()
-            .find(|(doc_name, _)| doc_name == name)
-            .unwrap_or_else(|| {
-                panic!(
-                    "references/requests.md is missing the table marked am-fields: {name}; \
-                     coded fields: {code_fields:?}"
-                )
-            });
-        let mut doc_sorted = doc_fields.clone();
-        doc_sorted.sort();
-        assert_eq!(
-            &doc_sorted, code_fields,
-            "field set drift for {name}: document and contract differ"
-        );
+fn references_are_local_and_reachable() {
+    let dir = skill_dir();
+    let entry = dir.join("SKILL.md");
+    let files = skill_files();
+    let mut reachable = std::collections::BTreeSet::new();
+    let mut pending = vec![entry];
+    while let Some(path) = pending.pop() {
+        if !reachable.insert(path.clone()) {
+            continue;
+        }
+        let text = read_skill_file(&path);
+        for link in text.split("](").skip(1) {
+            let (target, _) = link.split_once(')').expect("closed Markdown link");
+            let relative = Path::new(target.split('#').next().unwrap());
+            assert!(relative
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_))));
+            let linked = path.parent().unwrap().join(relative);
+            assert!(files.contains(&linked), "missing skill reference: {target}");
+            pending.push(linked);
+        }
     }
-    for (name, _) in &documented {
-        assert!(
-            coded.iter().any(|(code_name, _)| code_name == name),
-            "references/requests.md documents an unknown operation: {name}"
-        );
-    }
+    assert_eq!(reachable.len(), files.len(), "unlinked reference");
 }
 
 // ---------------------------------------------------------------------------
@@ -398,7 +264,7 @@ fn build_fixture(env: &support::TestEnv) -> Fixture {
     let root = env.root("claude");
     let project = root.join("proj-alpha");
     std::fs::create_dir_all(&project).unwrap();
-    let lines = vec![
+    let lines = [
         claude_line(
             SESSION,
             "u1",
@@ -425,12 +291,12 @@ fn build_fixture(env: &support::TestEnv) -> Fixture {
         &format!("claude/proj-alpha/{SESSION}.jsonl"),
         (lines.join("\n") + "\n").as_bytes(),
     );
-    let other = vec![claude_line(
+    let other = [claude_line(
         OTHER_SESSION,
         "o1",
         "2026-10-19T09:00:00Z",
         "user",
-        json!("unrelated topic"),
+        json!("needle also appears in an unrelated session"),
     )];
     env.write(
         &format!("claude/proj-beta/{OTHER_SESSION}.jsonl"),
@@ -595,6 +461,61 @@ fn create_knowledge_candidate(env: &support::TestEnv, root: &Path) -> String {
         .to_string()
 }
 
+// A documentation example must never select an external database or input file.
+fn learning_example(args: &[String]) -> Option<&str> {
+    let (op, flags) = match args {
+        [task, action, rest @ ..]
+            if task == "task"
+                && matches!(action.as_str(), "create" | "claim" | "show" | "abandon") =>
+        {
+            (action.as_str(), rest)
+        }
+        [name, rest @ ..]
+            if matches!(
+                name.as_str(),
+                "workspace" | "inject" | "qualified" | "qualify"
+            ) =>
+        {
+            (name.as_str(), rest)
+        }
+        _ => return None,
+    };
+    let mut flags = flags.iter().map(String::as_str);
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(flag) = flags.next() {
+        if !seen.insert(flag) {
+            return None;
+        }
+        match flag {
+            "--json" => (),
+            "--root" if flags.next()? == "$ROOT" => (),
+            "--state" | "--actor" | "--candidate-id" | "--claim" | "--reason" | "--query"
+            | "--basis" | "--counterexample" | "--owner" | "--trigger" => {
+                if flags.next()?.starts_with('-') {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    seen.contains("--root").then_some(op)
+}
+
+#[test]
+fn learning_examples_cannot_select_external_data() {
+    for command in [
+        "task claim --root other",
+        "qualified --root $ROOT --root other",
+        "qualify --root $ROOT --archive other",
+        "init --root $ROOT",
+        "task show --candidate-id ID",
+        "qualified --query --root $ROOT",
+    ] {
+        let args: Vec<_> = command.split_whitespace().map(String::from).collect();
+        assert_eq!(learning_example(&args), None, "{command}");
+    }
+}
+
 #[test]
 fn every_marked_example_runs() {
     let env = support::TestEnv::new();
@@ -604,9 +525,13 @@ fn every_marked_example_runs() {
     let files = skill_files();
     let mut learning_runs: Vec<String> = Vec::new();
     let mut memory_examples = 0;
+    let mut scoped_example = false;
+    let mut dated_example = false;
+    let mut covered = std::collections::BTreeSet::new();
     let mut learning_root: Option<PathBuf> = None;
     let mut candidate_id: Option<String> = None;
     let mut knowledge_id: Option<String> = None;
+    let mut qualified_states = std::collections::BTreeSet::new();
 
     for path in &files {
         let text = read_skill_file(path);
@@ -614,16 +539,33 @@ fn every_marked_example_runs() {
             match example.op.as_str() {
                 "memory_search" | "memory_read" | "memory_recent" => {
                     memory_examples += 1;
+                    covered.insert(example.op.clone());
                     let request_path = env.write(
                         &format!("example-{memory_examples}.json"),
                         substitute(&example.body, &reference).as_bytes(),
                     );
-                    run_request(
+                    let output = run_request(
                         &fixture.config,
                         &example.op,
                         &request_path.to_string_lossy(),
                         &example.file,
                     );
+                    if example.op == "memory_search" {
+                        let request: Value = serde_json::from_str(&example.body).unwrap();
+                        assert_eq!(request["sources"], json!(["cc"]));
+                        assert_eq!(request["session_id"], "$SESSION_ID");
+                        let hits = output["results"].as_array().unwrap();
+                        assert!(!hits.is_empty(), "a scoped example must find its fixture");
+                        for hit in hits {
+                            assert_eq!(hit["ref"]["source_id"], "cc");
+                            assert_eq!(hit["ref"]["locator"]["session_id"], SESSION);
+                        }
+                        if request.get("since").is_some() {
+                            dated_example = true;
+                        } else {
+                            scoped_example = true;
+                        }
+                    }
                 }
                 "learning" => {
                     let root = learning_root
@@ -652,19 +594,23 @@ fn every_marked_example_runs() {
                     {
                         knowledge_id = Some(create_knowledge_candidate(&env, &root));
                     }
-                    let runnable = if values.first().map(String::as_str) == Some("task") {
-                        values.get(1).cloned().unwrap_or_default()
-                    } else {
-                        values.first().cloned().unwrap_or_default()
-                    };
-                    learning_runs.push(runnable.clone());
+                    let runnable = learning_example(&values)
+                        .unwrap_or_else(|| panic!("unsafe example in {}", example.file));
+                    learning_runs.push(runnable.to_string());
                     let args: Vec<String> = values
                         .iter()
-                        .map(|value| {
-                            value
-                                .replace("$ROOT", &root.to_string_lossy())
-                                .replace("$CANDIDATE_ID", candidate_id.as_deref().unwrap_or(""))
-                                .replace("$KNOWLEDGE_ID", knowledge_id.as_deref().unwrap_or(""))
+                        .map(|value| match value.as_str() {
+                            "$ROOT" => root.to_string_lossy().into_owned(),
+                            "$CANDIDATE_ID" => candidate_id.clone().unwrap_or_default(),
+                            "$KNOWLEDGE_ID" => knowledge_id.clone().unwrap_or_default(),
+                            "$ACTOR" => "cx:fixture".into(),
+                            "$OWNER" => "fixture-reviewer".into(),
+                            "$TRIGGER" => "evidence available".into(),
+                            "$BASIS" => "a failed run".into(),
+                            "$COUNTEREXAMPLE" => "run 42 returned 1".into(),
+                            "$NEW_BASIS" => "run 42 used the wrong fixture".into(),
+                            arg if arg.starts_with('$') => panic!("unresolved placeholder {arg}"),
+                            _ => value.clone(),
                         })
                         .collect();
                     assert!(
@@ -672,6 +618,19 @@ fn every_marked_example_runs() {
                         "{} example used a placeholder before its value existed",
                         example.file
                     );
+                    if runnable == "qualify" && args.iter().any(|arg| arg == "deferred") {
+                        for field in ["--owner", "--trigger"] {
+                            let mut incomplete = args.clone();
+                            let i = incomplete.iter().position(|a| a == field).unwrap();
+                            incomplete.drain(i..=i + 1);
+                            let invalid = Command::new(bin())
+                                .arg("learning")
+                                .args(&incomplete)
+                                .output()
+                                .unwrap();
+                            assert_eq!(invalid.status.code(), Some(2), "missing {field}");
+                        }
+                    }
                     let output = Command::new(bin())
                         .arg("learning")
                         .args(&args)
@@ -685,10 +644,45 @@ fn every_marked_example_runs() {
                         String::from_utf8_lossy(&output.stdout),
                         String::from_utf8_lossy(&output.stderr)
                     );
-                    if let Ok(value) = serde_json::from_slice::<Value>(&output.stdout) {
-                        if let Some(id) = value["candidate_id"].as_str() {
-                            candidate_id = Some(id.to_string());
+                    let report: Value =
+                        serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
+                            panic!("missing JSON for {runnable} in {}", example.file)
+                        });
+                    let option = |flag: &str| {
+                        args.windows(2)
+                            .find(|pair| pair[0] == flag)
+                            .map(|p| p[1].as_str())
+                            .unwrap()
+                    };
+                    match runnable {
+                        "create" => {
+                            assert_eq!(report["created"], true);
+                            candidate_id =
+                                Some(report["candidate_id"].as_str().unwrap().to_owned());
                         }
+                        "claim" | "abandon" => {
+                            assert_eq!(report["candidate_id"], option("--candidate-id"));
+                            assert_eq!(report["event_kind"], runnable);
+                            assert_eq!(report["actor"], option("--actor"));
+                        }
+                        "show" => {
+                            assert_eq!(report["candidate_id"], option("--candidate-id"));
+                            assert_eq!(report["last_event"]["kind"], "claim");
+                            assert_eq!(report["owner"], report["last_event"]["actor"]);
+                        }
+                        "qualify" => {
+                            assert_eq!(report["candidate_id"], option("--candidate-id"));
+                            assert_eq!(report["state"], option("--state"));
+                            assert_eq!(report["actor"], option("--actor"));
+                            assert_eq!(report["ref_verified"], false);
+                            if option("--state") == "deferred" {
+                                assert_eq!(report["owner"], option("--owner"));
+                                assert_eq!(report["trigger"], option("--trigger"));
+                                assert_eq!(report["prior_state"], "rejected");
+                            }
+                            qualified_states.insert(option("--state").to_owned());
+                        }
+                        _ => {}
                     }
                 }
                 other => panic!("unknown example operation {other} in {}", example.file),
@@ -696,10 +690,14 @@ fn every_marked_example_runs() {
         }
     }
 
-    assert!(
-        memory_examples >= 3,
-        "expected marked recall examples for all three operations, found {memory_examples}"
-    );
+    for state in ["rejected", "deferred", "cleared"] {
+        assert!(qualified_states.contains(state), "missing {state} example");
+    }
+    assert!(scoped_example, "missing a scoped session example");
+    assert!(dated_example, "missing a scoped date filter example");
+    for op in ["memory_search", "memory_read", "memory_recent"] {
+        assert!(covered.contains(op), "missing a runnable {op} example");
+    }
     for expected in LEARNING_EXPECTED {
         assert!(
             learning_runs.iter().any(|run| run == expected),

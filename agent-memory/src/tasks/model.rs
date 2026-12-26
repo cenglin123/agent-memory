@@ -289,7 +289,7 @@ struct RunRecord {
 #[derive(Clone)]
 pub struct TaskStore {
     now: i64,
-    window: i64,
+    window: u64,
     events: BTreeMap<(String, String), Event>,
     aliases: BTreeMap<String, String>,
     tasks: BTreeMap<String, TaskRecord>,
@@ -328,7 +328,7 @@ impl TaskStore {
     pub fn new(now: i64, heartbeat_window_seconds: u64) -> Self {
         Self {
             now,
-            window: heartbeat_window_seconds as i64,
+            window: heartbeat_window_seconds,
             events: BTreeMap::new(),
             aliases: BTreeMap::new(),
             tasks: BTreeMap::new(),
@@ -602,7 +602,7 @@ impl TaskStore {
             let newest_ts = newest.get(task_id).copied().unwrap_or(0);
             let freshness = if !sources.contains_key(task_id) {
                 "source-unavailable"
-            } else if newest_ts == 0 || self.now - newest_ts > self.window {
+            } else if newest_ts == 0 || outside_window(self.now, newest_ts, self.window) {
                 "stale"
             } else {
                 "fresh"
@@ -648,7 +648,11 @@ impl TaskStore {
     }
 }
 
-fn run_state(run: &RunRecord, now: i64, window: i64) -> &'static str {
+fn outside_window(now: i64, observed: i64, window: u64) -> bool {
+    now > observed && now.abs_diff(observed) > window
+}
+
+fn run_state(run: &RunRecord, now: i64, window: u64) -> &'static str {
     if run.started.is_none() && run.ended.is_none() && run.last_heartbeat.is_none() {
         return "waiting";
     }
@@ -659,7 +663,7 @@ fn run_state(run: &RunRecord, now: i64, window: i64) -> &'static str {
     let Some(reference) = reference else {
         return "unknown";
     };
-    if now - reference > window {
+    if outside_window(now, reference, window) {
         return "unknown"; // heartbeat lost / stale: never claim running
     }
     "running"

@@ -1599,20 +1599,32 @@ fn mcp_lists_six_tools_with_a_recent_and_qualified_tool_and_unchanged_neighbours
         assert_eq!(tool["annotations"]["readOnlyHint"], expected, "{name}");
     }
 
-    // The search tool definition changed by naming the WorkBuddy source in its
-    // description (and the `sources` hint of `memory_recent`). The read tool
-    // gained the optional reuse session id and the non-read-only annotation
-    // (`readOnlyHint: false`) because a device read appends a local feedback
-    // line; its digest is updated deliberately. Digest of
-    // `serde_json::to_string(tool)`.
-    assert_eq!(
-        sha256_hex(serde_json::to_string(&tools[0]).unwrap().as_bytes()),
-        "f4b4aaa94c9a756c5e27e48c9d0a51cd8eda8cc8315a5c952605c88b803ea394"
-    );
-    assert_eq!(
-        sha256_hex(serde_json::to_string(&tools[1]).unwrap().as_bytes()),
-        "f0be7ac94256e9e067f950c1542b50800041c972550f136c8ab3126c2db3ecf0"
-    );
+    // Pin the full v0.3.5 wire definitions, including annotations and field
+    // hints. Only top-level display text varies in the prompt experiment.
+    let digests = [
+        "69cb1b87104d8ddd82f8fa5e4b3b5434f8fceb663660e014d63d0004278b7f7f", // memory_search
+        "eea4dd9b0158c45ef28f82363f6276f5e852e1868a5cc1c0e2e1c804dc98ed5f", // memory_read
+        "bd4d33dba9142343615862555b18f4ca96c73e24502a4eee60d5cf17104cb075", // memory_recent
+        "51fdfeb9187798b554799b85ede01751c4f665179d20e1740429ac381abc2dee", // memory_qualified
+        "f94c56c96a83cd1abf7f75729f594cd4fc5ce6f97e192291310a1554f7907215", // tasks_list
+        "48e548fc0a912e2cb51eba40515fea8bcfd2dba9b9ff825e77771c8c620ec806", // tasks_show
+    ];
+    for (tool, expected) in tools.iter().zip(digests) {
+        let mut wire = tool.clone();
+        let text = wire
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("description")
+            .unwrap();
+        let len = text.as_str().unwrap().trim().chars().count();
+        assert!((1..=240).contains(&len), "tool text length {len}");
+        assert_eq!(
+            sha256_hex(serde_json::to_string(&wire).unwrap().as_bytes()),
+            expected,
+            "wire definition for {} changed",
+            tool["name"]
+        );
+    }
 
     let schema = &tools[2]["inputSchema"];
     let properties = schema["properties"].as_object().unwrap();

@@ -8,7 +8,8 @@
 //! writing prose of their own, so a hint cannot advertise a range, enum or fix
 //! that the live schema does not contain.
 
-use crate::recall::contract::{CONTRACT_VERSION, MCP_TOOL_NAMES};
+use crate::recall::contract::{self, CONTRACT_VERSION, MCP_TOOL_NAMES};
+use crate::recall::{budget, domain, graph, recent};
 use serde_json::{json, Map, Value};
 use std::path::Path;
 
@@ -27,7 +28,7 @@ pub const HOST_BARE_IS_ERROR: &str =
 
 /// Schema for the two task-observability tools: explicit source paths, no
 /// discovery, at least one source required.
-fn tasks_schema(show: bool) -> Value {
+pub(crate) fn tasks_schema(show: bool) -> Value {
     let mut properties = json!({
         "am_learning_root": {"type": "string", "minLength": 1,
             "description": "Absolute learning-store root; reuses the existing read-only `learning workspace` projection."},
@@ -35,7 +36,7 @@ fn tasks_schema(show: bool) -> Value {
             "description": "Absolute path to a Hermes kanban board database; opened read-only with column probing (old and new schemas)."},
         "ocsr_log": {"type": "string", "minLength": 1,
             "description": "Absolute path to an OCSR dispatch-log.jsonl; only the tail is read."},
-        "ocsr_tail": {"type": "integer", "minimum": 1, "maximum": 10000, "default": 200,
+        "ocsr_tail": {"type": "integer", "minimum": 1, "maximum": 10000, "default": crate::tasks::sources::OCSR_DEFAULT_TAIL,
             "description": "How many tail lines of the dispatch log to parse (default 200)."},
         "opencode_active_json": {"type": "object",
             "description": "A captured GET /api/session/active payload (data + observed_at). This tool performs no network I/O."},
@@ -43,7 +44,7 @@ fn tasks_schema(show: bool) -> Value {
             "description": "Explicit session-id → task-id bindings for the active payload; unbound sessions are listed as unbound activities."},
         "now": {"type": "integer",
             "description": "Projection reference time as epoch seconds (default: wall clock)."},
-        "heartbeat_window_seconds": {"type": "integer", "minimum": 1, "default": 600,
+        "heartbeat_window_seconds": {"type": "integer", "minimum": 1, "default": crate::tasks::model::DEFAULT_HEARTBEAT_WINDOW_SECONDS,
             "description": "Heartbeat freshness window (default 600)."},
     });
     if show {
@@ -62,6 +63,29 @@ fn tasks_schema(show: bool) -> Value {
     schema
 }
 
+pub(crate) const QUALIFIED_LIMIT: std::ops::RangeInclusive<u64> = 1..=200;
+pub(crate) const QUALIFIED_DEFAULT_LIMIT: usize = 50;
+
+pub(crate) fn qualified_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "state": {
+                "type": "string",
+                "enum": crate::learning::QUALIFY_STATES,
+                "description": "Only pass candidates whose newest qualification has this state."
+            },
+            "query": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Normalized substring match against the candidate claim and the qualification basis/counterexample."
+            },
+            "limit": {"type": "integer", "minimum": QUALIFIED_LIMIT.start(), "maximum": QUALIFIED_LIMIT.end(), "default": QUALIFIED_DEFAULT_LIMIT}
+        },
+        "additionalProperties": false
+    })
+}
+
 /// The live `tools/list` payload. Every request constraint the parsers enforce
 /// is published here, including the default the parser applies when the field
 /// is omitted; hosts and `surface` read the same object.
@@ -75,34 +99,34 @@ pub fn tools_list() -> Value {
             "offset": {"type": "integer", "minimum": 0, "maximum": 10000, "default": 0},
             "snippet_bytes": {"type": "integer", "minimum": 1, "maximum": 8192, "default": 400},
             "session_id": {"type": "string", "minLength": 1, "maxLength": 200},
-            "domain": {"type": "string", "minLength": 1, "maxLength": 64},
-            "related_hops": {"type": "integer", "minimum": 1, "maximum": 2},
-            "mode": {"type": "string", "enum": ["auto", "exact", "hybrid", "legacy"], "default": "auto"},
+            "domain": {"type": "string", "minLength": 1, "maxLength": domain::MAX_DOMAIN_LEN},
+            "related_hops": {"type": "integer", "minimum": 1, "maximum": graph::RELATED_MAX_HOPS},
+            "mode": {"type": "string", "enum": contract::ALL_SEARCH_MODES, "default": contract::SEARCH_MODE_AUTO},
             "since": {"type": "string", "minLength": 1},
             "until": {"type": "string", "minLength": 1},
             "roles": {
                 "type": "array",
-                "items": {"type": "string", "enum": ["user", "assistant", "tool", "doc", "system", "synthetic"]},
+                "items": {"type": "string", "enum": contract::ALL_ROLES},
                 "minItems": 1
             },
             "kinds": {
                 "type": "array",
-                "items": {"type": "string", "enum": ["text", "tool_input", "tool_output", "reasoning"]},
+                "items": {"type": "string", "enum": contract::ALL_UNIT_KINDS},
                 "minItems": 1
             },
             "session_kinds": {
                 "type": "array",
-                "items": {"type": "string", "enum": ["interactive", "worker", "unknown"]},
+                "items": {"type": "string", "enum": contract::ALL_SESSION_KINDS},
                 "minItems": 1
             },
-            "order": {"type": "string", "enum": ["newest", "oldest", "relevance"], "default": "newest"},
+            "order": {"type": "string", "enum": contract::ALL_ORDERS, "default": contract::ORDER_NEWEST},
             "group_by_session": {"type": "boolean", "default": false},
             "budget": {
                 "type": "object",
                 "properties": {
-                    "max_bytes_per_source": {"type": "integer", "minimum": 8192, "maximum": 1073741824, "default": 33554432},
-                    "max_elapsed_ms_per_source": {"type": "integer", "minimum": 4000, "maximum": 600000, "default": 20000},
-                    "kb_top_k": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20}
+                    "max_bytes_per_source": {"type": "integer", "minimum": 8192, "maximum": 1073741824, "default": budget::DEFAULT_MAX_BYTES_PER_SOURCE},
+                    "max_elapsed_ms_per_source": {"type": "integer", "minimum": 4000, "maximum": 600000, "default": budget::DEFAULT_MAX_ELAPSED_MS_PER_SOURCE},
+                    "kb_top_k": {"type": "integer", "minimum": 1, "maximum": 50, "default": budget::DEFAULT_KB_TOP_K}
                 },
                 "additionalProperties": false
             }
@@ -117,29 +141,12 @@ pub fn tools_list() -> Value {
             "context_before": {"type": "integer", "minimum": 0, "maximum": 1000, "default": 0},
             "context_after": {"type": "integer", "minimum": 0, "maximum": 1000, "default": 0},
             "max_bytes": {"type": "integer", "minimum": 1, "maximum": 1048576, "default": 8192},
-            "domain": {"type": "string", "minLength": 1, "maxLength": 64},
+            "domain": {"type": "string", "minLength": 1, "maxLength": domain::MAX_DOMAIN_LEN},
             "context": {"type": "string", "enum": ["turn"]},
             "session_id": {"type": "string", "minLength": 1, "maxLength": 200,
                            "description": "Optional caller session id; device reads use it only for local reuse dedup."}
         },
         "required": ["ref"],
-        "additionalProperties": false
-    });
-    let qualified_schema = json!({
-        "type": "object",
-        "properties": {
-            "state": {
-                "type": "string",
-                "enum": ["rejected", "deferred", "cleared"],
-                "description": "Only pass candidates whose newest qualification has this state."
-            },
-            "query": {
-                "type": "string",
-                "minLength": 1,
-                "description": "Normalized substring match against the candidate claim and the qualification basis/counterexample."
-            },
-            "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50}
-        },
         "additionalProperties": false
     });
     let recent_schema = json!({
@@ -156,10 +163,10 @@ pub fn tools_list() -> Value {
                 "minLength": 1,
                 "description": "Return only this session (any kind), looked up directly in each source; combine with tail_turns to read its last turns."
             },
-            "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 5},
+            "limit": {"type": "integer", "minimum": 1, "maximum": recent::RECENT_MAX_LIMIT, "default": recent::RECENT_DEFAULT_LIMIT},
             "session_kinds": {
                 "type": "array",
-                "items": {"type": "string", "enum": ["interactive", "worker", "unknown"]},
+                "items": {"type": "string", "enum": contract::ALL_SESSION_KINDS},
                 "minItems": 1,
                 "default": ["interactive"]
             },
@@ -169,15 +176,15 @@ pub fn tools_list() -> Value {
                 "minItems": 1
             },
             "since": {"type": "string", "minLength": 1},
-            "tail_turns": {"type": "integer", "minimum": 0, "maximum": 20, "default": 0},
+            "tail_turns": {"type": "integer", "minimum": 0, "maximum": recent::RECENT_MAX_TAIL_TURNS, "default": recent::RECENT_DEFAULT_TAIL_TURNS},
             "tail_roles": {
                 "type": "array",
                 "items": {"type": "string", "enum": ["user", "assistant", "tool"]},
                 "minItems": 1,
                 "default": ["user", "assistant"]
             },
-            "max_chars_per_turn": {"type": "integer", "minimum": 1, "maximum": 8000, "default": 800},
-            "max_bytes": {"type": "integer", "minimum": 1, "maximum": 4194304, "default": 65536}
+            "max_chars_per_turn": {"type": "integer", "minimum": 1, "maximum": recent::RECENT_MAX_CHARS, "default": recent::RECENT_DEFAULT_MAX_CHARS},
+            "max_bytes": {"type": "integer", "minimum": 1, "maximum": recent::RECENT_MAX_BYTES, "default": recent::RECENT_DEFAULT_MAX_BYTES}
         },
         "additionalProperties": false
     });
@@ -185,37 +192,37 @@ pub fn tools_list() -> Value {
         "tools": [
             {
                 "name": MCP_TOOL_NAMES[0],
-                "description": "Read-only unified recall across KB, device notes, OpenCode, Codex, Claude Code, WorkBuddy and DSH history; optional session_id filtering, no Archive required. Identifier lookups (error codes, paths, version numbers, parameters, session ids) use mode=\"exact\": the local trigram index with AND-ed terms, filters (since/until/roles/kinds/session_kinds), ordering (newest/oldest/relevance) and group_by_session. Conceptual, fuzzy or reworded recall uses the default mode: full-text bm25 and local conversation vectors fused by rank, deduped by session; it accepts since/until/roles/kinds/session_kinds, and order or group_by_session makes it run as exact (detail.resolved_mode says which path answered). A source without an index reports INDEX_REQUIRED for those requests; the detail block carries the complete `agent-memory index --config <recall.json> --source <id>` command to run. mode=\"legacy\" forces the old scan and rejects those keys. Use memory_read on a hit ref to fetch the surrounding text; context=\"turn\" returns the whole turn where the source proves turn order. When a result set is empty, check source_status[].detail.coverage first: the index may be behind the source data (stale_since).",
+                "description": "Search authorized chat history (including Codex), KB and device notes; no Archive required. Use sources and session_id to scope, exact for identifiers. Read hits by ref. Check source status before inferring absence.",
                 "inputSchema": search_schema,
                 "annotations": {"readOnlyHint": true}
             },
             {
                 "name": MCP_TOOL_NAMES[1],
-                "description": "Readback of a recall reference with context and byte budget. The source is never modified; a device read appends one local feedback line under the cache root (reuse counter, no content), so this tool is not strictly read-only.",
+                "description": "Read a complete hit or tail ref with context. Never changes the source. A device read appends a local reuse counter without content.",
                 "inputSchema": read_schema,
                 "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true}
             },
             {
                 "name": MCP_TOOL_NAMES[2],
-                "description": "Read-only, real-time (no index) listing of the most recently active interactive sessions across OpenCode, Codex, Claude Code, WorkBuddy and DSH, with each session's last turns; every tail ref can be handed to memory_read for the full text. Times ending in Z are UTC; when telling the user when a session was last active, use last_activity_local.",
+                "description": "List recent interactive sessions or the tail of a known session without an index. Report last_activity_local (times ending in Z are UTC). Read tails by ref.",
                 "inputSchema": recent_schema,
                 "annotations": {"readOnlyHint": true}
             },
             {
                 "name": MCP_TOOL_NAMES[3],
-                "description": "Read-only list of knowledge candidates that currently carry a qualification: rejected (disproved; do not use as a premise), deferred (cannot be judged yet; owner and re-review trigger recorded) or cleared (previous qualification withdrawn). The learning root is the `learning` directory next to the configured recall.json; there is no root argument. Use it before presenting a conclusion to check whether that conclusion was already rejected.",
-                "inputSchema": qualified_schema,
+                "description": "Check a learning candidate before reuse. Do not rely on rejected conclusions. Deferred means unresolved; cleared removes the qualification.",
+                "inputSchema": qualified_schema(),
                 "annotations": {"readOnlyHint": true}
             },
             {
                 "name": TASKS_TOOL_LIST,
-                "description": "Read-only device task observability: aggregate explicit self-reported sources (AM learning workspace, a Hermes kanban board database, an OCSR dispatch-log tail, a captured OpenCode active-sessions payload) into one view with three independent columns — acceptance (driven only by claim/accept/abandon; exit 0 or a chat-reported done never promotes it), run_state (driven only by identity-bearing start/end/heartbeat; a lost heartbeat reads as unknown) and observation freshness. Metadata only: bodies, prompts, tool I/O and absolute private paths are redacted; every source is labelled authority=self-reported; a source that fails degrades to source-unavailable without poisoning the view. At least one source argument is required; nothing is discovered or guessed.",
+                "description": "List task metadata from at least one explicit source. Self-reported activity is not acceptance or permission to read bodies.",
                 "inputSchema": tasks_schema(false),
                 "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true}
             },
             {
                 "name": TASKS_TOOL_SHOW,
-                "description": "Read-only single-task view from the same task-observability aggregation as tasks_list (same source arguments, plus task_id; exact ids and aliases match first, a suffix only when exactly one task fits — ambiguity answers TASK_NOT_FOUND). Returns task=null with code=TASK_NOT_FOUND when no task or an ambiguous suffix matches; body contents stay behind each source's own authorisation surface.",
+                "description": "Look up task metadata by id or alias in explicit sources. Ambiguous suffixes return TASK_NOT_FOUND. Observation grants no access to bodies.",
                 "inputSchema": tasks_schema(true),
                 "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true}
             }

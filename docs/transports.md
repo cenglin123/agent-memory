@@ -1,6 +1,6 @@
 # 传输、插件与宿主接线
 
-> 迁移自 `agent-memory/README.md`；正文保持原语义。
+> Windows 套件接线以[当前部署说明](deployment.md)和对应版本的安装器为准。以下 SessionStart 与直接拼接用户文本的说明记录独立组件的兼容行为，不用于配置套件历史简报。
 > 导航：[docs/overview.md](overview.md) · [docs/STRUCTURE.md](STRUCTURE.md) · [项目 README](../README.md)
 
 ## Injection surface (stage 5, `src/learning/inject.rs`)
@@ -508,63 +508,11 @@ turn's user message, which is the injection channel this suite uses.
 
 ## Skill entry (`assets/skills/agent-memory/`)
 
-The `agent-memory` skill is the host-independent entry for recall and the
-workspace task layer. Its single source is the suite directory
-`assets/skills/agent-memory/` (`SKILL.md` plus `references/`); cc-switch distributes it
-as a local source, and each host only ever sees a deployed copy.
+AM 与 Windows 套件维护相同的[技能目录](../assets/skills/agent-memory/SKILL.md)。套件通过 `skill_onboarding.py` 与 `skill_update.py` 管理部署。检测到 cc-switch 时，通过其唯一来源 `local:agent-memory` 分发到已启用且能够识别的宿主，保留开关和本地修改。用 `<user-home>/.agent-memory/skill-deploy.json` 核对部署记录。安装位置、接管条件与备份以套件脚本为准。
 
-- **Three channels.** *Push* (automatic, at session start): the two Claude Code
-  `SessionStart` hooks (`learning inject`, `memory_recent --hook-session-start`)
-  and the always-on global prompt positioning. *Pull* (on demand): the skill -
-  it documents the CLI, the read/recent/task commands and the opening routine.
-  *Assist*: the stdio MCP tools, for hosts without a shell and for structured
-  read-only guarantees. The three share one core, one request contract and one
-  set of exit codes; none of them introduces a second store.
-- **Invocation.** The skill always writes the request JSON to a temporary file
-  and passes `--request @<file>`, so quoting is identical in PowerShell, bash
-  and zsh. The documented binary and configuration paths are
-  `<user-home>/.agent-memory/bin/agent-memory[.exe]` and
-  `<user-home>/.agent-memory/recall.json`; the skill expands `<user-home>` with
-  `$HOME` and stops with "agent-memory 未安装" when the binary is missing
-  instead of guessing another path or grepping raw transcripts.
-- **Scope.** The skill documents `memory_search`, `memory_read`,
-  `memory_recent`, `memory_qualified`, `learning workspace`, `learning inject`,
-  `learning task create|claim|abandon|show`, `learning qualified` and
-  `learning qualify`. Archive capture, index builds, `compact`/`scrub`/`replay`
-  and `learning ingest|dedup|validate|gate|reuse|migrate|init` stay with the
-  governance flow and the main session; they must not appear as executable
-  examples in the skill.
-- **Distribution.** `assets/scripts/skill_onboarding.py` (called by
-  `64-install-recall.ps1`) owns the copy. With cc-switch present it syncs the
-  local-source SSOT `<user-home>/.cc-switch/skills/agent-memory` (backed up to
-  `<user-home>/.cc-switch/skill-backups/<stamp>_agent-memory/`), upserts the
-  `local:agent-memory` row (new rows enable claude/codex/opencode/hermes/dsh; an
-  existing row keeps the user's `enabled_*` switches), and deploys only to the
-  known enabled hosts. Without cc-switch it deploys to
-  `<user-home>/.agents/skills/agent-memory` and to the existing known host
-  roots. In both modes `<user-home>/.deepseek/skills/agent-memory` is deployed
-  when that directory exists, and `<user-home>/.dsh/skills/agent-memory` is
-  deployed when `<user-home>/.dsh` exists (the DSH skill directory). The
-  deployed targets are recorded in
-  `<user-home>/.agent-memory/skill-deploy.json`. The remaining unverified hosts
-  (`gemini`, `grokbuild`, `mcode`, `agy`, `kimi`)
-  are reported for manual cc-switch action instead of guessing a directory; a
-  partial cc-switch `skills` schema fails closed before any write. `-SkipSkill`,
-  `-RemoveSkill`, `-CheckOnly` items (`skill-source`, `skill-cc-switch`,
-  `skill-target:<host>`, `skill-marker`) and the `AM-SKILL` audit follow the
-  same marker.
-- **Consistency guard.** `tests/skill_entry.rs` keeps the documentation tied to
-  the binary: the frontmatter must parse with `name` equal to the directory
-  name; every table under `<!-- am-fields: <op> -->` must equal the
-  `inputSchema.properties` of the matching MCP tool (including the fourth
-  `memory_qualified` schema); every request in a
-  ```` ```json am-example:<op> ```` block must run with `--request @file` on a
-  synthetic recall fixture (exit 0, JSON stdout, empty `errors[]`); every
-  `am-example:learning` argv must run against a temporary learning root (the
-  guard creates the synthetic knowledge candidate behind `$KNOWLEDGE_ID`, so
-  `learning qualify` / `learning qualified` really run); and no fenced block may
-  contain a write/maintenance command. All fixtures are synthetic and live
-  under a per-test temporary root.
+- [检索和回读](../assets/skills/agent-memory/references/recipes.md)给出 CLI 与引用传递方法。MCP 参数来自 `tools/list`。CLI 运行 `agent-memory surface --json`，对应元素的 `input_schema` 与在线工具的 `inputSchema` 由 `tests/call_surface.rs` 逐项比较。检索模式与覆盖判断见[请求参考](../assets/skills/agent-memory/references/requests.md)。
+- 工作区认领和经验状态变更须有明确委托。归档、建索引、迁移与学习库治理另按对应流程处理。
+- `tests/skill_entry.rs` 检查入口、引用链接和示例。标注的回忆示例使用两个含同一关键词的合成会话。所有检索都须只命中指定来源与会话。学习库示例只允许限定子命令、参数和临时根，执行后核对状态。`tests/audit_tcf.rs` 直接验证工作记录模板。测试不访问真实会话。
 
 ## Device task observability (`src/tasks/`, read-only)
 

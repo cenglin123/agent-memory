@@ -19,6 +19,27 @@ jobs:
         working-directory: agent-memory
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Documentation and added lines
+        working-directory: .
+        env:
+          PYTHONUTF8: "1"
+          AM_DIFF_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          python -B -m unittest discover -s scripts -p "test_*.py"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B scripts/check_all.py --quiet
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B scripts/audit.py check
+
+      - name: Check formatting
+        run: |
+          rustup component add rustfmt clippy
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo fmt --check
 
       - name: Show toolchain
         run: |
@@ -37,3 +58,18 @@ jobs:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
         run: cargo test --tests --locked --no-fail-fast
+      - name: Check the skill against the built reader
+        env:
+          AM_TEST_EXE: ${{ github.workspace }}/agent-memory/target/debug/agent-memory.exe
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: python -B -X utf8 ../scripts/test_select_hit.py
+
+      - name: Test isolated hooks
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: cargo test --locked --no-fail-fast --features test-hooks
+
+      - name: Lint
+        run: cargo clippy --locked --all-targets

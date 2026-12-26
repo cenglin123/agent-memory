@@ -8,9 +8,8 @@
 //! fixture events; event times themselves are the store's own `recorded_at`
 //! values (the burst window is relative to those events, never to `--now`).
 //!
-//! C9 additionally pins the `reflect-auditor` definition's frontmatter tool set
-//! (Read, Grep, Glob; no Bash/Write/Edit/NotebookEdit), so the auditor is
-//! physically unable to write the store.
+//! The auditor definition test checks its model, read-only tools and report
+//! template, including the v1 proposal the main session will complete.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -609,37 +608,81 @@ fn c9_trigger_is_read_only_the_report_gate_is_fail_closed_and_actions_stay_sugge
         "no abandon was executed: {show_after}"
     );
     assert_eq!(table_counts(&root), counts_before);
+}
 
-    // The auditor definition is physically read-only: its frontmatter grants
-    // Read, Grep and Glob only.
-    let definition = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("assets")
-            .join("agents")
-            .join("reflect-auditor.md"),
-    )
-    .expect("read reflect-auditor.md");
-    let front = definition
+#[test]
+fn reflect_auditor_permissions_and_report_template() {
+    let definition = include_str!("../../assets/agents/reflect-auditor.md").replace("\r\n", "\n");
+    let (front, body) = definition
         .strip_prefix("---\n")
-        .or_else(|| definition.strip_prefix("---\r\n"))
-        .expect("frontmatter starts on line 1");
-    let end = front.find("\n---").expect("frontmatter is closed");
-    let front = &front[..end];
-    let tools_line = front
-        .lines()
-        .find(|line| line.trim_start().starts_with("tools:"))
-        .expect("a tools line");
-    let tools = tools_line.trim_start().trim_start_matches("tools:").trim();
-    assert_eq!(tools, "Read, Grep, Glob", "{tools_line}");
-    for forbidden in ["Bash", "Write", "Edit", "NotebookEdit"] {
-        assert!(
-            !tools_line.contains(forbidden),
-            "the auditor must not be granted {forbidden}: {tools_line}"
-        );
+        .and_then(|text| text.split_once("\n---\n"))
+        .expect("one fenced frontmatter at the start of the file");
+    let mut fields = std::collections::BTreeMap::new();
+    for line in front.lines() {
+        let (key, value) = line.split_once(": ").expect("plain frontmatter field");
+        assert!(fields.insert(key, value).is_none(), "duplicate {key}");
     }
-    assert!(
-        definition.contains("<!-- agent-memory:reflect-auditor -->"),
-        "the deployed definition carries the suite marker"
+    assert_eq!(fields.remove("name"), Some("reflect-auditor"));
+    assert_eq!(fields.remove("model"), Some("sonnet"));
+    assert_eq!(fields.remove("tools"), Some("Read, Grep, Glob"));
+    assert!(fields
+        .remove("description")
+        .is_some_and(|s| !s.trim().is_empty()));
+    assert!(fields.is_empty(), "unknown agent settings: {fields:?}");
+    assert!(body
+        .lines()
+        .any(|s| s == "<!-- agent-memory:reflect-auditor -->"));
+
+    let (_, report) = body
+        .split_once("\n# Self-Reflect 审计报告\n")
+        .expect("report title");
+    let (header, report) = report
+        .split_once("\n## findings\n")
+        .expect("findings section");
+    let (finding, report) = report
+        .split_once("\n## proposals\n")
+        .expect("proposals section");
+    let (proposal, action) = report
+        .split_once("\n## suggested_actions\n")
+        .expect("actions section");
+    let mut metadata = header.trim().lines();
+    assert!(metadata
+        .next()
+        .unwrap()
+        .starts_with("- 审计时间：<RFC 3339"));
+    assert!(metadata.next().unwrap().starts_with("- through_seq："));
+    assert_eq!(
+        metadata.next(),
+        Some("- 独立性声明：上下文隔离 + 异模型，非跨模型族")
     );
+    assert_eq!(metadata.next(), None);
+    assert_eq!(finding.trim(), "- signal: <kind> | candidate: <candidate_id 或 -> | 处置: <fixed|accepted|false_positive|expected> | 理由: <一到三句>");
+    assert_eq!(action.trim(), "- 动作: <abandon|claim|none> | 目标: <candidate_id 或 -> | 预期效果: <一句话> | 回滚方式: <一句话>");
+
+    let block = proposal
+        .trim()
+        .strip_prefix("```json\n")
+        .and_then(|s| s.strip_suffix("\n```"))
+        .expect("one fenced JSON proposal");
+    let mut draft: Value = serde_json::from_str(block).expect("proposal template is valid JSON");
+    assert_eq!(draft["target_kind"], "<rule|feedback|workflow|note>");
+    assert_eq!(draft["evidence"], json!([]));
+    assert_eq!(
+        draft["promotion"],
+        json!({"approval": null, "apply": null, "verification": null})
+    );
+    assert_eq!(draft["origin_tasks"], json!([]));
+    assert_eq!(
+        draft["dedup"],
+        json!({"query": "", "matches": [], "disposition": "pending", "checked_at": null})
+    );
+
+    // Complete the template as the main session would, using only fixture data.
+    // The actual v1 validator checks the remaining fields and their types.
+    draft["target_kind"] = json!("rule");
+    draft["evidence"] = json!([evidence("template", "auditor")]);
+    for field in ["created_at", "updated_at"] {
+        *draft.get_mut(field).expect("candidate timestamp") = json!(NOW);
+    }
+    agent_memory::learning::model::validate_candidate(&draft).expect("complete v1 candidate");
 }

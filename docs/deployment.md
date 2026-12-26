@@ -1,6 +1,6 @@
 # 部署与宿主接入
 
-> 安装、发布与宿主接线的事实入口。构建与测试命令以根 README/`AGENTS.md` 为准；本文件只管“装到哪里、如何接”。
+> 本文列出源码检查、构建、安装和宿主接线步骤。自动验证以[持续集成](../.github/workflows/ci.yml)为准。
 
 ## Windows 接收端隔离验收
 
@@ -30,6 +30,24 @@ powershell -ExecutionPolicy Bypass -File assets/scripts/61-install-agent-memory.
 
 `-CheckOnly` 检查已安装文件与运行时根；空安装根返回 1 属预期。安装脚本拒绝覆盖运行中的同名二进制；需要替换时先停止相关进程。`62`/`63` 虽在本仓，但依赖完整套件的 `90-audit.ps1` 等文件，只在**完整套件根**运行，不在单组件根运行。
 
+## 源码检查
+
+在仓库根运行文档与变更检查。Rust 工具链固定在 `agent-memory/rust-toolchain.toml`。本地已缓存依赖时可离线重现[持续集成](../.github/workflows/ci.yml)。
+
+```powershell
+python -B scripts/check_all.py --quiet
+python -B scripts/audit.py check
+python -B scripts/changelog.py titles --limit 5
+python -B -m unittest discover -s scripts -p "test_*.py"
+Set-Location agent-memory
+cargo fmt --check
+cargo test --locked --offline --tests --no-fail-fast
+cargo test --locked --offline --no-fail-fast --features test-hooks
+cargo clippy --locked --offline --all-targets
+```
+
+`scripts/check_additions.py` 检查已跟踪改动与暂存区的新增行。新文件暂存后再查。CI 以对应的提交差异为准。检查器只能发现已知格式的个人路径与凭据，仍需审阅差异。技能示例测试会在合成会话中实际执行命令，检查来源、会话、回读与工具契约。
+
 ## 发布构建
 
 每个 Windows 分发版本唯一对应一份 AM 构建。若源码树、编译参数、工具链或程序字节有变化，先递增 `agent-memory/Cargo.toml` 的包版本并同步 `Cargo.lock`，提交构建输入后再打包。仅在同一构建复验或原样分发时复用版本，禁止用同版本替换选项发布不同程序。套件单独更新且 AM 构建不变时保留 AM 版本。
@@ -46,12 +64,12 @@ powershell -ExecutionPolicy Bypass -File agent-memory/build/build-release.ps1
 
 > 以下插件/脚本属于**完整套件**或宿主自身配置；本单组件仓只提供 AM 二进制与 MCP。
 
-- **Claude Code**：SessionStart hook 注入 brief/recent；脚本与配置见 `docs/transports.md`。
+- **Claude Code** 在 `UserPromptSubmit` 由 `claude_submit.py` 处理套件历史简报。
 - **OpenCode**：插件 `assets/opencode/plugins/agent-memory-brief/`；MCP 配置在宿主侧，AM 只读。
-- **Codex**：`recall_brief_hook.py` + hooks.json；信任记录在宿主 config。
+- **Codex** 在 `UserPromptSubmit` 调用 `recall_brief_hook.py`，信任选择保存在宿主配置中。
 - **DSH**：首 prompt 插件 `assets/dsh/plugins/agent-memory-brief/`。
 - **WorkBuddy / Hermes**：各自 brief hook/plugin；见 `docs/transports.md`。
-- **MCP**：`agent-memory mcp --config <recall.json>`；`memory_search` / `memory_read` / `memory_recent` / `memory_qualified` / `tasks_*` 只读。
+- **MCP** 用 `agent-memory mcp --config <recall.json>` 启动。查询不改宿主原件。设备记录回读可在本地追加复用计数。用 `agent-memory surface --json` 按工具读取参数定义、调用方式和示例。
 
 ## 多源配置
 

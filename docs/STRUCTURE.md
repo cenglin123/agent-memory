@@ -36,6 +36,7 @@
 | 防漂移治理 | [governance/DRIFT.md](governance/DRIFT.md) |
 | 完成审计清单 | [governance/COMPLETION-AUDIT.md](governance/COMPLETION-AUDIT.md) |
 | 治理盘点（2026-12-11） | [governance/inventory-20261211.md](governance/inventory-20261211.md) |
+| 回忆提示验证、对照题与程序检查 | [reports/2026/20261224-context-budget.md](reports/2026/20261224-context-budget.md) |
 | 一次性报告 | [reports/](reports/) |
 | Bugfix 模板 | [problems/bugfix/](problems/bugfix/) |
 

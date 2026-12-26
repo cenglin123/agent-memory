@@ -152,12 +152,12 @@ def _check_line_budget():
     if not ok:
         return False, text
     lines = len(text.splitlines())
-    ok = lines <= 250
-    detail = f"AGENTS.md: {lines} 行"
+    ok = lines <= 250 and len(text) <= 1100
+    detail = f"AGENTS.md 共 {lines} 行，{len(text)} 字符"
     return ok, detail
 
 CHECKS.append(("行数", _check_line_budget,
-              "恢复非空 UTF-8 AGENTS.md；超过 250 行时将内容下沉到 docs/ 或删除"))
+              "恢复非空 UTF-8 AGENTS.md；超过 250 行或 1100 字符时将操作细节移入 docs/"))
 
 
 def _has_explicit_medium_large_profile() -> tuple[bool, str]:
@@ -257,6 +257,14 @@ def _check_dead_links():
 
 CHECKS.append(("死链", _check_dead_links,
               "恢复 audit.py 并检查标记 dead 的链接目标是否确实不存在"))
+
+
+def _check_additions():
+    return _run("新增内容", [f"{SCRIPTS_REL}/check_additions.py"])
+
+
+CHECKS.append(("新增内容", _check_additions,
+              "检查差异中标记的行，使用占位符并移除敏感内容"))
 
 
 def _check_drift():

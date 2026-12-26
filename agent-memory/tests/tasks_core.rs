@@ -167,6 +167,22 @@ fn heartbeat_loss_marks_unknown_and_stale() {
 }
 
 #[test]
+fn signed_epoch_and_unsigned_window_cover_their_full_ranges() {
+    for (now, observed, window, expected_run, expected_freshness) in [
+        (i64::MIN, 1, 1, "running", "fresh"),
+        (i64::MAX, i64::MIN, u64::MAX, "running", "fresh"),
+        (i64::MAX, i64::MIN, u64::MAX - 1, "unknown", "stale"),
+    ] {
+        let mut store = TaskStore::new(now, window);
+        store.register_task("t", "s", &[], None, None, None);
+        store.ingest(&[ev("h", "heartbeat", observed, "t").with_execution("r")]);
+        let view = store.project();
+        assert_eq!(view.tasks[0].run_state, expected_run);
+        assert_eq!(view.tasks[0].observation.freshness, expected_freshness);
+    }
+}
+
+#[test]
 fn two_tasks_share_one_session_without_merging() {
     let mut store = TaskStore::new(NOW, WINDOW);
     store.register_task("t1", "s", &[], None, None, None);

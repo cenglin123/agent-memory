@@ -655,23 +655,42 @@ fn render_brief(
 const CLOCK_NOTICE: &str =
     "跨来源时间不证明先后。仅明确改口可替代。撤回一项不代表确认另一项。冲突未解须确认。";
 
+/// The optional clock notice follows the fixed history label on the same line.
+fn brief_prefix(strict: bool) -> String {
+    let mut prefix = format!("{BRIEF_OPEN}\n");
+    if strict {
+        prefix.push_str(super::recent_hook::BOUND_HISTORY_NOTICE);
+    } else {
+        prefix.push_str(BRIEF_EXPLANATION);
+    }
+    prefix
+}
+
 fn add_clock_notice(text: &mut String) {
     if char_count(text) + char_count(CLOCK_NOTICE) <= BRIEF_MAX_CHARS {
-        if let Some((prefix, _)) =
-            super::recent_hook::BOUND_EXPLANATION.split_once("回查须使用完整标识")
-        {
-            if let Some(index) = text.find(super::recent_hook::BOUND_EXPLANATION) {
-                text.insert_str(index + prefix.len(), CLOCK_NOTICE);
-            }
-        }
+        let prefix = brief_prefix(true);
+        debug_assert!(text.starts_with(&prefix));
+        text.insert_str(prefix.len(), CLOCK_NOTICE);
     }
 }
 
 #[cfg(test)]
 #[test]
 fn clock_notice_only_uses_spare_characters() {
-    let base = super::recent_hook::BOUND_EXPLANATION;
-    let fill = BRIEF_MAX_CHARS - char_count(base) - char_count(CLOCK_NOTICE);
+    let policy = BriefPolicy {
+        strict: true,
+        partial: false,
+    };
+    let base = assemble(
+        &[],
+        &[],
+        &[],
+        None,
+        None,
+        super::recent_hook::HOOK_HOST,
+        policy,
+    );
+    let fill = BRIEF_MAX_CHARS - char_count(&base) - char_count(CLOCK_NOTICE);
     let mut exact = format!("{base}{}", "字".repeat(fill));
     let old = format!("{exact}字");
     let mut tight = old.clone();
@@ -679,7 +698,16 @@ fn clock_notice_only_uses_spare_characters() {
     assert_eq!(tight, old);
     add_clock_notice(&mut exact);
     assert_eq!(char_count(&exact), BRIEF_MAX_CHARS);
-    assert!(exact.contains(CLOCK_NOTICE));
+    let notice = super::recent_hook::BOUND_HISTORY_NOTICE;
+    assert_eq!(base.lines().nth(1).unwrap(), notice);
+    assert_eq!(
+        exact.lines().nth(1).unwrap(),
+        format!("{notice}{CLOCK_NOTICE}")
+    );
+    assert_eq!(
+        exact.replace(CLOCK_NOTICE, ""),
+        format!("{base}{}", "字".repeat(fill))
+    );
 }
 
 /// The byte template. Section headers follow the final card list, so a budget
@@ -693,14 +721,7 @@ fn assemble(
     host: &str,
     policy: BriefPolicy,
 ) -> String {
-    let mut text = String::new();
-    text.push_str(BRIEF_OPEN);
-    text.push('\n');
-    text.push_str(if policy.strict {
-        super::recent_hook::BOUND_EXPLANATION
-    } else {
-        BRIEF_EXPLANATION
-    });
+    let mut text = brief_prefix(policy.strict);
     text.push('\n');
     if policy.strict && policy.partial && (!cards.is_empty() || !others.is_empty()) {
         text.push_str(PARTIAL_NOTICE);

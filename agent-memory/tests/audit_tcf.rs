@@ -679,6 +679,64 @@ fn f03_happy_path_and_schema_consistency() {
     }
 }
 
+#[test]
+fn working_context_template_checks_the_documented_fact_against_its_source() {
+    let guide = include_str!("../../assets/skills/agent-memory/references/working-context.md");
+    let (template, _) = guide
+        .split_once("```markdown\n")
+        .and_then(|(_, body)| body.split_once("```"))
+        .expect("working-context.md needs a fenced TCF template");
+    let content = template
+        .replace("<candidate_id>", "cand_demo")
+        .replace("<actor_id>", "codex-demo");
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = tmp.path().join("repo");
+    let root = ws.join(".am-context");
+    let relative = "cand_demo/main.tcf.md";
+    let tcf = root.join(relative);
+    let learning = init_learning_root(tmp.path());
+    write_text(&tcf, &content);
+    let audit = || {
+        run_audit_tcf(&[
+            "--tcf",
+            &tcf.to_string_lossy(),
+            "--tcf-root",
+            &root.to_string_lossy(),
+            "--workspace",
+            &ws.to_string_lossy(),
+            "--learning-root",
+            &learning.to_string_lossy(),
+            "--json",
+        ])
+    };
+    let source = ws.join("docs/spec.md");
+    write_text(&source, "# 超时设置\n超时阈值为 7ms\n");
+    let out = audit();
+    let report = parse_stdout_json(&out);
+    assert_eq!(out.status.code(), Some(0), "{report}");
+    assert_eq!(report["command"], "audit-tcf");
+    assert_eq!(report["verifies"], "entity_grounding_only");
+    assert_eq!(report["files_checked"], 1);
+    let files = report["files"].as_array().expect("files");
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["path"], relative);
+    assert_eq!(files[0]["tcf_sha256"], hex_sha256(content.as_bytes()));
+    assert_eq!(report["facts_passed"], 1);
+    assert_eq!(report["items_checked"], 1);
+    recompute_and_assert_totals(&report);
+
+    // The original entity lies outside the cited lines, and 17ms contains 7ms.
+    write_text(&source, "# 超时设置\n超时阈值为 17ms\n旧值 7ms\n");
+    let out = audit();
+    let report = parse_stdout_json(&out);
+    assert_eq!(out.status.code(), Some(1), "{report}");
+    assert_eq!(report["items_ungrounded"], 1);
+    let missing = &report["files"][0]["facts"][0]["ungrounded_items"][0];
+    assert_eq!(missing["text"], "7ms");
+    recompute_and_assert_totals(&report);
+}
+
 // ===========================================================================
 // Fixture 4: 6-class token boundaries, priority & cross-ref isolation
 // ===========================================================================

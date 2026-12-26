@@ -327,8 +327,12 @@ fn call_qualified(id: &Value, arguments: &Value, config_path: &Path) -> Value {
     let Some(object) = arguments.as_object() else {
         return qualified_error(id, "INVALID_USAGE", "arguments must be a JSON object");
     };
+    let schema = crate::call_surface::qualified_schema();
+    let properties = schema["properties"]
+        .as_object()
+        .expect("qualified properties");
     for key in object.keys() {
-        if !matches!(key.as_str(), "state" | "query" | "limit") {
+        if !properties.contains_key(key) {
             return qualified_error(
                 id,
                 "INVALID_USAGE",
@@ -359,15 +363,20 @@ fn call_qualified(id: &Value, arguments: &Value, config_path: &Path) -> Value {
         }
         Some(_) => return qualified_error(id, "INVALID_USAGE", "query must be a string"),
     };
+    let bounds = crate::call_surface::QUALIFIED_LIMIT;
     let limit = match object.get("limit") {
-        None => 50usize,
+        None => crate::call_surface::QUALIFIED_DEFAULT_LIMIT,
         Some(Value::Number(number)) => match number.as_u64() {
-            Some(value) if (1..=200).contains(&value) => value as usize,
+            Some(value) if bounds.contains(&value) => value as usize,
             _ => {
                 return qualified_error(
                     id,
                     "INVALID_USAGE",
-                    "limit must be an integer between 1 and 200",
+                    &format!(
+                        "limit must be an integer between {} and {}",
+                        bounds.start(),
+                        bounds.end()
+                    ),
                 )
             }
         },
@@ -473,19 +482,10 @@ fn call_tasks(id: &Value, arguments: &Value, show: bool) -> Value {
     let Some(object) = arguments.as_object() else {
         return tasks_usage("arguments must be a JSON object".to_string());
     };
-    const KNOWN_FIELDS: [&str; 9] = [
-        "am_learning_root",
-        "kanban_db",
-        "ocsr_log",
-        "ocsr_tail",
-        "opencode_active_json",
-        "opencode_bindings",
-        "now",
-        "heartbeat_window_seconds",
-        "task_id",
-    ];
+    let schema = crate::call_surface::tasks_schema(show);
+    let properties = &schema["properties"];
     for key in object.keys() {
-        if !KNOWN_FIELDS.contains(&key.as_str()) {
+        if properties.get(key).is_none() {
             return tasks_usage(format!("unknown field {key:?}"));
         }
     }
@@ -517,11 +517,18 @@ fn call_tasks(id: &Value, arguments: &Value, show: bool) -> Value {
             Some(_) => Err(tasks_usage(format!("{key} must be a string path"))),
         }
     };
-    let integer_argument = |key: &str, max: Option<u64>| -> Result<Option<u64>, Value> {
+    let count_argument = |key: &str| -> Result<Option<u64>, Value> {
+        let min = properties[key]["minimum"].as_u64();
+        let max = properties[key]["maximum"].as_u64();
         match object.get(key) {
             None => Ok(None),
             Some(Value::Number(number)) => match number.as_u64() {
-                Some(value) if max.is_none_or(|limit| value <= limit) => Ok(Some(value)),
+                Some(value)
+                    if min.is_none_or(|limit| value >= limit)
+                        && max.is_none_or(|limit| value <= limit) =>
+                {
+                    Ok(Some(value))
+                }
                 _ => Err(tasks_usage(format!("{key} is out of range"))),
             },
             Some(_) => Err(tasks_usage(format!("{key} must be an integer"))),
@@ -540,19 +547,30 @@ fn call_tasks(id: &Value, arguments: &Value, show: bool) -> Value {
         Ok(value) => value,
         Err(response) => return response,
     };
-    let ocsr_tail = match integer_argument("ocsr_tail", Some(10_000)) {
+    let ocsr_tail = match count_argument("ocsr_tail") {
         Ok(value) => value.map(|value| value as usize),
         Err(response) => return response,
     };
-    let now = match integer_argument("now", None) {
-        Ok(value) => value.map(|value| value as i64),
-        Err(response) => return response,
+    let now = match object.get("now") {
+        None => None,
+        Some(value) => match value.as_i64() {
+            Some(seconds) => Some(seconds),
+            None => {
+                return tasks_usage(
+                    "now must be an epoch timestamp in signed 64-bit integer seconds".to_string(),
+                )
+            }
+        },
     };
-    let heartbeat_window_seconds = match integer_argument("heartbeat_window_seconds", None) {
+    let heartbeat_window_seconds = match count_argument("heartbeat_window_seconds") {
         Ok(value) => value,
         Err(response) => return response,
     };
-    let opencode_active_json = object.get("opencode_active_json").cloned();
+    let opencode_active_json = match object.get("opencode_active_json") {
+        None => None,
+        Some(value) if value.is_object() => Some(value.clone()),
+        Some(_) => return tasks_usage("opencode_active_json must be an object".to_string()),
+    };
     let opencode_bindings = match object.get("opencode_bindings") {
         None => BTreeMap::new(),
         Some(Value::Object(map)) => {
@@ -832,7 +850,7 @@ mod tests {
                 json!(tasks_module::TASKS_ERROR_INVALID_PARAM)
             );
         }
-        // tasks_list never needs a task_id; providing one still works there.
+        // tasks_list accepts a source without a task_id.
         let listed = call_tool(
             &json!(1),
             &json!({

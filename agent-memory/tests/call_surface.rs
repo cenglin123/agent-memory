@@ -869,6 +869,113 @@ fn every_tool_accepts_a_legal_sample_and_rejects_an_illegal_one() {
 }
 
 #[test]
+fn task_tools_enforce_their_published_fields_and_bounds() {
+    let env = support::TestEnv::new();
+    let fixture = fixture(&env);
+    let surface = surface();
+    let mut mcp = McpSession::start(&fixture.config);
+
+    for name in ["tasks_list", "tasks_show"] {
+        let schema = &row(&surface, name)["input_schema"];
+        let properties = &schema["properties"];
+        let base = json!({"opencode_active_json": {"data": {}}});
+        let response = mcp.call(name, base.clone());
+        let mut args = base;
+        if properties.get("task_id").is_some() {
+            assert_eq!(response["error"]["code"], -32602);
+            args["task_id"] = json!("absent");
+        } else {
+            assert_eq!(
+                response["result"]["structuredContent"]["heartbeat_window_seconds"],
+                properties["heartbeat_window_seconds"]["default"]
+            );
+            args["task_id"] = json!("ignored");
+            assert_eq!(mcp.call(name, args.clone())["error"]["code"], -32602);
+            args.as_object_mut().unwrap().remove("task_id");
+        }
+
+        for key in ["ocsr_tail", "heartbeat_window_seconds"] {
+            let min = properties[key]["minimum"].as_u64().unwrap();
+            let mut cases = vec![
+                (json!(min), true),
+                (json!(min - 1), false),
+                (json!(1.5), false),
+                (json!("1"), false),
+            ];
+            if let Some(max) = properties[key]["maximum"].as_u64() {
+                cases.extend([(json!(max), true), (json!(max + 1), false)]);
+            }
+            for (value, valid) in cases {
+                let mut request = args.clone();
+                request[key] = value;
+                let response = mcp.call(name, request.clone());
+                if valid {
+                    assert_eq!(
+                        response["result"]["isError"], false,
+                        "{name} {request}: {response}"
+                    );
+                } else {
+                    assert_eq!(
+                        response["error"]["code"], -32602,
+                        "{name} {request}: {response}"
+                    );
+                    assert_eq!(response["error"]["data"]["code"], "INVALID_PARAM");
+                }
+            }
+        }
+        // TasksRequest represents epoch seconds as i64. Reject unsigned
+        // overflow on both operations before projecting a task state.
+        assert_eq!(properties["now"]["type"], "integer");
+        for stamp in [i64::MIN, -1, 0, i64::MAX] {
+            let mut request = args.clone();
+            request["now"] = json!(stamp);
+            let response = mcp.call(name, request);
+            assert_eq!(response["result"]["isError"], false, "{response}");
+            if name == "tasks_list" {
+                assert_eq!(response["result"]["structuredContent"]["now"], stamp);
+            }
+        }
+        for bad in [
+            json!(i64::MAX as u64 + 1),
+            json!(u64::MAX),
+            json!(0.5),
+            json!("1"),
+        ] {
+            let mut request = args.clone();
+            request["now"] = bad;
+            assert_eq!(mcp.call(name, request)["error"]["code"], -32602);
+        }
+        for value in [json!([]), json!(null), json!(1)] {
+            args["opencode_active_json"] = value;
+            assert_eq!(mcp.call(name, args.clone())["error"]["code"], -32602);
+        }
+    }
+}
+
+#[test]
+fn qualification_limits_use_the_tool_error_envelope() {
+    let env = support::TestEnv::new();
+    let fixture = fixture(&env);
+    let surface = surface();
+    let limit = &row(&surface, "memory_qualified")["properties"]["limit"];
+    let min = limit["minimum"].as_u64().unwrap();
+    let max = limit["maximum"].as_u64().unwrap();
+    let mut mcp = McpSession::start(&fixture.config);
+    for value in [min, limit["default"].as_u64().unwrap(), max] {
+        let response = mcp.call("memory_qualified", json!({"limit": value}));
+        assert_eq!(response["result"]["isError"], false, "{response}");
+    }
+    for value in [min - 1, max + 1] {
+        let response = mcp.call("memory_qualified", json!({"limit": value}));
+        assert_eq!(response["result"]["isError"], true);
+        assert_eq!(
+            response["result"]["structuredContent"]["error"]["code"],
+            "INVALID_USAGE"
+        );
+    }
+}
+
+#[test]
 fn unknown_source_and_unknown_key_hints_are_executable() {
     let env = support::TestEnv::new();
     let fixture = fixture(&env);
