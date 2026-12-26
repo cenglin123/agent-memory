@@ -32,3 +32,5 @@
 ## 审计记录
 
 - 2026-12-06：IAD 文档迁移完成机械检查与独立入口测试；独立复查 **PASS**，结论与哈希证据见 [docs/migration.md](migration.md)。
+
+- OpenCode 索引健康检查的时差、时间缺失、探测超限和恢复通过独立源码复核。合成数据和三机验收范围见[验收记录](plans/completed/20261226-index-health.md)。
