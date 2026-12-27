@@ -4,7 +4,7 @@
 
 ## 当前任务
 
-[共享方法正式交付与小范围接入](plans/active/20261227-workflow-rollout.md)进行中。
+[共享方法正式交付与小范围接入](reports/2026/20261227-workflow-rollout.md)已在两处开发项目试用。知识库只在隔离的授权副本上使用。
 
 [多项目共用工作方法](reports/2026/20261227-workflow-release.md)可随 [Windows 0.3.7](releases/0.3.7.md) 选装。按[操作指南](../scripts/workflows/README.md)绑定项目，日常按需查询。默认直接维护正文。
 
