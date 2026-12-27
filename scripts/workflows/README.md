@@ -32,7 +32,7 @@ $opt = @('--target', $project)
 python -I -B -X utf8 $upgrade @opt
 ```
 
-工具已匹配时只按需补两行入口。识别到完整的已知旧版时可直接预览。未知版本或待替换的旧入口需用第二条注释指定**这个项目实际安装的旧包**再预览。更换入口也要能核对旧原文。升级范围限 IAD 的 `scripts/worktree_task.py`，或 IKB 的 `.meta/scripts` 下 `ask.py`、`bm25_index.py`、`common.py`、`embed.py`、`whoami.py`，以及对应的 `AGENTS.md` 入口。缺文件、工具含定制或混版、标记不完整时先核对来源。不要把项目复制品当作旧包来绕开保护。跨版本变动还要复核依赖和钩子。若需维护图谱或 Office 提取，在隔离验证后由知识库主机单独更新配套的 `build_graph.py` 和 `extract_office.py`。
+工具已匹配时只按需补两行入口。识别到完整的已知旧版时可直接预览。未知版本或待替换的旧入口需用第二条注释指定**这个项目实际安装的旧包**再预览。更换入口也要能核对旧原文。升级范围限 IAD 的 `scripts/worktree_task.py`，或 IKB 的 `.meta/scripts` 下 `ask.py`、`bm25_index.py`、`common.py`、`embed.py`、`whoami.py`，以及对应的 `AGENTS.md` 入口。缺文件、工具含定制或混版、标记不完整时先核对来源。不要把项目复制品当作旧包来绕开保护。跨版本变动还要复核依赖和钩子。Windows 库如启用宿主守卫，须另行核对 `host_guard.py`，在隔离副本验证长路径和短路径均拒绝私密文件。若需维护图谱或 Office 提取，在隔离验证后由知识库主机单独更新配套的 `build_graph.py` 和 `extract_office.py`。
 
 确认文件范围且已获准后再执行。备份目录的父目录必须已存在，备份须在目标和来源之外。确认每一步退出码为 0 再继续。
 
