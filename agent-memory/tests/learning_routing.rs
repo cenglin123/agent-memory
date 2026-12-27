@@ -1319,6 +1319,41 @@ fn gate_target_degrades_on_a_failed_source_gate_and_skips_without_one() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn export_never_migrates_or_rebuilds_missing_indexes() {
+    let dir = tempfile::tempdir().expect("temp root");
+    let root = dir.path().join("learning");
+    let (id, _) = write_v2_database(&root);
+    let export = |candidate_id: &str| {
+        cli()
+            .args(["learning", "export", "--root"])
+            .arg(&root)
+            .args(["--candidate-id", candidate_id])
+            .output()
+            .expect("cli export")
+    };
+    let out = export(&id);
+    assert_eq!(
+        stderr_json(&out)["error"]["code"],
+        "SCHEMA_VERSION_UNSUPPORTED"
+    );
+    assert_eq!(user_version(&root), 2);
+
+    drop(LearningStore::open(&root).expect("explicit migration"));
+    Connection::open(db_of(&root))
+        .expect("open current database")
+        .execute_batch("DROP INDEX candidates_status_updated_idx")
+        .expect("remove optional index");
+    let before = std::fs::read(db_of(&root)).expect("read before export");
+    let missing = export("cand_missing");
+    assert_eq!(
+        stderr_json(&missing)["error"]["code"],
+        "CANDIDATE_NOT_FOUND"
+    );
+    assert!(export(&id).status.success());
+    assert!(std::fs::read(db_of(&root)).expect("read after export") == before);
+}
+
+#[test]
 fn export_writes_the_review_package_to_stdout_or_an_explicit_file() {
     let fixture = GateFixture::new();
     let mut store = init_root(&fixture.learning_root);

@@ -1013,7 +1013,7 @@ fn run_learning_inner(args: &[String]) -> Result<u8, LearningError> {
             let root = learning_required(args, "--root")?;
             let candidate_id = learning_required(args, "--candidate-id")?;
             let out = learning_opt(args, "--out")?;
-            let store = LearningStore::open(Path::new(&root))?;
+            let store = LearningStore::open_read_only(Path::new(&root))?;
             let view = store.show(&candidate_id)?;
             let gate = learning_optional_gate(args, &view.candidate)?;
             let report = agent_memory::learning::routing::evaluate_with_qualification(
