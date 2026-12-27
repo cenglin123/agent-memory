@@ -4,16 +4,20 @@
 
 ## 当前任务
 
+[共享方法正式交付与小范围接入](plans/active/20261227-workflow-rollout.md)进行中。
+
+[多项目共用工作方法](reports/2026/20261227-workflow-release.md)可随 [Windows 0.3.7](releases/0.3.7.md) 选装。按[操作指南](../scripts/workflows/README.md)绑定项目，日常按需查询。默认直接维护正文。
+
 [索引健康检查](plans/completed/20261226-index-health.md)在 0.3.6 中提供 `source_lag_seconds`。查看 OpenCode 消息类型的源侧时间差时，请按[字段说明](recall.md)区分实时探测、搜索快照和未知值。
 
 [回忆提示与工具校验实测](reports/2026/20261224-context-budget.md)覆盖本地模型的工具选择、按会话查证及引用传递。相关校验和提示已纳入 [0.3.6 构建](releases/0.3.6.md)。
 
-[跨宿主决策与经验回忆](plans/active/20261217-distributable-memory.md)已纳入 Windows RC23b 的 AM 实现，并限制 evidence 的目录检查只使用进程工作目录。接收端通过 [v3 自动回忆配置](recall.md)控制来源和项目映射。RC23b 组件版本为 0.3.4。当前源码版本为 0.3.6，Windows 分发遵循[版本与构建规则](deployment.md)。三台设备的隔离回读有测试记录，宿主真实模型与非 Windows 接收端仍需单独验证。
+[跨宿主决策与经验回忆](plans/active/20261217-distributable-memory.md)已纳入 Windows RC23b 的 AM 实现，并限制 evidence 的目录检查只使用进程工作目录。接收端通过 [v3 自动回忆配置](recall.md)控制来源和项目映射。RC23b 组件版本为 0.3.4。当前源码版本为 0.3.7，Windows 分发遵循[版本与构建规则](deployment.md)。三台设备的隔离回读有测试记录，宿主真实模型与非 Windows 接收端仍需单独验证。
 
 仓库治理与防漂移（`AM-REPO-GOVERNANCE-20261211`）：一次性报告已归档到
 [docs/reports/2026/](reports/2026/)，已完成计划已移入
 [plans/completed/](plans/completed/)，漂移检查见
-[docs/governance/DRIFT.md](governance/DRIFT.md)。Windows 核心的版本与校验值见 [0.3.6 构建记录](releases/0.3.6.md)。
+[docs/governance/DRIFT.md](governance/DRIFT.md)。Windows 核心的版本与校验值见 [0.3.7 构建记录](releases/0.3.7.md)。
 
 ## 当前模式
 

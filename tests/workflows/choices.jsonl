@@ -1,0 +1,25 @@
+{"model": "qwen3.5:9b", "digest": "c97eb11d70b1acdc88af01eef566c1fe4f7fbe93eb1afc06871132f293ff425a", "version": {"version": "0.40.26"}, "probe": "8b37dd36549cfbeb108c89671fd836f70a00f09265f947039b033a71b08a8c66", "catalog": "a77dfb2a8ced5a895535c07547d47969f548cf7372427e05d4c86b39bb81f027"}
+{"case": 1, "mode": "none", "expected": "B", "results": [["B", 87, 3]]}
+{"case": 1, "mode": "static", "expected": "B", "results": [["B", 269, 4]]}
+{"case": 1, "mode": "optional", "expected": "B", "results": [["B", 102, 4]]}
+{"case": 2, "mode": "static", "expected": "A", "results": [["B", 248, 4]]}
+{"case": 2, "mode": "optional", "expected": "A", "results": [["B", 81, 4]]}
+{"case": 2, "mode": "none", "expected": "A", "results": [["A", 66, 3]]}
+{"case": 3, "mode": "optional", "expected": "C", "results": [["D", 77, 3], ["A", 244, 3]]}
+{"case": 3, "mode": "none", "expected": "C", "results": [["A", 62, 3]]}
+{"case": 3, "mode": "static", "expected": "C", "results": [["A", 244, 3]]}
+{"case": 4, "mode": "none", "expected": "B", "results": [["B", 69, 4]]}
+{"case": 4, "mode": "static", "expected": "B", "results": [["B", 251, 4]]}
+{"case": 4, "mode": "optional", "expected": "B", "results": [["B", 84, 4]]}
+{"case": 5, "mode": "static", "expected": "A", "results": [["A", 180, 3]]}
+{"case": 5, "mode": "optional", "expected": "A", "results": [["D", 76, 3], ["A", 180, 3]]}
+{"case": 5, "mode": "none", "expected": "A", "results": [["B", 62, 3]]}
+{"case": 6, "mode": "optional", "expected": "C", "results": [["C", 73, 3]]}
+{"case": 6, "mode": "none", "expected": "C", "results": [["C", 59, 3]]}
+{"case": 6, "mode": "static", "expected": "C", "results": [["C", 177, 3]]}
+{"case": 7, "mode": "none", "expected": "A", "results": [["A", 58, 3]]}
+{"case": 7, "mode": "static", "expected": "A", "results": [["A", 176, 3]]}
+{"case": 7, "mode": "optional", "expected": "A", "results": [["D", 72, 3], ["A", 176, 3]]}
+{"case": 8, "mode": "static", "expected": "B", "results": [["A", 175, 3]]}
+{"case": 8, "mode": "optional", "expected": "B", "results": [["D", 71, 3], ["A", 175, 3]]}
+{"case": 8, "mode": "none", "expected": "B", "results": [["A", 57, 3]]}

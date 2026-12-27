@@ -1,0 +1,29 @@
+{
+  "projects": {},
+  "methods": {
+    "iad-integration": {
+      "title": "多工作树任务交接与整合",
+      "requires": {
+        "scripts/worktree_task.py": [
+          "847d6c9f47f00a89294a580deb6707c308b8cbc054fe859ac7c340ec3d3c4de3",
+          "636cfcdf1969b9d4856dd4de689d396d4d46b1cb8d8f5472005f08e1e3522a41",
+          "6edc7e493c0342580392010691c8cca0340dc262478d68f49d6189a4d1dfb329"
+        ]
+      },
+      "guide": "核对验收、合入权限、钩子、签名和主树清洁、占用情况。勿为合入领取占用，自己写完先释放，他人占用则等候。用 python scripts/worktree_task.py。能快进的单项用 integrate，分叉禁改写则保留现场。独占且获准改写、策略允许时，至少两项独立且各一笔单父提交优先按序 merge-batch <id1> <id2>，传 list 的 batch_id，旧工具无此字段用 create 原 ID（命名任务 8 位，旧格式完整）。单项需变基用 merge。冲突可能跳过，逐项核对 results、check、历史和测试。仅按授权清理已合入且干净的任务。",
+      "source": "init-agent-docs 6a5f020、74117ff · assets/references/workflow-patterns.md · evals/20261227-worktree-merge.md"
+    },
+    "ikb-evidence": {
+      "title": "知识库检索结果与引用依据",
+      "requires": {
+        ".meta/scripts/ask.py": "63c80ddeb0ed63ad1bf8c471e3e28183a545d8cf5cb1d3d5cbb8a9a489ddfa24",
+        ".meta/scripts/bm25_index.py": "904cfb3aca8cc833696c513352be277f295e5c4e607ba1b6a93464a6a98d0099",
+        ".meta/scripts/common.py": "2ba92b5394b83229cbc58526afe19399c0bda1241f0b75932c7374db357155be",
+        ".meta/scripts/embed.py": "8d78d0f563e1deab9b707426b5ca4a9b9ff835677281928ddc2ecaeb04e04d13",
+        ".meta/scripts/whoami.py": "9f2f7d3281068cb313acd1980ab8ec48d3cad3126022893899617f8c06411faa"
+      },
+      "guide": "仅查获准范围，勿列全库或试探私密路径。按库约定先读记忆；检索词作为单个参数，不拼接用户输入。普通语义检索可能使用本机或外部端点，自动查询 BM25、升级混合检索并按配置请求 LLM，均获准且索引稳定才用 python -B .meta/scripts/ask.py --no-log -- \"关键词\"；只读须索引正常关闭、全程暂停写入且无 -wal、-shm、-journal，勿手删辅助文件。离线或授权不全时，仅用获准且隔离隐私的本地索引 python -B .meta/scripts/ask.py --bm25 --no-log -- \"关键词\"，缺少则停。记忆查询同样在固定参数后加 -- 再传单个词。勿建库或写日志。检索片段可能截断正文，核实现行版本或修订时回读获准原文的后文，按所问时间、对象和条件核对生效条款。最初版本按当时原文。直接证据充分就停，引用文件和位置，缺证据就说明。",
+      "source": "init-kb-harness 243fffd · scripts/ask.py 静止索引只读 · tests/test_workflow_readonly.py · scripts/bm25_index.py · tests/test_index_visibility.py · scripts/whoami.py 只读修订 · AM synthetic evidence pilot"
+    }
+  }
+}

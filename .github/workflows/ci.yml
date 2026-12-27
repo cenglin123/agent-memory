@@ -65,6 +65,16 @@ jobs:
           TMP: ${{ runner.temp }}
         run: python -B -X utf8 ../scripts/test_select_hit.py
 
+      - name: Test workflows with a standalone copy of the built reader
+        working-directory: .
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: |
+          $env:AM_WORKFLOW_TEST_EXE = Join-Path $env:RUNNER_TEMP 'workflow-reader.exe'
+          Copy-Item -LiteralPath agent-memory/target/debug/agent-memory.exe -Destination $env:AM_WORKFLOW_TEST_EXE
+          python -B -X utf8 -m unittest discover -s tests/workflows -v
+
       - name: Test isolated hooks
         env:
           TEMP: ${{ runner.temp }}

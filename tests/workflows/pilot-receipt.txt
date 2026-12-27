@@ -1,0 +1,24 @@
+catalog 87decdb10dabf5b277d24f855a7720d82d038829fe17fb9494a3d6afdd7f68cd
+beecf4a tool_mismatch
+6a5f020 available iad-integration@db80eb55
+74117ff available iad-integration@3fc027b8
+stale approved reference blocked
+IKB d671593 tool_mismatch
+trial 74117ff
+知识库检索结果与引用依据 list+read ms 140 ref ikb-evidence@36c31bbada4
+IKB provisional=北门 current=西门 direct=周三 private=excluded content=unchanged
+多工作树任务交接与整合 list+read ms 125 ref iad-integration@c836a1af
+worktree_task.py merge-batch 1 timeout main-claim {}
+worktree_task.py merge-batch 0 integrated None {'integrated': 15}
+worktree_task.py merge-batch 0 already-integrated None {'already-integrated': 15}
+worktree_task.py merge-batch 1 merge-conflict None {'merge-conflict': 1, 'integrated': 1}
+IAD authors=15 overlap=0.453s merge=3.016s updates=1 hook=blocked claim=blocked retry=no-op cleanups=15 solo=ff mixed=preserved fsck=ok
+commands [["ask.py cedartrail",0,1],["ask.py hiddenmeadow",0,1],["ask.py pinewatch",0,1],["bm25_index.py --build",0,1],["git --no-optional-locks",0,5],["git add",0,22],["git commit",0,21],["git config",0,4],["git fsck",0,1],["git init",0,1],["git log",0,1],["git rev-list",0,1],["git rev-parse",0,11],["git status",0,1],["git update-ref",128,1],["workflow.py list",0,2],["workflow.py read",0,2],["worktree_task.py check",0,15],["worktree_task.py claim-main",0,1],["worktree_task.py cleanup",0,16],["worktree_task.py create",0,18],["worktree_task.py integrate",0,1],["worktree_task.py merge-batch",0,2],["worktree_task.py merge-batch",1,2],["worktree_task.py release-main",0,1]]
+trial 6a5f020
+多工作树任务交接与整合 list+read ms 156 ref iad-integration@ced5db2f
+worktree_task.py merge-batch 1 timeout main-claim {}
+worktree_task.py merge-batch 0 integrated None {'integrated': 15}
+worktree_task.py merge-batch 0 already-integrated None {'already-integrated': 15}
+worktree_task.py merge-batch 1 merge-conflict None {'merge-conflict': 1, 'integrated': 1}
+IAD authors=15 overlap=0.547s merge=3.203s updates=1 hook=blocked claim=blocked retry=no-op cleanups=15 solo=ff mixed=preserved fsck=ok
+commands [["git --no-optional-locks",0,3],["git add",0,22],["git commit",0,21],["git config",0,4],["git fsck",0,1],["git init",0,1],["git log",0,1],["git rev-list",0,1],["git rev-parse",0,11],["git status",0,1],["git update-ref",128,1],["workflow.py list",0,1],["workflow.py read",0,1],["worktree_task.py check",0,15],["worktree_task.py claim-main",0,1],["worktree_task.py cleanup",0,16],["worktree_task.py create",0,18],["worktree_task.py integrate",0,1],["worktree_task.py merge-batch",0,2],["worktree_task.py merge-batch",1,2],["worktree_task.py release-main",0,1]]

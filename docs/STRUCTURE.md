@@ -10,6 +10,7 @@
 | 采集 | [capture.md](capture.md) |
 | 召回与索引 | [recall.md](recall.md) |
 | 学习库/任务 | [learning.md](learning.md) |
+| 多项目共用工作方法 | [接入、维护和撤回](../scripts/workflows/README.md) · [套件与真实任务](reports/2026/20261227-workflow-release.md) · [早期试点](reports/2026/20261227-workflow-delivery.md) |
 | Suite Recall P1–P3 离线经验治理 | [suite-recall.md](suite-recall.md) |
 | Grounding | [grounding.md](grounding.md) |
 | 传输与宿主接线 | [transports.md](transports.md) |
@@ -23,6 +24,7 @@
 | 审计清单 | [audit-checklist.md](audit-checklist.md) |
 | README 迁移映射 | [migration-map.md](migration-map.md) |
 | 文档迁移报告 | [migration.md](migration.md) |
+| 发布 0.3.7 | [releases/0.3.7.md](releases/0.3.7.md) |
 | 发布 0.3.6 | [releases/0.3.6.md](releases/0.3.6.md) |
 | 发布 0.3.5 | [releases/0.3.5.md](releases/0.3.5.md) |
 | 发布 0.3.4 | [releases/0.3.4.md](releases/0.3.4.md) |
