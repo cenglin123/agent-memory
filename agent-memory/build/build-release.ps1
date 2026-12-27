@@ -115,7 +115,7 @@ function Format-Manifest {
 function Write-ManifestFile {
     param([hashtable]$Values)
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    [System.IO.File]::WriteAllText($manifestPath, ((Format-Manifest -Values $Values) -replace "`r?`n", "`r`n"), $utf8NoBom)
+    [System.IO.File]::WriteAllText($manifestPath, ((Format-Manifest -Values $Values) -replace "`r?`n", "`n"), $utf8NoBom)
     $written = Read-AgentMemoryDistManifest -DistDir $DistDir
     if ($written.binarySha256 -ne $Values.BinarySha256 -or $written.source.treeSha256 -ne $Values.TreeSha256 -or $written.version -ne $Values.Version) {
         throw '写出的分发物清单与本次构建事实不一致（模板漂移？）'
