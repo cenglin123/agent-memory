@@ -71,7 +71,6 @@
 //! costs work but never changes a decision.
 
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -443,15 +442,11 @@ fn parse_one(file: &ManifestFile) -> Result<(Manifest, [u8; 32]), ArchiveError> 
 // Snapshot
 // ---------------------------------------------------------------------------
 
-/// Record-side index: the record references plus the capture-id → carrier-kind
-/// map the record decision needs. Built on demand (see
-/// [`ManifestSnapshot::check_record`]).
+/// Record references, built on demand. Resolve decoding from the matched
+/// manifest itself so a different capture cannot change the carrier kind.
 #[derive(Debug, Clone, Default)]
 struct RecordIndex {
     records: RefTable,
-    /// capture id -> whether the carrier stores an application-level compressed
-    /// payload (`source.kind == "sqlite"`), last writer wins as in the scan.
-    sqlite_captures: HashMap<String, bool>,
 }
 
 /// Immutable view of the committed manifest set of one archive.
@@ -555,10 +550,6 @@ impl ManifestSnapshot {
                     );
                     record_refs += 1;
                 }
-                index.sqlite_captures.insert(
-                    manifest.capture_id.clone(),
-                    manifest.source.kind == "sqlite",
-                );
             }
             self.manifests.push(manifest);
         }
@@ -602,10 +593,6 @@ impl ManifestSnapshot {
                     );
                     refs += 1;
                 }
-                index.sqlite_captures.insert(
-                    manifest.capture_id.clone(),
-                    manifest.source.kind == "sqlite",
-                );
             }
             INSERT_PROBES.fetch_add(probes, Ordering::Relaxed);
             RECORD_REFS.fetch_add(refs, Ordering::Relaxed);
@@ -836,12 +823,8 @@ impl ManifestSnapshot {
                 "empty access domain (fail-closed)".to_string(),
             ));
         }
-        let index = self.record_index();
-        let batch_compressed = index
-            .sqlite_captures
-            .get(&rec.capture_id)
-            .copied()
-            .unwrap_or(false);
+        self.check_object(&rec.object, domain)?;
+        let mut carrier = None;
         let references = self.record_refs(record_sha);
         if references.is_empty() {
             return Err(ArchiveError::AccessDenied(format!(
@@ -862,8 +845,28 @@ impl ManifestSnapshot {
                     manifest.capture_id
                 )));
             }
+            if manifest.capture_id == rec.capture_id
+                && record.object == rec.object
+                && record.offset == rec.offset
+                && record.len == rec.len
+                && manifest
+                    .objects
+                    .iter()
+                    .any(|object| object.sha256 == rec.object)
+            {
+                let sqlite = manifest.source.kind == "sqlite";
+                if carrier.replace(sqlite).is_some_and(|old| old != sqlite) {
+                    return Err(ArchiveError::AccessDenied(
+                        "conflicting carrier kinds for committed record".to_string(),
+                    ));
+                }
+            }
         }
-        Ok(batch_compressed)
+        carrier.ok_or_else(|| {
+            ArchiveError::AccessDenied(format!(
+                "record {record_sha} has no committed reference for this capture and span"
+            ))
+        })
     }
 
     /// Every committed reference to one record sha, in manifest order.
@@ -1092,6 +1095,53 @@ mod tests {
 
     /// The record index is built on the first record check and is then reused; the
     /// decision (including the empty-tag denial) is the one of the per-read scan.
+    #[test]
+    fn record_access_binds_capture_span_and_all_carrier_labels() {
+        let object = "a".repeat(64);
+        let record = "b".repeat(64);
+        let original = manifest(
+            "first",
+            "sqlite",
+            std::slice::from_ref(&object),
+            std::slice::from_ref(&record),
+            &["local"],
+        );
+        let rec = RecordRef {
+            object: object.clone(),
+            offset: 0,
+            len: 1,
+            capture_id: "first".into(),
+        };
+        let mut other = manifest(
+            "other",
+            "codex",
+            std::slice::from_ref(&object),
+            &[],
+            &["local"],
+        );
+        let snapshot = snapshot_from(vec![original.clone(), other.clone()]);
+        assert!(snapshot.check_record(&record, &rec, "local").unwrap());
+        for bad in [
+            RecordRef {
+                capture_id: "other".into(),
+                ..rec.clone()
+            },
+            RecordRef {
+                offset: 1,
+                ..rec.clone()
+            },
+            RecordRef {
+                len: 2,
+                ..rec.clone()
+            },
+        ] {
+            assert!(snapshot.check_record(&record, &bad, "local").is_err());
+        }
+        other.objects[0].access = vec!["elsewhere".into()];
+        let denied = snapshot_from(vec![original, other]);
+        assert!(denied.check_record(&record, &rec, "local").is_err());
+    }
+
     #[test]
     fn the_record_index_is_built_on_first_check() {
         let object = "4".repeat(64);

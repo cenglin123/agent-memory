@@ -1055,9 +1055,6 @@ fn decide_unit(
     unit: &AccessUnit<'_>,
     domain: &str,
 ) -> Result<bool, ArchiveError> {
-    if !allow(snapshot.check_object(unit.object, domain))? {
-        return Ok(false);
-    }
     let reference = RecordRef {
         object: unit.object.to_string(),
         offset: unit.offset,
@@ -3897,7 +3894,10 @@ impl Archive {
     ) -> Result<bool, ArchiveError> {
         let files = self.manifest_files()?;
         let snapshot = self.snapshot_for(&files)?;
-        let deciding = snapshot.record_manifest_indices(record_sha);
+        let mut deciding = snapshot.record_manifest_indices(record_sha);
+        deciding.extend(snapshot.object_manifest_indices(&rec.object));
+        deciding.sort_unstable();
+        deciding.dedup();
         if snapshot.verify_manifest_content(&files, &deciding) {
             return snapshot.check_record(record_sha, rec, domain);
         }

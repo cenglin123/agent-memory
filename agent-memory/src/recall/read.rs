@@ -4040,6 +4040,25 @@ fn unit_text(
     unit: &Unit,
     cache: &mut BTreeMap<String, Vec<u8>>,
 ) -> Result<String, RecallError> {
+    // Check the selected span even if a previous neighbour warmed the object cache.
+    let access = crate::archive::AccessUnit {
+        object: &unit.record.object,
+        record: &unit.record.sha256,
+        capture_id: &unit.capture_id,
+        offset: unit.record.offset,
+        len: unit.record.len,
+    };
+    if archive
+        .authorize_units(&[access], domain)
+        .map_err(map_archive_error)?
+        .as_slice()
+        != [true]
+    {
+        return Err(RecallError::new(
+            codes::DOMAIN_DENIED,
+            "archive record or carrier unavailable",
+        ));
+    }
     let start = usize::try_from(unit.record.offset)
         .map_err(|_| RecallError::new(codes::REF_READ_FAILED, "record offset overflows"))?;
     let len = usize::try_from(unit.record.len)
