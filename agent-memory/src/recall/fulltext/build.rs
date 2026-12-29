@@ -35,8 +35,8 @@
 
 use super::redact::Redactor;
 use super::watermark::{
-    DshFile, DshWatermark, FileStamp, FilesWatermark, JsonlFile, JsonlWatermark, OversizeRow,
-    SqliteStamp, SqliteWatermark,
+    DshFile, DshWatermark, FileStamp, FilesWatermark, JsonlFile, JsonlGaps, JsonlWatermark,
+    OversizeRow, SqliteStamp, SqliteWatermark,
 };
 use super::{
     claude_session_kind, codex_session_kind, configured_cache_root, file_stamp, open_writable,
@@ -5294,7 +5294,7 @@ fn decide_jsonl(
             // digest before taking `CompleteTail` so a middle-file edit can
             // never survive (`W1-F2`).
             Probes::Match if entry.offset < size => {
-                match prefix_digest_matches(&entry.full_sha256, path, entry.offset) {
+                match prefix_digest_matches(&entry.full_sha256, path, entry.offset, opened) {
                     FullDigestState::Verified => CarrierPlan::CompleteTail {
                         offset: entry.offset,
                         lines: entry.lines,
@@ -5303,7 +5303,7 @@ fn decide_jsonl(
                     FullDigestState::Missing => CarrierPlan::Rescan("same_size_mtime_changed"),
                 }
             }
-            Probes::Match => match full_digest_matches(&entry.full_sha256, path) {
+            Probes::Match => match prefix_digest_matches(&entry.full_sha256, path, size, opened) {
                 FullDigestState::Verified => CarrierPlan::MtimeOnly,
                 FullDigestState::Mismatch => CarrierPlan::Rescan("full_digest_mismatch"),
                 FullDigestState::Missing => CarrierPlan::Rescan("same_size_mtime_changed"),
@@ -5332,6 +5332,22 @@ fn decide_jsonl(
         opened.as_mut().map(|file| &mut **file),
     ) {
         Probes::Mismatch => CarrierPlan::Rescan("probe_mismatch"),
+        // A repair in the middle and an append may arrive in one poll.
+        // A known damaged prefix needs a full match before carrying its
+        // gaps forward. WorkBuddy must stay on the authorized open handle.
+        _ if entry.gaps.malformed || entry.gaps.oversize > 0 => {
+            if !matches!(
+                prefix_digest_matches(&entry.full_sha256, path, entry.offset, opened),
+                FullDigestState::Verified
+            ) {
+                CarrierPlan::Rescan("full_digest_mismatch")
+            } else {
+                CarrierPlan::Append {
+                    offset: entry.offset,
+                    lines: entry.lines,
+                }
+            }
+        }
         // `Match` resumes after a verified prefix; `Absent` is the pre-004a rule.
         //
         // Declared blind spot (`W1-F2`): the probes cover the head and the window
@@ -5487,11 +5503,20 @@ fn prefix_file_sha256(path: &Path, limit: u64) -> Option<String> {
     Some(crate::recall::hash::hex_lookup(&hasher.finalize()))
 }
 
-fn prefix_digest_matches(stored: &str, path: &Path, offset: u64) -> FullDigestState {
+fn prefix_digest_matches(
+    stored: &str,
+    path: &Path,
+    offset: u64,
+    opened: Option<&mut File>,
+) -> FullDigestState {
     if stored.is_empty() {
         return FullDigestState::Missing;
     }
-    match prefix_file_sha256(path, offset) {
+    let current = match opened {
+        Some(file) => migration::jsonl::opened_digest(file, offset),
+        None => prefix_file_sha256(path, offset),
+    };
+    match current {
         Some(digest) if digest == stored => FullDigestState::Verified,
         _ => FullDigestState::Mismatch,
     }
@@ -5759,10 +5784,16 @@ fn build_jsonl(
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut cursor =
         migration::jsonl::Cursor::begin(job, source, &files, &mut titles, &mut writer)?;
-    let (completed, mut skipped_oversize, mut compressed_errors) = cursor
+    let (completed, mut compressed_errors) = cursor
         .as_ref()
         .map(|c| c.restore_prefix(&mut watermark))
         .unwrap_or_default();
+    // Older JSONL metadata may report skipped rows but not which file.
+    // Only a carrier capable of holding such a row needs to be rechecked.
+    let legacy_oversize = previous
+        .as_ref()
+        .is_some_and(|meta| meta.skipped_oversize > 0)
+        && !watermark.files.values().any(|f| f.gaps.oversize > 0);
     let mut compressed_carriers = 0u64;
     let mut compressed_rows = 0u64;
     for (index, (rel_path, path)) in files.iter().enumerate() {
@@ -5805,7 +5836,9 @@ fn build_jsonl(
         let mtime_ns = meta_stamp.mtime_ns;
         let change_time_ns = meta_stamp.change_time_ns;
         let identity = meta_stamp.identity;
-        let recorded = if relabel.contains(rel_path) {
+        let recorded = if relabel.contains(rel_path)
+            || (legacy_oversize && (compressed || size >= INDEX_LINE_LIMIT_BYTES as u64))
+        {
             None
         } else {
             watermark.files.get(rel_path).cloned()
@@ -5892,7 +5925,7 @@ fn build_jsonl(
             cursor.as_mut(),
             &files,
         );
-        let (offset, lines, oversize) = match scanned {
+        let (offset, lines, mut gaps) = match scanned {
             Ok(value) => value,
             // A corrupt archive must not fail the whole source or leave half a
             // session in the index: drop what this carrier wrote, keep the rest,
@@ -5906,13 +5939,18 @@ fn build_jsonl(
                     .map_err(|error| BuildError::Failed(error.to_string()))?;
                 compressed_errors += 1;
                 if let Some(cursor) = &mut cursor {
-                    cursor.complete(&writer, rel_path, None, 0)?;
+                    cursor.complete(&writer, rel_path, None)?;
                 }
                 continue;
             }
             Err(error) => return Err(error),
         };
-        skipped_oversize += oversize;
+        if !must_rebuild {
+            if let Some(old) = &recorded {
+                gaps.oversize = gaps.oversize.saturating_add(old.gaps.oversize);
+                gaps.malformed |= old.gaps.malformed;
+            }
+        }
         if compressed {
             compressed_rows += lines;
         }
@@ -5920,6 +5958,7 @@ fn build_jsonl(
         watermark.files.insert(
             rel_path.clone(),
             JsonlFile {
+                gaps,
                 size,
                 mtime_ns,
                 offset,
@@ -5950,7 +5989,7 @@ fn build_jsonl(
             },
         );
         if let Some(cursor) = &mut cursor {
-            cursor.complete(&writer, rel_path, watermark.files.get(rel_path), oversize)?;
+            cursor.complete(&writer, rel_path, watermark.files.get(rel_path))?;
         }
     }
     if let Some(cursor) = &mut cursor {
@@ -5994,10 +6033,22 @@ fn build_jsonl(
     meta.rows = rows;
     meta.built_at_ms = super::now_ms();
     meta.newest_unit_ts = counts.newest_unit_ts;
-    meta.skipped_oversize = skipped_oversize;
+    meta.skipped_oversize = watermark
+        .files
+        .values()
+        .fold(0u64, |n, f| n.saturating_add(f.gaps.oversize));
     meta.redacted_units = counts.redacted_units;
     meta.redacted_fields = counts.redacted_fields;
-    meta.watermark = serde_json::to_value(&watermark).unwrap_or(Value::Null);
+    meta.watermark =
+        serde_json::to_value(&watermark).map_err(|e| BuildError::Failed(e.to_string()))?;
+    let damaged = watermark
+        .files
+        .values()
+        .filter(|f| f.gaps.malformed)
+        .count();
+    if damaged > 0 {
+        meta.watermark["corrupt_sessions"] = json!(damaged);
+    }
     if source.kind == SourceKind::Codex {
         meta.watermark["codex_titles_checked"] = json!(1);
     }
@@ -6035,9 +6086,7 @@ fn build_jsonl(
     if labels_changed > 0 {
         detail["labels_changed"] = json!(labels_changed);
     }
-    if skipped_oversize > 0 {
-        detail["skipped_oversize"] = json!(skipped_oversize);
-    }
+    jsonl_gaps(&mut detail, &meta);
     // Codex compresses old rollouts to `.jsonl.zst`; without these counts a
     // migration silently shrinks the index and no report says why.
     if source.kind == SourceKind::Codex && compressed_carriers > 0 {
@@ -6060,6 +6109,15 @@ fn build_jsonl(
         reason: if rebuild { None } else { identity_reason },
         detail: Some(detail),
     })
+}
+
+fn jsonl_gaps(detail: &mut Value, meta: &IndexMeta) {
+    if meta.skipped_oversize > 0 {
+        detail["skipped_oversize"] = json!(meta.skipped_oversize);
+    }
+    if meta.corrupt_sessions() > 0 {
+        detail["corrupt_sessions"] = json!(meta.corrupt_sessions());
+    }
 }
 
 /// `session_meta` facts of one Codex rollout: the session id and the run source
@@ -6124,7 +6182,7 @@ fn scan_jsonl_file(
     titles: &mut BTreeMap<String, String>,
     cursor: Option<&mut migration::jsonl::Cursor<'_>>,
     files: &[(String, PathBuf)],
-) -> Result<(u64, u64, u64), BuildError> {
+) -> Result<(u64, u64, JsonlGaps), BuildError> {
     // A compressed carrier is immutable and has no seekable logical offset: read
     // it whole through the transparent decoder and record its *physical* size as
     // the offset, so the watermark's "complete" invariant (offset == size) holds
@@ -6181,10 +6239,10 @@ fn scan_jsonl_file(
             &mut owned
         }
     };
-    if start_offset > 0 {
-        file.seek(SeekFrom::Start(start_offset))
-            .map_err(|error| BuildError::Failed(format!("{rel_path}: {error}")))?;
-    }
+    // Stamps and digest checks advance an existing WorkBuddy handle.
+    // Position even a full rescan explicitly, including offset zero.
+    file.seek(SeekFrom::Start(start_offset))
+        .map_err(|error| BuildError::Failed(format!("{rel_path}: {error}")))?;
     let reader = BufReader::with_capacity(256 * 1024, file);
     let scanned = scan_jsonl_stream(
         source,
@@ -6230,7 +6288,7 @@ pub(crate) fn scan_jsonl_reader<R: std::io::BufRead>(
     // `session_id` -> latest label seen (Codex: loaded from the thread index;
     // Claude/WorkBuddy: updated from label records while the carrier is read).
     titles: &mut BTreeMap<String, String>,
-) -> Result<(u64, u64, u64), BuildError> {
+) -> Result<(u64, u64, JsonlGaps), BuildError> {
     scan_jsonl_stream(
         source,
         rel_path,
@@ -6263,11 +6321,11 @@ fn scan_jsonl_stream<R: std::io::BufRead>(
     mut cursor: Option<&mut migration::jsonl::Cursor<'_>>,
     files: &[(String, PathBuf)],
     compressed: bool,
-) -> Result<(u64, u64, u64), BuildError> {
+) -> Result<(u64, u64, JsonlGaps), BuildError> {
     let mut buffer: Vec<u8> = Vec::new();
     let mut offset = start_offset;
     let mut line_index = start_line;
-    let mut skipped_oversize = cursor.as_ref().map_or(0, |c| c.oversize());
+    let mut gaps = cursor.as_ref().map(|c| c.gaps()).unwrap_or_default();
     // Claude Code writes a mid-turn prompt twice (attachment + ordinary user
     // record). The ordinary record wins; the attachment-derived unit is held
     // until the file is done because the duplicate may come later.
@@ -6278,7 +6336,7 @@ fn scan_jsonl_stream<R: std::io::BufRead>(
     }
     loop {
         if let Some(c) = cursor.as_mut() {
-            c.line(writer, offset, line_index, skipped_oversize)?;
+            c.line(writer, offset, line_index, gaps)?;
         }
         buffer.clear();
         let line = read_line_bounded(&mut reader, &mut buffer, INDEX_LINE_LIMIT_BYTES, true)
@@ -6313,7 +6371,7 @@ fn scan_jsonl_stream<R: std::io::BufRead>(
         }
         let line_start = offset.saturating_sub(consumed);
         if too_long {
-            skipped_oversize += 1;
+            gaps.oversize += 1;
             line_index += 1;
             continue;
         }
@@ -6325,8 +6383,9 @@ fn scan_jsonl_stream<R: std::io::BufRead>(
             continue;
         }
         let Ok(value) = serde_json::from_slice::<Value>(&buffer) else {
-            // A malformed interior line is skipped; the cursor still advances so
-            // it is never rescanned on every run.
+            // The committed cursor advances, but a newline-terminated
+            // parse failure must not turn into a healthy empty answer.
+            gaps.malformed = true;
             line_index += 1;
             continue;
         };
@@ -6472,7 +6531,7 @@ fn scan_jsonl_stream<R: std::io::BufRead>(
                 .map_err(|error| BuildError::Failed(format!("{rel_path}: {error}")))?;
         }
     }
-    Ok((offset, line_index, skipped_oversize))
+    Ok((offset, line_index, gaps))
 }
 
 pub(crate) fn codex_files(source: &SourceConfig) -> Result<Vec<(String, PathBuf)>, BuildError> {
@@ -8244,9 +8303,9 @@ fn jsonl_unchanged_probe(
     // The unchanged probe has already validated the selection and shape.
     let (rows, redacted_units, redacted_fields) =
         (meta.rows, meta.redacted_units, meta.redacted_fields);
-    // The detail block of a regular all-unchanged round: nothing was scanned,
-    // so no skip counters appear (their per-round counters are all zero).
+    // A skipped record remains a gap until its file is repaired or removed.
     let mut detail = json!({ "files": watermark.files.len() });
+    jsonl_gaps(&mut detail, &meta);
     if source.kind == SourceKind::Codex && compressed_carriers > 0 {
         detail["compressed_carriers"] = json!(compressed_carriers);
         detail["compressed_rows"] = json!(compressed_rows);

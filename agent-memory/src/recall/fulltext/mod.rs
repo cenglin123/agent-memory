@@ -1089,6 +1089,15 @@ pub struct IndexMeta {
 }
 
 impl IndexMeta {
+    /// Number of live JSONL carriers with at least one malformed complete
+    /// record. Previously unobserved data is never reconstructed here.
+    pub(super) fn corrupt_sessions(&self) -> u64 {
+        self.watermark
+            .get("corrupt_sessions")
+            .and_then(Value::as_u64)
+            .unwrap_or_default()
+    }
+
     pub fn new(source: &SourceConfig, watermark: Value, redactor: &redact::Redactor) -> IndexMeta {
         IndexMeta {
             schema_version: INDEX_SCHEMA_VERSION,
@@ -2899,8 +2908,24 @@ pub mod watermark {
     use serde::{Deserialize, Serialize};
     use std::collections::BTreeMap;
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+    pub struct JsonlGaps {
+        pub oversize: u64,
+        pub malformed: bool,
+    }
+
+    impl JsonlGaps {
+        fn empty(&self) -> bool {
+            self.oversize == 0 && !self.malformed
+        }
+    }
+
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
     pub struct JsonlFile {
+        /// Only gaps witnessed in the scanned prefix. A later append does
+        /// not repair an earlier bad line. A rescan replaces this evidence.
+        #[serde(default, skip_serializing_if = "JsonlGaps::empty")]
+        pub gaps: JsonlGaps,
         /// Size at the last successful scan.
         pub size: u64,
         /// Modification time in nanoseconds since the epoch.

@@ -69,6 +69,8 @@ fn fixture(kind: &str, mutate: bool) {
         .unwrap();
     }
     if kind == "codex" && !mutate {
+        // Both gap types precede the interruption and must survive resume.
+        writeln!(out, "{{!").unwrap();
         // A synthetic hole crossing the 64 MiB record ceiling. An interrupted
         // scanner must retain the skip count and seek after the completed line.
         out.seek(SeekFrom::Current(64 * 1024 * 1024 + 1)).unwrap();
@@ -160,6 +162,10 @@ fn fixture(kind: &str, mutate: bool) {
         if kind == "codex" && !compressed {
             assert!(restored > 64 * 1024 * 1024);
             assert_eq!(report.detail.as_ref().unwrap()["skipped_oversize"], 1);
+            assert_eq!(report.detail.as_ref().unwrap()["corrupt_sessions"], 1);
+            let unchanged = index_all(&cfg, None, false).unwrap();
+            assert_eq!(unchanged[0].detail.as_ref().unwrap()["skipped_oversize"], 1);
+            assert_eq!(unchanged[0].detail.as_ref().unwrap()["corrupt_sessions"], 1);
         }
     }
     if compressed {
@@ -354,4 +360,202 @@ fn codex_title_consistency_is_independent_of_selector_and_deletion() {
     title("new receipt");
     project(None);
     project(None);
+}
+
+#[test]
+fn damaged_jsonl_remains_visible_until_its_carrier_is_fixed_or_removed() {
+    use agent_memory::recall::search::{memory_search, SearchRequest};
+    let env = support::TestEnv::new();
+    let root = env.root("session-home");
+    let dir = root.join("sessions/2026/03/06");
+    fs::create_dir_all(&dir).unwrap();
+    let primary = dir.join(format!("rollout-2026-03-06T21-50-12-{SESSION}.jsonl"));
+    let other = dir.join("rollout-2026-03-06T21-51-12-22222222-2222-4222-8222-222222222222.jsonl");
+    let config = env.write_config(&json!({
+        "version":2, "source_order":["fixture"], "domain":"default",
+        "sources":[{"source_id":"fixture","kind":"codex","root":root,"enabled":true}],
+        "interpreter":{"kb":{"command":"C:/unused/python.exe"},"embedding":{
+        "model_id":"fake-hash-v1","dimension":32,"normalization":"l2","backend":"fake"}},
+        "telemetry":{"enabled":false},"cache_root": env.root("private-cache")
+    }));
+    let cfg = load_config(&config).unwrap();
+    let inspect = |damaged: u64| {
+        let all = index_all(&cfg, None, false).unwrap();
+        let r = &all[0];
+        assert_eq!(
+            r.detail.as_ref().unwrap()["corrupt_sessions"]
+                .as_u64()
+                .unwrap_or(0),
+            damaged,
+            "{r:?}"
+        );
+        let p = Command::new(env!("CARGO_BIN_EXE_agent-memory"))
+            .arg("index-health")
+            .arg("--config")
+            .arg(&config)
+            .args(["--source", "fixture", "--json", "--check-integrity"])
+            .output()
+            .unwrap();
+        let health: Value = serde_json::from_slice(&p.stdout).unwrap();
+        assert_eq!(
+            p.status.code(),
+            Some(if damaged == 0 { 0 } else { 8 }),
+            "{health}"
+        );
+        assert_eq!(health["corrupt_sessions"].as_u64().unwrap_or(0), damaged);
+        assert_eq!(
+            health["status"],
+            if damaged == 0 { "ok" } else { "partial" }
+        );
+        assert_eq!(health["integrity"], "ok");
+        for (mode, word, missing) in [
+            ("exact", "ordinaryblue", false),
+            ("hybrid", "ordinaryblue", false),
+            ("exact", "invisiblebrown", true),
+        ] {
+            let q = SearchRequest::parse(&json!({"sources":["fixture"],"mode":mode,"query":word}))
+                .unwrap();
+            let res = memory_search(&cfg, &q);
+            assert_eq!(
+                res.exit_code,
+                if damaged == 0 {
+                    0
+                } else if missing {
+                    4
+                } else {
+                    10
+                },
+                "{mode}: {}",
+                serde_json::to_string(&res).unwrap()
+            );
+            let res = serde_json::to_value(res).unwrap();
+            assert_eq!(res["results"].as_array().unwrap().is_empty(), missing);
+            if damaged > 0 {
+                assert_eq!(res["source_status"][0]["status"], "partial");
+                assert_eq!(
+                    res["source_status"][0]["detail"][mode]["corrupt_sessions"],
+                    damaged
+                );
+                assert_eq!(res["errors"][0]["code"], "RECORD_SKIPPED");
+                assert_eq!(res["pagination"]["sources_incomplete"], json!(["fixture"]));
+            }
+        }
+    };
+    let head =
+        json!({"timestamp":CLOCK,"type":"session_meta","payload":{"id":SESSION,"source":"cli"}});
+    let valid = json!({"timestamp":CLOCK,"type":"response_item","payload":{"type":"message","role":"user",
+        "content":[{"type":"input_text","text":"ordinaryblue"}]}});
+    let append = |s: &str| {
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&primary)
+            .unwrap()
+            .write_all(s.as_bytes())
+            .unwrap()
+    };
+    fs::write(&primary, format!("{head}\n{valid}\n{{")).unwrap();
+    inspect(0); // In-flight partial tail.
+    append("}\n{!\n");
+    inspect(1);
+    inspect(1); // No change.
+    append(&format!("{valid}\n"));
+    inspect(1); // An append cannot silently repair earlier records.
+    fs::write(&other, b"{!\n{!\n").unwrap();
+    inspect(2); // Count carriers, not lines.
+                // Damage in an indexed file must never bypass scoped live verification.
+    let prior = fs::read_to_string(&primary).unwrap();
+    fs::write(&primary, prior.replace("ordinaryblue", "changedorange")).unwrap();
+    let scoped = |term: &str| {
+        let req = SearchRequest::parse(&json!({"sources":["fixture"],"query":term,
+            "session_id":SESSION,"roles":["user"],"mode":"exact"}))
+        .unwrap();
+        serde_json::to_value(memory_search(&cfg, &req)).unwrap()
+    };
+    let verified = scoped("changedorange");
+    assert_eq!(
+        verified["source_status"][0]["detail"]["exact"]["reason"], "INDEX_STALE",
+        "{verified}"
+    );
+    assert!(
+        !verified["results"].as_array().unwrap().is_empty(),
+        "{verified}"
+    );
+    assert!(scoped("ordinaryblue")["results"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    fs::write(&primary, prior).unwrap();
+    fs::remove_file(&other).unwrap();
+    inspect(1);
+    let fixed = fs::read_to_string(&primary).unwrap().replace("{!", "{}");
+    fs::write(&primary, &fixed).unwrap();
+    inspect(0);
+    // Change only the middle of a known damaged prefix and append a
+    // complete record. Neither 8 KiB stamp sees the repair.
+    let padding = format!("{{\"padding\":\"{}\"}}\n", "a".repeat(12000));
+    let mixed = format!("{head}\n{padding}{{!\n{padding}{valid}\n");
+    fs::write(&primary, &mixed).unwrap();
+    inspect(1);
+    fs::write(&primary, mixed.replace("{!", "{}") + &padding).unwrap();
+    inspect(0);
+}
+
+#[test]
+fn workbuddy_repairs_the_committed_middle_before_appending() {
+    use agent_memory::recall::read::{memory_read, ReadRequest};
+    use agent_memory::recall::search::{memory_search, SearchRequest};
+    let env = support::TestEnv::new();
+    let root = env.root("session-home");
+    let path = root.join(format!("proj/{SESSION}.jsonl"));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let file = env.write_config(&json!({
+        "version":2, "source_order":["fixture"],"domain":"default",
+        "sources":[{"source_id":"fixture","kind":"workbuddy","root":root,"enabled":true}],
+        "interpreter":{"kb":{"command":"C:/unused/python.exe"}},
+        "telemetry":{"enabled":false},"cache_root":env.root("private-cache")
+    }));
+    let config = load_config(&file).unwrap();
+    let msg = |s: &str| {
+        json!({"id":s,"timestamp":1792311111000_i64,"type":"message",
+        "role":"user","content":[{"type":"text","text":s}],"sessionId":SESSION})
+        .to_string()
+    };
+    let pad = json!({"padding":"x".repeat(12000)});
+    let records = format!(
+        "{}\n{pad}\n{}\n{pad}\n",
+        msg("beforecorruption"),
+        msg("recoveredmiddle")
+    );
+    let restored = format!("{records}{}\n", msg("appendedtail"));
+    for damaged in [&records, &restored] {
+        fs::write(
+            &path,
+            damaged.replace("recoveredmiddle\"", "recoveredmiddle!"),
+        )
+        .unwrap();
+        let first = index_all(&config, None, false).unwrap();
+        assert_eq!(first[0].detail.as_ref().unwrap()["corrupt_sessions"], 1);
+        fs::write(&path, &restored).unwrap();
+        for _ in 0..2 {
+            let report = index_all(&config, None, false).unwrap();
+            assert_eq!(report[0].rows, 3, "{report:?}");
+            assert!(report[0]
+                .detail
+                .as_ref()
+                .unwrap()
+                .get("corrupt_sessions")
+                .is_none());
+            for word in ["beforecorruption", "recoveredmiddle", "appendedtail"] {
+                let request = SearchRequest::parse(
+                    &json!({"mode":"exact","query":word,"sources":["fixture"]}),
+                )
+                .unwrap();
+                let res = serde_json::to_value(memory_search(&config, &request)).unwrap();
+                let read = ReadRequest::parse(&json!({"ref":res["results"][0]["ref"]})).unwrap();
+                let value = serde_json::to_value(memory_read(&config, &read)).unwrap();
+                assert_eq!(value["ok"], true, "{value}");
+                assert!(value["segments"].to_string().contains(word), "{value}");
+            }
+        }
+    }
 }

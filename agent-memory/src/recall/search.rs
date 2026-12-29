@@ -1272,7 +1272,9 @@ fn run_source_inner(
                 // A scoped verification must not certify an obsolete session.
                 // Only retry the literal user-body case supported by live scans.
                 if !automatic
-                    && matches!(outcome.status, status::OK | status::EMPTY)
+                    && (matches!(outcome.status, status::OK | status::EMPTY)
+                        || (outcome.status == status::PARTIAL
+                            && outcome.code == Some(codes::RECORD_SKIPPED)))
                     && request.mode == SearchMode::Exact
                     && request.session_id.is_some()
                     && !request.group_by_session

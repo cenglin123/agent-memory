@@ -37,7 +37,7 @@ use super::{
 };
 use crate::recall::config::{SourceConfig, SourceKind};
 use crate::recall::contract::{
-    status, INDEX_REASON_CORRUPT, SCORE_KIND_BM25, SHORT_TERMS_FALLBACK,
+    codes, status, INDEX_REASON_CORRUPT, SCORE_KIND_BM25, SHORT_TERMS_FALLBACK,
 };
 use crate::recall::providers::{SourceHit, SourceOutcome};
 use crate::recall::text::fold_ascii;
@@ -553,7 +553,11 @@ fn run_query(
         );
     }
 
-    let status_value = if kept.is_empty() {
+    let damaged = opened.meta.corrupt_sessions();
+    let status_value = if damaged > 0 {
+        detail.insert("corrupt_sessions".into(), json!(damaged));
+        status::PARTIAL
+    } else if kept.is_empty() {
         status::EMPTY
     } else {
         status::OK
@@ -585,7 +589,7 @@ fn run_query(
     Ok(SourceOutcome {
         source_id: source.source_id.clone(),
         status: status_value,
-        code: None,
+        code: (damaged > 0).then_some(codes::RECORD_SKIPPED),
         detail: Some(Value::Object(outer)),
         hits: kept,
         warnings,

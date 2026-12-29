@@ -2,7 +2,7 @@
 //! authorization. Store references to title/attachment records, not raw text.
 use super::super::{
     claude_code, claude_record_units, cost, read_line_bounded, sha256_hex, workbuddy, BoundedLine,
-    BuildError, JsonlWatermark, Path, PathBuf, QueuedDedup, SourceKind, Unit, Writer,
+    BuildError, JsonlGaps, JsonlWatermark, Path, PathBuf, QueuedDedup, SourceKind, Unit, Writer,
     INDEX_LINE_LIMIT_BYTES,
 };
 use super::{Job, SourceConfig};
@@ -38,7 +38,7 @@ pub(in super::super) fn opened_digest(file: &mut File, offset: u64) -> Option<St
 /// back to verified row reuse, never a byte-offset skip.
 fn fingerprint(files: &Files, titles: &Labels) -> Result<Option<String>, BuildError> {
     let mut hash = Sha256::new();
-    hash.update(b"jsonl-v2");
+    hash.update(b"jsonl-v3");
     for (relative, path) in files {
         let stamp = crate::recall::fulltext::stamp::platform_file_stamp_full(path)
             .ok_or_else(|| fail(format!("{relative}: carrier metadata unavailable")))?;
@@ -69,7 +69,7 @@ enum ClaudeEvent {
 struct PartialFile {
     offset: u64,
     line: u64,
-    oversize: u64,
+    gaps: JsonlGaps,
     claude: Vec<ClaudeEvent>,
 }
 
@@ -79,7 +79,6 @@ struct State {
     labels: BTreeMap<String, Position>,
     sessions: Vec<(String, Option<String>, Option<String>)>,
     partial: PartialFile,
-    oversize: u64,
     compressed_errors: u64,
     added: u64,
     removed: u64,
@@ -192,7 +191,6 @@ impl<'a> Cursor<'a> {
                 labels: BTreeMap::new(),
                 sessions: Vec::new(),
                 partial: PartialFile::default(),
-                oversize: 0,
                 compressed_errors: 0,
                 added: 0,
                 removed: 0,
@@ -218,16 +216,9 @@ impl<'a> Cursor<'a> {
         ))
     }
 
-    pub(in super::super) fn restore_prefix(
-        &self,
-        watermark: &mut JsonlWatermark,
-    ) -> (usize, u64, u64) {
+    pub(in super::super) fn restore_prefix(&self, watermark: &mut JsonlWatermark) -> (usize, u64) {
         *watermark = self.state.completed.clone();
-        (
-            self.index(),
-            self.state.oversize,
-            self.state.compressed_errors,
-        )
+        (self.index(), self.state.compressed_errors)
     }
 
     fn index(&self) -> usize {
@@ -320,19 +311,19 @@ impl<'a> Cursor<'a> {
         writer: &Writer<'_>,
         offset: u64,
         line: u64,
-        oversize: u64,
+        gaps: JsonlGaps,
     ) -> Result<(), BuildError> {
         if self.job.due() || offset.saturating_sub(self.state.partial.offset) >= 16 * 1024 * 1024 {
             self.state.partial.offset = offset;
             self.state.partial.line = line;
-            self.state.partial.oversize = oversize;
+            self.state.partial.gaps = gaps;
             self.save(writer)?;
         }
         Ok(())
     }
 
-    pub(in super::super) fn oversize(&self) -> u64 {
-        self.state.partial.oversize
+    pub(in super::super) fn gaps(&self) -> JsonlGaps {
+        self.state.partial.gaps
     }
 
     pub(in super::super) fn complete(
@@ -340,10 +331,8 @@ impl<'a> Cursor<'a> {
         writer: &Writer<'_>,
         rel: &str,
         file: Option<&super::super::JsonlFile>,
-        oversize: u64,
     ) -> Result<(), BuildError> {
         self.state.partial = PartialFile::default();
-        self.state.oversize += oversize;
         if let Some(file) = file {
             self.state.completed.files.insert(rel.into(), file.clone());
         } else {

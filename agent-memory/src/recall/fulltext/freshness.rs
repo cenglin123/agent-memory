@@ -1818,6 +1818,12 @@ pub fn health_report_options(
         out.insert("redacted_units".into(), json!(meta.redacted_units));
         out.insert("redacted_fields".into(), json!(meta.redacted_fields));
         out.insert("freshness".into(), json!("build_snapshot"));
+        // SQLite integrity and completeness of the input files differ.
+        if meta.corrupt_sessions() > 0 {
+            out.insert("corrupt_sessions".into(), json!(meta.corrupt_sessions()));
+            out.insert("status".into(), json!("partial"));
+            return ("partial".into(), 8, Value::Object(out));
+        }
         out.insert("status".into(), json!("ok"));
         return ("ok".into(), 0, Value::Object(out));
     }

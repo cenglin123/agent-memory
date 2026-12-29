@@ -26,7 +26,7 @@ use super::vectors::{Similarity, VectorCache};
 use super::{parse_terms, IndexState, Order, Term};
 use crate::recall::config::{SourceConfig, SourceKind};
 use crate::recall::contract::{
-    status, INDEX_REASON_CORRUPT, RANK_BASIS_RRF, SCORE_KIND_RRF, UNIT_KIND_TEXT,
+    codes, status, INDEX_REASON_CORRUPT, RANK_BASIS_RRF, SCORE_KIND_RRF, UNIT_KIND_TEXT,
 };
 use crate::recall::providers::{SourceHit, SourceOutcome};
 use crate::recall::semantic::embed::{SemanticQuery, SemanticState};
@@ -925,7 +925,11 @@ pub(crate) fn search_with_coverage(
         }
     }
 
-    let status_value = if hits.is_empty() {
+    let damaged = opened.meta.corrupt_sessions();
+    let status_value = if damaged > 0 {
+        detail.insert("corrupt_sessions".into(), json!(damaged));
+        status::PARTIAL
+    } else if hits.is_empty() {
         status::EMPTY
     } else {
         status::OK
@@ -943,7 +947,7 @@ pub(crate) fn search_with_coverage(
     HybridSearch::Hits(Box::new(SourceOutcome {
         source_id: source.source_id.clone(),
         status: status_value,
-        code: None,
+        code: (damaged > 0).then_some(codes::RECORD_SKIPPED),
         detail: Some(Value::Object(outer)),
         hits,
         warnings: Vec::new(),
