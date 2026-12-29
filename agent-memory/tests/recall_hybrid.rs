@@ -1574,6 +1574,11 @@ fn vectors_unchanged_fastpath_skips_valid_and_rebuilds_corrupt() {
     let hash_pos = corrupt_hash.len() - 55;
     corrupt_hash[hash_pos] ^= 0xff;
     std::fs::write(&vpath, &corrupt_hash).unwrap();
+    let response = search_request(&config_path, hybrid_request("缓存 失效 py3"));
+    let hybrid = &detail_of(&response, "oc")["hybrid"];
+    assert_eq!(hybrid["semantic"], "degraded", "{hybrid}");
+    assert_eq!(hybrid["reason"], "vectors_corrupt", "{hybrid}");
+    assert!(!response["results"].as_array().unwrap().is_empty());
 
     let repaired = index_all(&config, None, false).unwrap();
     assert_eq!(

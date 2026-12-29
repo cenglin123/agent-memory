@@ -350,7 +350,12 @@ impl VectorCache {
             );
             cursor += row_bytes;
         }
-        if cursor != bytes.len() {
+        if cursor != bytes.len()
+            || stamp_declared_digest_failed(
+                &path.with_file_name(super::VECTORS_STAMP_FILENAME),
+                Some(&bytes),
+            )
+        {
             return Err("vectors_corrupt");
         }
         Ok(VectorCache {

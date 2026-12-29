@@ -356,6 +356,7 @@ fn semantic_branch(
 ) -> rusqlite::Result<(
     Vec<SemanticCandidate>,
     u64,
+    bool,
     BTreeMap<(String, String), Vec<f64>>,
 )> {
     if filters
@@ -364,7 +365,7 @@ fn semantic_branch(
         .unwrap_or(false)
     {
         // Nothing outside the text channel is embedded.
-        return Ok((Vec::new(), 0, BTreeMap::new()));
+        return Ok((Vec::new(), 0, false, BTreeMap::new()));
     }
     let mut values: Vec<Box<dyn ToSql>> = Vec::new();
     let mut filter = filter_sql(&mut values, filters, "c.", false);
@@ -387,7 +388,9 @@ fn semantic_branch(
 
     let mut candidates: Vec<SemanticCandidate> = Vec::new();
     let mut stale = 0u64;
+    let mut eligible = false;
     for row in rows {
+        eligible = true;
         let (rowid, doc_key, text_sha256, session_id, message_id) = row?;
         let similarity = match cache.similarity(&doc_key, &text_sha256, query, query_norm) {
             Similarity::Value(value) => value,
@@ -424,7 +427,7 @@ fn semantic_branch(
             .or_default()
             .push(candidate.similarity);
     }
-    Ok((candidates, stale, turn_sims))
+    Ok((candidates, stale, eligible, turn_sims))
 }
 
 fn lexical_accepts(distinct_terms: usize, query_terms: usize) -> bool {
@@ -598,7 +601,12 @@ pub(crate) fn search_with_coverage(
                         }
                         SemanticState::Ready { vector, norm } => {
                             match semantic_branch(&conn, &cache, vector, *norm, filters, scope) {
-                                Ok((rows, stale, turns)) => {
+                                Ok((rows, stale, true, _)) if rows.is_empty() => {
+                                    // An unusable cache must not gate out lexical candidates.
+                                    stale_vectors = stale;
+                                    semantic_reason = Some("vectors_missing".to_string());
+                                }
+                                Ok((rows, stale, _, turns)) => {
                                     semantic_rows = rows;
                                     turn_sims = turns;
                                     stale_vectors = stale;
