@@ -2451,22 +2451,23 @@ fn run(args: &[String]) -> CliResult<u8> {
                 Some(id) => config
                     .sources
                     .iter()
-                    .find(|source| source.source_id == id)
+                    .find(|source| source.enabled && source.source_id == id)
                     .ok_or_else(|| (EX_USAGE, format!("unknown source {id:?}")))?,
                 None => config
                     .sources
                     .iter()
                     .find(|source| {
-                        matches!(
-                            source.kind,
-                            agent_memory::recall::config::SourceKind::Opencode
-                        )
+                        source.enabled
+                            && matches!(
+                                source.kind,
+                                agent_memory::recall::config::SourceKind::Opencode
+                            )
                     })
                     .or_else(|| {
                         config
                             .sources
                             .iter()
-                            .find(|source| source.kind.is_indexable())
+                            .find(|source| source.enabled && source.kind.is_indexable())
                     })
                     .filter(|source| source.kind.is_indexable())
                     .ok_or_else(|| (EX_USAGE, "no indexable source is configured".to_string()))?,

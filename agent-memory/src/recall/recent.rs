@@ -4120,6 +4120,46 @@ mod tests {
     }
 
     #[test]
+    fn codex_titles_reject_a_redirected_database_and_index() {
+        use crate::recall::providers::codex::{codex_db_path, load_titles};
+        let temp = tempfile::tempdir().unwrap();
+        let actual = temp.path().join("outside");
+        let link = temp.path().join("redirect");
+        std::fs::create_dir_all(&actual).unwrap();
+        crate::test_support::write_file(
+            actual.join("session_index.jsonl"),
+            r#"{"id":"index-id","thread_name":"restricted label"}"#,
+        )
+        .unwrap();
+        let db = rusqlite::Connection::open(actual.join("state_5.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE threads(id TEXT PRIMARY KEY, title TEXT, first_user_message TEXT);
+             INSERT INTO threads VALUES ('db-id','other restricted label',NULL);",
+        )
+        .unwrap();
+        drop(db);
+        let config = |root: &Path| {
+            RecallConfig::from_value(&json!({
+                "version":2, "domain":"default", "source_order":["c"],
+                "sources":[{"source_id":"c","kind":"codex","root":root,"enabled":true}],
+                "interpreter":{"kb":{"command":"C:/tools/python.exe"}}
+            }))
+            .unwrap()
+        };
+        let direct = load_titles(&actual, &config(&actual).sources[0]);
+        assert!(
+            direct.contains_key("index-id") && direct.contains_key("db-id"),
+            "{direct:?}"
+        );
+        assert!(make_dir_link(&link, &actual));
+        let _guard = DirLink(link.clone());
+        let redirected = config(&link);
+        assert!(codex_db_path(&redirected.sources[0], &link).is_none());
+        assert!(load_titles(&link, &redirected.sources[0]).is_empty());
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
     fn session_inventory_refuses_redirected_directories() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("claude");

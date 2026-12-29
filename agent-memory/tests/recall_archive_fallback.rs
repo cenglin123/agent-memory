@@ -1864,12 +1864,7 @@ fn scope_repair_does_not_relabel_a_retired_codex_carrier_through_a_link() {
     let new = world.codex_root.join("sessions").join("selected");
     fs::create_dir(&new).unwrap();
     fs::remove_dir(old).unwrap();
-    #[cfg(windows)]
-    assert!(std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference='Stop'; New-Item -ItemType Junction -Path $env:AM_TEST_LINK -Target $env:AM_TEST_TARGET | Out-Null"])
-        .env("AM_TEST_LINK",old).env("AM_TEST_TARGET",&new).status().unwrap().success());
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&new, old).unwrap();
+    make_redirect(old, &new);
     settings["sources"][1]["storage"] = json!(new);
     world.write_config(&settings);
     let loaded = load_config(&config).unwrap();
@@ -1928,4 +1923,50 @@ fn scope_repair_reappearing_live_session_cannot_inherit_a_revoked_archive_label(
     let stale = world.search(&config, q);
     assert_eq!(stale["results"], json!([]), "{stale}");
     assert!(!active.to_string().contains("oldsecretmarker"));
+}
+
+#[cfg(any(windows, unix))]
+fn make_redirect(old: &Path, new: &Path) {
+    #[cfg(windows)]
+    assert!(std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference='Stop'; New-Item -ItemType Junction -Path $env:AM_TEST_LINK -Target $env:AM_TEST_TARGET | Out-Null"])
+        .env("AM_TEST_LINK",old).env("AM_TEST_TARGET",new).status().unwrap().success());
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(new, old).unwrap();
+}
+
+#[cfg(any(windows, unix))]
+#[test]
+fn health_respects_disabled_and_redirected_opencode_sources() {
+    use agent_memory::recall::fulltext::{active_index_path, freshness::health_report};
+    let world = build_world("restricted-health");
+    let path = world.write_config(&world.config_value(false, false, None));
+    world.index(&path);
+    let mut config = load_config(&path).unwrap();
+    let index = active_index_path(&world.cache_root, "opencode");
+    let report = |cfg: &agent_memory::recall::config::RecallConfig| {
+        health_report(cfg, &cfg.sources[2], &index)
+    };
+    let initial = report(&config);
+    assert!(initial.2.get("kinds").is_some(), "{initial:?}");
+    config.sources[2].enabled = false;
+    let disabled = report(&config);
+    config.sources[2].enabled = true;
+    let other = world.opencode_root.with_file_name("unapproved");
+    fs::rename(&world.opencode_root, &other).unwrap();
+    make_redirect(&world.opencode_root, &other);
+    let redirected = report(&config);
+    let q = json!({"query":"needleopencodearchive","mode":"exact","sources":["opencode"]});
+    let no_hit = memory_search(&config, &SearchRequest::parse(&q).unwrap())
+        .results
+        .is_empty();
+    #[cfg(windows)]
+    fs::remove_dir(&world.opencode_root).unwrap();
+    #[cfg(unix)]
+    fs::remove_file(&world.opencode_root).unwrap();
+    assert_eq!((disabled.1, redirected.1, no_hit), (3, 3, true));
+    for item in [disabled, redirected] {
+        assert!(item.2.get("kinds").is_none(), "{item:?}");
+        assert!(!item.2.to_string().contains("sample_sessions"));
+    }
 }

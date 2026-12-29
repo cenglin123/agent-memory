@@ -1594,6 +1594,13 @@ pub fn health_report_options(
     let mut out = Map::new();
     out.insert("source_id".into(), json!(source.source_id));
     out.insert("source_kind".into(), json!(source.kind.as_str()));
+    if !source.enabled
+        || (source.kind.as_str() == SOURCE_KIND_OPENCODE
+            && crate::recall::host_instr::has_link_on_path(&opencode_db_path(source)))
+    {
+        out.insert("status".into(), json!("source_unavailable"));
+        return ("source_unavailable".into(), 3, Value::Object(out));
+    }
     if let Some(reason) = &source.reason {
         out.insert("reason".into(), json!(reason));
     }
@@ -1815,6 +1822,10 @@ pub fn health_report_options(
         return ("ok".into(), 0, Value::Object(out));
     }
     let db_path = opencode_db_path(source);
+    if crate::recall::host_instr::has_link_on_path(&db_path) {
+        out.insert("status".into(), json!("source_unavailable"));
+        return ("source_unavailable".into(), 3, Value::Object(out));
+    }
     let Ok(mut db) = open_readonly(&db_path) else {
         out.insert("status".into(), json!("source_unavailable"));
         return ("source_unavailable".into(), 3, Value::Object(out));

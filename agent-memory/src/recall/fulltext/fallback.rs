@@ -3330,7 +3330,9 @@ impl ReadEvidence {
         request: &crate::recall::read::ReadRequest,
     ) -> Result<crate::recall::read::ReadOutcome, RecallError> {
         let reference = &request.reference;
-        if reference.rel_path != opencode_rel_path(source) {
+        if crate::recall::host_instr::has_link_on_path(&super::freshness::opencode_db_path(source))
+            || reference.rel_path != opencode_rel_path(source)
+        {
             return Err(read_failed(
                 "archive reference is outside the current database",
             ));

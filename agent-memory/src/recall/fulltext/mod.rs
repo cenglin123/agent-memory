@@ -2537,6 +2537,11 @@ fn selection_digest(source: &SourceConfig) -> Option<String> {
 }
 
 fn selection_matches(meta: &IndexMeta, source: &SourceConfig) -> bool {
+    if source.kind == SourceKind::Opencode
+        && crate::recall::host_instr::has_link_on_path(&freshness::opencode_db_path(source))
+    {
+        return false;
+    }
     selection_digest(source).is_none_or(|expected| {
         meta.watermark["selection_sha256"].as_str() == Some(expected.as_str())
     })
