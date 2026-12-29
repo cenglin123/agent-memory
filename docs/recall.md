@@ -1590,6 +1590,22 @@ nothing outside the renamed session.
 
 ### Archive fallback (stage-2 S5): 活源优先、归档补缺
 
+**0.3.8 升级和撤权。** 用原有配置执行一次 `agent-memory index --config "<recall.json>"`。
+首次使用时，旧索引可能缺少选择范围的摘要。文档包含与排除规则、记忆文件清单、Codex 和 OpenCode 的
+数据库或存储目录改变后，旧缓存会被标为过期。健康检查也会核对配置。检查
+`source_selection_changed`、`source_selection_unavailable` 和 `archive_access_changed`，
+对照授权范围和来源状态再刷新。有效行全部缺向量或向量全旧时混合查询报告
+`vectors_missing`，校验失败报告 `vectors_corrupt`。仍可使用匹配的词法结果。
+
+从自动回忆中解绑项目仅影响自动通道。撤销手动查询还需停用对应来源。
+`archive.enabled=false` 仅关闭独立归档查询，授权的活源仍可从已配置的归档补缺。
+彻底停止补缺时先停采集，从配置和查询顺序中移除归档源，重新载入配置并重建索引。
+停止使用仍持有旧配置的进程。原文、备份及历史回答仍需按原权限保管。
+
+使用归档投影时，读取前核对当前域、已登记会话和清单内容指纹。旧登记不完整时重建，
+投影出错时不发布部分结果。清单核对会增加大归档的查询成本。
+程序将原始路径与同名重定向区分开。不要在读取过程中并发替换目录或文件。
+
 When the configuration also has a `kind: "archive"` source (enabled or not — the
 same selection rule `capture-all` uses), `index` additionally builds units for
 sessions that are **gone from the live source but still in the committed

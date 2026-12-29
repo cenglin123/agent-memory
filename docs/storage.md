@@ -251,12 +251,15 @@ Three things touch the same ledger, and the guarantees are per pair:
 
 ### Lock files left behind by a hard kill
 
-`locks/capture.lock`, `locks/derived.lock`, `locks/records-compact.lock` and
-`locks/records-tail.lock` are `create_new` sentinel files released on unwinding;
-a hard kill leaves them behind. Each records `pid` and the acquisition time, and
-`LockHeld` names the lock that is held (capture / derived / records compaction /
-records journal). Confirm no process of that kind is running, then delete the
-file:
+On Windows the capture and derived writers hold open a newly created
+lock with delete-on-close. A process exit closes its handles even if a Rust
+guard never unwinds. Another open handle can delay deletion. Neither writer
+steals a lock by age or by a PID check.
+
+A lock left by an earlier release, a non-Windows writer or a records
+journal/compaction operation may survive its owner. Stop scheduled work,
+confirm that the owner is gone and keep a recovery copy before removing
+only the confirmed abandoned sentinel. If in doubt, leave it in place.
 
 | lock | while it sits there |
 |---|---|
@@ -559,18 +562,28 @@ manifest entry with its explicit status and no object, so the outcome is
 evidence, not a log line. A crash before the commit leaves at most an orphan
 object (reported, never auto-deleted) and no mapping.
 
-**Lock caveat**: the single-writer lock is a `create_new` sentinel released on
-unwinding. A hard kill (no unwinding) leaves `locks/capture.lock` behind and
-every later run refuses with exit 4; the file records `pid` +
-`acquired_at_unix_ms` so an operator can confirm no capture is running before
-deleting it. Reclamation is deliberately not automatic (no process-liveness
-guess without a start identity — two writers would be worse than a stale lock).
-The same applies to `locks/derived.lock`, `locks/records-compact.lock` and
-`locks/records-tail.lock`; `LockHeld` names the lock and the concurrency section
-above lists what each one blocks while it sits there (none of them loses
-evidence on its own).
+For interrupted jobs see [writer locks](#lock-files-left-behind-by-a-hard-kill).
+A busy lock does not certify that a capture completed. Check the ledger
+and the outcome for each source before relying on its freshness.
 
 ## Access model (fail-closed)
+
+This is one trusted user's evidence store. An authorized archive writer
+can replace a manifest. A digest detects byte changes but does not identify
+that writer. A client on the local MCP connection can select a domain for
+each request. Keep writers, clients and their inputs under the same trust
+boundary. Use separate accounts, roots and processes for other users.
+
+Raw archives, derived mirrors and backups can contain pasted keys, private
+messages and identifying metadata. Search redaction does not rewrite those
+bytes. Keep them in private, access-controlled storage. Enabling capture
+requires separate permission. If a credential was exposed, revoke or rotate
+it at the issuer. Pausing capture or disabling an index cannot undo disclosure.
+
+A record read must match a committed capture, record digest, carrier and
+byte span. Both the record and the backing object must allow the requested
+domain, including the context returned around the target. If replicas of
+one carrier cannot be separated safely, archive fallback omits that carrier.
 
 Every object/record reference carries access tags frozen at capture time. A
 read handle is bound to one domain; a reference is visible to the domain only
