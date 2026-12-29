@@ -1590,13 +1590,21 @@ impl Archive {
         const DELETE_PENDING_RETRIES: usize = 5;
         const DELETE_PENDING_BACKOFF: std::time::Duration = std::time::Duration::from_millis(5);
         let mut created = false;
+        #[cfg(windows)]
+        let mut lease = None;
         let mut last_transient = None;
         for _ in 0..DELETE_PENDING_RETRIES {
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(windows)]
             {
+                use std::os::windows::fs::OpenOptionsExt;
+                // Windows closes the handle even on a hard process exit. Never
+                // unlink by name afterwards: the next owner may have it already.
+                const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+                options.custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
+            }
+            match options.open(&path) {
                 Ok(mut f) => {
                     use std::io::Write;
                     let _ = writeln!(
@@ -1606,6 +1614,10 @@ impl Archive {
                         now_ms()
                     );
                     let _ = f.sync_all();
+                    #[cfg(windows)]
+                    {
+                        lease = Some(f);
+                    }
                     created = true;
                     break;
                 }
@@ -1690,6 +1702,10 @@ impl Archive {
             state.next_generation = state.next_generation.wrapping_add(1);
             let generation = state.next_generation;
             let held = state.depths.entry(name.to_string()).or_default();
+            #[cfg(windows)]
+            {
+                held._lease = lease;
+            }
             held.generation = generation;
             held.owner = Some(std::thread::current().id());
             held.depth += 1;
@@ -4209,8 +4225,11 @@ impl Drop for CaptureSession<'_> {
 }
 
 /// One named lock's live state inside one [`Archive`] instance.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default)]
 struct LockHeld {
+    // Owned by the live generation, including nested capture guards.
+    #[cfg(windows)]
+    _lease: Option<fs::File>,
     /// Live guards (outer + nested) for this lock name. Zero means the
     /// instance holds nothing and the lock file must not exist.
     depth: u64,
@@ -4280,6 +4299,9 @@ impl Drop for LockGuard {
             }
             release
         };
+        #[cfg(windows)]
+        let _ = (outer, &self.path);
+        #[cfg(not(windows))]
         if outer {
             let _ = fs::remove_file(&self.path);
         }
@@ -4293,6 +4315,35 @@ mod lock_generation_tests {
     /// The generation sequence is persistent, not per-entry: releasing a name
     /// removes its entry, and the next acquire of the same name must still get
     /// a generation no previous guard ever carried.
+    #[cfg(windows)]
+    #[test]
+    fn windows_capture_lock_released_on_abrupt_exit() {
+        // No Drop runs when the isolated helper calls process::exit.
+        const KEY: &str = "AM_TEST_CHILD_ABORT_LOCK_ROOT";
+        if let Some(root) = std::env::var_os(KEY) {
+            let archive = Archive::open(std::path::Path::new(&root)).unwrap();
+            let _held = archive.acquire_lock().unwrap();
+            assert!(archive.root.join("locks/capture.lock").is_file());
+            assert!(matches!(
+                archive.acquire_lock(),
+                Err(ArchiveError::LockHeld(_))
+            ));
+            std::process::exit(37);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let archive = Archive::init(dir.path()).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "archive::lock_generation_tests::windows_capture_lock_released_on_abrupt_exit",
+            ])
+            .env(KEY, dir.path())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(37));
+        let _held = archive.acquire_lock().unwrap();
+    }
+
     #[test]
     fn a_released_lock_name_never_reuses_a_generation() {
         let dir = tempfile::tempdir().expect("temp dir");
