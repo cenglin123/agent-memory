@@ -459,6 +459,97 @@ fn manifest_with_access(
 // ---------------------------------------------------------------------------
 
 #[test]
+fn archive_stream_ceiling_is_a_partial_scan_with_an_explicit_reason() {
+    let env = support::TestEnv::new();
+    let fixture = fixture();
+    let config = v2_config(
+        &env,
+        "stream-limit.json",
+        vec![archive_source(&fixture)],
+        vec!["ar"],
+        "default",
+    );
+    let sample = write_jsonl(&fixture, "rollout-healthy.jsonl", &codex_lines(&[]));
+    capture(&fixture, &sample, "default");
+    let raw = b"synthetic oversized manifest";
+    let (sha, _, _) = fixture.archive.put_object(raw).unwrap();
+    let mut m = manifest_with_access(
+        "cap-stream-ceiling",
+        raw,
+        &sha,
+        Some(vec!["default".into()]),
+    );
+    // Fail before allocating or attempting to decode anything of this size.
+    m.objects[0].bytes = 4 * 1024 * 1024 * 1024 + 1;
+    fixture.archive.commit_manifest(&m).unwrap();
+    let result = search(&config, json!({"query":NEEDLE}));
+    assert_eq!(result.results.len(), 1);
+    let source = &result.source_status[0];
+    assert_eq!(source.status, status::PARTIAL);
+    let detail = source.detail.as_ref().unwrap();
+    assert_eq!(detail["reason"], "archive_object_over_limit");
+    assert_eq!(detail["archive"]["oversize_records"], 1);
+}
+
+#[test]
+fn mixed_archive_damage_never_reports_a_complete_scan() {
+    let env = support::TestEnv::new();
+    let fixture = fixture();
+    let config = v2_config(
+        &env,
+        "mixed.json",
+        vec![archive_source(&fixture)],
+        vec!["ar"],
+        "default",
+    );
+    let file = write_jsonl(&fixture, "rollout-mixed.jsonl", &codex_lines(&[]));
+    capture(&fixture, &file, "default");
+    let result = search(&config, json!({"query":NEEDLE}));
+    let sha = result.results[0]
+        .reference
+        .rel_path
+        .rsplit('/')
+        .next()
+        .unwrap();
+    let (path, _) = support::read_object_file(&fixture.root, sha);
+    let intact = std::fs::read(&path).unwrap();
+    let other = write_jsonl(
+        &fixture,
+        "rollout-ok.jsonl",
+        &[
+            support::codex_meta("s-healthy"),
+            support::codex_user("goodmixedprojection"),
+        ],
+    );
+    capture(&fixture, &other, "default");
+    for (missing, reason) in [
+        (true, "archive_object_missing"),
+        (false, "archive_object_unreadable"),
+    ] {
+        if missing {
+            std::fs::remove_file(&path).unwrap();
+        } else {
+            std::fs::write(&path, b"corrupt synthetic carrier").unwrap();
+        }
+        for query in [NEEDLE, "goodmixedprojection"] {
+            let reply = search(&config, json!({"query":query}));
+            let source = &reply.source_status[0];
+            assert_eq!(source.status, status::PARTIAL);
+            assert_eq!(source.detail.as_ref().unwrap()["reason"], reason);
+            assert_eq!(
+                reply.results.len(),
+                usize::from(query == "goodmixedprojection")
+            );
+        }
+    }
+    std::fs::write(&path, intact).unwrap();
+    assert_eq!(
+        search(&config, json!({"query":NEEDLE})).source_status[0].status,
+        status::OK
+    );
+}
+
+#[test]
 fn missing_object_and_generation_mismatch_are_explicit() {
     let env = support::TestEnv::new();
     let fixture = fixture();

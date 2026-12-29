@@ -6,6 +6,7 @@
 //! layer keeps importing evidence views — never the capture engine — and the
 //! boundary tripwire keeps its meaning.
 
+pub(crate) use crate::capture_sqlite::visit_evidence_lines;
 pub use crate::capture_sqlite::{
     read_chunk_rows_fetch, read_delta_lines_fetch, sqlite_baselines, sqlite_baselines_in,
     sqlite_delta_batch_metas, sqlite_delta_batch_metas_in, BaselineRowLine, DeltaLine, ObjectFetch,

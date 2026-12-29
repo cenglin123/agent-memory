@@ -530,6 +530,110 @@ fn claude_deleted_session_is_indexed_from_archive_and_reads_back() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn streamed_large_codex_replays_tail_across_frames_and_preserves_old_refs() {
+    let world = build_world("streamed-codex-tail");
+    let config = world.write_config(&world.config_value(false, true, None));
+    // Legal JSONL, modest records, very compressible storage. Put the hit
+    // beyond the memory ceiling, then append a second capture generation tail.
+    let path = world
+        .codex_root
+        .join("sessions/2026/10/24/rollout-b.jsonl.zst");
+    let padding = format!("{{\"pad\":\"{}\"}}\n", "x".repeat(1024 * 1024)).repeat(65);
+    let body = format!(
+        "{}\n{padding}{}\n",
+        codex_meta("codex-ses-large"),
+        codex_message(66, "latehitcodexlarge")
+    );
+    fs::write(&world.codex_a, &body).unwrap();
+    write_zst(
+        &path,
+        &body
+            .replace("codex-ses-large", "codex-ses-zip")
+            .replace("latehitcodexlarge", "latehitcodexzip"),
+    );
+    world.capture_all(&config);
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(&world.codex_a)
+        .unwrap();
+    writeln!(file, "{}", codex_message(67, "latehitcodexappend")).unwrap();
+    drop(file);
+    world.capture_all(&config);
+    fs::remove_file(&world.codex_a).unwrap();
+    fs::remove_file(&path).unwrap();
+    let reports = world.index(&config);
+    let report = world.index_report(&reports, "codex");
+    assert_eq!(report["detail"]["archive"]["status"], "ok", "{report}");
+    assert_eq!(report["detail"]["archive"]["archive_only_sessions"], 2);
+    for term in ["latehitcodexlarge", "latehitcodexzip", "latehitcodexappend"] {
+        let query = json!({"query":term,"sources":["codex"],"mode":"exact"});
+        let result = world.search(&config, query);
+        let hit = hit_by_needle(&result, term);
+        assert_eq!(hit["origin"], "archive");
+        let reference = first_ref(hit);
+        assert!(world.read(&config, reference)["text"]
+            .as_str()
+            .unwrap()
+            .contains(term));
+    }
+    // The explicitly enabled archive provider has its own lexical object
+    // cache and readback path. Neither may treat a large carrier as corrupt
+    // or return a valid early span after its tail has been changed.
+    let direct = world.write_config(&world.config_value(true, true, None));
+    let reply = world.search(
+        &direct,
+        json!({
+            "query":"latehitcodexlarge","sources":["archive"],"mode":"exact",
+            "budget":{"max_bytes_per_source": 268435456, "max_elapsed_ms_per_source": 120000}
+        }),
+    );
+    let reference = first_ref(hit_by_needle(&reply, "latehitcodexlarge"));
+    assert!(world.read(&direct, reference)["text"]
+        .as_str()
+        .unwrap()
+        .contains("latehitcodexlarge"));
+    let archive = Archive::open(&world.archive_root).unwrap();
+    let manifests = archive.manifests().unwrap();
+    let object = manifests
+        .iter()
+        .filter(|m| m.source.path.contains("rollout-a.jsonl"))
+        .flat_map(|m| &m.objects)
+        .find(|o| o.bytes > 64 * 1024 * 1024)
+        .unwrap();
+    let sha = &object.sha256;
+    assert!(archive.reader("default").read_object(sha).is_err());
+    let plain = world
+        .archive_root
+        .join("archive/objects")
+        .join(&sha[..2])
+        .join(&sha[2..4])
+        .join(sha);
+    let path = if plain.exists() {
+        plain
+    } else {
+        plain.with_extension("zst")
+    };
+    let held = world.archive_root.join("original-intact");
+    fs::rename(&path, &held).unwrap();
+    let mut forged = body.into_bytes();
+    forged[211] ^= 1;
+    if path.extension().is_some_and(|e| e == "zst") {
+        fs::write(&path, zstd::stream::encode_all(&forged[..], 1).unwrap()).unwrap();
+    } else {
+        fs::write(&path, &forged).unwrap();
+    }
+    let parsed = load_config(&direct).unwrap();
+    let request = ReadRequest::parse(&json!({"ref":reference})).unwrap();
+    assert!(memory_read(&parsed, &request).segments.is_empty());
+    fs::remove_file(&path).unwrap();
+    fs::rename(held, &path).unwrap();
+    assert!(world.read(&direct, reference)["text"]
+        .as_str()
+        .unwrap()
+        .contains("latehitcodexlarge"));
+}
+
+#[test]
 fn codex_deleted_session_comes_from_archive_and_compressed_stays_live() {
     let world = build_world("s5-codex");
     let config = world.write_config(&world.config_value(false, true, None));
@@ -575,6 +679,37 @@ fn codex_deleted_session_comes_from_archive_and_compressed_stays_live() {
 //    untouched) is answered from the evidence; the SQLite delta record `read`
 //    fix (N5) works on the same archive.
 // ---------------------------------------------------------------------------
+
+#[test]
+fn opencode_invalid_payloads_are_retried_and_never_registered_empty() {
+    let world = build_world("incomplete-opencode");
+    let config = world.write_config(&world.config_value(false, true, None));
+    {
+        let db = rusqlite::Connection::open(&world.opencode_db).unwrap();
+        db.execute(
+            "UPDATE session_message SET data='not-json' WHERE session_id='oc-ses-b'",
+            [],
+        )
+        .unwrap();
+    }
+    world.capture_all(&config);
+    {
+        let db = rusqlite::Connection::open(&world.opencode_db).unwrap();
+        db.execute_batch(
+            "DELETE FROM session_message WHERE session_id='oc-ses-b';
+            DELETE FROM session_v2 WHERE id='oc-ses-b';",
+        )
+        .unwrap();
+    }
+    for _ in 0..2 {
+        let reports = world.index(&config);
+        let report = world.index_report(&reports, "opencode");
+        let archive = &report["detail"]["archive"];
+        assert_eq!(archive["status"], "failed", "{report}");
+        assert!(archive["invalid_rows"].as_u64().unwrap() > 0);
+        assert_eq!(archive["unretrievable"].get("empty_carrier"), None);
+    }
+}
 
 #[test]
 fn opencode_deleted_session_and_sqlite_record_read() {
@@ -744,6 +879,113 @@ fn opencode_deleted_session_and_sqlite_record_read() {
 //     are covered by the fallback; a V1/V2 same-id session is served from V2
 //     only.
 // ---------------------------------------------------------------------------
+
+#[test]
+fn missing_sqlite_evidence_is_not_a_missing_session_and_retries() {
+    #[cfg(feature = "test-hooks")]
+    if let Some(config) = std::env::var_os("AM_TEST_SYNTHETIC_REF_CONFIG") {
+        use std::io::Write;
+        let config = load_config(Path::new(&config)).unwrap();
+        let value =
+            serde_json::from_str::<Value>(&std::env::var("AM_TEST_SYNTHETIC_REF_QUERY").unwrap())
+                .unwrap();
+        let req = ReadRequest::parse(&value).unwrap();
+        agent_memory::recall::test_hooks::set_hook(
+            "archive_private_session_ready",
+            Some(std::sync::Arc::new(|| {
+                println!("SYNTHETIC_SESSION_READY");
+                std::io::stdout().flush().unwrap();
+                std::thread::sleep(std::time::Duration::from_secs(30));
+            })),
+        );
+        let _ = memory_read(&config, &req);
+        panic!("child survived interruption");
+    }
+    let world = build_world("opencode-committed-evidence-retry");
+    let config = world.write_config(&world.config_value(false, true, None));
+    world.capture_all(&config);
+    world.index(&config);
+    let reply = world.search(
+        &config,
+        json!({"query":"needleopencodevone","mode":"exact","sources":["opencode"]}),
+    );
+    let reference = first_ref(hit_by_needle(&reply, "needleopencodevone"));
+    let parsed = load_config(&config).unwrap();
+    let req = ReadRequest::parse(&json!({"ref":reference,"max_bytes":65536})).unwrap();
+    let archive = Archive::open(&world.archive_root).unwrap();
+    let manifests = archive.manifests().unwrap();
+    let sha = &manifests
+        .iter()
+        .filter_map(|m| m.source.sqlite.as_ref())
+        .flat_map(|m| &m.baseline_chunks)
+        .find(|c| c.table == "session")
+        .unwrap()
+        .sha256;
+    let path = world
+        .archive_root
+        .join("archive/objects")
+        .join(&sha[..2])
+        .join(&sha[2..4])
+        .join(sha);
+    let actual = if path.exists() {
+        path
+    } else {
+        path.with_extension("zst")
+    };
+    let held = world.archive_root.join("intact-session-chunk");
+    fs::remove_dir_all(world.cache_root.join("archive-inventory/rows")).unwrap();
+    fs::rename(&actual, &held).unwrap();
+    let failed = memory_read(&parsed, &req);
+    assert_eq!(failed.code, Some("REF_READ_FAILED"), "{failed:?}");
+    assert!(failed.segments.is_empty());
+    fs::rename(held, actual).unwrap();
+    #[cfg(feature = "test-hooks")]
+    {
+        use std::io::BufRead;
+        // Kill this executable after real evidence replay and before reader
+        // handoff. No destructor or janitor may be needed for the database.
+        let isolated = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "missing_sqlite_evidence_is_not_a_missing_session_and_retries",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("AM_TEST_SYNTHETIC_REF_CONFIG", &config)
+            .env(
+                "AM_TEST_SYNTHETIC_REF_QUERY",
+                json!({"ref":reference,"max_bytes":65536}).to_string(),
+            )
+            .env("TMPDIR", isolated.path())
+            .env("TMP", isolated.path())
+            .env("TEMP", isolated.path())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = std::io::BufReader::new(child.stdout.take().unwrap());
+        let ready = output
+            .lines()
+            .map_while(Result::ok)
+            .any(|line| line.contains("SYNTHETIC_SESSION_READY"));
+        let alive = child.try_wait().unwrap().is_none();
+        let during = std::fs::read_dir(isolated.path()).unwrap().count();
+        if alive {
+            child.kill().unwrap();
+        }
+        let result = child.wait().unwrap();
+        assert!(
+            ready && alive && !result.success(),
+            "child did not reach the evidence readback"
+        );
+        assert_eq!(during, 0);
+        assert_eq!(std::fs::read_dir(isolated.path()).unwrap().count(), 0);
+        assert!(!world.cache_root.join("archive-inventory/rows").exists());
+    }
+    let restored = memory_read(&parsed, &req);
+    assert_eq!(restored.exit_code, 0, "{restored:?}");
+    assert!(!restored.segments.is_empty());
+}
 
 #[test]
 fn opencode_v1_only_sessions_are_covered() {
@@ -1832,6 +2074,13 @@ fn unreadable_object_does_not_poison_the_inventory_after_recovery() {
         world.index_report(&reports, "claude_code")["detail"]["archive"]["status"],
         "failed"
     );
+    // A missing Claude object must not hide the other providers' evidence.
+    for provider in ["codex", "opencode"] {
+        assert_eq!(
+            world.index_report(&reports, provider)["detail"]["archive"]["status"],
+            "ok"
+        );
+    }
     fs::rename(&held, &path).unwrap();
     let reports = world.index(&config);
     assert_eq!(

@@ -30,6 +30,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+#[cfg(windows)]
+pub(crate) mod kb_core;
+
 /// Bounded query-embedding cache. A handful of hot queries is what an MCP
 /// session repeats; an unbounded map would retain every probe forever.
 const EMBEDDING_CACHE_LIMIT: usize = 256;
@@ -192,6 +195,7 @@ impl McpRuntime {
                     && cached.stamp_file_stamp == stamp_file_stamp
                     && cached.generation_key == expected_gen
                     && cached.dimension == expected_dim
+                    && cached.cache.deployment_matches(plan)
                 {
                     return Ok(cached.cache.clone());
                 }
@@ -425,11 +429,18 @@ pub fn shutdown_kb_workers() {
 /// `true` only when the warm worker was explicitly opted into with a truthy
 /// value (`1`/`true`/`yes`/`on`) for this MCP run (`W2-1-P2-6`).
 pub fn kb_worker_enabled() -> bool {
+    kb_worker_enabled_for(false)
+}
+
+/// A verified installed reader is available to the ordinary MCP path.
+/// Project-provided helpers still require explicit opt-in. An explicit
+/// environment setting takes precedence for both.
+pub(crate) fn kb_worker_enabled_for(managed: bool) -> bool {
     if McpRuntime::get().is_none() {
         return false;
     }
     let Some(val) = std::env::var_os("AGENT_MEMORY_KB_SERVE_STDIO") else {
-        return false;
+        return managed;
     };
     matches!(
         val.to_string_lossy().trim().to_ascii_lowercase().as_str(),
@@ -710,12 +721,24 @@ pub fn kb_warm_query(
     command: &str,
     args: &[String],
     env: &BTreeMap<String, String>,
-    mut payload: serde_json::Value,
+    payload: serde_json::Value,
     timeout: Duration,
 ) -> Option<Result<KbWarmResponse, KbWarmError>> {
     if !kb_worker_enabled() {
         return None;
     }
+    kb_worker_round_trip(script, command, args, env, payload, timeout)
+}
+
+/// The caller has selected the transport and verified its interpreter.
+pub(crate) fn kb_worker_round_trip(
+    script: &Path,
+    command: &str,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+    mut payload: serde_json::Value,
+    timeout: Duration,
+) -> Option<Result<KbWarmResponse, KbWarmError>> {
     let config_key = WorkerConfigKey {
         command: command.to_string(),
         args: args.to_vec(),
@@ -894,8 +917,13 @@ mod tests {
         // Without `vectors.stamp.json`, `load_vectors` succeeds but MUST NOT cache.
         assert!(runtime.load_vectors(&path, &stamp, &plan).is_ok());
         assert!(runtime.vectors.lock().unwrap().is_empty());
-        // With `vectors.stamp.json` present, it caches; deleting the sidecar evicts it.
+        // A present malformed stamp must not authorize even an empty payload.
         std::fs::write(&stamp, b"{}").unwrap();
+        assert!(runtime.load_vectors(&path, &stamp, &plan).is_err());
+        assert!(runtime.vectors.lock().unwrap().is_empty());
+        // A matching stamp enables reuse. Deleting it must evict the cache.
+        let valid = crate::recall::fulltext::vectors::empty_stamp_for_test(&plan, &bytes);
+        std::fs::write(&stamp, valid).unwrap();
         assert!(runtime.load_vectors(&path, &stamp, &plan).is_ok());
         assert_eq!(runtime.vectors.lock().unwrap().len(), 1);
         std::fs::remove_file(&stamp).unwrap();

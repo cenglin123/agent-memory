@@ -207,17 +207,6 @@ pub fn verify_sqlite_connection_contained(
     #[cfg(windows)]
     {
         use std::ffi::c_void;
-        use std::os::windows::ffi::OsStringExt;
-        #[link(name = "kernel32")]
-        #[allow(clashing_extern_declarations)]
-        extern "system" {
-            fn GetFinalPathNameByHandleW(
-                hFile: *mut c_void,
-                lpszFilePath: *mut u16,
-                cchFilePath: u32,
-                dwFlags: u32,
-            ) -> u32;
-        }
         let mut raw_handle: *mut c_void = std::ptr::null_mut();
         let rc = unsafe {
             rusqlite::ffi::sqlite3_file_control(
@@ -230,21 +219,7 @@ pub fn verify_sqlite_connection_contained(
         if rc != rusqlite::ffi::SQLITE_OK || raw_handle.is_null() {
             return Err(CacheContainmentError::Unreadable("index_unreadable"));
         }
-        let needed = unsafe { GetFinalPathNameByHandleW(raw_handle, std::ptr::null_mut(), 0, 0) };
-        if needed == 0 {
-            return Err(CacheContainmentError::OwnershipViolation(
-                "index_outside_cache_root",
-            ));
-        }
-        let mut buf = vec![0u16; needed as usize + 1];
-        let written =
-            unsafe { GetFinalPathNameByHandleW(raw_handle, buf.as_mut_ptr(), buf.len() as u32, 0) };
-        if written == 0 || written as usize >= buf.len() {
-            return Err(CacheContainmentError::OwnershipViolation(
-                "index_outside_cache_root",
-            ));
-        }
-        let handle_final = PathBuf::from(std::ffi::OsString::from_wide(&buf[..written as usize]));
+        let handle_final = final_handle_path(raw_handle)?;
         let canonical_root = std::fs::canonicalize(cache_root)
             .map_err(|_| CacheContainmentError::Unreadable("index_dir_unreadable"))?;
         if !contained_path_is_inside(&handle_final, &canonical_root) {
@@ -257,6 +232,40 @@ pub fn verify_sqlite_connection_contained(
     Ok(())
 }
 
+#[cfg(windows)]
+fn final_handle_path(raw_handle: *mut std::ffi::c_void) -> Result<PathBuf, CacheContainmentError> {
+    use std::os::windows::ffi::OsStringExt;
+    #[link(name = "kernel32")]
+    #[allow(clashing_extern_declarations)]
+    extern "system" {
+        fn GetFinalPathNameByHandleW(
+            hFile: *mut std::ffi::c_void,
+            lpszFilePath: *mut u16,
+            cchFilePath: u32,
+            dwFlags: u32,
+        ) -> u32;
+    }
+    // SAFETY: both callers keep the handle alive; the second call writes at
+    // most the supplied capacity and the first only queries the required size.
+    let needed = unsafe { GetFinalPathNameByHandleW(raw_handle, std::ptr::null_mut(), 0, 0) };
+    if needed == 0 {
+        return Err(CacheContainmentError::OwnershipViolation(
+            "index_outside_cache_root",
+        ));
+    }
+    let mut buf = vec![0u16; needed as usize + 1];
+    let written =
+        unsafe { GetFinalPathNameByHandleW(raw_handle, buf.as_mut_ptr(), buf.len() as u32, 0) };
+    if written == 0 || written as usize >= buf.len() {
+        return Err(CacheContainmentError::OwnershipViolation(
+            "index_outside_cache_root",
+        ));
+    }
+    Ok(PathBuf::from(std::ffi::OsString::from_wide(
+        &buf[..written as usize],
+    )))
+}
+
 /// `<root>/<components…>`, validated to stay inside `root`.
 pub fn join_checked(root: &Path, components: &[&str]) -> Result<PathBuf, CacheWriteError> {
     let mut path = root.to_path_buf();
@@ -267,6 +276,64 @@ pub fn join_checked(root: &Path, components: &[&str]) -> Result<PathBuf, CacheWr
         path.push(component);
     }
     Ok(path)
+}
+
+/// A private cache checkpoint edited in place under index.lock. Never create
+/// or truncate before verifying the actual handle. New files are initially
+/// published via write_atomic. The caller supplies fixed cache components.
+pub(crate) fn open_checked_journal(
+    root: &Path,
+    components: &[&str],
+) -> Result<Option<std::fs::File>, CacheWriteError> {
+    let path = join_checked(root, components)?;
+    verify_components_are_real_dirs(root, components)?;
+    match verify_contained_file(&path, root) {
+        Err(CacheContainmentError::NotFound) => return Ok(None),
+        Err(_) => return Err(CacheWriteError::UnsafeComponent("journal_file".into())),
+        Ok(()) => {}
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Open the reparse point itself and deny other writers and renames.
+        options.custom_flags(0x0020_0000).share_mode(1);
+    }
+    let file = options
+        .open(&path)
+        .map_err(|e| CacheWriteError::Io(e.to_string()))?;
+    let refused = || CacheWriteError::UnsafeComponent("journal_alias".into());
+    verify_components_are_real_dirs(root, components)?;
+    verify_contained_file(&path, root).map_err(|_| refused())?;
+    let meta = file.metadata().map_err(|_| refused())?;
+    if !meta.is_file()
+        || crate::recall::port::reader::is_link_or_reparse(&meta)
+        || !crate::session_export::is_single_link_file(&file)
+    {
+        return Err(refused());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        let actual = final_handle_path(file.as_raw_handle()).map_err(|_| refused())?;
+        let expected = join_checked(&root.canonicalize().map_err(|_| refused())?, components)?;
+        if !actual
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&expected.to_string_lossy())
+        {
+            return Err(refused());
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let named = path.symlink_metadata().map_err(|_| refused())?;
+        if named.dev() != meta.dev() || named.ino() != meta.ino() {
+            return Err(refused());
+        }
+    }
+    Ok(Some(file))
 }
 
 /// Windows transient rename errors: the destination is briefly held open by

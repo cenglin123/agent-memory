@@ -905,6 +905,15 @@ pub(crate) fn clear_pending_redaction_purge(
 /// directory reports `false` (never a silent skip), and an entry that cannot
 /// be iterated counts as unswept instead of being flattened away.
 pub fn sweep_superseded_generations(cache_root: &Path, source_id: &str, keep: &Path) -> bool {
+    sweep_except_recovery(cache_root, source_id, keep, None)
+}
+
+fn sweep_except_recovery(
+    cache_root: &Path,
+    source_id: &str,
+    keep: &Path,
+    recovery: Option<&Path>,
+) -> bool {
     let component = sanitize_source_id(source_id);
     if verify_contained_dir(cache_root, &[LIVE_DIR, component.as_str()]).is_err() {
         return false;
@@ -929,6 +938,9 @@ pub fn sweep_superseded_generations(cache_root: &Path, source_id: &str, keep: &P
         };
         let name = entry.file_name().to_string_lossy().to_string();
         if !is_superseded_index_artifact(&name, &keep_name) {
+            continue;
+        }
+        if recovery == Some(entry.path().as_path()) {
             continue;
         }
         let candidate = entry.path();

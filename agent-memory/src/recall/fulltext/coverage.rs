@@ -110,7 +110,11 @@ fn coverage_block(
         )
         .unwrap_or(0);
     block.insert("sessions".into(), json!(sessions));
-    let vectors = plan.and_then(|plan| {
+    let pending = plan.and_then(|_| super::vectors::incomplete(cache_root, &source.source_id));
+    if let Some(reason) = pending {
+        block.insert("vector_degradation".into(), json!(reason));
+    }
+    let vectors = plan.filter(|_| pending.is_none()).and_then(|plan| {
         let path = cache_root
             .join(LIVE_DIR)
             .join(sanitize_source_id(&source.source_id))

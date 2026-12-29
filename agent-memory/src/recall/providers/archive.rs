@@ -143,6 +143,7 @@ pub(crate) struct Unit {
     /// (`W1-F27`), never a guess from the source path.
     pub capture_id: String,
     pub record: ManifestRecord,
+    pub carrier_size: Option<u64>,
     /// Ordering key inside one source: source byte offset, then record seq.
     pub order: u64,
 }
@@ -260,6 +261,11 @@ pub(crate) fn load_units(manifests: &[Manifest]) -> Vec<Unit> {
                     captured_at_ms: manifest.captured_at_ms,
                     capture_id: manifest.capture_id.clone(),
                     record: record.clone(),
+                    carrier_size: manifest
+                        .objects
+                        .iter()
+                        .find(|o| o.sha256 == record.object)
+                        .map(|o| o.bytes),
                     order: record.source_offset.unwrap_or(record.offset),
                 });
             }
@@ -350,14 +356,6 @@ pub(crate) fn project_record(bytes: &[u8]) -> Option<String> {
         return None;
     }
     Some(trimmed.to_string())
-}
-
-pub(crate) fn read_object(
-    archive: &Archive,
-    domain: &str,
-    object_sha256: &str,
-) -> Result<Vec<u8>, ArchiveError> {
-    archive.reader(domain).read_object(object_sha256)
 }
 
 /// Bounded variant for callers that enforce their own per-request budget
@@ -651,8 +649,66 @@ fn session_map_from_state_inner(
 // Search
 // ---------------------------------------------------------------------------
 
+/// A large object's complete hash must match before any single span can be
+/// projected. Only a bounded record is read into memory. Each request can
+/// stage at most 4 GiB total (including cache misses on previously seen keys).
+pub(crate) struct Spool {
+    file: std::fs::File,
+    len: u64,
+}
+
+impl Spool {
+    pub(crate) fn stage(
+        archive: &Archive,
+        domain: &str,
+        sha: &str,
+        len: u64,
+        remaining: &mut u64,
+    ) -> Result<Self, ArchiveError> {
+        let limit = *remaining;
+        *remaining = remaining
+            .checked_sub(len)
+            .ok_or(ArchiveError::LimitExceeded(limit))?;
+        let mut file = crate::archive::private_spool()
+            .map_err(|e| ArchiveError::Integrity(format!("archive staging: {e}")))?;
+        archive
+            .reader(domain)
+            .stage_verified(sha, len, limit, &mut file)?;
+        Ok(Self { file, len })
+    }
+
+    pub(crate) fn span(&self, record: &ManifestRecord) -> Result<Vec<u8>, ArchiveError> {
+        use std::io::{Read, Seek};
+        if record.len > crate::archive::MAX_OBJECT_DECODE_BYTES {
+            return Err(ArchiveError::LimitExceeded(
+                crate::archive::MAX_OBJECT_DECODE_BYTES,
+            ));
+        }
+        if !record
+            .offset
+            .checked_add(record.len)
+            .is_some_and(|end| end <= self.len)
+        {
+            return Err(ArchiveError::Integrity(
+                "record range outside verified object".into(),
+            ));
+        }
+        let mut span = vec![0; record.len as usize];
+        let mut handle = &self.file;
+        handle
+            .seek(std::io::SeekFrom::Start(record.offset))
+            .and_then(|_| handle.read_exact(&mut span))
+            .map_err(|e| ArchiveError::Integrity(format!("archive staged span: {e}")))?;
+        Ok(span)
+    }
+}
+
+pub(crate) const MAX_STAGED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
 enum ObjectLoad {
     Bytes(Vec<u8>),
+    Staged(Spool),
+    Oversize,
     Missing,
     Corrupt,
 }
@@ -705,7 +761,10 @@ impl ObjectCache {
     fn size_of(load: &ObjectLoad) -> usize {
         match load {
             ObjectLoad::Bytes(bytes) => bytes.len(),
-            ObjectLoad::Missing | ObjectLoad::Corrupt => NEGATIVE_ENTRY_BYTES,
+            ObjectLoad::Staged(_) => OBJECT_CACHE_BYTES,
+            ObjectLoad::Missing | ObjectLoad::Corrupt | ObjectLoad::Oversize => {
+                NEGATIVE_ENTRY_BYTES
+            }
         }
     }
 
@@ -757,6 +816,7 @@ struct Counters {
     unreachable: u64,
     missing: u64,
     corrupt: u64,
+    oversize: u64,
     unprojectable: u64,
     unmapped: u64,
     /// Records whose access label mapping is missing (empty labels) or whose
@@ -783,6 +843,7 @@ impl Counters {
             unreachable: 0,
             missing: 0,
             corrupt: 0,
+            oversize: 0,
             unprojectable: 0,
             unmapped: 0,
             labels_missing: 0,
@@ -1029,6 +1090,7 @@ pub fn search(request: &ArchiveRequest<'_>) -> SourceOutcome {
 
     let root_sha = root_sha256(&source.root);
     let mut objects = ObjectCache::default();
+    let mut remaining_spool = MAX_STAGED_BYTES;
     let mut emitted: BTreeSet<String> = BTreeSet::new();
     let mut hits: Vec<SourceHit> = Vec::new();
     let mut turn_by_hit: BTreeMap<String, (String, u32)> = BTreeMap::new();
@@ -1213,11 +1275,8 @@ pub fn search(request: &ArchiveRequest<'_>) -> SourceOutcome {
                 counters.corrupt += 1;
                 continue;
             };
-            // Hard independent decode ceiling per archive object (`W1-F15`): large
-            // enough for legitimate multi-record rollouts while preventing a zstd
-            // bomb from exhausting memory before budget enforcement.
-            // The shared decode ceiling (`MEDIUM 7`): search-side decoding
-            // uses the same bound as readback and `read_record`.
+            // The whole-object limit also bounds each direct record; a larger
+            // manifest carrier requires fully authenticated disk staging.
             const MAX_ARCHIVE_OBJECT_DECODE_BYTES: u64 = crate::archive::MAX_OBJECT_DECODE_BYTES;
             let mut transient_load: Option<ObjectLoad> = None;
             if objects.get(&unit.record.object).is_none() {
@@ -1227,13 +1286,36 @@ pub fn search(request: &ArchiveRequest<'_>) -> SourceOutcome {
                 // read itself crosses the deadline, `W1-F40`).
                 #[cfg(feature = "test-hooks")]
                 crate::recall::test_hooks::run_hook("archive_decode_gap");
-                let load = match archive.read_object_bytes_bounded(
-                    &unit.record.object,
-                    Some(MAX_ARCHIVE_OBJECT_DECODE_BYTES),
-                ) {
-                    Ok(bytes) => ObjectLoad::Bytes(bytes),
-                    Err(ArchiveError::NotFound(_)) => ObjectLoad::Missing,
-                    Err(_) => ObjectLoad::Corrupt,
+                let load = if let Some(len) = unit
+                    .carrier_size
+                    .filter(|n| *n > MAX_ARCHIVE_OBJECT_DECODE_BYTES)
+                {
+                    match Spool::stage(
+                        &archive,
+                        request.domain.effective,
+                        &unit.record.object,
+                        len,
+                        &mut remaining_spool,
+                    ) {
+                        Ok(file) => ObjectLoad::Staged(file),
+                        Err(ArchiveError::NotFound(_)) => ObjectLoad::Missing,
+                        Err(ArchiveError::AccessDenied(_)) => {
+                            counters.denied += 1;
+                            continue;
+                        }
+                        Err(ArchiveError::LimitExceeded(_)) => ObjectLoad::Oversize,
+                        Err(_) => ObjectLoad::Corrupt,
+                    }
+                } else {
+                    match archive.read_object_bytes_bounded(
+                        &unit.record.object,
+                        Some(MAX_ARCHIVE_OBJECT_DECODE_BYTES),
+                    ) {
+                        Ok(bytes) => ObjectLoad::Bytes(bytes),
+                        Err(ArchiveError::LimitExceeded(_)) => ObjectLoad::Oversize,
+                        Err(ArchiveError::NotFound(_)) => ObjectLoad::Missing,
+                        Err(_) => ObjectLoad::Corrupt,
+                    }
                 };
                 transient_load = objects.insert(unit.record.object.clone(), load);
             }
@@ -1241,8 +1323,37 @@ pub fn search(request: &ArchiveRequest<'_>) -> SourceOutcome {
                 Some(load) => Some(load),
                 None => objects.get(&unit.record.object),
             };
-            let bytes = match load_ref {
-                Some(ObjectLoad::Bytes(bytes)) => bytes,
+            let staged;
+            let slice = match load_ref {
+                Some(ObjectLoad::Staged(file)) => {
+                    match file.span(&unit.record) {
+                        Ok(bytes) => staged = bytes,
+                        Err(ArchiveError::LimitExceeded(_)) => {
+                            counters.oversize += 1;
+                            continue;
+                        }
+                        Err(_) => {
+                            counters.corrupt += 1;
+                            continue;
+                        }
+                    }
+                    staged.as_slice()
+                }
+                Some(ObjectLoad::Bytes(bytes)) => {
+                    let start = unit.record.offset as usize;
+                    let Some(end) = start
+                        .checked_add(unit.record.len as usize)
+                        .filter(|end| *end <= bytes.len())
+                    else {
+                        counters.corrupt += 1;
+                        continue;
+                    };
+                    &bytes[start..end]
+                }
+                Some(ObjectLoad::Oversize) => {
+                    counters.oversize += 1;
+                    continue;
+                }
                 Some(ObjectLoad::Missing) => {
                     counters.missing += 1;
                     continue;
@@ -1252,15 +1363,6 @@ pub fn search(request: &ArchiveRequest<'_>) -> SourceOutcome {
                     continue;
                 }
             };
-            let start = unit.record.offset as usize;
-            let end = match start.checked_add(unit.record.len as usize) {
-                Some(end) if end <= bytes.len() => end,
-                _ => {
-                    counters.corrupt += 1;
-                    continue;
-                }
-            };
-            let slice = &bytes[start..end];
             if hex_sha256(slice) != unit.record.sha256 {
                 counters.corrupt += 1;
                 continue;
@@ -1753,24 +1855,20 @@ pub fn search(request: &ArchiveRequest<'_>) -> SourceOutcome {
                 counters.labels_missing
             )),
         )
-    } else if counters.searched == 0 && counters.missing > 0 {
-        reason = Some("archive_object_missing");
+    } else if counters.missing + counters.corrupt + counters.oversize > 0 {
+        reason = Some(if counters.corrupt > 0 {
+            "archive_object_unreadable"
+        } else if counters.missing > 0 {
+            "archive_object_missing"
+        } else {
+            "archive_object_over_limit"
+        });
         (
-            status::UNAVAILABLE,
-            Some(codes::DB_UNAVAILABLE),
+            if counters.searched > 0 {status::PARTIAL} else {status::UNAVAILABLE},
+            Some(if counters.corrupt > 0 { codes::DB_CORRUPT } else if counters.missing > 0 {codes::DB_UNAVAILABLE} else {codes::BUDGET_BYTES}),
             Some(format!(
-                "{} Archive record object(s) are missing from the object store",
-                counters.missing
-            )),
-        )
-    } else if counters.searched == 0 && counters.corrupt > 0 {
-        reason = Some("archive_object_unreadable");
-        (
-            status::UNAVAILABLE,
-            Some(codes::DB_CORRUPT),
-            Some(format!(
-                "{} Archive record object(s) failed integrity checks",
-                counters.corrupt
+                "Archive coverage incomplete: {} missing, {} failed integrity checks, {} exceeded streaming or record limits",
+                counters.missing, counters.corrupt, counters.oversize
             )),
         )
     } else if counters.unprojectable > 0 {
@@ -1967,6 +2065,9 @@ fn detail(
         archive.insert("related".into(), related_detail(related));
     }
     let mut out = Map::new();
+    if counters.oversize > 0 {
+        archive.insert("oversize_records".into(), Value::from(counters.oversize));
+    }
     out.insert("archive".into(), Value::Object(archive));
     if let Some(report) = semantic {
         let mut block = Map::new();

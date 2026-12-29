@@ -3723,6 +3723,7 @@ mod tests {
 
     fn one_source_config(root: &Path) -> RecallConfig {
         RecallConfig {
+            origin: None,
             version: 2,
             automatic_recall: Default::default(),
             sources: vec![SourceConfig {

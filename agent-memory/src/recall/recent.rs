@@ -713,6 +713,29 @@ fn recent_inner(
     options: &RecentOptions,
     audience: Audience<'_>,
 ) -> RecentResponse {
+    let revoked = || {
+        RecentResponse::request_failure(&RecallError::new(
+            codes::SOURCE_NOT_CONFIGURED,
+            "source configuration changed or is unavailable, reload before querying",
+        ))
+    };
+    if !config.still_current() {
+        return revoked();
+    }
+    let result = recent_snapshot(config, request, options, audience);
+    if config.still_current() {
+        result
+    } else {
+        revoked()
+    }
+}
+
+fn recent_snapshot(
+    config: &RecallConfig,
+    request: &RecentRequest,
+    options: &RecentOptions,
+    audience: Audience<'_>,
+) -> RecentResponse {
     if options.strict_snapshot {
         return RecentResponse::request_failure(&RecallError::new(
             codes::DB_UNAVAILABLE,
@@ -2607,11 +2630,60 @@ struct CodexThread {
     cwd: Option<String>,
     updated_ms: Option<i64>,
     rollout_path: Option<PathBuf>,
+    #[cfg(windows)]
+    confirmed_identity: Option<String>,
     rollout_only: bool,
 }
 
+// Only compare local drive aliases of the registered inventory. In particular,
+// stripping the verbatim prefix must never admit UNC/device paths or streams.
+#[cfg(windows)]
+fn codex_inventory_key(path: &Path) -> Option<PathBuf> {
+    let raw = path.to_str()?;
+    let drive = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+    super::config::validate_drive_path(drive, "").ok()?;
+    if drive[2..].contains([':', '\0']) || drive.ends_with(['/', '\\']) {
+        return None;
+    }
+    Some(PathBuf::from(drive.replace('/', r"\").to_lowercase()))
+}
+
+#[cfg(not(windows))]
+fn codex_inventory_key(path: &Path) -> Option<PathBuf> {
+    Some(path.to_path_buf())
+}
+
+impl CodexThread {
+    fn confirm_inventory_path(&mut self, physical: &Path) -> bool {
+        let Some(candidate) = self.rollout_path.as_deref() else {
+            return true;
+        };
+        let Some(key) = codex_inventory_key(candidate) else {
+            return false;
+        };
+        if codex_inventory_key(physical).as_ref() != Some(&key) {
+            return false;
+        }
+        #[cfg(windows)]
+        if candidate.as_os_str() != physical.as_os_str() {
+            // Case-sensitive directories can contain distinct files. Only
+            // probe metadata after a unique inventory match and bind it to
+            // the validated handle actually used for both marker and tail.
+            if super::host_instr::has_link_on_path(candidate) {
+                return false;
+            }
+            let Some(identity) = super::fulltext::stamp::file_identity(candidate) else {
+                return false;
+            };
+            self.confirmed_identity = Some(identity);
+        }
+        self.rollout_path = Some(physical.to_owned());
+        true
+    }
+}
+
 /// Enumerate only plain files below the approved storage, rejecting links
-/// before recursion. No path obtained from the thread DB is opened.
+/// before recursion. Only inventory files are eligible for content reads.
 fn automatic_codex_files(
     source: &SourceConfig,
     storage: &Path,
@@ -2780,16 +2852,17 @@ fn collect_codex(
             let Some((_, physical)) = by_id.get(&thread.id) else {
                 return false;
             };
+            #[cfg(not(windows))]
             if let Some(path) = thread.rollout_path.as_ref() {
-                let Some(raw) = path.to_str() else {
-                    return false;
-                };
-                if super::config::validate_drive_path(raw, "").is_err()
-                    || super::config::normalize_for_compare(raw)
-                        != super::config::normalize_for_compare(&physical.to_string_lossy())
+                if path
+                    .to_str()
+                    .is_none_or(|raw| super::config::validate_drive_path(raw, "").is_err())
                 {
                     return false;
                 }
+            }
+            if !thread.confirm_inventory_path(physical) {
+                return false;
             }
             thread.rollout_path = None;
             true
@@ -2798,17 +2871,33 @@ fn collect_codex(
         // The DB may still name a rollout in a previously configured tree.
         // Resolve only against the inventory before stat/reading, including
         // carriers whose names do not encode a UUID.
-        let inventory: HashMap<_, _> = files
-            .iter()
-            .filter(|(rel, _)| !is_retired_codex_rel(rel))
-            .map(|(_, path)| (path.as_path(), path))
-            .collect();
+        let mut inventory = HashMap::new();
+        for (rel, path) in &files {
+            if !is_retired_codex_rel(rel) {
+                if let Some(key) = codex_inventory_key(path) {
+                    inventory
+                        .entry(key)
+                        .and_modify(|entry| *entry = None)
+                        .or_insert(Some(path));
+                }
+            }
+        }
         threads.retain_mut(|thread| {
-            if let Some(candidate) = thread.rollout_path.as_mut() {
-                let Some(path) = inventory.get(candidate.as_path()) else {
+            if let Some(candidate) = thread.rollout_path.as_deref() {
+                if thread.rollout_only {
+                    return true;
+                }
+                let Some(Some(path)) =
+                    codex_inventory_key(candidate).and_then(|key| inventory.get(&key))
+                else {
                     return false;
                 };
-                candidate.clone_from(*path);
+                if crate::providers::codex::infer_session_id_from_filename(path)
+                    .is_some_and(|id| id != thread.id)
+                {
+                    return false;
+                }
+                return thread.confirm_inventory_path(path);
             }
             true
         });
@@ -2951,6 +3040,8 @@ fn codex_rollout_threads(
             cwd: None,
             updated_ms: (mtime > 0).then_some(mtime),
             rollout_path: Some(path),
+            #[cfg(windows)]
+            confirmed_identity: None,
             rollout_only: true,
         })
         .collect()
@@ -2999,6 +3090,7 @@ fn codex_candidate(
                 path.to_path_buf(),
             )
         }
+        Some(_) if !thread.rollout_only => return Ok(None),
         _ => match by_id.get(&thread.id) {
             Some(entry) => entry.clone(),
             None => return Ok(None),
@@ -3007,6 +3099,12 @@ fn codex_candidate(
     // Read marker and tail from one validated handle. Reopening a
     // pathname after the inventory check could switch the carrier.
     let mut file = std::fs::File::open(&path)?;
+    #[cfg(windows)]
+    if thread.confirmed_identity.as_ref().is_some_and(|expected| {
+        super::fulltext::stamp::file_identity_from_file(&file).as_ref() != Some(expected)
+    }) {
+        return Ok(None);
+    }
     let Some(storage) = codex_storage_dir(source, root) else {
         return Ok(None);
     };
@@ -3029,6 +3127,9 @@ fn codex_candidate(
         .or_else(|| crate::providers::codex::infer_session_id_from_filename(&path))
         .unwrap_or_else(|| thread.id.clone());
     let session_kind = codex_session_kind(marker.as_ref().and_then(|m| m.source.as_deref()));
+    if !thread.rollout_only && thread.rollout_path.is_some() && session_id != thread.id {
+        return Ok(None);
+    }
     let file_mtime = mtime_ms(&path).unwrap_or(0);
     let last_activity_ms = thread.updated_ms.or((file_mtime > 0).then_some(file_mtime));
     let consistent_identity = session_id == thread.id
@@ -3212,6 +3313,8 @@ fn load_codex_threads(
             rollout_path: rollout_path
                 .filter(|value| !value.trim().is_empty())
                 .map(PathBuf::from),
+            #[cfg(windows)]
+            confirmed_identity: None,
             rollout_only: false,
         });
     }
@@ -3954,12 +4057,14 @@ mod tests {
                 ('different', 'third', NULL, 'C:/two/repo', 1, 3);",
         )
         .unwrap();
-        let config = RecallConfig::from_value(&json!({
+        let mut settings = tempfile::NamedTempFile::new_in(root).unwrap();
+        serde_json::to_writer(&mut settings, &json!({
             "version":3,"domain":"default",
             "sources":[{"source_id":"a","kind":"opencode","root":root,"enabled":true}],
             "source_order":["a"],"interpreter":{"kb":{"command":"C:/tools/python.exe"}},
             "automatic_recall":{"sources":[{"source_id":"a","kind":"opencode","root":root,"scope":"local"}]}
         })).unwrap();
+        let config = crate::recall::config::load_config(settings.path()).unwrap();
         let view = config
             .pointer_config(Some(Path::new("C:/one/repo")), Some("dsh"))
             .unwrap();
@@ -3976,6 +4081,7 @@ mod tests {
         };
         let recent = automatic_recent_with(&view, &request, &RecentOptions::default(), None);
         assert_eq!(recent.sessions[0].session_id, "old");
+        let authorized = request.clone();
         let request = RecentRequest {
             session_id: Some("different".into()),
             ..request
@@ -3986,6 +4092,14 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(memory_recent(&config, &request).sessions.len(), 1);
+        settings.close().unwrap();
+        for denied in [
+            memory_recent(&config, &request),
+            automatic_recent_with(&view, &authorized, &RecentOptions::default(), None),
+        ] {
+            assert!(denied.sessions.is_empty());
+            assert!(!denied.errors.is_empty());
+        }
     }
 
     #[cfg(windows)]
@@ -4097,6 +4211,15 @@ mod tests {
         check(&sibling.join(&file), false);
         check(&storage.join("..").join("sessions").join(&file), false);
         check(&valid, true);
+        #[cfg(windows)]
+        {
+            let extended = PathBuf::from(format!(r"\\?\{}", valid.display()));
+            check(&extended, true);
+            check(
+                &PathBuf::from(valid.to_string_lossy().to_ascii_uppercase()),
+                true,
+            );
+        }
         let alias = outside.join("second-link");
         std::fs::hard_link(&valid, &alias).unwrap();
         check(&valid, false);

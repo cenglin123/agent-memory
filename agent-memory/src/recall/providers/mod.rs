@@ -15,6 +15,7 @@ pub mod device;
 pub mod docs;
 pub mod dsh;
 pub mod hermes;
+pub(crate) mod inventory;
 pub mod kb;
 pub mod opencode;
 pub mod workbuddy;

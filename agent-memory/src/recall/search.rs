@@ -677,6 +677,40 @@ fn search_inner(
     raw_request: Option<&Value>,
     automatic: bool,
 ) -> SearchResponse {
+    // Source selection is authorized by the current settings, even when a
+    // caller keeps a loaded config or revokes it during a provider request.
+    let changed = || {
+        SearchResponse::request_failure(&RecallError::new(
+            codes::SOURCE_NOT_CONFIGURED,
+            "source configuration changed or is unavailable, reload before querying",
+        ))
+    };
+    if !config.still_current() {
+        return changed();
+    }
+    let result = search_config_snapshot(
+        config,
+        request,
+        options,
+        config_path,
+        raw_request,
+        automatic,
+    );
+    if config.still_current() {
+        result
+    } else {
+        changed()
+    }
+}
+
+fn search_config_snapshot(
+    config: &RecallConfig,
+    request: &SearchRequest,
+    options: &SearchOptions,
+    config_path: Option<&Path>,
+    raw_request: Option<&Value>,
+    automatic: bool,
+) -> SearchResponse {
     let terms = tokenize(&request.query);
     if terms.is_empty() {
         return SearchResponse::request_failure(&RecallError::invalid(
@@ -2106,6 +2140,24 @@ fn scan_source(
     embedding: Option<&crate::recall::semantic::EmbeddingPlan>,
     semantic_query: Option<&crate::recall::semantic::SemanticQuery>,
 ) -> SourceOutcome {
+    if options.strict_snapshot && source.kind == SourceKind::Kb && kb::refuse_strict_snapshot() {
+        return SourceOutcome {
+            source_id: source.source_id.clone(),
+            status: status::UNAVAILABLE,
+            code: Some(codes::DB_UNAVAILABLE),
+            detail: Some(
+                serde_json::json!({"reason":"strict_snapshot_unsupported_for_managed_kb"}),
+            ),
+            hits: Vec::new(),
+            warnings: Vec::new(),
+            side_effects: Vec::new(),
+            violations: Vec::new(),
+            error_message: Some(
+                "Strict snapshots cannot copy a managed knowledge base. Use its read-only reader."
+                    .into(),
+            ),
+        };
+    }
     if source.kind == SourceKind::Archive {
         if options.strict_snapshot {
             // Copying an archive root would duplicate every immutable object

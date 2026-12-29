@@ -93,8 +93,11 @@ fn successor_is_a_local_readable_reference_and_refreshes_without_reindexing() {
     // Identical names and bytes on another device still do not match this ref.
     env.write(&format!("peer/{NEW}"), original.as_bytes());
     let peer = env.md_source("device", "device", &env.root("peer/notes"));
-    let peer_config =
-        load_config(&env.write_config(&env.config_value(vec![peer], vec!["device"]))).unwrap();
+    let peer_config = load_config(&env.write_json(
+        "peer-config.json",
+        &env.config_value(vec![peer], vec!["device"]),
+    ))
+    .unwrap();
     let foreign = memory_read(&peer_config, &old_ref);
     assert_eq!(foreign.code, Some(codes::REF_ROOT_MISMATCH));
     assert!(foreign.text.is_none());

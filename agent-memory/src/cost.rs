@@ -370,8 +370,7 @@ pub fn counter(name: &str, delta: u64) {
 
 #[cfg(windows)]
 mod win {
-    // Hand-written declarations: the crate takes no extra dependency for two
-    // `kernel32` calls (std already links `kernel32`).
+    // std already links kernel32.
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
     pub struct IoCountersRaw {
@@ -387,6 +386,59 @@ mod win {
         pub fn GetCurrentProcess() -> isize;
         pub fn GetProcessIoCounters(process: isize, counters: *mut IoCountersRaw) -> i32;
         pub fn SetPriorityClass(process: isize, priority_class: u32) -> i32;
+        fn GetProcessWorkingSetSizeEx(
+            process: isize,
+            min: *mut usize,
+            max: *mut usize,
+            flags: *mut u32,
+        ) -> i32;
+        fn SetProcessWorkingSetSizeEx(process: isize, min: usize, max: usize, flags: u32) -> i32;
+    }
+
+    const HARD_MAX_ENABLE: u32 = 0x04;
+    const HARD_MAX_DISABLE: u32 = 0x08;
+
+    pub(super) fn working_set() -> Result<(usize, usize, u32), String> {
+        let (mut min, mut max, mut flags) = (0, 0, 0);
+        // SAFETY: writable SIZE_T, SIZE_T and DWORD outputs for this process.
+        if unsafe {
+            GetProcessWorkingSetSizeEx(GetCurrentProcess(), &mut min, &mut max, &mut flags)
+        } == 0
+        {
+            return Err(format!(
+                "GetProcessWorkingSetSizeEx failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok((min, max, flags))
+    }
+
+    pub(super) fn has_hard_max() -> Result<bool, String> {
+        Ok(working_set()?.2 & HARD_MAX_ENABLE != 0)
+    }
+
+    // Windows background mode can impose a 32 MiB hard maximum. A large
+    // SQLite transaction then spends most of its time faulting pages back in.
+    // Keep the OS's soft bounds and low CPU and I/O priorities. Only the hard
+    // maximum added by this scope may be relaxed.
+    pub(super) fn relax_new_max() -> Result<(), String> {
+        let (min, max, flags) = working_set()?;
+        if flags & HARD_MAX_ENABLE != 0 {
+            // SAFETY: own handle, the bounds we just queried and a documented flag.
+            if unsafe {
+                SetProcessWorkingSetSizeEx(GetCurrentProcess(), min, max, HARD_MAX_DISABLE)
+            } == 0
+            {
+                return Err(format!(
+                    "SetProcessWorkingSetSizeEx failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            if has_hard_max()? {
+                return Err("background working set is still capped".to_string());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -461,6 +513,9 @@ pub fn set_background_hooks(begin: Option<PriorityCall>, end: Option<PriorityCal
 fn set_priority(class: u32) -> Result<(), String> {
     #[cfg(windows)]
     {
+        if class == PROCESS_MODE_BACKGROUND_BEGIN && win::has_hard_max()? {
+            return Err("preserving an existing hard working set limit".into());
+        }
         // SAFETY: `GetCurrentProcess` returns this process's pseudo handle;
         // `SetPriorityClass` only reads the class value.
         let ok = unsafe { win::SetPriorityClass(win::GetCurrentProcess(), class) };
@@ -469,6 +524,13 @@ fn set_priority(class: u32) -> Result<(), String> {
                 "SetPriorityClass(0x{class:08x}) failed: {}",
                 std::io::Error::last_os_error()
             ));
+        }
+        if class == PROCESS_MODE_BACKGROUND_BEGIN {
+            if let Err(reason) = win::relax_new_max() {
+                // Do not leave the process trapped under an unintended quota.
+                set_priority(PROCESS_MODE_BACKGROUND_END)?;
+                return Err(reason);
+            }
         }
         Ok(())
     }
@@ -751,4 +813,33 @@ mod tests {
         );
         assert_eq!(calls[0].0, "begin");
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn background_mode_keeps_working_set_elastic() {
+    // Change the working-set policy only in this test's own dedicated process.
+    const KEY: &str = "AM_TEST_BACKGROUND_CHILD";
+    if std::env::var_os(KEY).is_none() {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cost::background_mode_keeps_working_set_elastic",
+                "--nocapture",
+            ])
+            .env(KEY, "1")
+            .output()
+            .unwrap();
+        assert!(child.status.success(), "{child:?}");
+        assert!(String::from_utf8_lossy(&child.stdout).contains("quota checked"));
+        return;
+    }
+    let hard = win::has_hard_max().unwrap();
+    {
+        let guard = begin_background();
+        assert_eq!(guard.report().applied, !hard, "{:?}", guard.report());
+        assert_eq!(win::has_hard_max().unwrap(), hard);
+    }
+    assert_eq!(win::has_hard_max().unwrap(), hard);
+    println!("quota checked");
 }

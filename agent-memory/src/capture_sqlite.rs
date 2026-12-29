@@ -2703,6 +2703,75 @@ impl ChunkLineStream {
     }
 }
 
+/// Stream the already authenticated, storage-decoded SQLite payload. The
+/// callback may only write private, transactional state, which is discarded
+/// if the tail or baseline digest fails. Baseline and delta are both zstd
+/// *inside* the archive's own optional storage encoding.
+pub(crate) fn visit_evidence_lines(
+    source: impl std::io::BufRead,
+    chunk: Option<&ManifestSqliteChunk>,
+    mut visit: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    const MAX_SQLITE_PAYLOAD: u64 = 4 * 1024 * 1024 * 1024;
+    // Baseline export targets 32 MiB chunks but an indivisible row may
+    // exceed the target. Bound individual rows as well as each entire batch.
+    const MAX_ROW: u64 = 128 * 1024 * 1024;
+    let limit = chunk.map_or(MAX_SQLITE_PAYLOAD, |c| c.bytes);
+    if limit > MAX_SQLITE_PAYLOAD {
+        return Err("SQLite evidence exceeds streaming limit".into());
+    }
+    let mut decoder = zstd::stream::read::Decoder::with_buffer(source)
+        .map_err(|err| format!("SQLite evidence decoder: {err}"))?;
+    decoder.window_log_max(27).map_err(|err| err.to_string())?;
+    let mut reader = BufReader::new(std::io::Read::take(decoder, limit + 1));
+    let mut raw = sha2::Sha256::new();
+    let mut buffer = Vec::new();
+    let mut bytes = 0;
+    let mut header_seen = false;
+    let mut rows = 0;
+    loop {
+        buffer.clear();
+        let count = std::io::Read::take(&mut reader, MAX_ROW + 1)
+            .read_until(b'\n', &mut buffer)
+            .map_err(|e| format!("SQLite evidence decoding: {e}"))? as u64;
+        if count == 0 {
+            break;
+        }
+        bytes += count;
+        note_decompressed(count);
+        if count > MAX_ROW || bytes > limit {
+            return Err("SQLite evidence exceeds row or payload limit".into());
+        }
+        if chunk.is_some() {
+            raw.update(&buffer);
+        }
+        if buffer.last() == Some(&b'\n') {
+            buffer.pop();
+        }
+        if let Some(chunk) = chunk.filter(|_| !header_seen) {
+            let header: BaselineChunkHeader = serde_json::from_slice(&buffer)
+                .map_err(|err| format!("invalid SQLite chunk header: {err}"))?;
+            if header.schema != BASELINE_CHUNK_SCHEMA || header.table != chunk.table {
+                return Err("SQLite chunk header/manifest mismatch".into());
+            }
+            header_seen = true;
+        } else if !buffer.is_empty() {
+            visit(&buffer)?;
+            rows += 1;
+        }
+    }
+    if let Some(c) = chunk {
+        if !header_seen
+            || bytes != c.bytes
+            || rows != c.rows
+            || hex_lower(&raw.finalize()) != c.raw_sha256
+        {
+            return Err("SQLite baseline chunk failed raw integrity check".into());
+        }
+    }
+    Ok(())
+}
+
 /// Baseline export result (one read transaction).
 struct BaselineExport {
     chunks: Vec<ManifestSqliteChunk>,
@@ -7953,6 +8022,54 @@ fn run_verification_and_correct(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn evidence_stream_checks_decompressed_sqlite_bytes_and_late_failures() {
+        use std::io::Write;
+        let mut raw = sha2::Sha256::new();
+        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+        let header = format!("{{\"schema\":\"{BASELINE_CHUNK_SCHEMA}\",\"table\":\"session\",\"columns\":[\"id\"]}}\n");
+        raw.update(header.as_bytes());
+        encoder.write_all(header.as_bytes()).unwrap();
+        let line = format!(
+            "{{\"key\":\"s\",\"row\":{{\"id\":\"{}\"}}}}\n",
+            "a".repeat(1024 * 1024)
+        );
+        for _ in 0..65 {
+            encoder.write_all(line.as_bytes()).unwrap();
+            raw.update(line.as_bytes());
+        }
+        let stored = encoder.finish().unwrap();
+        let mut chunk = ManifestSqliteChunk {
+            table: "session".into(),
+            sha256: hex_sha256(&stored),
+            bytes: (header.len() + line.len() * 65) as u64,
+            raw_sha256: hex_lower(&raw.finalize()),
+            rows: 65,
+            ..Default::default()
+        };
+        let mut count = 0;
+        visit_evidence_lines(stored.as_slice(), Some(&chunk), |row| {
+            assert_eq!(row.len(), line.len() - 1);
+            count += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(count, 65);
+        chunk.rows += 1;
+        assert!(visit_evidence_lines(stored.as_slice(), Some(&chunk), |_| Ok(())).is_err());
+        chunk.rows -= 1;
+        chunk.bytes -= 1;
+        assert!(visit_evidence_lines(stored.as_slice(), Some(&chunk), |_| Ok(())).is_err());
+        chunk.bytes += 1;
+        chunk.raw_sha256 = "0".repeat(64);
+        assert!(visit_evidence_lines(stored.as_slice(), Some(&chunk), |_| Ok(())).is_err());
+        chunk.bytes = u64::MAX;
+        assert!(
+            visit_evidence_lines(stored.as_slice(), Some(&chunk), |_| panic!("over budget"))
+                .is_err()
+        );
+    }
 
     fn columns(names: &[&str]) -> Vec<String> {
         names.iter().map(|name| name.to_string()).collect()

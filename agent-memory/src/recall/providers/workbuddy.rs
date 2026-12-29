@@ -450,29 +450,32 @@ pub fn is_worker_name(name: &str) -> bool {
     name.starts_with("agent-") && is_transcript_name(name)
 }
 
-fn data_root(root: &Path) -> PathBuf {
-    // The WorkBuddy home (`~/.workbuddy`) contains the transcript tree under
-    // `projects/`; an explicit projects root is also accepted.
-    if root.file_name().and_then(|name| name.to_str()) == Some(".workbuddy")
-        && root.join("projects").is_dir()
-    {
-        root.join("projects")
-    } else {
-        root.to_path_buf()
+fn data_root(root: &Path) -> Result<PathBuf, String> {
+    super::inventory::root_available(root)
+        .map_err(|e| format!("workbuddy root cannot be inspected: {e}"))?;
+    // A failed projects probe must not switch the selected storage to its parent.
+    if root.file_name().and_then(|name| name.to_str()) == Some(".workbuddy") {
+        let projects = root.join("projects");
+        if super::inventory::optional_directory(&projects)
+            .map_err(|e| format!("workbuddy projects cannot be inspected: {e}"))?
+        {
+            return Ok(projects);
+        }
     }
+    Ok(root.to_path_buf())
 }
 
 fn check_components(
-    root: &Path,
+    base: &Path,
     parts: &[String],
 ) -> Result<(PathBuf, crate::recall::port::reader::PathIdentity), String> {
-    let base = data_root(root);
     let mut path = base.to_path_buf();
     let mut identity = crate::recall::port::reader::PathIdentity { dev: 0, ino: 0 };
     for (index, part) in parts.iter().enumerate() {
         path.push(part);
         let meta = std::fs::symlink_metadata(&path)
             .map_err(|error| format!("carrier path cannot be inspected: {error}"))?;
+        super::inventory::local(&meta).map_err(|e| e.to_string())?;
         if crate::recall::port::reader::is_link_or_reparse(&meta) {
             return Err("carrier path contains a symlink or reparse point".to_string());
         }
@@ -486,7 +489,7 @@ fn check_components(
             return Err("carrier path component is not a directory".to_string());
         }
     }
-    if !crate::recall::port::reader::path_within_root(&base, &path) {
+    if !crate::recall::port::reader::path_within_root(base, &path) {
         return Err("carrier path resolves outside the configured root".to_string());
     }
     Ok((path, identity))
@@ -497,7 +500,7 @@ fn check_components(
 pub fn verify_carrier_path(root: &Path, rel_path: &str) -> Result<PathBuf, String> {
     let parts =
         rel_parts(rel_path).ok_or_else(|| "unsupported WorkBuddy carrier path".to_string())?;
-    check_components(root, &parts).map(|(path, _)| path)
+    check_components(&data_root(root)?, &parts).map(|(path, _)| path)
 }
 
 /// Validate and open one carrier, then prove the opened handle still belongs to
@@ -511,10 +514,10 @@ fn open_carrier_inner(
     rel_path: &str,
     expected_override: Option<crate::recall::port::reader::PathIdentity>,
 ) -> Result<(File, PathBuf), String> {
-    let base = data_root(root);
+    let base = data_root(root)?;
     let parts =
         rel_parts(rel_path).ok_or_else(|| "unsupported WorkBuddy carrier path".to_string())?;
-    let (path, validated_identity) = check_components(root, &parts)?;
+    let (path, validated_identity) = check_components(&base, &parts)?;
     let expected = expected_override.unwrap_or(validated_identity);
     let file = File::open(&path).map_err(|error| format!("carrier cannot be opened: {error}"))?;
     #[cfg(windows)]
@@ -587,86 +590,24 @@ pub fn session_id_hint(root: &Path, rel_path: &str) -> Option<String> {
 /// decide whether to use them. Every candidate is checked with the same
 /// carrier rule readback uses; links/reparse points never cross the root.
 pub fn transcript_files(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
-    let base = data_root(root);
-    let entries = std::fs::read_dir(&base)
-        .map_err(|error| format!("workbuddy root cannot be enumerated: {error}"))?;
-    let mut projects: Vec<PathBuf> = Vec::new();
-    for entry in entries {
-        let entry =
-            entry.map_err(|error| format!("workbuddy root cannot be enumerated: {error}"))?;
-        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
-            continue;
-        };
-        if crate::recall::port::reader::is_link_or_reparse(&meta) || !meta.is_dir() {
-            continue;
-        }
-        projects.push(entry.path());
-    }
-    projects.sort();
-    let mut files: Vec<(String, PathBuf)> = Vec::new();
-    for project in projects {
-        let project_name = match project.file_name().and_then(|name| name.to_str()) {
-            Some(name) => name.to_string(),
-            None => continue,
-        };
-        let Ok(entries) = std::fs::read_dir(&project) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
-                continue;
-            };
-            if crate::recall::port::reader::is_link_or_reparse(&meta) {
-                continue;
-            }
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().to_string();
-            if meta.is_file() {
-                if !is_transcript_name(&name) {
-                    continue;
-                }
-                let rel = format!("{project_name}/{name}");
-                if let Ok(path) = verify_carrier_path(root, &rel) {
-                    files.push((rel, path));
-                }
-                continue;
-            }
-            if !meta.is_dir() {
-                continue;
-            }
-            // `<project>/<session>/subagents/agent-*.jsonl`
-            let subagents = path.join(WORKBUDDY_WORKER_DIR);
-            let Ok(sub_meta) = std::fs::symlink_metadata(&subagents) else {
-                continue;
-            };
-            if crate::recall::port::reader::is_link_or_reparse(&sub_meta) || !sub_meta.is_dir() {
-                continue;
-            }
-            let Ok(sub_entries) = std::fs::read_dir(&subagents) else {
-                continue;
-            };
-            for sub in sub_entries.flatten() {
-                let Ok(sub_meta) = std::fs::symlink_metadata(sub.path()) else {
-                    continue;
-                };
-                if crate::recall::port::reader::is_link_or_reparse(&sub_meta) || !sub_meta.is_file()
-                {
-                    continue;
-                }
-                let sub_name = sub.file_name().to_string_lossy().to_string();
-                if !is_worker_name(&sub_name) {
-                    continue;
-                }
-                let rel = format!("{project_name}/{name}/{WORKBUDDY_WORKER_DIR}/{sub_name}");
-                if let Ok(path) = verify_carrier_path(root, &rel) {
-                    files.push((rel, path));
-                }
-            }
+    let base = data_root(root)?;
+    let files = super::inventory::projects(
+        &base,
+        is_transcript_name,
+        WORKBUDDY_WORKER_DIR,
+        is_worker_name,
+    )
+    .map_err(|e| format!("workbuddy source cannot be enumerated: {e}"))?;
+    let mut verified = Vec::with_capacity(files.len());
+    for (rel, _) in files {
+        // Unsupported layouts are policy exclusions. An admitted layout that
+        // fails a containment or metadata check invalidates this enumeration.
+        if let Some(parts) = rel_parts(&rel) {
+            let (path, _) = check_components(&base, &parts)?;
+            verified.push((rel, path));
         }
     }
-    files.retain(|(rel, _)| !rel.contains("//"));
-    files.sort();
-    Ok(files)
+    Ok(verified)
 }
 
 pub(crate) fn is_transcript_name(name: &str) -> bool {

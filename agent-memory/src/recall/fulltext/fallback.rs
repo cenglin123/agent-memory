@@ -57,7 +57,7 @@ use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Cursor;
+use std::io::{BufReader, Cursor, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -280,7 +280,9 @@ fn group_fingerprint(
 /// or compressed source is its **last** manifest, everything else its current
 /// capture generation.
 pub(crate) fn select_group_manifests<'a>(group: &[&'a Manifest]) -> Vec<&'a Manifest> {
-    let last = group.last().expect("non-empty group");
+    let Some(last) = group.last() else {
+        return Vec::new();
+    };
     if last.source.kind == "jsonl_file" || last.source.kind == "dsh_jsonl" {
         // Incremental carriers capture append ranges: the current generation.
         let generation = group
@@ -323,8 +325,9 @@ pub(crate) struct EvidenceSnapshot {
     manifests: Arc<crate::archive::ManifestSnapshot>,
     /// Strictest per-object intersection of that snapshot: a **pre-filter** and
     /// a fingerprint input, never the authorization for a byte (`W1-F27`; see
-    /// [`EvidenceBatch::read_object`]).
+    /// [`EvidenceBatch::check_access`]).
     access: BTreeMap<String, BTreeSet<String>>,
+    sizes: BTreeMap<String, u64>,
 }
 
 impl EvidenceSnapshot {
@@ -350,7 +353,16 @@ impl EvidenceSnapshot {
                 }
             }
         }
-        Ok(EvidenceSnapshot { manifests, access })
+        let sizes = manifests
+            .iter()
+            .flat_map(|m| &m.objects)
+            .map(|o| (o.sha256.clone(), o.bytes))
+            .collect();
+        Ok(EvidenceSnapshot {
+            manifests,
+            access,
+            sizes,
+        })
     }
 }
 
@@ -359,6 +371,7 @@ pub(crate) struct EvidenceBatch<'a> {
     pub(crate) archive: &'a Archive,
     pub(crate) manifests: &'a [Manifest],
     access: &'a BTreeMap<String, BTreeSet<String>>,
+    sizes: &'a BTreeMap<String, u64>,
     domain: &'a str,
 }
 
@@ -372,6 +385,7 @@ impl<'a> EvidenceBatch<'a> {
             archive,
             manifests: snapshot.manifests.as_slice(),
             access: &snapshot.access,
+            sizes: &snapshot.sizes,
             domain,
         }
     }
@@ -387,7 +401,7 @@ impl<'a> EvidenceBatch<'a> {
     /// no I/O), but an allow is not: the bytes are authorized by the archive's
     /// content-verified decision, which re-reads and re-hashes the manifests
     /// that decide it before a single byte is returned.
-    pub fn read_object(&self, sha256: &str) -> Result<Vec<u8>, crate::archive::ArchiveError> {
+    fn check_access(&self, sha256: &str) -> Result<(), crate::archive::ArchiveError> {
         let Some(allowed) = self.access.get(sha256) else {
             return Err(crate::archive::ArchiveError::AccessDenied(format!(
                 "object {sha256} has no committed reference (orphan or unknown; fail-closed)"
@@ -399,15 +413,25 @@ impl<'a> EvidenceBatch<'a> {
                 self.domain
             )));
         }
-        // Verified readback: `object_accessible` re-reads and re-hashes the
-        // deciding manifests, then the object is read and hash-checked.
-        self.archive.reader(self.domain).read_object(sha256)
+        Ok(())
     }
 
-    pub fn read_objects(
+    fn visit_sqlite<T: serde::de::DeserializeOwned>(
         &self,
-    ) -> impl Fn(&str) -> Result<Vec<u8>, crate::archive::ArchiveError> + '_ {
-        move |sha256: &str| self.read_object(sha256)
+        sha: &str,
+        chunk: Option<&crate::archive::ManifestSqliteChunk>,
+        mut visit: impl FnMut(T) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let bytes = *self
+            .sizes
+            .get(sha)
+            .ok_or("SQLite evidence has no committed object")?;
+        let mut compressed = Carrier::stage(self, &[(sha, bytes)])?;
+        crate::evidence::visit_evidence_lines(compressed.reader(), chunk, |raw| {
+            let row = serde_json::from_slice(raw)
+                .map_err(|e| format!("invalid SQLite evidence line: {e}"))?;
+            visit(row)
+        })
     }
 
     /// The committed manifests of one physical source path.
@@ -438,6 +462,7 @@ pub struct FallbackContext {
     snapshot: OnceLock<Result<EvidenceSnapshot, String>>,
     /// Preparation failure (reported as `detail.archive.status = "failed"`).
     error: Option<String>,
+    provider_errors: BTreeMap<String, String>,
 }
 
 impl FallbackContext {
@@ -474,6 +499,7 @@ impl FallbackContext {
             archive: None,
             snapshot: OnceLock::new(),
             error: None,
+            provider_errors: BTreeMap::new(),
         };
         context.load();
         context
@@ -543,6 +569,19 @@ impl FallbackContext {
         self.archive.is_some() && self.inventory.is_some() && self.error.is_none()
     }
 
+    // A different fingerprint algorithm must not force a live-only
+    // projection to be rebuilt solely because an empty archive is enabled.
+    pub(super) fn verified_empty(&self) -> bool {
+        self.available()
+            && self.archive.as_ref().is_some_and(|archive| {
+                archive.manifest_entries().is_ok_and(|entries| {
+                    entries.is_empty()
+                        && manifest_set_fingerprint(&self.domain, &entries)
+                            .is_ok_and(|current| current == self.fingerprint)
+                })
+            })
+    }
+
     pub fn identity(&self) -> FallbackIdentity {
         FallbackIdentity {
             rule_version: self.rule_version,
@@ -577,6 +616,8 @@ impl FallbackContext {
             // reason says why the projection is final for this evidence.
             "empty_carriers": empty_carriers,
             "unretrievable": report.unretrievable,
+            "oversize_rows": report.gaps.oversize,
+            "invalid_rows": report.gaps.invalid,
             // Sessions the live source still owns as metadata with no body:
             // present, empty, and never archive gaps.
             "live_metadata_only": report.live_metadata_only,
@@ -596,9 +637,19 @@ impl FallbackContext {
 
     // -- cache --------------------------------------------------------------
 
+    /// A carrier failure blocks publication of its provider's incomplete
+    /// registry. Global manifest or domain failures still block all providers.
+    fn provider_error(&self, provider: &str) -> Option<String> {
+        self.error
+            .as_ref()
+            .or_else(|| self.provider_errors.get(provider))
+            .cloned()
+    }
+
     /// The inventory of the current manifest set: the composed cache file when
     /// it is current, otherwise one derivation pass over this run's snapshot.
-    fn derive_inventory(&self) -> Result<InventoryFile, String> {
+
+    fn derive_inventory(&mut self) -> Result<InventoryFile, String> {
         let cache_root = self.cache_root.as_deref();
         // The composed inventory file is keyed by the manifest-set fingerprint.
         if let Some(cached) = load_cached_inventory(cache_root, &self.fingerprint) {
@@ -619,6 +670,7 @@ impl FallbackContext {
                 .or_default()
                 .push(manifest);
         }
+        let mut errors = BTreeMap::new();
         let mut groups: Vec<CarrierGroup> = Vec::new();
         for (path, group) in &by_source {
             let selected = select_group_manifests(group);
@@ -649,7 +701,13 @@ impl FallbackContext {
                 .last()
                 .and_then(|manifest| manifest.source.carrier.clone());
             if selected.iter().any(|m| m.provider != provider) {
-                return Err("archive carrier has conflicting providers".to_string());
+                for manifest in &selected {
+                    errors.insert(
+                        manifest.provider.clone(),
+                        "archive carrier has conflicting providers".into(),
+                    );
+                }
+                continue;
             }
             if let Some(cached) =
                 cached_group(cache_root, &group_fp, &provider, &kind, carrier.as_deref())
@@ -669,7 +727,7 @@ impl FallbackContext {
                 }
                 "dsh_jsonl" => extract_dsh_group(&batch, &selected)
                     .map(|sessions| (sessions, false, String::new(), 0u64)),
-                other => Err(format!("unsupported evidence kind {other:?}")),
+                _ => Err("unsupported evidence kind".into()),
             };
             match extracted {
                 Ok((sessions, needs_infer, baseline_digest, capture_seq)) => {
@@ -687,7 +745,11 @@ impl FallbackContext {
                     store_group(cache_root, &group);
                     groups.push(group);
                 }
-                Err(error) => return Err(format!("archive inventory incomplete: {error}")),
+                Err(error) => {
+                    errors.entry(provider.clone()).or_insert_with(|| {
+                        format!("archive inventory incomplete ({provider}, {kind}): {error}")
+                    });
+                }
             }
         }
         let state = InventoryFile {
@@ -697,6 +759,12 @@ impl FallbackContext {
             generated_at_ms: super::now_ms(),
             groups,
         };
+        if !errors.is_empty() {
+            // The manifest set can stay identical after an object is restored.
+            // Never persist a partial inventory or register the affected source.
+            self.provider_errors = errors;
+            return Ok(state);
+        }
         if let Some(cache_root) = cache_root {
             if let Ok(encoded) = serde_json::to_vec_pretty(&state) {
                 let _ = crate::cache_store::write_atomic(
@@ -812,11 +880,11 @@ fn extract_jsonl_group(
         .last()
         .map(|manifest| manifest.provider.clone())
         .unwrap_or_default();
-    let bytes = rebuild_jsonl_bytes(batch, selected)?;
+    let mut staged = stage_jsonl(batch, selected)?;
     let mut sessions = BTreeSet::new();
     let mut needs_infer = false;
     let mut first = true;
-    let mut cursor = Cursor::new(bytes.as_slice());
+    let mut cursor = staged.reader();
     let mut buffer: Vec<u8> = Vec::new();
     loop {
         buffer.clear();
@@ -831,7 +899,7 @@ fn extract_jsonl_group(
             crate::recall::port::reader::BoundedLine::Eof => break,
             crate::recall::port::reader::BoundedLine::Line { too_long, .. } => {
                 if too_long {
-                    continue;
+                    return Err("archive JSONL record exceeds 64 MiB index line limit".into());
                 }
             }
         }
@@ -877,9 +945,9 @@ fn extract_dsh_group(
     batch: &EvidenceBatch<'_>,
     selected: &[&Manifest],
 ) -> Result<BTreeSet<String>, String> {
-    let bytes = rebuild_jsonl_bytes(batch, selected)?;
+    let mut staged = stage_jsonl(batch, selected)?;
     let mut sessions = BTreeSet::new();
-    let mut cursor = Cursor::new(bytes.as_slice());
+    let mut cursor = staged.reader();
     let mut buffer: Vec<u8> = Vec::new();
     loop {
         buffer.clear();
@@ -894,7 +962,7 @@ fn extract_dsh_group(
             crate::recall::port::reader::BoundedLine::Eof => break,
             crate::recall::port::reader::BoundedLine::Line { too_long, .. } => {
                 if too_long {
-                    continue;
+                    return Err("archive JSONL record exceeds 64 MiB index line limit".into());
                 }
             }
         }
@@ -938,18 +1006,20 @@ fn extract_sqlite_group(
     let mut sessions = BTreeSet::new();
     // Session tables are small: one chunk scan, ids only (streamed per chunk,
     // no row materialization).
-    let fetch = batch.read_objects();
     for chunk in &baseline.chunks {
         if !INVENTORY_SESSION_TABLES.contains(&chunk.table.as_str()) {
             continue;
         }
-        for line in crate::evidence::read_chunk_rows_fetch(&fetch, chunk)
-            .map_err(|error| error.to_string())?
-        {
-            if let Some(id) = line.row.get("id").and_then(Value::as_str) {
-                sessions.insert(id.to_string());
-            }
-        }
+        batch.visit_sqlite::<crate::evidence::BaselineRowLine>(
+            &chunk.sha256,
+            Some(chunk),
+            |line| {
+                if let Some(id) = line.row.get("id").and_then(Value::as_str) {
+                    sessions.insert(id.to_string());
+                }
+                Ok(())
+            },
+        )?;
     }
     let mut capture_seq = baseline.capture_seq;
     for meta in crate::evidence::sqlite_delta_batch_metas_in(batch.manifests, path) {
@@ -958,22 +1028,21 @@ fn extract_sqlite_group(
         {
             continue;
         }
-        for line in crate::evidence::read_delta_lines_fetch(&fetch, &meta)
-            .map_err(|error| error.to_string())?
-        {
+        batch.visit_sqlite::<crate::evidence::DeltaLine>(&meta.delta_object, None, |line| {
             if !INVENTORY_SESSION_TABLES.contains(&line.table.as_str()) {
-                continue;
+                return Ok(());
             }
             if let Some(after) = line.after.as_ref() {
                 if let Some(id) = after.get("id").and_then(Value::as_str) {
                     sessions.insert(id.to_string());
                     capture_seq = capture_seq.max(meta.capture_seq);
-                    continue;
+                    return Ok(());
                 }
             }
             sessions.insert(row_id_from_key(&line.key));
             capture_seq = capture_seq.max(meta.capture_seq);
-        }
+            Ok(())
+        })?;
     }
     Ok((sessions, baseline.baseline_digest.clone(), capture_seq))
 }
@@ -982,51 +1051,119 @@ fn extract_sqlite_group(
 // JSONL carrier rebuild
 // ---------------------------------------------------------------------------
 
-/// Splice one archived JSONL carrier back into its logical bytes: the selected
-/// manifests' objects ordered by `source_offset`, decoded through their content
-/// addresses (a `.jsonl.zst` carrier serves its `decoded` object).
-pub(crate) fn rebuild_jsonl_bytes(
-    batch: &EvidenceBatch<'_>,
-    selected: &[&Manifest],
-) -> Result<Vec<u8>, String> {
-    let compressed = selected
+// Only bounded scans may use this larger *stream* budget. Ordinary whole
+// object readers retain MAX_OBJECT_DECODE_BYTES. Stage large carriers in
+// anonymous, delete-on-close storage, never in a cache or evidence directory.
+// The limit covers the sum of the selected generation (including append tails).
+const MAX_CARRIER_BYTES: u64 = archive_provider::MAX_STAGED_BYTES;
+
+fn evidence_error(error: crate::archive::ArchiveError) -> String {
+    use crate::archive::ArchiveError as E;
+    match error {
+        E::AccessDenied(_) => "evidence access denied".into(),
+        E::NotFound(_) => "evidence integrity: missing committed object".into(),
+        E::Integrity(_) | E::Corrupt(_) => format!("evidence integrity: {error}"),
+        _ => format!("evidence unavailable: {error}"),
+    }
+}
+
+struct Carrier {
+    data: Box<dyn ReadSeek>,
+    len: u64,
+}
+
+trait ReadSeek: Read + Seek {}
+impl<T: Read + Seek> ReadSeek for T {}
+
+impl Carrier {
+    fn stage(batch: &EvidenceBatch<'_>, objects: &[(&str, u64)]) -> Result<Self, String> {
+        let len = objects.iter().try_fold(0u64, |total, &(_, size)| {
+            total
+                .checked_add(size)
+                .filter(|n| *n <= MAX_CARRIER_BYTES)
+                .ok_or_else(|| {
+                    format!("archive carrier exceeds streaming limit ({MAX_CARRIER_BYTES} bytes)")
+                })
+        })?;
+        let mut data: Box<dyn ReadSeek> = if len <= crate::archive::MAX_OBJECT_DECODE_BYTES {
+            let mut cursor = Cursor::new(Vec::with_capacity(len as usize));
+            Self::append(batch, objects, &mut cursor)?;
+            Box::new(cursor)
+        } else {
+            let mut file =
+                crate::archive::private_spool().map_err(|e| format!("archive staging: {e}"))?;
+            Self::append(batch, objects, &mut file)?;
+            Box::new(file)
+        };
+        data.rewind().map_err(|e| e.to_string())?;
+        Ok(Self { data, len })
+    }
+
+    fn append(
+        batch: &EvidenceBatch<'_>,
+        objects: &[(&str, u64)],
+        out: &mut dyn std::io::Write,
+    ) -> Result<(), String> {
+        let reader = batch.archive.reader(batch.domain);
+        for &(sha, size) in objects {
+            batch.check_access(sha).map_err(evidence_error)?;
+            reader
+                .stage_verified(sha, size, MAX_CARRIER_BYTES, out)
+                .map_err(evidence_error)?;
+        }
+        Ok(())
+    }
+
+    fn reader(&mut self) -> BufReader<&mut dyn ReadSeek> {
+        BufReader::with_capacity(crate::archive::OBJECT_CHUNK_BYTES, self.data.as_mut())
+    }
+
+    fn into_bytes(mut self) -> Result<Vec<u8>, String> {
+        if self.len > crate::archive::MAX_OBJECT_DECODE_BYTES {
+            return Err("archive whole-carrier materialization exceeds 64 MiB limit".into());
+        }
+        // The DSH parser and legacy Vec-returning API still require the whole
+        // payload. Keep those callers under the original decode budget.
+        let mut out = Vec::with_capacity(self.len as usize);
+        self.data.read_to_end(&mut out).map_err(|e| e.to_string())?;
+        Ok(out)
+    }
+}
+
+/// Reconstruct only committed, contiguous bytes. Compressed JSONL captures
+/// already carry a decoded logical object alongside the original source.
+fn stage_jsonl(batch: &EvidenceBatch<'_>, selected: &[&Manifest]) -> Result<Carrier, String> {
+    if let Some(last) = selected
         .last()
-        .map(|manifest| manifest.source.kind == "compressed_jsonl_file")
-        .unwrap_or(false);
-    if compressed {
-        let manifest = selected.last().expect("non-empty");
-        let decoded = manifest
+        .filter(|m| m.source.kind == "compressed_jsonl_file")
+    {
+        let decoded = last
             .objects
             .iter()
-            .find(|object| object.role == "decoded")
+            .find(|o| o.role == "decoded")
             .ok_or_else(|| "compressed carrier has no decoded object".to_string())?;
-        return batch
-            .read_object(&decoded.sha256)
-            .map_err(|error| error.to_string());
+        return Carrier::stage(batch, &[(&decoded.sha256, decoded.bytes)]);
     }
-    let mut ordered: Vec<&Manifest> = selected.to_vec();
+    let mut ordered = selected.to_vec();
     ordered.sort_by_key(|manifest| manifest.source.range_start);
-    let mut out: Vec<u8> = Vec::new();
-    let mut expected: u64 = 0;
+    let mut objects = Vec::new();
+    let mut expected = 0u64;
     for manifest in ordered {
-        let range_start = manifest.source.range_start;
-        if range_start != expected {
+        if manifest.source.range_start != expected {
             return Err(format!(
-                "committed byte ranges are not contiguous at {} (expected {expected})",
-                manifest.source.path
+                "committed archive byte ranges are not contiguous at offset {expected}"
             ));
         }
         let object = manifest
             .objects
             .first()
             .ok_or_else(|| "capture manifest has no object".to_string())?;
-        let bytes = batch
-            .read_object(&object.sha256)
-            .map_err(|error| error.to_string())?;
-        expected = expected.saturating_add(bytes.len() as u64);
-        out.extend_from_slice(&bytes);
+        expected = expected
+            .checked_add(object.bytes)
+            .ok_or("archive byte range overflow")?;
+        objects.push((object.sha256.as_str(), object.bytes));
     }
-    Ok(out)
+    Carrier::stage(batch, &objects)
 }
 
 // ---------------------------------------------------------------------------
@@ -1056,6 +1193,7 @@ pub struct Report {
     /// live rows, counted before this pass cleans them. 0 on a healthy index;
     /// a non-zero value is reported (and cleaned) instead of hidden.
     pub duplicate_sessions: u64,
+    gaps: CoverageGaps,
     pub reason: Option<String>,
 }
 
@@ -1202,10 +1340,15 @@ fn session_fingerprints<'a>(
     let mut by_session: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (group, sessions) in entries {
         for session in sessions {
-            by_session
-                .entry(session.clone())
-                .or_default()
-                .insert(group.fingerprint.clone());
+            by_session.entry(session.clone()).or_default().insert(
+                if group.provider == "opencode" {
+                    // Invalidate legacy registrations (including false empty
+                    // outcomes) exactly once, without rebuilding other hosts.
+                    format!("v2-bounded-rows:{}", group.fingerprint)
+                } else {
+                    group.fingerprint.clone()
+                },
+            );
         }
     }
     by_session
@@ -1247,10 +1390,10 @@ fn admitted_jsonl(source: &SourceConfig, group: &CarrierGroup) -> Option<String>
 }
 
 /// Rebuild one carrier group's bytes through the run's manifest snapshot.
-fn rebuild_group_bytes(batch: &EvidenceBatch<'_>, group: &CarrierGroup) -> Result<Vec<u8>, String> {
+fn stage_group(batch: &EvidenceBatch<'_>, group: &CarrierGroup) -> Result<Carrier, String> {
     let group_manifests = batch.manifests_for(&group.path);
     let selected = select_group_manifests(&group_manifests);
-    rebuild_jsonl_bytes(batch, &selected)
+    stage_jsonl(batch, &selected)
 }
 
 // ---------------------------------------------------------------------------
@@ -1398,9 +1541,9 @@ impl FallbackContext {
         live_sessions: &BTreeSet<String>,
         unit_backed: &BTreeSet<String>,
     ) -> Result<Option<Report>, String> {
-        if !self.available() {
+        if let Some(reason) = self.provider_error("opencode") {
             let mut report = Report::new();
-            report.reason = self.error.clone();
+            report.reason = Some(reason);
             return Ok(Some(report));
         }
         let groups = self.groups_for("opencode");
@@ -1448,9 +1591,9 @@ impl FallbackContext {
         conn: &rusqlite::Connection,
         live_sessions: &BTreeSet<String>,
     ) -> Result<Option<Report>, String> {
-        if !self.available() {
+        if let Some(reason) = self.provider_error("dsh") {
             let mut report = Report::new();
-            report.reason = self.error.clone();
+            report.reason = Some(reason);
             return Ok(Some(report));
         }
         let mut report = Report::new();
@@ -1509,9 +1652,13 @@ impl FallbackContext {
         source: &SourceConfig,
         live_sessions: &BTreeSet<String>,
     ) -> Result<Option<Report>, String> {
-        if !self.available() {
+        if let Some(reason) = self.provider_error(match source.kind {
+            SourceKind::ClaudeCode => "claude",
+            SourceKind::Codex => "codex",
+            _ => "",
+        }) {
             let mut report = Report::new();
-            report.reason = self.error.clone();
+            report.reason = Some(reason);
             return Ok(Some(report));
         }
         let provider = match source.kind {
@@ -1588,8 +1735,12 @@ pub(super) fn apply_jsonl(
     titles: &mut BTreeMap<String, String>,
 ) -> Result<Report, String> {
     let mut report = Report::new();
-    if !context.available() {
-        report.reason = context.error.clone();
+    if let Some(reason) = context.provider_error(match source.kind {
+        SourceKind::ClaudeCode => "claude",
+        SourceKind::Codex => "codex",
+        _ => "",
+    }) {
+        report.reason = Some(reason);
         return Ok(report);
     }
     let provider = match source.kind {
@@ -1710,12 +1861,14 @@ pub(super) fn apply_jsonl(
             batch = Some(context.batch()?);
         }
         let batch = batch.as_ref().expect("snapshot loaded above");
-        let bytes = {
+        let mut staged = {
             let _rebuild = crate::cost::phase("archive_carrier_rebuild");
-            rebuild_group_bytes(batch, group)?
+            stage_group(batch, group)?
         };
         let marker = if provider == "codex" {
-            codex_marker_from_reader(&mut Cursor::new(bytes.as_slice()))
+            let marker = codex_marker_from_reader(&mut staged.reader());
+            staged.data.rewind().map_err(|e| e.to_string())?;
+            marker
         } else {
             None
         };
@@ -1728,7 +1881,7 @@ pub(super) fn apply_jsonl(
             scan_jsonl_reader(
                 source,
                 rel,
-                Cursor::new(bytes.as_slice()),
+                staged.reader(),
                 0,
                 0,
                 marker.as_ref(),
@@ -1770,8 +1923,8 @@ pub(super) fn apply_opencode(
     writer: &mut Writer<'_>,
 ) -> Result<Report, String> {
     let mut report = Report::new();
-    if !context.available() {
-        report.reason = context.error.clone();
+    if let Some(reason) = context.provider_error("opencode") {
+        report.reason = Some(reason);
         return Ok(report);
     }
     let live_sessions = writer
@@ -1836,7 +1989,8 @@ pub(super) fn apply_opencode(
             writer
                 .remove_archive_session(session)
                 .map_err(|error| error.to_string())?;
-            if !index.has_session(session) {
+            let before = report.gaps.oversize + report.gaps.invalid;
+            if !index.contains_session(session)? {
                 // Unknown to the evidence (stale inventory): forget the entry
                 // so the next inventory refresh decides again.
                 writer
@@ -1849,12 +2003,19 @@ pub(super) fn apply_opencode(
             // session are the same conversation).
             let added = {
                 let _projection = crate::cost::phase("archive_projection");
-                if index.v2_session_exists(session) {
-                    index_session_rows(source, &index, session, tx, writer)?
+                if index.has_v2_session(session)? {
+                    index_session_rows(source, &index, session, tx, writer, &mut report.gaps)?
                 } else {
                     index_v1_session_rows(source, &mirror, session, tx, writer)?
                 }
             };
+            report.added += added;
+            if report.gaps.oversize + report.gaps.invalid != before {
+                writer
+                    .forget_archive_session(session)
+                    .map_err(|e| e.to_string())?;
+                continue;
+            }
             let units = writer
                 .archive_unit_count(session)
                 .map_err(|error| error.to_string())?;
@@ -1862,8 +2023,10 @@ pub(super) fn apply_opencode(
             writer
                 .remember_archive_session(session, units, &fingerprint, empty_carrier_reason(units))
                 .map_err(|error| error.to_string())?;
-            report.added += added;
         }
+    }
+    if report.gaps.any() {
+        report.reason = Some(report.gaps.summary());
     }
 
     // The live source still owns metadata-only sessions (session rows with no
@@ -1900,8 +2063,8 @@ pub(super) fn apply_dsh(
     writer: &mut Writer<'_>,
 ) -> Result<Report, String> {
     let mut report = Report::new();
-    if !context.available() {
-        report.reason = context.error.clone();
+    if let Some(reason) = context.provider_error("dsh") {
+        report.reason = Some(reason);
         return Ok(report);
     }
     let live_sessions = writer.live_sessions().map_err(|error| error.to_string())?;
@@ -1972,7 +2135,7 @@ pub(super) fn apply_dsh(
         }
         let bytes = {
             let _rebuild = crate::cost::phase("archive_carrier_rebuild");
-            rebuild_group_bytes(batch.as_ref().expect("snapshot loaded above"), group)?
+            stage_group(batch.as_ref().expect("snapshot loaded above"), group)?.into_bytes()?
         };
         let log = dsh::log_from_logical(rel, bytes);
         let dir_name = Path::new(rel)
@@ -2075,6 +2238,10 @@ impl MirrorReader {
     /// True when either generation holds the session (V2 `session_v2` or V1
     /// `session`, including rows a committed delete kept).
     pub fn has_session(&self, session_id: &str) -> bool {
+        self.contains_session(session_id).unwrap_or(false)
+    }
+
+    fn contains_session(&self, session_id: &str) -> Result<bool, String> {
         for table in ["session_v2", "session"] {
             let present: i64 = self
                 .conn
@@ -2083,17 +2250,21 @@ impl MirrorReader {
                     [session_id],
                     |row| row.get(0),
                 )
-                .unwrap_or(0);
+                .map_err(|e| e.to_string())?;
             if present != 0 {
-                return true;
+                return Ok(true);
             }
         }
-        false
+        Ok(false)
     }
 
     /// True when the V2 evidence holds the session (same-id rule: a migrated
     /// session is always indexed from V2, never from its V1 copy).
     pub fn v2_session_exists(&self, session_id: &str) -> bool {
+        self.has_v2_session(session_id).unwrap_or(false)
+    }
+
+    fn has_v2_session(&self, session_id: &str) -> Result<bool, String> {
         self.conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM session_v2 WHERE id = ?1)",
@@ -2101,7 +2272,7 @@ impl MirrorReader {
                 |row| row.get::<_, i64>(0),
             )
             .map(|value| value != 0)
-            .unwrap_or(false)
+            .map_err(|e| e.to_string())
     }
 
     /// One V1 session row: `None` when the V1 evidence has no such session.
@@ -2134,8 +2305,8 @@ impl MirrorReader {
         Ok(info)
     }
 
-    /// One session's whitelisted V2 rows in V2 order (`seq, id`).
-    pub fn session(&self, session_id: &str) -> Result<MirrorSession, String> {
+    /// Read only metadata. The ordered body is visited separately.
+    fn session_header(&self, session_id: &str) -> Result<MirrorSession, String> {
         let (title, parent_id, deleted_at_ms): (Option<String>, Option<String>, i64) = self
             .conn
             .query_row(
@@ -2144,46 +2315,109 @@ impl MirrorReader {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .map_err(|error| error.to_string())?;
-        let mut statement = self
-            .conn
-            .prepare(
-                "SELECT id, session_id, seq, type, time_created, data FROM session_message \
-                 WHERE session_id = ?1 ORDER BY seq, id",
-            )
-            .map_err(|error| error.to_string())?;
-        let rows = statement
-            .query_map([session_id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<i64>>(2)?.unwrap_or(0),
-                    row.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                    row.get::<_, Option<i64>>(4)?.unwrap_or(0),
-                    row.get::<_, Option<String>>(5)?.unwrap_or_default(),
-                ))
-            })
-            .map_err(|error| error.to_string())?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (id, session_id, seq, message_type, time_created, data) =
-                row.map_err(|error| error.to_string())?;
-            let row_sha256 = sha256_hex(data.as_bytes());
-            out.push(MirrorRow {
-                id,
-                session_id,
-                seq,
-                time_created,
-                message_type,
-                data,
-                row_sha256,
-            });
-        }
         Ok(MirrorSession {
             title: title.unwrap_or_default(),
             parent_id,
             deleted_at_ms,
-            rows: out,
+            rows: Vec::new(),
         })
+    }
+
+    fn visit_messages(
+        &self,
+        session_id: &str,
+        gaps: &mut CoverageGaps,
+        mut visit: impl FnMut(MirrorRow) -> Result<(), String>,
+    ) -> Result<(), String> {
+        // Byte length, including any embedded NUL, before copying data to Rust.
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, seq, type, time_created, length(CAST(data AS BLOB)), \
+             CASE WHEN length(CAST(data AS BLOB)) <= ?2 THEN data END \
+             FROM session_message WHERE session_id=?1 ORDER BY seq, id",
+            )
+            .map_err(|e| e.to_string())?;
+        let max = crate::recall::port::sqlite_v2::MAX_ROW_BYTES as i64;
+        let mut rows = stmt
+            .query(rusqlite::params![session_id, max])
+            .map_err(|e| e.to_string())?;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            if row
+                .get::<_, Option<i64>>(4)
+                .map_err(|e| e.to_string())?
+                .unwrap_or(0)
+                > max
+            {
+                gaps.oversize += 1;
+                continue;
+            }
+            let Ok(data) = row.get::<_, String>(5) else {
+                gaps.invalid += 1;
+                continue;
+            };
+            visit(MirrorRow {
+                id: row.get(0).map_err(|e| e.to_string())?,
+                session_id: session_id.to_string(),
+                seq: row
+                    .get::<_, Option<i64>>(1)
+                    .map_err(|e| e.to_string())?
+                    .unwrap_or(0),
+                message_type: row
+                    .get::<_, Option<String>>(2)
+                    .map_err(|e| e.to_string())?
+                    .unwrap_or_default(),
+                time_created: row
+                    .get::<_, Option<i64>>(3)
+                    .map_err(|e| e.to_string())?
+                    .unwrap_or(0),
+                row_sha256: sha256_hex(data.as_bytes()),
+                data,
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Compatibility API for bounded callers. Indexing uses visit_messages.
+    pub fn session(&self, session_id: &str) -> Result<MirrorSession, String> {
+        let mut session = self.session_header(session_id)?;
+        let mut gaps = CoverageGaps::default();
+        let mut total = 0u64;
+        self.visit_messages(session_id, &mut gaps, |row| {
+            total = total.saturating_add(
+                (row.data.len()
+                    + row.id.len()
+                    + row.message_type.len()
+                    + row.session_id.len()
+                    + std::mem::size_of::<MirrorRow>()) as u64,
+            );
+            if total > crate::archive::MAX_OBJECT_DECODE_BYTES {
+                return Err("archive session collection exceeds memory limit".into());
+            }
+            session.rows.push(row);
+            Ok(())
+        })?;
+        if gaps.any() {
+            return Err(gaps.summary());
+        }
+        Ok(session)
+    }
+}
+
+#[derive(Default, Clone, Debug)]
+struct CoverageGaps {
+    oversize: u64,
+    invalid: u64,
+}
+impl CoverageGaps {
+    fn any(&self) -> bool {
+        self.oversize + self.invalid > 0
+    }
+    fn summary(&self) -> String {
+        format!(
+            "archive OpenCode incomplete: {} oversized, {} invalid message rows",
+            self.oversize, self.invalid
+        )
     }
 }
 
@@ -2402,6 +2636,9 @@ fn ensure_row_mirror(
         mirror_key,
         std::process::id()
     ));
+    // Reserve with create_new. A stale filename or a reparse point must
+    // never turn a copy failure into writing through an existing path.
+    let mut guard = StagingGuard::create(&staging)?;
     if state.is_some() && mirror.exists() {
         std::fs::copy(&mirror, &staging).map_err(|error| error.to_string())?;
         if let Err(error) = run(&staging, false) {
@@ -2409,6 +2646,7 @@ fn ensure_row_mirror(
             return Err(error);
         }
         if std::fs::rename(&staging, &mirror).is_ok() {
+            guard.published = true;
             return Ok(mirror);
         }
         // A concurrent reader on Windows holds `mirror` open: leave `mirror`
@@ -2422,12 +2660,45 @@ fn ensure_row_mirror(
             let _ = std::fs::remove_file(&staging);
             error.to_string()
         })?;
+        guard.published = true;
         return Ok(gen_mirror);
     }
-    let _ = std::fs::remove_file(&staging);
     run(&staging, true)?;
     std::fs::rename(&staging, &mirror).map_err(|error| format!("mirror rename: {error}"))?;
+    guard.published = true;
     Ok(mirror)
+}
+
+struct StagingGuard {
+    file: PathBuf,
+    published: bool,
+}
+
+impl StagingGuard {
+    fn create(path: &Path) -> Result<Self, String> {
+        crate::archive::reserve_mirror_staging(path).map_err(|e| format!("mirror staging: {e}"))?;
+        Ok(Self {
+            file: path.to_owned(),
+            published: false,
+        })
+    }
+}
+
+impl Drop for StagingGuard {
+    fn drop(&mut self) {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            if suffix.is_empty() && self.published {
+                continue;
+            }
+            let mut path = self.file.as_os_str().to_os_string();
+            path.push(suffix);
+            if let Err(e) = std::fs::remove_file(&path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!("agent-memory: mirror staging cleanup: {e}");
+                }
+            }
+        }
+    }
 }
 
 /// Deterministic digest of the wanted-session set (`FIN-F06`). The set is a
@@ -2553,6 +2824,15 @@ impl MirrorState {
             return false;
         }
         let group = batch.manifests_for(source_path);
+        if group.is_empty()
+            || group.iter().any(|m| {
+                m.objects
+                    .iter()
+                    .any(|o| batch.check_access(&o.sha256).is_err())
+            })
+        {
+            return false;
+        }
         if group_fingerprint(&select_group_manifests(&group), &group, batch)
             != self.group_fingerprint
         {
@@ -2742,7 +3022,6 @@ fn insert_baseline_session_rows(
     conn: &rusqlite::Connection,
     wanted: &BTreeSet<String>,
 ) -> Result<(), String> {
-    let fetch = batch.read_objects();
     for chunk in &baseline.chunks {
         let Some(columns) = mirror_table_columns(&chunk.table) else {
             continue;
@@ -2750,13 +3029,16 @@ fn insert_baseline_session_rows(
         // Session tables (V2 `session_v2` and V1 `session`) key by `id`;
         // child tables link by `session_id`.
         let by_id = is_session_table(&chunk.table);
-        for line in crate::evidence::read_chunk_rows_fetch(&fetch, chunk)
-            .map_err(|error| error.to_string())?
-        {
-            if row_matches_wanted(&line.row, by_id, wanted) {
-                insert_mirror_row(conn, &chunk.table, columns, &line.row, 0)?;
-            }
-        }
+        batch.visit_sqlite::<crate::evidence::BaselineRowLine>(
+            &chunk.sha256,
+            Some(chunk),
+            |line| {
+                if row_matches_wanted(&line.row, by_id, wanted) {
+                    insert_mirror_row(conn, &chunk.table, columns, &line.row, 0)?;
+                }
+                Ok(())
+            },
+        )?;
     }
     Ok(())
 }
@@ -2785,15 +3067,13 @@ fn apply_session_deltas(
         {
             continue;
         }
-        let fetch = batch.read_objects();
-        for line in crate::evidence::read_delta_lines_fetch(&fetch, &meta)
-            .map_err(|error| error.to_string())?
-        {
+        batch.visit_sqlite::<crate::evidence::DeltaLine>(&meta.delta_object, None, |line| {
             if !delta_line_matches_wanted(&line, wanted) {
-                continue;
+                return Ok(());
             }
             apply_delta_line_keep_deletes(conn, &line)?;
-        }
+            Ok(())
+        })?;
         capture_seq = meta.capture_seq;
     }
     Ok(capture_seq)
@@ -2895,9 +3175,10 @@ fn index_session_rows(
     session_id: &str,
     tx: &rusqlite::Transaction<'_>,
     writer: &mut Writer<'_>,
+    gaps: &mut CoverageGaps,
 ) -> Result<u64, String> {
     let mut added = 0u64;
-    let session = index.session(session_id)?;
+    let session = index.session_header(session_id)?;
     let session_kind =
         super::opencode_session_kind(session.parent_id.as_deref(), Some(&session.title));
     let title = if session.title.is_empty() {
@@ -2909,15 +3190,15 @@ fn index_session_rows(
     remember_session_row(tx, session_id, title.as_ref(), session_kind)?;
     let rel_path = opencode_rel_path(source);
     let marker = archive_locator(session.deleted_at_ms);
-    for row in &session.rows {
-        if row.data.len() as u64 > crate::recall::port::sqlite_v2::MAX_ROW_BYTES {
-            continue;
-        }
+    let mut invalid = 0;
+    index.visit_messages(session_id, gaps, |row| {
         let Ok(value) = serde_json::from_str::<Value>(&row.data) else {
-            continue;
+            invalid += 1;
+            return Ok(());
         };
         if !value.is_object() {
-            continue;
+            invalid += 1;
+            return Ok(());
         }
         let mut units = super::build::opencode_units(
             session_id,
@@ -2934,7 +3215,7 @@ fn index_session_rows(
             None,
         );
         if units.is_empty() {
-            continue;
+            return Ok(());
         }
         for unit in &mut units {
             unit.origin = ORIGIN_ARCHIVE;
@@ -2944,7 +3225,9 @@ fn index_session_rows(
             writer.insert(unit).map_err(|error| error.to_string())?;
             added += 1;
         }
-    }
+        Ok(())
+    })?;
+    gaps.invalid += invalid;
     Ok(added)
 }
 
@@ -3109,7 +3392,9 @@ impl ReadEvidence {
         rel_path: &str,
         record_sha256: Option<&str>,
     ) -> Result<Vec<u8>, RecallError> {
-        self.rebuild_typed_carrier(live_root, rel_path, record_sha256, None)
+        self.rebuild_typed_carrier(live_root, rel_path, record_sha256, None)?
+            .into_bytes()
+            .map_err(read_failed)
     }
 
     fn rebuild_typed_carrier(
@@ -3118,7 +3403,7 @@ impl ReadEvidence {
         rel_path: &str,
         record_sha256: Option<&str>,
         provider: Option<&str>,
-    ) -> Result<Vec<u8>, RecallError> {
+    ) -> Result<Carrier, RecallError> {
         let snapshot = EvidenceSnapshot::load(&self.archive, &self.domain).map_err(read_failed)?;
         let mut by_source: BTreeMap<&str, Vec<&Manifest>> = BTreeMap::new();
         for manifest in snapshot.manifests.iter() {
@@ -3177,7 +3462,7 @@ impl ReadEvidence {
                 }
             }
             let batch = EvidenceBatch::new(&self.archive, &snapshot, &self.domain);
-            return rebuild_jsonl_bytes(&batch, &selected).map_err(read_failed);
+            return stage_jsonl(&batch, &selected).map_err(read_failed);
         }
         Err(RecallError::new(
             codes::REF_LOCATOR_MISSING,
@@ -3185,18 +3470,14 @@ impl ReadEvidence {
         ))
     }
 
-    /// The database a fallback ref resolves against: the cached row mirror
-    /// when it is current and holds the session (opened read-only — the read
-    /// path never writes the cache root), otherwise a **temporary**
-    /// delete-keeping materialization that the caller removes afterwards.
-    /// Returns the database path plus the temp file to clean up (`None` for
-    /// the shared mirror).
+    /// Reuse a verified read-only mirror connection, or rebuild just the
+    /// requested session in a private SQLite memory database. Never put raw
+    /// fallback text into a named temporary database.
     fn evidence_db(
         &self,
         source: &SourceConfig,
         session_id: &str,
-        temp: &Path,
-    ) -> Result<(PathBuf, Option<PathBuf>), RecallError> {
+    ) -> Result<rusqlite::Connection, RecallError> {
         let snapshot = EvidenceSnapshot::load(&self.archive, &self.domain).map_err(read_failed)?;
         let batch = EvidenceBatch::new(&self.archive, &snapshot, &self.domain);
         let configured = source
@@ -3225,71 +3506,67 @@ impl ReadEvidence {
                     let Ok(index) = MirrorReader::open(&mirror) else {
                         continue;
                     };
-                    if index.has_session(session_id) {
-                        return Ok((mirror, None));
+                    if index.contains_session(session_id).unwrap_or(false) {
+                        return Ok(index.conn);
                     }
                 }
             }
         }
-
-        // A matching session ID in another database is not a grant.
-        let sqlite_sources: BTreeSet<String> = batch
+        let sqlite_sources: BTreeSet<_> = batch
             .manifests
             .iter()
             .filter(|m| m.source.kind == "sqlite" && matches(&m.source.path))
             .map(|m| m.source.path.clone())
             .collect();
         for source_path in &sqlite_sources {
-            let _ = std::fs::remove_file(temp);
-            let created = rusqlite::Connection::open(temp)
-                .map_err(|error| read_failed(format!("materialize: {error}")))
-                .and_then(|conn| {
-                    (|| {
-                        tune_rebuildable_cache(&conn)?;
-                        conn.execute_batch(MIRROR_SCHEMA)
-                            .map_err(|error| error.to_string())?;
-                        // Per-session extraction (rework 3): decompress the
-                        // generation's chunks/batches once, keep only this
-                        // session's rows - never the whole whitelist payload.
-                        let batch = EvidenceBatch::new(&self.archive, &snapshot, &self.domain);
-                        let baselines =
-                            crate::evidence::sqlite_baselines_in(batch.manifests, source_path);
-                        let baseline = baselines
-                            .last()
-                            .ok_or_else(|| "no SQLite baseline committed".to_string())?;
-                        let wanted: BTreeSet<String> =
-                            [session_id.to_string()].into_iter().collect();
-                        insert_baseline_session_rows(&batch, baseline, &conn, &wanted)?;
-                        let max_seq = crate::evidence::sqlite_delta_batch_metas_in(
-                            batch.manifests,
-                            source_path,
-                        )
+            if batch
+                .manifests_for(source_path)
+                .iter()
+                .flat_map(|m| &m.objects)
+                .any(|object| batch.check_access(&object.sha256).is_err())
+            {
+                return Err(RecallError::new(
+                    codes::DOMAIN_DENIED,
+                    "archive SQLite evidence denied",
+                ));
+            }
+            let conn = private_session_connection().map_err(materialization_error)?;
+            (|| {
+                let baseline = crate::evidence::sqlite_baselines_in(batch.manifests, source_path)
+                    .pop()
+                    .ok_or_else(|| "no SQLite baseline committed".to_string())?;
+                let wanted: BTreeSet<String> = [session_id.to_string()].into_iter().collect();
+                insert_baseline_session_rows(&batch, &baseline, &conn, &wanted)?;
+                let max_seq =
+                    crate::evidence::sqlite_delta_batch_metas_in(batch.manifests, source_path)
                         .iter()
-                        .filter(|meta| meta.baseline_generation == baseline.baseline_generation)
-                        .map(|meta| meta.capture_seq)
+                        .filter(|m| m.baseline_generation == baseline.baseline_generation)
+                        .map(|m| m.capture_seq)
                         .max()
                         .unwrap_or(baseline.capture_seq);
-                        if max_seq > baseline.capture_seq {
-                            apply_session_deltas(
-                                &batch,
-                                source_path,
-                                &conn,
-                                &wanted,
-                                baseline.baseline_generation,
-                                baseline.capture_seq,
-                                max_seq,
-                            )?;
-                        }
-                        let index = MirrorReader::open(temp).map_err(|error| error.to_string())?;
-                        Ok::<bool, String>(index.has_session(session_id))
-                    })()
-                    .map_err(read_failed)
-                });
-            match created {
-                Ok(true) => return Ok((temp.to_path_buf(), Some(temp.to_path_buf()))),
-                _ => {
-                    let _ = std::fs::remove_file(temp);
+                if max_seq > baseline.capture_seq {
+                    apply_session_deltas(
+                        &batch,
+                        source_path,
+                        &conn,
+                        &wanted,
+                        baseline.baseline_generation,
+                        baseline.capture_seq,
+                        max_seq,
+                    )?;
                 }
+                conn.execute_batch("PRAGMA query_only=ON")
+                    .map_err(|e| e.to_string())
+            })()
+            .map_err(materialization_error)?;
+            let index = MirrorReader { conn };
+            if index
+                .contains_session(session_id)
+                .map_err(materialization_error)?
+            {
+                #[cfg(feature = "test-hooks")]
+                crate::recall::test_hooks::run_hook("archive_private_session_ready");
+                return Ok(index.conn);
             }
         }
         Err(RecallError::new(
@@ -3297,6 +3574,22 @@ impl ReadEvidence {
             "session is not present in any archived SQLite source",
         ))
     }
+}
+
+fn materialization_error(message: String) -> RecallError {
+    if message.starts_with("evidence access denied") {
+        return RecallError::new(codes::DOMAIN_DENIED, "archive SQLite access denied");
+    }
+    if message.starts_with("evidence integrity")
+        || message.contains("SQLite evidence")
+        || message.contains("SQLite baseline")
+        || message.contains("SQLite chunk")
+    {
+        return read_failed(format!("archive SQLite integrity: {message}"));
+    }
+    read_failed(format!(
+        "archive SQLite materialization or storage: {message}"
+    ))
 }
 
 fn read_failed(message: impl Into<String>) -> RecallError {
@@ -3357,46 +3650,36 @@ impl ReadEvidence {
                     "fallback opencode locator requires a session_id",
                 )
             })?;
-        let (temp, temp_dir) = fallback_temp_file("opencode-readback", "db")?;
-        let result = (|| {
-            let (db, _owned) = self.evidence_db(source, session_id, &temp)?;
-            let outcome = match reference.schema_gen.as_str() {
-                crate::recall::contract::SCHEMA_SQLITE_V1 => {
-                    let reader =
-                        crate::recall::port::sqlite_v1::V1Reader::open(&db, &reference.rel_path)
-                            .map_err(|error| {
-                                RecallError::new(
-                                    crate::recall::providers::port_code(&error),
-                                    error.message(),
-                                )
-                            })?;
-                    let mut wrapped = crate::recall::port::reader::Reader::V1(reader);
-                    crate::recall::read::read_parts_after_resolve(&mut wrapped, request)
-                }
-                _ => {
-                    let parent_id_available = sqlite_parent_id_available(&db);
-                    let reader = crate::recall::port::sqlite_v2::V2Reader::open(
-                        &db,
+        let conn = self.evidence_db(source, session_id)?;
+        let port_error = |err: crate::recall::port::model::PortError| {
+            RecallError::new(crate::recall::providers::port_code(&err), err.message())
+        };
+        let mut reader = match reference.schema_gen.as_str() {
+            crate::recall::contract::SCHEMA_SQLITE_V1 => {
+                crate::recall::port::probe::require_v1(&conn).map_err(port_error)?;
+                crate::recall::port::reader::Reader::V1(
+                    crate::recall::port::sqlite_v1::V1Reader::from_connection(
+                        conn,
                         &reference.rel_path,
-                        parent_id_available,
-                    )
-                    .map_err(|error| {
-                        RecallError::new(
-                            crate::recall::providers::port_code(&error),
-                            error.message(),
-                        )
-                    })?;
-                    let mut wrapped = crate::recall::port::reader::Reader::V2(reader);
-                    crate::recall::read::read_parts_after_resolve(&mut wrapped, request)
-                }
-            };
-            outcome
-        })();
-        // Always clean the readback temp file and its dedicated directory -
-        // including the mirror-hit path where no temp file was ever created
-        // (N1: no leftover `s5-readback-*` directories, success or failure).
-        cleanup_readback_temp(&temp, &temp_dir);
-        result
+                    ),
+                )
+            }
+            _ => {
+                crate::recall::port::probe::require_v2(&conn).map_err(port_error)?;
+                let parent_id_available =
+                    crate::recall::port::probe::table_columns(&conn, "session_v2")
+                        .map_err(|e| read_failed(format!("archive SQLite schema: {e}")))?
+                        .is_some_and(|columns| columns.contains("parent_id"));
+                let reader = crate::recall::port::sqlite_v2::V2Reader::from_connection(
+                    conn,
+                    &reference.rel_path,
+                    parent_id_available,
+                )
+                .map_err(port_error)?;
+                crate::recall::port::reader::Reader::V2(reader)
+            }
+        };
+        crate::recall::read::read_parts_after_resolve(&mut reader, request)
     }
 
     fn read_codex(
@@ -3430,7 +3713,7 @@ impl ReadEvidence {
             record_sha.as_deref(),
             Some("codex"),
         )?;
-        crate::recall::read::scan_codex_stream(Cursor::new(bytes), request)
+        crate::recall::read::scan_codex_stream(BufReader::new(bytes.data), request)
     }
 
     fn read_claude(
@@ -3450,7 +3733,7 @@ impl ReadEvidence {
             record_sha.as_deref(),
             Some("claude"),
         )?;
-        crate::recall::read::scan_claude_stream(Cursor::new(bytes), request)
+        crate::recall::read::scan_claude_stream(BufReader::new(bytes.data), request)
     }
 
     /// A DSH archive-fallback ref names a carrier relative path and a logical
@@ -3479,56 +3762,110 @@ impl ReadEvidence {
             record_sha.as_deref(),
             Some("dsh"),
         )?;
-        let log = dsh::log_from_logical(&reference.rel_path, bytes);
+        let log = dsh::log_from_logical(
+            &reference.rel_path,
+            bytes.into_bytes().map_err(read_failed)?,
+        );
         crate::recall::read::scan_dsh_log(&log, request)
     }
 }
 
-fn sqlite_parent_id_available(path: &Path) -> bool {
-    crate::recall::port::probe::open_readonly(path)
-        .ok()
-        .and_then(|conn| crate::recall::port::probe::table_columns(&conn, "session_v2").ok())
-        .flatten()
-        .map(|columns| columns.contains("parent_id"))
-        .unwrap_or(false)
+/// One session per read. Limit the database (including its indexes) to
+/// 128 MiB. A larger session must use the normal indexed mirror; never
+/// silently spill to the default temp directory or report a missing locator.
+fn private_session_connection() -> Result<rusqlite::Connection, String> {
+    let conn = rusqlite::Connection::open_in_memory().map_err(|e| e.to_string())?;
+    conn.execute_batch(
+        "PRAGMA page_size=4096; PRAGMA max_page_count=32768;
+        PRAGMA temp_store=MEMORY; PRAGMA journal_mode=OFF;",
+    )
+    .map_err(|e| e.to_string())?;
+    conn.execute_batch(MIRROR_SCHEMA)
+        .map_err(|e| e.to_string())?;
+    Ok(conn)
 }
 
-/// A private temporary file for fallback readback materialization. The cache
-/// root is never touched (MCP stays read-only); the process's temporary
-/// directory holds a dedicated per-read subdirectory and the caller removes
-/// file and directory afterwards. Returns `(file, directory)`.
-fn fallback_temp_file(prefix: &str, suffix: &str) -> Result<(PathBuf, PathBuf), RecallError> {
-    let dir = std::env::temp_dir().join(format!(
-        "s5-readback-{}-{}",
-        std::process::id(),
-        super::now_ms()
-    ));
-    std::fs::create_dir_all(&dir).map_err(|error| read_failed(format!("temp dir: {error}")))?;
-    let name = format!(
-        "{}-{}.{}",
-        prefix,
-        &sha256_hex(dir.as_os_str().to_string_lossy().as_bytes())[..12],
-        suffix
-    );
-    let file = dir.join(name);
-    Ok((file, dir))
-}
+#[cfg(test)]
+mod archive_checkpoint_tests {
+    use super::*;
 
-/// Remove a readback's temporary file and its dedicated directory. Removal
-/// failures are reported on stderr (never swallowed silently) and never fail
-/// the read: the file lives in the OS temp area either way.
-fn cleanup_readback_temp(file: &Path, dir: &Path) {
-    if let Err(error) = std::fs::remove_file(file) {
-        if error.kind() != std::io::ErrorKind::NotFound {
-            eprintln!(
-                "agent-memory: readback temp file {}: {error}",
-                file.display()
-            );
-        }
+    #[test]
+    fn guarded_mirror_rows_distinguish_oversize_invalid_and_complete() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(MIRROR_SCHEMA).unwrap();
+        conn.execute_batch(
+            "INSERT INTO session_v2(id) VALUES ('s');
+             INSERT INTO session_message(id,session_id,seq,data) VALUES
+             ('small','s',1,'{}'),('invalid','s',2,NULL),('ok','s',4,'{}');",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_message(id,session_id,seq,data)
+             VALUES('large','s',3,zeroblob(?1))",
+            [crate::recall::port::sqlite_v2::MAX_ROW_BYTES as i64 + 1],
+        )
+        .unwrap();
+        let index = MirrorReader { conn };
+        let mut gaps = CoverageGaps::default();
+        let mut seen = Vec::new();
+        index
+            .visit_messages("s", &mut gaps, |row| {
+                seen.push(row.id);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(seen, ["small", "ok"]);
+        assert_eq!((gaps.invalid, gaps.oversize), (1, 1));
+        assert!(index.session("s").is_err());
+        index
+            .conn
+            .execute(
+                "DELETE FROM session_message WHERE id IN ('invalid','large')",
+                [],
+            )
+            .unwrap();
+        assert_eq!(index.session("s").unwrap().rows.len(), 2);
     }
-    if let Err(error) = std::fs::remove_dir_all(dir) {
-        if error.kind() != std::io::ErrorKind::NotFound {
-            eprintln!("agent-memory: readback temp dir {}: {error}", dir.display());
-        }
+
+    #[test]
+    fn missing_source_and_staging_failure_leave_no_usable_generation() {
+        assert!(select_group_manifests(&[]).is_empty());
+        let temp = tempfile::tempdir().unwrap();
+        let rows = temp.path().join("archive-inventory/rows");
+        std::fs::create_dir_all(&rows).unwrap();
+        let db = rows.join("synthetic.building.17.1");
+        let output = rows.join("unrelated.sqlite");
+        let _sink = rusqlite::Connection::open(&output).unwrap();
+        let failed = || -> Result<(), String> {
+            let _guard = StagingGuard::create(&db)?;
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(MIRROR_SCHEMA).unwrap();
+            assert!(StagingGuard::create(&db).is_err());
+            Err("synthetic interruption".into())
+        };
+        assert!(failed().is_err());
+        assert!(output.exists());
+        assert!(!db.exists());
+        assert_eq!(std::fs::read_dir(&rows).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn private_session_has_no_persistent_filename_or_shared_rows() {
+        let db = private_session_connection().unwrap();
+        assert_eq!(
+            db.query_row("PRAGMA temp_store", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            db.query_row("PRAGMA database_list", [], |r| r.get::<_, String>(2))
+                .unwrap(),
+            ""
+        );
+        db.execute_batch("INSERT INTO session_v2(id,title) VALUES ('s','synthetic');")
+            .unwrap();
+        let second = private_session_connection().unwrap();
+        assert!(!MirrorReader { conn: second }.contains_session("s").unwrap());
+        assert!(MirrorReader { conn: db }.contains_session("s").unwrap());
     }
 }

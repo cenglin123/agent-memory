@@ -1989,6 +1989,62 @@ fn create_codex_threads(root: &Path) -> Connection {
     conn
 }
 
+#[cfg(windows)]
+#[test]
+fn codex_thread_windows_path_spellings_still_require_the_inventory_file() {
+    let env = support::TestEnv::new();
+    let (config, root, rollout) = single_codex(&env, "codex-thread-path");
+    let conn = create_codex_threads(&root);
+    let path = std::fs::canonicalize(&rollout).unwrap();
+    let verbatim = path.to_str().unwrap();
+    let regular = verbatim.strip_prefix(r"\\?\").unwrap();
+    let mut outcomes = Vec::new();
+    for candidate in [
+        regular.to_owned(),
+        verbatim.to_owned(),
+        regular.to_ascii_uppercase(),
+        format!("{regular}-missing"),
+        format!(
+            r"{}\..\{}",
+            rollout.parent().unwrap().display(),
+            rollout.file_name().unwrap().to_str().unwrap()
+        ),
+        format!(r"\\?\UNC\{regular}"),
+    ] {
+        conn.execute(
+            "INSERT OR REPLACE INTO threads (id, rollout_path, updated_at) VALUES (?1, ?2, ?3)",
+            rusqlite::params![CX_MAIN, candidate, 1_767_225_600i64],
+        )
+        .unwrap();
+        let response = recent(&config, json!({"session_id": CX_MAIN, "tail_turns": 1}));
+        outcomes.push(response.sessions.first().is_some_and(|session| {
+            session.session_id == CX_MAIN && session.tail[0].text == "synthetic codex fallback"
+        }));
+    }
+    assert_eq!(outcomes, [true, true, true, false, false, false]);
+    let other = env.root("retired-root").join(rollout.file_name().unwrap());
+    std::fs::copy(&rollout, &other).unwrap();
+    let query = |path: &Path| {
+        conn.execute(
+            "UPDATE threads SET rollout_path=?1",
+            [path.to_str().unwrap()],
+        )
+        .unwrap();
+        recent(&config, json!({"session_id": CX_MAIN, "tail_turns": 1}))
+    };
+    assert!(query(&other).sessions.is_empty());
+    std::fs::remove_file(&other).unwrap();
+    std::fs::hard_link(&rollout, &other).unwrap();
+    assert!(query(&path).sessions.is_empty());
+    std::fs::remove_file(&other).unwrap();
+    assert_eq!(query(&path).sessions.len(), 1);
+    let mut revoked = config.clone();
+    revoked.sources[0].enabled = false;
+    assert!(recent(&revoked, json!({"session_id": CX_MAIN}))
+        .sessions
+        .is_empty());
+}
+
 #[test]
 fn codex_without_a_state_db_reads_the_rollout() {
     let env = support::TestEnv::new();

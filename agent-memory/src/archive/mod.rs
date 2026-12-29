@@ -1080,6 +1080,71 @@ fn decide_unit(
 /// `providers/archive.rs`.
 pub const MAX_OBJECT_DECODE_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Reserve a private SQLite mirror generation, never an archive object.
+/// Callers must release the unpublished file on every exit path.
+pub(crate) fn reserve_mirror_staging(path: &Path) -> io::Result<()> {
+    if !path
+        .file_name()
+        .and_then(|v| v.to_str())
+        .is_some_and(|n| n.contains(".building."))
+        || !path
+            .parent()
+            .is_some_and(|p| p.ends_with("archive-inventory/rows"))
+    {
+        return Err(io::Error::other("invalid archive mirror staging target"));
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path).map(drop)
+}
+
+/// A private process-local buffer for fully verified large archive carriers.
+pub(crate) fn private_spool() -> std::io::Result<std::fs::File> {
+    use std::fs::OpenOptions;
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_DELETE_ON_CLOSE, with no sharing, even on process death.
+        options.share_mode(0).custom_flags(0x04000000);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(not(any(unix, windows)))]
+    return Err(std::io::Error::other("private temporary files unavailable"));
+    for _ in 0..32 {
+        let serial = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "am-archive-{}-{}-{serial}.tmp",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        match options.open(&path) {
+            Ok(file) => {
+                #[cfg(unix)]
+                std::fs::remove_file(&path)?;
+                return Ok(file);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other("archive temporary name collision"))
+}
+
 pub struct Archive {
     root: PathBuf,
     /// Committed-manifest snapshot (parsed at most once per change) plus the
@@ -3944,6 +4009,81 @@ impl<'a> ReadHandle<'a> {
             .manifests_verified_content()?
             .check_record(record_sha, rec, &self.domain)
             .map(|_| ())
+    }
+
+    /// Append one authenticated object to private staging. The caller must
+    /// discard the staging file on *any* error; no bytes are published until
+    /// length and digest (including the entire tail) have both been checked.
+    pub(crate) fn stage_verified(
+        &self,
+        sha: &str,
+        expected: u64,
+        limit: u64,
+        output: &mut dyn io::Write,
+    ) -> Result<(), ArchiveError> {
+        if !is_valid_sha256(sha) {
+            return Err(ArchiveError::NotFound("invalid object address".into()));
+        }
+        self.archive.object_accessible(sha, &self.domain)?;
+        if expected > limit {
+            return Err(ArchiveError::LimitExceeded(limit));
+        }
+        let encoding = self
+            .archive
+            .object_encoding(sha)
+            .ok_or_else(|| ArchiveError::NotFound(format!("object {sha}")))?;
+        let path = self.archive.object_path_for(sha, encoding);
+        let file = fs::File::open(&path).map_err(|e| AppError::io(&path, e))?;
+        if file.metadata().map_err(|e| AppError::io(&path, e))?.len() > limit {
+            return Err(ArchiveError::LimitExceeded(limit));
+        }
+        let mut storage_failure = false;
+        let mut copy = |reader: &mut dyn Read| -> io::Result<()> {
+            let mut hash = Sha256::new();
+            let mut buf = vec![0; OBJECT_CHUNK_BYTES];
+            let mut total = 0;
+            let mut input = reader.take(expected.saturating_add(1));
+            loop {
+                let n = input.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                total += n as u64;
+                if total > expected {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "decoded bytes exceed manifest length",
+                    ));
+                }
+                hash.update(&buf[..n]);
+                output
+                    .write_all(&buf[..n])
+                    .inspect_err(|_| storage_failure = true)?;
+            }
+            if total != expected || hex_lower(&hash.finalize()) != sha {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "decoded length or content hash mismatch",
+                ));
+            }
+            Ok(())
+        };
+        match encoding {
+            ObjectEncoding::Plain => copy(&mut io::BufReader::new(file)),
+            ObjectEncoding::Zstd => (|| {
+                // A tiny input frame must not request a multi-gigabyte window.
+                let mut decoder = zstd::stream::read::Decoder::new(file)?;
+                decoder.window_log_max(27)?;
+                copy(&mut decoder)
+            })(),
+        }
+        .map_err(|err| {
+            if storage_failure {
+                ArchiveError::Io(AppError::io(Path::new("private archive staging"), err))
+            } else {
+                ArchiveError::Integrity(format!("object {sha} streaming verification: {err}"))
+            }
+        })
     }
 
     /// Read a whole object by sha256 with access check + hash verification.

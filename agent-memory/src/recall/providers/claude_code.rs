@@ -414,81 +414,16 @@ fn assistant_units(content: Option<&Value>) -> ClaudeRecordOutcome {
 /// forward-slash relative paths. Subagent transcripts are included; callers
 /// decide whether to use them.
 pub fn transcript_files(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
-    if crate::recall::host_instr::has_link_on_path(root) {
-        return Err("linked claude code source".to_string());
-    }
-    let entries = std::fs::read_dir(root)
-        .map_err(|error| format!("claude code root cannot be enumerated: {error}"))?;
-    let mut projects: Vec<PathBuf> = Vec::new();
-    for entry in entries {
-        let entry =
-            entry.map_err(|error| format!("claude code root cannot be enumerated: {error}"))?;
-        let Ok(file_type) = entry.metadata() else {
-            continue;
-        };
-        if file_type.is_dir() && !crate::recall::port::reader::is_link_or_reparse(&file_type) {
-            projects.push(entry.path());
-        }
-    }
-    projects.sort();
-    let mut files: Vec<(String, PathBuf)> = Vec::new();
-    for project in projects {
-        let project_name = match project.file_name().and_then(|name| name.to_str()) {
-            Some(name) => name.to_string(),
-            None => continue,
-        };
-        let Ok(entries) = std::fs::read_dir(&project) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(file_type) = entry.metadata() else {
-                continue;
-            };
-            if crate::recall::port::reader::is_link_or_reparse(&file_type) {
-                continue;
-            }
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().to_string();
-            if file_type.is_file() {
-                if !is_transcript_name(&name) {
-                    continue;
-                }
-                files.push((format!("{project_name}/{name}"), path));
-                continue;
-            }
-            if !file_type.is_dir() {
-                continue;
-            }
-            // `<project>/<session>/subagents/*.jsonl`
-            let subagents = path.join("subagents");
-            if crate::recall::host_instr::has_link_on_path(&subagents) {
-                continue;
-            }
-            let Ok(sub_entries) = std::fs::read_dir(&subagents) else {
-                continue;
-            };
-            for sub in sub_entries.flatten() {
-                let Ok(sub_type) = sub.metadata() else {
-                    continue;
-                };
-                if crate::recall::port::reader::is_link_or_reparse(&sub_type) || !sub_type.is_file()
-                {
-                    continue;
-                }
-                let sub_name = sub.file_name().to_string_lossy().to_string();
-                if !is_transcript_name(&sub_name) {
-                    continue;
-                }
-                files.push((
-                    format!("{project_name}/{name}/subagents/{sub_name}"),
-                    sub.path(),
-                ));
-            }
-        }
-    }
-    files.retain(|(rel, _)| !rel.ends_with("//") && !rel.contains("//"));
-    files.sort();
-    Ok(files)
+    super::inventory::root_available(root)
+        .and_then(|()| {
+            super::inventory::projects(
+                root,
+                is_transcript_name,
+                crate::recall::fulltext::CLAUDE_WORKER_DIR,
+                is_transcript_name,
+            )
+        })
+        .map_err(|e| format!("claude code source cannot be enumerated: {e}"))
 }
 
 pub(crate) fn is_transcript_name(name: &str) -> bool {

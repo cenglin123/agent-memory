@@ -559,13 +559,15 @@ fn every_search_path_masks_the_returned_snippet_and_title() {
         .unwrap(),
     );
     let reference = serde_json::to_value(&typed.results[0].reference).unwrap();
-    let read = memory_read(
-        &loaded,
-        &ReadRequest::parse(&json!({
-            "ref": reference, "context_before": 0, "context_after": 0, "max_bytes": 8192
-        }))
-        .unwrap(),
-    );
+    let request = ReadRequest::parse(&json!({
+        "ref": reference, "context_before": 0, "context_after": 0, "max_bytes": 8192
+    }))
+    .unwrap();
+    // write_config replaced the file. Reject the superseded authorization,
+    // then check the raw read under the same current policy as search.
+    assert!(!memory_read(&loaded, &request).ok);
+    let read = memory_read(&load_config(&stale_config).unwrap(), &request);
+    assert!(read.ok);
     let text = read
         .segments
         .iter()

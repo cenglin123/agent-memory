@@ -775,6 +775,86 @@ fn every_hit_reads_back_and_tampering_fails_closed() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn incomplete_dsh_carriers_keep_reporting_until_repaired_or_removed() {
+    let env = support::TestEnv::new();
+    let root = env.root("dsh-gaps");
+    let cache = env.root("dsh-gaps-cache");
+    let path = |id| {
+        root.join(PROJECT)
+            .join(format!("session-{id}"))
+            .join("session.v4.jsonl.zstd")
+    };
+    let damaged = path(INTERACTIVE);
+    let other = path(WORKER);
+    let t = ts("2026-11-07T09:00:00Z");
+    let head = frame_of(&[
+        header(4, INTERACTIVE, json!({})),
+        event("user/message", 1, t, user_v4("dshgap first")),
+    ]);
+    let middle = frame_of(&[event("user/message", 2, t + 1, user_v4("dshgap middle"))]);
+    let tail = frame_of(&[event("user/message", 3, t + 2, user_v4("dshgap last"))]);
+    let clean = [head.as_slice(), &middle, &tail].concat();
+    let torn = &clean[..head.len() + middle.len() + tail.len() / 2];
+    let mut broken = clean.clone();
+    broken[head.len()] ^= 0xFF;
+    std::fs::create_dir_all(damaged.parent().unwrap()).unwrap();
+    std::fs::write(&damaged, &clean).unwrap();
+    write_log(&other, &[header(4, WORKER, json!({}))], 1);
+    let config = load(
+        &env,
+        "dsh-gaps",
+        config_value(vec![source("dsh", &root)], vec!["dsh"], Some(&cache)),
+    );
+    let check = |expected: Option<&str>, rows: u64| {
+        let reports = index_all(&config, None, false).unwrap();
+        let report = &reports[0];
+        let detail = report.detail.as_ref().expect("index detail");
+        for key in ["partial_tail", "corrupt_sessions"] {
+            if expected == Some(key) {
+                assert_eq!(detail[key], json!(1), "{report:?}");
+            } else {
+                assert!(detail.get(key).is_none(), "{report:?}");
+            }
+        }
+        assert_eq!(report.rows, rows, "{report:?}");
+        (report.added, report.removed)
+    };
+    check(None, 3);
+    std::fs::write(&damaged, torn).unwrap();
+    check(Some("partial_tail"), 2);
+    assert_eq!(check(Some("partial_tail"), 2), (0, 0));
+    write_log(
+        &other,
+        &[
+            header(4, WORKER, json!({})),
+            event("user/message", 1, t, user_v4("other carrier")),
+        ],
+        1,
+    );
+    assert_eq!(check(Some("partial_tail"), 3), (1, 0));
+    // Restore the exact pre-damage bytes. The old complete stamp cannot prove
+    // those rows are still present after the damaged projection replaced them.
+    std::fs::write(&damaged, &clean).unwrap();
+    check(None, 4);
+    check(None, 4);
+    std::fs::write(&damaged, &broken).unwrap();
+    check(Some("corrupt_sessions"), 3);
+    assert_eq!(check(Some("corrupt_sessions"), 3), (0, 0));
+    std::fs::remove_file(&other).unwrap();
+    check(Some("corrupt_sessions"), 2);
+    std::fs::write(&damaged, &clean).unwrap();
+    check(None, 3);
+
+    // A first-ever partial build has no previously complete stamp to delete.
+    std::fs::remove_file(&damaged).unwrap();
+    check(None, 0);
+    std::fs::write(&damaged, torn).unwrap();
+    check(Some("partial_tail"), 2);
+    std::fs::remove_file(&damaged).unwrap();
+    check(None, 0);
+}
+
+#[test]
 fn the_index_is_incremental_and_a_generation_switch_rebuilds_the_session() {
     let env = support::TestEnv::new();
     let root = env.root("dsh-index");

@@ -32,8 +32,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-/// Decompressed scan ceiling shared by Codex search and readback. A record that
-/// would end past this offset cannot be read back, so search never emits it.
+/// Legacy search and unanchored readback ceiling. Also bounds an individual
+/// record and adjacent context when following an indexed or tail locator.
 pub(crate) const CODEX_SCAN_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -314,7 +314,7 @@ pub(crate) fn codex_storage_dir(source: &SourceConfig, read_root: &Path) -> Opti
         Some(value) => remap_child(read_root, &source.root, value)?,
         None => read_root.join("sessions"),
     };
-    (!crate::recall::host_instr::has_link_on_path(&dir)).then_some(dir)
+    super::inventory::root_available(&dir).ok().map(|_| dir)
 }
 
 pub(crate) fn codex_db_path(source: &SourceConfig, read_root: &Path) -> Option<PathBuf> {
@@ -325,7 +325,21 @@ pub(crate) fn codex_db_path(source: &SourceConfig, read_root: &Path) -> Option<P
             default.is_file().then_some(default)
         }
     }
-    .filter(|path| !crate::recall::host_instr::has_link_on_path(path))
+    .filter(|path| {
+        // SQLite may open the WAL and shared-memory siblings with the DB.
+        // These optional labels never justify hydration of a cloud object.
+        if super::inventory::root_available(path).is_err() {
+            return false;
+        }
+        ["-wal", "-shm", "-journal"].iter().all(|suffix| {
+            let mut child = path.as_os_str().to_os_string();
+            child.push(suffix);
+            match super::inventory::root_available(Path::new(&child)) {
+                Ok(()) => true,
+                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+            }
+        })
+    })
 }
 
 fn remap_child(read_root: &Path, config_root: &str, value: &str) -> Option<PathBuf> {
@@ -339,7 +353,7 @@ fn remap_child(read_root: &Path, config_root: &str, value: &str) -> Option<PathB
 pub(crate) fn load_titles(read_root: &Path, source: &SourceConfig) -> HashMap<String, String> {
     let index = read_root.join("session_index.jsonl");
     let dbs: Vec<PathBuf> = codex_db_path(source, read_root).into_iter().collect();
-    if crate::recall::host_instr::has_link_on_path(&index) {
+    if super::inventory::root_available(&index).is_err() {
         return dbs
             .iter()
             .flat_map(|p| crate::providers::codex::load_thread_titles_from_db(p))
@@ -348,37 +362,48 @@ pub(crate) fn load_titles(read_root: &Path, source: &SourceConfig) -> HashMap<St
     load_thread_titles_from_paths(&index, &dbs)
 }
 
-/// Enumerate rollout files under `root`.
-///
-/// The top-level `read_dir` failure propagates so the caller can report an
-/// unavailable storage root with the OS reason. A failure below the top level
-/// is counted as `health.error()` (partial) and the remaining directories are
-/// still scanned; it is never reported as a healthy empty source.
+/// A best-effort lexical search can flag a partial directory. An index
+/// projection must fail the entire inventory before reconciling deletions.
+pub(crate) fn rollout_inventory(root: &Path) -> std::io::Result<Vec<PathBuf>> {
+    super::inventory::root_available(root)?;
+    let mut files = Vec::new();
+    collect_rollout_files(root, &mut files, None)?;
+    Ok(files)
+}
+
 fn collect_rollout_files(
     root: &Path,
     files: &mut Vec<PathBuf>,
-    health: &mut Health,
+    mut health: Option<&mut Health>,
 ) -> std::io::Result<()> {
-    let entries = std::fs::read_dir(root)?;
-    let mut paths: Vec<(PathBuf, bool)> = Vec::new();
-    for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(err) => return Err(err),
-        };
-        match entry.metadata() {
-            Ok(meta) if crate::recall::port::reader::is_link_or_reparse(&meta) => continue,
-            Ok(meta) => paths.push((entry.path(), meta.is_dir())),
-            Err(_) => {
-                health.error();
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let meta = match entry.metadata().and_then(|meta| {
+            super::inventory::local(&meta)?;
+            Ok(meta)
+        }) {
+            Ok(meta) => meta,
+            Err(err) => {
+                let Some(h) = health.as_deref_mut() else {
+                    return Err(err);
+                };
+                h.error();
+                continue;
             }
+        };
+        if !crate::recall::port::reader::is_link_or_reparse(&meta) {
+            paths.push((entry.path(), meta.is_dir()));
         }
     }
     paths.sort();
     for (path, is_dir) in paths {
         if is_dir {
-            if collect_rollout_files(&path, files, health).is_err() {
-                health.error();
+            if let Err(e) = collect_rollout_files(&path, files, health.as_deref_mut()) {
+                let Some(h) = health.as_deref_mut() else {
+                    return Err(e);
+                };
+                h.error();
             }
         } else if codex_rollout_file::is_rollout_file(&path) {
             files.push(path);
@@ -427,7 +452,7 @@ pub fn search_at(
 
     let mut health = Health::default();
     let mut files = Vec::new();
-    if let Err(err) = collect_rollout_files(&storage, &mut files, &mut health) {
+    if let Err(err) = collect_rollout_files(&storage, &mut files, Some(&mut health)) {
         return unavailable(
             source,
             "codex_storage_unreadable",

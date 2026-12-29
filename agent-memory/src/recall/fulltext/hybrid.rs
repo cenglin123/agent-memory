@@ -345,20 +345,22 @@ struct SemanticCandidate {
     similarity: f64,
 }
 
+type SemanticWindow = (
+    Vec<SemanticCandidate>,
+    u64,
+    bool,
+    BTreeMap<(String, String), Vec<f64>>,
+);
+
 /// Ranked conversation units, filtered before scoring.
 fn semantic_branch(
-    conn: &Connection,
+    opened: &super::OpenedIndex,
     cache: &VectorCache,
     query: &[f32],
     query_norm: f32,
     filters: &HybridFilters<'_>,
     scope: &SessionScope,
-) -> rusqlite::Result<(
-    Vec<SemanticCandidate>,
-    u64,
-    bool,
-    BTreeMap<(String, String), Vec<f64>>,
-)> {
+) -> rusqlite::Result<SemanticWindow> {
     if filters
         .kinds
         .map(|kinds| !list_contains(Some(kinds), UNIT_KIND_TEXT))
@@ -367,9 +369,43 @@ fn semantic_branch(
         // Nothing outside the text channel is embedded.
         return Ok((Vec::new(), 0, false, BTreeMap::new()));
     }
+    let conn = &opened.conn;
     let mut values: Vec<Box<dyn ToSql>> = Vec::new();
     let mut filter = filter_sql(&mut values, filters, "c.", false);
     scope.append_sql(&mut filter, &mut values, "c.");
+    // A user scope or a request filter must still run the restricted SQL
+    // before scoring. Never apply the allow-list after the branch window.
+    if matches!(scope, SessionScope::Unrestricted) && filter.is_empty() {
+        if let Some((best, stale, eligible)) =
+            super::vectors::top(opened, cache, query, query_norm, SEMANTIC_MAX_CANDIDATES)?
+        {
+            let mut head = Vec::with_capacity(best.len());
+            let mut fetch = conn.prepare(
+                "SELECT doc_key,text_sha256,session_id,message_id FROM conversation_units WHERE rowid=?1")?;
+            for (rowid, order, similarity) in best {
+                let (doc_key, text_sha256, session_id, message_id) =
+                    fetch.query_row([rowid], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                        ))
+                    })?;
+                if !cache.matches_unit(&doc_key, &text_sha256, order) {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+                head.push(SemanticCandidate {
+                    rowid,
+                    doc_key,
+                    session_id,
+                    message_id,
+                    similarity,
+                });
+            }
+            return Ok(turn_scores(head, stale, eligible));
+        }
+    }
     let sql = format!(
         "SELECT c.rowid, c.doc_key, c.text_sha256, c.session_id, c.message_id \
          FROM conversation_units c WHERE 1 = 1{filter}"
@@ -416,7 +452,10 @@ fn semantic_branch(
             .then_with(|| left.doc_key.cmp(&right.doc_key))
     });
     candidates.truncate(SEMANTIC_MAX_CANDIDATES);
+    Ok(turn_scores(candidates, stale, eligible))
+}
 
+fn turn_scores(candidates: Vec<SemanticCandidate>, stale: u64, eligible: bool) -> SemanticWindow {
     let mut turn_sims: BTreeMap<(String, String), Vec<f64>> = BTreeMap::new();
     for candidate in &candidates {
         turn_sims
@@ -427,7 +466,7 @@ fn semantic_branch(
             .or_default()
             .push(candidate.similarity);
     }
-    Ok((candidates, stale, eligible, turn_sims))
+    (candidates, stale, eligible, turn_sims)
 }
 
 fn lexical_accepts(distinct_terms: usize, query_terms: usize) -> bool {
@@ -546,7 +585,7 @@ pub(crate) fn search_with_coverage(
     let conn = &opened.conn;
     let meta = Some(opened.meta.clone());
 
-    let lexical_rows = match lexical_branch(&conn, &lexical.parts, filters, scope) {
+    let lexical_rows = match lexical_branch(conn, &lexical.parts, filters, scope) {
         Ok(rows) => rows,
         Err(error) => {
             return HybridSearch::Fallback(FallbackReason {
@@ -561,7 +600,7 @@ pub(crate) fn search_with_coverage(
         }
     };
     let lexical_count = lexical_rows.len();
-    let title = match title_branch(&conn, &lexical.parts, &terms, filters, scope) {
+    let title = match title_branch(conn, &lexical.parts, &terms, filters, scope) {
         Ok(channel) => channel,
         Err(error) => {
             return HybridSearch::Fallback(FallbackReason {
@@ -590,7 +629,13 @@ pub(crate) fn search_with_coverage(
             if let Some(cache_root) = cache_root {
                 let path = super::vectors_path(&cache_root, &source.source_id);
                 let stamp_path = super::vectors_stamp_path(&cache_root, &source.source_id);
-                match crate::mcp_runtime::load_vectors(&path, &stamp_path, plan) {
+                // A previous generation can still be on disk while a refresh
+                // is incomplete. Never advertise it as current coverage.
+                let available = match super::vectors::incomplete(&cache_root, &source.source_id) {
+                    Some(reason) => Err(reason),
+                    None => crate::mcp_runtime::load_vectors(&path, &stamp_path, plan),
+                };
+                match available {
                     Err(reason) => semantic_reason = Some(reason.to_string()),
                     Ok(cache) => match semantic_query.state() {
                         SemanticState::NotConfigured => {
@@ -600,7 +645,7 @@ pub(crate) fn search_with_coverage(
                             semantic_reason = Some(reason.clone())
                         }
                         SemanticState::Ready { vector, norm } => {
-                            match semantic_branch(&conn, &cache, vector, *norm, filters, scope) {
+                            match semantic_branch(opened, &cache, vector, *norm, filters, scope) {
                                 Ok((rows, stale, true, _)) if rows.is_empty() => {
                                     // An unusable cache must not gate out lexical candidates.
                                     stale_vectors = stale;
@@ -691,7 +736,7 @@ pub(crate) fn search_with_coverage(
         }
     }
     if !missing.is_empty() {
-        match Row::load_by_rowids(&conn, &missing) {
+        match Row::load_by_rowids(conn, &missing) {
             Ok(rows) => {
                 for row in rows {
                     let rowid = row.rowid;
@@ -751,13 +796,14 @@ pub(crate) fn search_with_coverage(
     let gated_out = before_gate.saturating_sub(candidates.len());
 
     let mut ordered: Vec<Candidate> = candidates.into_values().collect();
-    ordered.sort_by(|left, right| {
+    let by_fusion = |left: &Candidate, right: &Candidate| {
         right
             .score()
             .partial_cmp(&left.score())
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| source_tie_cmp(&left.row, &right.row))
-    });
+    };
+    ordered.sort_by(by_fusion);
 
     // One hit per session: the best fused candidate represents its session and
     // carries how many candidates that session contributed.
@@ -771,14 +817,31 @@ pub(crate) fn search_with_coverage(
         // would make every chunk but the best unreachable.
         kept = ordered;
     } else {
-        let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut positions: BTreeMap<String, usize> = BTreeMap::new();
+        let needle = fold_ascii(query.trim());
         for candidate in ordered {
             let session_id = candidate.row.session_id.clone();
             *session_counts.entry(session_id.clone()).or_insert(0) += 1;
-            if seen.insert(session_id) {
+            if let Some(&pos) = positions.get(&session_id) {
+                // A literal receipt tied with a semantic-only turn would be
+                // inaccessible after folding. Resolve only that session tie;
+                // keep fusion scores, thresholds and cross-session ordering.
+                let current = &kept[pos];
+                if current.lexical_rank.is_none()
+                    && candidate.lexical_rank.is_some()
+                    && !candidate.from_title
+                    && candidate.score() == current.score()
+                    && !needle.is_empty()
+                    && fold_ascii(candidate.row.unit_text()).contains(&needle)
+                {
+                    kept[pos] = candidate;
+                }
+            } else {
+                positions.insert(session_id, kept.len());
                 kept.push(candidate);
             }
         }
+        kept.sort_by(by_fusion);
     }
     let session_total = kept.len();
     // Pagination is applied once, in the final cross-source merge. A source

@@ -92,6 +92,222 @@ fn exit_status(response: &SearchResponse) -> String {
 }
 
 #[test]
+fn codex_index_and_tail_refs_cross_legacy_limit_in_plain_and_compressed_rollouts() {
+    use agent_memory::recall::read::{memory_read, ReadRequest};
+    use agent_memory::recall::recent::{memory_recent, RecentRequest};
+    use std::io::Write;
+
+    let env = support::TestEnv::new();
+    let root = env.root("large-codex");
+    let rel = rollout_rel(SESSION, 6);
+    let mut file =
+        std::io::BufWriter::new(std::fs::File::create(write_plain(&root, &rel, "")).unwrap());
+    let first = rollout_text(SESSION, "BeforeCeiling");
+    let last = rollout_text(SESSION, "AfterCeiling");
+    let (meta, before) = first.split_once('\n').unwrap();
+    writeln!(file, "{meta}").unwrap();
+    let mut bytes = 64 * 1024 * 1024 - meta.len() - 1 - before.len();
+    let block = "x".repeat(512 * 1024);
+    while bytes > block.len() + 32 {
+        writeln!(file, r#"{{"pad":"{block}"}}"#).unwrap();
+        bytes -= block.len() + 11;
+    }
+    writeln!(file, r#"{{"pad":"{}"}}"#, &block[..bytes - 11]).unwrap();
+    file.write_all(before.as_bytes()).unwrap();
+    file.write_all(last.split_once('\n').unwrap().1.as_bytes())
+        .unwrap();
+    drop(file);
+    let cfg = config(
+        &env,
+        vec![source("cx", &root)],
+        vec!["cx"],
+        &env.root("cache"),
+    );
+    let loaded = load_config(&cfg).unwrap();
+    index_all(&loaded, None, false).unwrap();
+    let check = |reference: Value, expected: &str| {
+        let request =
+            ReadRequest::parse(&json!({"ref":reference,"context_before":0,"context_after":0}))
+                .unwrap();
+        let result = memory_read(&loaded, &request);
+        assert_eq!(result.text.as_deref(), Some(expected), "{result:?}");
+    };
+    let hit = |key| {
+        let result = search(
+            &cfg,
+            json!({"query":key,"mode":"exact","sources":["cx"],"limit":1}),
+        );
+        assert_eq!(result.results.len(), 1);
+        json!(result.results[0].reference)
+    };
+    check(hit("BeforeCeiling"), "BeforeCeiling");
+    let indexed = hit("AfterCeiling");
+    check(indexed.clone(), "AfterCeiling");
+    let reject = |reference: Value| {
+        let req = ReadRequest::parse(&json!({"ref":reference})).unwrap();
+        let denied = memory_read(&loaded, &req);
+        assert!(
+            !denied.ok && denied.segments.is_empty() && denied.text.is_none(),
+            "{denied:?}"
+        );
+    };
+    let mut altered = indexed.clone();
+    altered["fingerprint"]["range_sha256"] = json!("00".repeat(32));
+    reject(altered);
+    let mut altered = indexed.clone();
+    altered["fingerprint"]["row_sha256"] = json!("00".repeat(32));
+    reject(altered);
+    let mut missing = indexed.clone();
+    missing["fingerprint"]
+        .as_object_mut()
+        .unwrap()
+        .remove("row_sha256");
+    reject(missing);
+    let mut mismatch = indexed.clone();
+    mismatch["locator"]["session_id"] = json!(SECOND_SESSION);
+    reject(mismatch);
+    let mut disabled = loaded.clone();
+    disabled.sources[0].enabled = false;
+    let req = ReadRequest::parse(&json!({"ref":indexed})).unwrap();
+    assert!(!memory_read(&disabled, &req).ok);
+    let context = ReadRequest::parse(&json!({"ref":indexed,"context_before":1})).unwrap();
+    let result = memory_read(&loaded, &context);
+    assert_eq!(
+        result
+            .segments
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect::<Vec<_>>(),
+        ["BeforeCeiling", "AfterCeiling"]
+    );
+    let recent = memory_recent(
+        &loaded,
+        &RecentRequest::parse(&json!({"session_id":SESSION, "tail_turns":1})).unwrap(),
+    );
+    check(json!(recent.sessions[0].tail[0].reference), "AfterCeiling");
+    let scan = search(
+        &cfg,
+        json!({"query":"AfterCeiling", "mode":"legacy", "sources":["cx"]}),
+    );
+    assert!(scan.results.is_empty());
+    let plain = root.join(&rel);
+    let link = env.root("outside").join("alternate.jsonl");
+    std::fs::hard_link(&plain, &link).unwrap();
+    reject(indexed.clone());
+    std::fs::remove_file(&link).unwrap();
+    let mut archive = std::fs::File::create(root.join(format!("{rel}.zst"))).unwrap();
+    zstd::stream::copy_encode(std::fs::File::open(&plain).unwrap(), &mut archive, 1).unwrap();
+    drop(archive);
+    std::fs::remove_file(plain).unwrap();
+    check(indexed.clone(), "AfterCeiling");
+
+    // An unrelated oversize event before the locator consumes one line
+    // without becoming context. An oversize target itself remains unreadable.
+    let mut archive = std::fs::File::create(root.join(format!("{rel}.zst"))).unwrap();
+    let mut writer = zstd::stream::write::Encoder::new(&mut archive, 1).unwrap();
+    writeln!(writer, "{meta}").unwrap();
+    for _ in 0..129 {
+        writer.write_all(block.as_bytes()).unwrap();
+    }
+    writeln!(writer).unwrap();
+    writer
+        .write_all(last.split_once('\n').unwrap().1.as_bytes())
+        .unwrap();
+    writer.finish().unwrap();
+    drop(archive);
+    let mut too_long = indexed.clone();
+    too_long["locator"]["record_index"] = json!(1);
+    reject(too_long);
+    let mut after = indexed;
+    after["locator"]["record_index"] = json!(2);
+    check(after, "AfterCeiling");
+}
+
+#[test]
+fn oversize_prefix_preserves_session_validation_and_reports_incomplete_context() {
+    use agent_memory::recall::contract::codes;
+    use agent_memory::recall::read::{memory_read, ReadRequest};
+    use std::io::Write;
+
+    let env = support::TestEnv::new();
+    let root = env.root("codex-oversize-context");
+    let rel = rollout_rel(SESSION, 6);
+    let rollout = rollout_text(SESSION, "AnchoredUserNeedle");
+    let (meta, target) = rollout.split_once('\n').unwrap();
+    let oversized = |writer: &mut dyn Write| {
+        let template = support::codex_assistant("BodyPlaceholder");
+        let (start, end) = template.split_once("BodyPlaceholder").unwrap();
+        writer.write_all(start.as_bytes()).unwrap();
+        let block = vec![b'x'; 1024 * 1024];
+        for _ in 0..65 {
+            writer.write_all(&block).unwrap();
+        }
+        writeln!(writer, "{end}").unwrap();
+    };
+    let path = write_plain(&root, &format!("{rel}.zst"), "");
+    let write = |header, nearby| {
+        let mut encoder =
+            zstd::stream::write::Encoder::new(std::fs::File::create(&path).unwrap(), 1).unwrap();
+        if header {
+            writeln!(encoder, "{meta}").unwrap();
+            writeln!(encoder, "{}", support::codex_user("OlderTurn")).unwrap();
+        }
+        oversized(&mut encoder);
+        if nearby {
+            writeln!(encoder, "{}", support::codex_user("NearestTurn")).unwrap();
+        }
+        encoder.write_all(target.as_bytes()).unwrap();
+        oversized(&mut encoder);
+        encoder.finish().unwrap();
+    };
+    write(true, false);
+    let cfg = config(
+        &env,
+        vec![source("cx", &root)],
+        vec!["cx"],
+        &env.root("cache"),
+    );
+    let loaded = load_config(&cfg).unwrap();
+    index_all(&loaded, None, false).unwrap();
+    let hits = search(
+        &cfg,
+        json!({"query":"AnchoredUserNeedle", "mode":"exact", "sources":["cx"]}),
+    );
+    assert_eq!(hits.results.len(), 1);
+    let mut hit = json!(hits.results[0].reference);
+    let read = |reference: &Value, before: usize, after: usize| {
+        let req = ReadRequest::parse(
+            &json!({"ref":reference,"context_before":before,"context_after":after}),
+        )
+        .unwrap();
+        memory_read(&loaded, &req)
+    };
+    for (before, after, cut) in [(1, 0, true), (0, 1, true), (0, 0, false)] {
+        let result = read(&hit, before, after);
+        assert_eq!(
+            result.text.as_deref(),
+            Some("AnchoredUserNeedle"),
+            "{result:?}"
+        );
+        assert_eq!(result.truncated, cut, "before={before}, after={after}");
+    }
+    write(true, true);
+    hit["locator"]["record_index"] = json!(4);
+    let complete = read(&hit, 1, 0);
+    assert!(complete.ok && !complete.truncated);
+    assert_eq!(complete.segments[0].text, "NearestTurn");
+    write(false, false);
+    hit["locator"]["record_index"] = json!(1);
+    assert!(read(&hit, 0, 0).ok);
+    hit["locator"]["session_id"] = json!(SECOND_SESSION);
+    for before in [0, 1] {
+        let denied = read(&hit, before, 0);
+        assert_eq!(denied.code, Some(codes::REF_STALE));
+        assert!(denied.segments.is_empty() && denied.text.is_none());
+    }
+}
+
+#[test]
 fn compressing_a_rollout_keeps_the_same_rows_and_hit_ids() {
     let env = support::TestEnv::new();
     let cache = env.root("cache");

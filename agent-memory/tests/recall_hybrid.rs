@@ -2184,3 +2184,39 @@ fn stale_session_title_only_hit_keeps_the_index_channel() {
     assert!(detail_of(&after, "oc")["coverage"]["stale_since"].is_string());
     assert_eq!(after["results"], before["results"]);
 }
+
+/// In one session an exact identifier may be the only path to a receipt.
+/// Equal RRF must not hide it behind a newer semantic-only passage.
+#[test]
+fn session_tie_preserves_a_literal_receipt() {
+    let env = support::TestEnv::new();
+    let oc = opencode(&env, "oc");
+    let cache = env.root("cache");
+    let config = env.write_json(
+        "same-session.json",
+        &v2_config(
+            vec![source("oc", "opencode", &oc.root)],
+            vec!["oc"],
+            Some(&cache),
+            Some(embedding(4096, "fake-hash-v1")),
+        ),
+    );
+    let now = 1_900_000_000_000i64;
+    let term = "fusiontiebreakfixture";
+    add_session(&oc.db, "s", "fusiontiebreakfixtur", None, now, now + 50);
+    add_tool_output(&oc.db, "older", "s", 1, now, &format!("receipt {term}"));
+    add_text(&oc.db, "newer", "s", 2, now + 30, "user", "quiet body");
+    index_all(&load_config(&config).unwrap(), None, false).unwrap();
+    let response = search_request(
+        &config,
+        json!({"query":term,"mode":"hybrid","sources":["oc"]}),
+    );
+    let detail = &detail_of(&response, "oc")["hybrid"];
+    assert_eq!(detail["lexical_candidates"], json!(1), "{detail}");
+    assert_eq!(detail["semantic_candidates"], json!(1), "{detail}");
+    assert_eq!(response["results"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        response["results"][0]["snippet"],
+        json!(format!("receipt {term}"))
+    );
+}

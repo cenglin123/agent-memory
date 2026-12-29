@@ -11,13 +11,19 @@
 
 use std::path::{Path, PathBuf};
 
+/// Resolve a particular existing object. Reads and runtime integrity checks
+/// cannot use the deleted-carrier fallback or lossy/non-verbatim conversion.
+pub(crate) fn existing_object(path: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path)
+}
+
 /// Canonical spelling of `path` as forward-slash text, with the Windows `\\?\`
 /// verbatim prefix removed. Returns `None` only when no ancestor exists.
 pub(crate) fn canonical_spelling(path: &Path) -> Option<String> {
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     let mut current: PathBuf = path.to_path_buf();
     loop {
-        if let Ok(canonical) = std::fs::canonicalize(&current) {
+        if let Ok(canonical) = existing_object(&current) {
             let mut resolved = canonical;
             for name in tail.iter().rev() {
                 resolved.push(name);

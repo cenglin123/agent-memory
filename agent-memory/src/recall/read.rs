@@ -346,6 +346,31 @@ pub fn memory_read_with(
     request: &ReadRequest,
     options: &ReadOptions,
 ) -> ReadResponse {
+    let changed = || {
+        ReadResponse::failure(
+            &RecallError::new(
+                codes::REF_SOURCE_MISMATCH,
+                "source configuration changed or is unavailable, reload before reading",
+            ),
+            Vec::new(),
+        )
+    };
+    if !config.still_current() {
+        return changed();
+    }
+    let result = read_config_snapshot(config, request, options);
+    if config.still_current() {
+        result
+    } else {
+        changed()
+    }
+}
+
+fn read_config_snapshot(
+    config: &RecallConfig,
+    request: &ReadRequest,
+    options: &ReadOptions,
+) -> ReadResponse {
     let reference = &request.reference;
     let Some(source) = config.source(&reference.source_id) else {
         return ReadResponse::failure(
@@ -490,6 +515,18 @@ pub fn memory_read_with(
         return read_hermes_live(source, request);
     }
 
+    if options.strict_snapshot
+        && source.kind == SourceKind::Kb
+        && crate::recall::providers::kb::refuse_strict_snapshot()
+    {
+        return ReadResponse::failure(
+            &RecallError::new(
+                codes::DB_UNAVAILABLE,
+                "strict_snapshot_unsupported_for_managed_kb: the knowledge base cannot be copied",
+            ),
+            Vec::new(),
+        );
+    }
     if options.strict_snapshot && source.kind == SourceKind::Codex {
         // Copying a Codex home would clone `auth.json` / logs and can exceed the
         // snapshot ceilings; live rollout files are also append-only. Refuse
@@ -625,7 +662,40 @@ pub fn memory_read_with(
         None
     };
     let outcome = match source.kind {
-        SourceKind::Kb | SourceKind::Device => read_text(request, &read_root),
+        SourceKind::Kb => crate::recall::providers::kb::authorized_note(
+            source,
+            &config.interpreter.kb,
+            reference,
+            &read_root,
+        )
+        .and_then(|verified| match verified {
+            None => read_text(request, &read_root),
+            Some(bytes) => {
+                let len = bytes.len() as u64;
+                let range = reference.text_range;
+                if range.byte_start > range.byte_end || range.byte_end > len {
+                    return Err(RecallError::new(
+                        codes::REF_OUT_OF_RANGE,
+                        "KB range outside verified file",
+                    ));
+                }
+                let (segment, truncated) = read_span_segment(
+                    &mut std::io::Cursor::new(bytes),
+                    range.byte_start,
+                    range.byte_end,
+                    range.line_start,
+                    len,
+                    request,
+                    reference,
+                )?;
+                Ok(ReadOutcome {
+                    segments: vec![segment],
+                    warnings: vec![],
+                    truncated,
+                })
+            }
+        }),
+        SourceKind::Device => read_text(request, &read_root),
         SourceKind::Docs => read_docs(source, request, &read_root),
         SourceKind::Memfiles => read_memfiles(source, request, &read_root),
         SourceKind::HostInstr => read_host_instr(source, request),
@@ -665,6 +735,11 @@ pub fn memory_read_with(
                 }
             }
             ReadResponse::success(outcome, side_effects)
+        }
+        Err(error) if matches!(source.kind, SourceKind::Codex | SourceKind::Kb) => {
+            let mut response = ReadResponse::failure(&error, side_effects);
+            response.detail = error.detail;
+            response
         }
         Err(error) => ReadResponse::failure(&error, side_effects),
     }
@@ -706,7 +781,7 @@ fn record_touch(
 /// scan for docs chunks).
 #[allow(clippy::too_many_arguments)]
 fn read_span_segment(
-    file: &mut File,
+    file: &mut (impl Read + Seek),
     start: u64,
     end: u64,
     line_start: u64,
@@ -858,6 +933,14 @@ fn read_text(request: &ReadRequest, read_root: &Path) -> Result<ReadOutcome, Rec
     }
     let (path, _canonical_root, mut file, file_len) =
         open_text_at_root(read_root, &reference.rel_path)?;
+    if reference.source_kind == "kb"
+        && !crate::recall::providers::kb::single_note_handle(read_root, &file)
+    {
+        return Err(RecallError::new(
+            codes::REF_LOCATOR_MISSING,
+            "KB file identity could not be verified",
+        ));
+    }
     let range = reference.text_range;
     if range.byte_start > range.byte_end || range.byte_end > file_len {
         return Err(RecallError::new(
@@ -1404,26 +1487,65 @@ fn read_codex(
 
     let path = resolve_codex_carrier(read_root, &reference.rel_path)?;
     ensure_codex_storage(source, read_root, &path)?;
-    let reader = crate::codex_rollout_file::open_reader(&path).map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            RecallError::new(codes::REF_LOCATOR_MISSING, "carrier does not exist")
-        } else {
-            RecallError::new(
-                codes::REF_READ_FAILED,
-                format!("carrier cannot be read: {err}"),
-            )
-        }
+    let rel = rel_under_root(read_root, &path).ok_or_else(|| {
+        RecallError::new(codes::REF_LOCATOR_MISSING, "invalid codex carrier location")
+    })?;
+    let (_, _, file, _) = open_text_at_root(read_root, &rel)?;
+    if !file.metadata().is_ok_and(|meta| meta.is_file())
+        || !crate::session_export::is_single_link_file(&file)
+    {
+        return Err(RecallError::new(
+            codes::REF_LOCATOR_MISSING,
+            "codex carrier must be a single-link regular file",
+        ));
+    }
+    let reader = crate::codex_rollout_file::reader_from_file(&path, file).map_err(|err| {
+        RecallError::new(
+            codes::REF_READ_FAILED,
+            format!("carrier cannot be read: {err}"),
+        )
     })?;
 
+    // A live FTS/tail hit identifies a particular row. Its position in the
+    // decompressed carrier is not a record-size limit. Bound expansion even
+    // for a forged index or a compressed stream with no matching record.
     scan_codex_stream(reader, request)
+}
+
+fn codex_ref_scan_limit(reference: &HitRef) -> u64 {
+    let digest = |hash: &str| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit());
+    if reference
+        .fingerprint
+        .row_sha256
+        .as_deref()
+        .is_some_and(digest)
+        && digest(&reference.fingerprint.range_sha256)
+        && reference.text_range.byte_start == 0
+        && (1..=CODEX_SCAN_LIMIT_BYTES).contains(&reference.text_range.byte_end)
+    {
+        4 * 1024 * 1024 * 1024u64
+    } else {
+        CODEX_SCAN_LIMIT_BYTES
+    }
 }
 
 /// The [`read_codex`] record scan over any decompressed rollout stream (a live
 /// carrier, or stage-2 S5 archive evidence rebuilt into memory).
 pub(crate) fn scan_codex_stream(
-    mut reader: impl std::io::BufRead,
+    reader: impl std::io::BufRead,
     request: &ReadRequest,
 ) -> Result<ReadOutcome, RecallError> {
+    scan_codex_stream_limited(reader, request, codex_ref_scan_limit(&request.reference))
+}
+
+fn scan_codex_stream_limited(
+    reader: impl std::io::BufRead,
+    request: &ReadRequest,
+    scan_limit: u64,
+) -> Result<ReadOutcome, RecallError> {
+    use std::io::BufRead;
+    let mut reader = reader.take(scan_limit + 1);
+    let anchored = scan_limit > CODEX_SCAN_LIMIT_BYTES;
     let reference = &request.reference;
     let locator = &reference.locator;
     let session_id = locator.session_id.as_deref().unwrap_or("");
@@ -1455,21 +1577,44 @@ pub(crate) fn scan_codex_stream(
 
     let mut index: u64 = 0;
     let mut scan_bytes: u64 = 0;
+    let mut context_bytes = 0;
+    let mut preceding_bytes = 0;
+    let mut context_cut = false;
     let mut buffer: Vec<u8> = Vec::new();
+    let read_failed = |err| RecallError::new(codes::REF_READ_FAILED, format!("read failed: {err}"));
+    let limit_error = |scope, limit| {
+        RecallError::new(codes::REF_READ_FAILED, "codex readback limit exceeded").with_detail(
+            serde_json::json!({
+                "reason": "read_limit", "scope": scope, "limit_bytes": limit
+            }),
+        )
+    };
     loop {
         if target.is_some() && following.len() >= request.context_after {
             break;
+        }
+        // A JSONL locator counts physical lines, including ignored, malformed
+        // and oversize events. Skip the prefix without retaining or parsing it.
+        if index > 0 && index < record_index && request.context_before == 0 && anchored {
+            let skipped = reader.skip_until(b'\n').map_err(read_failed)?;
+            scan_bytes += skipped as u64;
+            if scan_bytes > scan_limit {
+                return Err(limit_error("decompressed_prefix", scan_limit));
+            }
+            if skipped == 0 {
+                break;
+            }
+            index += 1;
+            continue;
         }
         buffer.clear();
         let line = read_line_bounded(
             &mut reader,
             &mut buffer,
-            CODEX_SCAN_LIMIT_BYTES,
-            // Before the record we must continue scanning; after it, a too-long
-            // line simply ends the context window.
-            target.is_none(),
+            CODEX_SCAN_LIMIT_BYTES - context_bytes,
+            index < record_index && anchored,
         )
-        .map_err(|err| RecallError::new(codes::REF_READ_FAILED, format!("read failed: {err}")))?;
+        .map_err(read_failed)?;
         let (consumed, terminated, too_long) = match line {
             BoundedLine::Eof => break,
             BoundedLine::Line {
@@ -1479,27 +1624,64 @@ pub(crate) fn scan_codex_stream(
             } => (consumed, terminated, too_long),
         };
         scan_bytes += consumed;
-        if target.is_none() && too_long {
-            return Err(RecallError::new(
-                codes::REF_READ_FAILED,
-                "codex readback hit a record above the decompressed scan limit",
-            ));
-        }
-        if too_long {
-            break;
-        }
-        if target.is_none() && scan_bytes > CODEX_SCAN_LIMIT_BYTES {
-            return Err(RecallError::new(
-                codes::REF_READ_FAILED,
-                "codex readback exceeded the decompressed scan limit before the record",
-            ));
+        if target.is_some() {
+            context_bytes += consumed;
+            if too_long || context_bytes > CODEX_SCAN_LIMIT_BYTES || scan_bytes > scan_limit {
+                context_cut = true;
+                break;
+            }
+        } else if scan_bytes > scan_limit {
+            return Err(limit_error("decompressed_prefix", scan_limit));
         }
         while matches!(buffer.last(), Some(b'\n') | Some(b'\r')) {
             buffer.pop();
         }
 
+        if anchored && index == 0 && record_index > 0 {
+            // Check identity before skipping *any* first record. A partial
+            // oversized marker cannot supply an ID; use the filename fallback.
+            let marker = if too_long {
+                None
+            } else {
+                serde_json::from_slice::<Value>(&buffer)
+                    .ok()
+                    .as_ref()
+                    .and_then(crate::recall::fulltext::build::codex_marker_from_value)
+            };
+            let actual = marker
+                .and_then(|m| m.session_id)
+                .or_else(|| {
+                    crate::providers::codex::infer_session_id_from_filename(Path::new(
+                        &reference.rel_path,
+                    ))
+                })
+                .unwrap_or_else(|| reference.rel_path.clone());
+            if actual != session_id {
+                return Err(RecallError::new(
+                    codes::REF_STALE,
+                    "codex session locator does not match the carrier",
+                ));
+            }
+        }
+        if too_long && index < record_index && anchored {
+            if !terminated {
+                return Err(limit_error("decompressed_prefix", scan_limit));
+            }
+            // Never substitute an older turn for a skipped, possibly visible
+            // one. Later complete turns can still fill the requested window.
+            preceding.clear();
+            preceding_bytes = 0;
+            context_cut = request.context_before > 0;
+            index += 1;
+            continue;
+        }
+        if too_long {
+            return Err(limit_error("record", CODEX_SCAN_LIMIT_BYTES));
+        }
+
         if target.is_none() {
             if index == record_index {
+                context_cut &= preceding.len() < request.context_before;
                 let value: Value = serde_json::from_slice(&buffer).map_err(|_| {
                     RecallError::new(
                         codes::REF_READ_FAILED,
@@ -1530,6 +1712,17 @@ pub(crate) fn scan_codex_stream(
                     &reference.fingerprint.range_sha256,
                 )?;
                 target_row_sha256 = Some(sha256_hex(&buffer));
+                if scan_bytes > CODEX_SCAN_LIMIT_BYTES
+                    && (!terminated
+                        || reference.fingerprint.row_sha256 != target_row_sha256
+                        || reference.text_range.byte_end != record.text.len() as u64
+                        || locator.message_id != record.message_id)
+                {
+                    return Err(RecallError::new(
+                        codes::REF_STALE,
+                        "long codex readback requires the complete matching record and projection",
+                    ));
+                }
                 target = Some((
                     Locator::codex(
                         session_id,
@@ -1544,8 +1737,20 @@ pub(crate) fn scan_codex_stream(
                     if let RecordOutcome::Text(record) = project_record(&value) {
                         if !record.text.trim().is_empty() {
                             if preceding.len() == request.context_before {
-                                preceding.pop_front();
+                                if let Some((_, removed)) = preceding.pop_front() {
+                                    preceding_bytes -= removed.len();
+                                }
                             }
+                            while preceding_bytes + record.text.len()
+                                > CODEX_SCAN_LIMIT_BYTES as usize
+                            {
+                                let Some((_, removed)) = preceding.pop_front() else {
+                                    break;
+                                };
+                                context_cut = true;
+                                preceding_bytes -= removed.len();
+                            }
+                            preceding_bytes += record.text.len();
                             preceding.push_back((
                                 Locator::codex(
                                     session_id,
@@ -1615,7 +1820,7 @@ pub(crate) fn scan_codex_stream(
     Ok(ReadOutcome {
         segments,
         warnings,
-        truncated,
+        truncated: truncated || context_cut,
     })
 }
 
@@ -3521,7 +3726,7 @@ fn read_archive(
     let start = index.saturating_sub(request.context_before);
     let end = (index + 1 + request.context_after).min(source_units.len());
 
-    let mut cache: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut cache = ReadbackCache::new();
     let target_text = unit_text(&archive, effective_domain, unit, &mut cache)?;
     let range = reference.text_range;
     // Byte-wise validation first: `text_range` must be a non-empty, in-bounds,
@@ -3704,7 +3909,7 @@ fn turn_visible_text(
     domain: &str,
     explicit: bool,
     unit: &Unit,
-    cache: &mut BTreeMap<String, Vec<u8>>,
+    cache: &mut ReadbackCache,
 ) -> Option<String> {
     if !matches!(
         classify_access(&unit.record.access, domain, explicit),
@@ -3804,7 +4009,7 @@ fn assemble_turn(
     explicit: bool,
 ) -> Result<ReadOutcome, RecallError> {
     let target = source_units[index];
-    let mut cache: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut cache = ReadbackCache::new();
     let target_text = unit_text(archive, effective_domain, target, &mut cache)?;
     // Turn assembly replaces the referenced span with the whole record, but the
     // ref it was called with is still verified: a stale or forged range is
@@ -3999,6 +4204,22 @@ fn assemble_turn(
 /// decoded memory.
 const READBACK_OBJECT_CACHE_BUDGET: usize = 128 * 1024 * 1024;
 
+struct ReadbackCache {
+    memory: BTreeMap<String, Vec<u8>>,
+    staged: Option<(String, archive_provider::Spool)>,
+    remaining: u64,
+}
+
+impl ReadbackCache {
+    fn new() -> Self {
+        Self {
+            memory: BTreeMap::new(),
+            staged: None,
+            remaining: archive_provider::MAX_STAGED_BYTES,
+        }
+    }
+}
+
 fn load_object<'a>(
     archive: &crate::archive::Archive,
     domain: &str,
@@ -4038,7 +4259,7 @@ fn unit_text(
     archive: &crate::archive::Archive,
     domain: &str,
     unit: &Unit,
-    cache: &mut BTreeMap<String, Vec<u8>>,
+    cache: &mut ReadbackCache,
 ) -> Result<String, RecallError> {
     // Check the selected span even if a previous neighbour warmed the object cache.
     let access = crate::archive::AccessUnit {
@@ -4063,17 +4284,45 @@ fn unit_text(
         .map_err(|_| RecallError::new(codes::REF_READ_FAILED, "record offset overflows"))?;
     let len = usize::try_from(unit.record.len)
         .map_err(|_| RecallError::new(codes::REF_READ_FAILED, "record len overflows"))?;
-    let object = load_object(archive, domain, &unit.record.object, cache)?;
-    let end = start
-        .checked_add(len)
-        .ok_or_else(|| RecallError::new(codes::REF_READ_FAILED, "record span overflows"))?;
-    if end > object.len() {
-        return Err(RecallError::new(
-            codes::REF_LOCATOR_MISSING,
-            "record span exceeds its object",
-        ));
-    }
-    let slice = &object[start..end];
+    let span;
+    let slice = if let Some(len) = unit
+        .carrier_size
+        .filter(|len| *len > crate::archive::MAX_OBJECT_DECODE_BYTES)
+    {
+        if !cache
+            .staged
+            .as_ref()
+            .is_some_and(|(name, _)| name == &unit.record.object)
+        {
+            cache.staged = None;
+            cache.memory.clear();
+            let staged = archive_provider::Spool::stage(
+                archive,
+                domain,
+                &unit.record.object,
+                len,
+                &mut cache.remaining,
+            )
+            .map_err(map_archive_error)?;
+            cache.staged = Some((unit.record.object.clone(), staged));
+        }
+        span = cache
+            .staged
+            .as_ref()
+            .expect("staged above")
+            .1
+            .span(&unit.record)
+            .map_err(map_archive_error)?;
+        &span[..]
+    } else {
+        let object = load_object(archive, domain, &unit.record.object, &mut cache.memory)?;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| RecallError::new(codes::REF_READ_FAILED, "record span overflows"))?;
+        object.get(start..end).ok_or_else(|| {
+            RecallError::new(codes::REF_LOCATOR_MISSING, "record span exceeds its object")
+        })?
+    };
     if sha256_hex(slice) != unit.record.sha256 {
         return Err(RecallError::new(
             codes::REF_READ_FAILED,
@@ -5027,7 +5276,7 @@ fn open_text_at_root(
     Ok((resolved, canonical_root, file, file_len))
 }
 
-fn read_range(file: &mut File, start: u64, end: u64) -> std::io::Result<Vec<u8>> {
+fn read_range(file: &mut (impl Read + Seek), start: u64, end: u64) -> std::io::Result<Vec<u8>> {
     let len = end.saturating_sub(start);
     if len > MAX_REF_BYTES {
         return Err(std::io::Error::new(
@@ -5043,7 +5292,11 @@ fn read_range(file: &mut File, start: u64, end: u64) -> std::io::Result<Vec<u8>>
 
 /// Consume `newlines` newlines scanning backwards from `position`; returns the
 /// byte offset just after the last consumed newline, or 0.
-fn find_line_start(file: &mut File, position: u64, newlines: usize) -> std::io::Result<u64> {
+fn find_line_start(
+    file: &mut (impl Read + Seek),
+    position: u64,
+    newlines: usize,
+) -> std::io::Result<u64> {
     let mut remaining = newlines;
     let mut cursor = position;
     let mut buffer = [0u8; 4096];
@@ -5070,7 +5323,7 @@ fn find_line_start(file: &mut File, position: u64, newlines: usize) -> std::io::
 /// Consume `lines + 1` newlines scanning forward from `position`; returns the
 /// offset just after the last consumed newline (or EOF).
 fn find_forward_end(
-    file: &mut File,
+    file: &mut (impl Read + Seek),
     position: u64,
     lines: usize,
     file_len: u64,

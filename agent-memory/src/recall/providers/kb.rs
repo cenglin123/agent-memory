@@ -1,10 +1,8 @@
-//! KB provider: the single entry point `<kb.root>/.meta/scripts/ask.py --json`
-//! (§3.4).
-//!
-//! Everything here is driven by the explicit configuration: the interpreter
-//! (`interpreter.kb.command/args/env`), the source root, and the request
-//! budget. There is no default interpreter, no `PATH` lookup, no `-X utf8`
-//! injection, and no second ranking path — the child's native order is kept.
+//! KB provider. Standalone installations use the configured interpreter and
+//! `<kb.root>/.meta/scripts/ask.py --json`. A managed Windows installation
+//! binds the configured interpreter to the installed reader manifest. There
+//! the project script path identifies the vault and the installed reader
+//! performs the query. Both transports preserve the provider's native order.
 //!
 //! S5.1: an explicit `mode:"exact"` request on a KB source appends `--bm25`
 //! to the child call and filters the returned rows here — a row survives only
@@ -29,11 +27,21 @@ use crate::recall::snapshot::Window;
 use crate::recall::text::truncate_utf8;
 use serde_json::{Map, Value};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+mod managed;
+mod notes;
+
+use notes::note_bytes;
+pub(crate) use notes::{authorized_note, single_note_handle};
+
+pub(crate) fn refuse_strict_snapshot() -> bool {
+    managed::installed()
+}
 
 /// Per-file ceiling for the chunk-match readback (bounded, never a full dump).
 const MAX_KB_NOTE_BYTES: u64 = 64 * 1024 * 1024;
@@ -492,12 +500,24 @@ fn kb_timeout_outcome(source: &SourceConfig, started: Instant, timeout_ms: u64) 
 
 fn run(request: &KbRequest<'_>) -> SourceOutcome {
     let source = request.source;
+    let started = Instant::now();
     let script = request
         .read_root
         .join(".meta")
         .join("scripts")
         .join("ask.py");
-    if !script.is_file() {
+    let managed = match managed::prepare(source, request.interpreter) {
+        Ok(value) => value,
+        Err(reason) => return failure(
+            source,
+            codes::DB_UNAVAILABLE,
+            reason,
+            "The installed KB reader could not be verified. Repair the reader in the setup wizard."
+                .into(),
+        ),
+    };
+    let interpreter = managed.as_ref().unwrap_or(request.interpreter);
+    if managed.is_none() && !script.is_file() {
         return failure(
             source,
             codes::SOURCE_ROOT_INVALID,
@@ -511,36 +531,38 @@ fn run(request: &KbRequest<'_>) -> SourceOutcome {
     // Share ONE total per-source deadline across the warm worker attempt AND
     // any single-shot fallback so a warm failure can never restart the budget
     // (`FIN-F08`).
-    let started = Instant::now();
     let timeout_ms = kb_hard_timeout_ms_with(
         request.budget.max_elapsed_ms_per_source,
         request.interpreter.timeout_ms,
     );
     let total_deadline = started + Duration::from_millis(timeout_ms.max(1));
 
-    // Warm worker (`kb-ask-worker@1`): opt-in only, skipped under
+    // Only a verified managed reader can run warm without opt-in. Skip under
     // `--strict-snapshot` (`!observe_root`) and `--eval` (`frozen_decay`), and
     // every failure or non-ok envelope without an explicit exit code falls back
     // cleanly to the single-shot path (`W2-1-P1-8`, `INV-C3`/`INV-C6`).
     if request.observe_root
         && request.frozen_decay.is_none()
-        && crate::mcp_runtime::kb_worker_enabled()
+        && crate::mcp_runtime::kb_worker_enabled_for(managed.is_some())
     {
         let mode = if request.exact_terms.is_some() {
             "bm25"
         } else {
             "dense"
         };
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "query": request.query,
             "top": request.budget.kb_top_k,
             "mode": mode,
         });
-        match crate::mcp_runtime::kb_warm_query(
+        if managed.is_some() {
+            payload["scope"] = Value::from("notes");
+        }
+        match crate::mcp_runtime::kb_worker_round_trip(
             &script,
-            &request.interpreter.command,
-            &request.interpreter.args,
-            &request.interpreter.env,
+            &interpreter.command,
+            &interpreter.args,
+            &interpreter.env,
             payload,
             total_deadline.saturating_duration_since(Instant::now()),
         ) {
@@ -556,7 +578,7 @@ fn run(request: &KbRequest<'_>) -> SourceOutcome {
                         "ask.py exited non-zero".to_string(),
                     );
                 }
-                return finish_envelope(request, envelope, exit_code);
+                return finish_envelope(request, envelope, exit_code, managed.is_some());
             }
             Some(Err(crate::mcp_runtime::KbWarmError::Timeout)) => {
                 return kb_timeout_outcome(source, started, timeout_ms);
@@ -587,16 +609,16 @@ fn run(request: &KbRequest<'_>) -> SourceOutcome {
     };
 
     let args = build_args(
-        &request.interpreter.args,
+        &interpreter.args,
         &script,
         request.budget.kb_top_k,
         request.query,
         request.exact_terms.is_some(),
         request.frozen_decay,
     );
-    let mut cmd = Command::new(&request.interpreter.command);
+    let mut cmd = Command::new(&interpreter.command);
     cmd.args(&args)
-        .envs(&request.interpreter.env)
+        .envs(&interpreter.env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -673,13 +695,18 @@ fn run(request: &KbRequest<'_>) -> SourceOutcome {
         );
     }
 
-    finish_envelope(request, envelope, exit_code)
+    finish_envelope(request, envelope, exit_code, managed.is_some())
 }
 
 /// Turn one successful `ask.py` envelope into a `SourceOutcome`. Shared by the
 /// single-shot child and the warm worker so both transports enforce the same
 /// `KB_CONTRACT_VERSION`, vault-root identity and hit-resolution rules.
-fn finish_envelope(request: &KbRequest<'_>, envelope: Value, exit_code: i32) -> SourceOutcome {
+fn finish_envelope(
+    request: &KbRequest<'_>,
+    envelope: Value,
+    exit_code: i32,
+    managed: bool,
+) -> SourceOutcome {
     let source = request.source;
     let observed_version = envelope.get("contract_version").and_then(Value::as_u64);
     if observed_version != Some(KB_CONTRACT_VERSION as u64) {
@@ -769,8 +796,21 @@ fn finish_envelope(request: &KbRequest<'_>, envelope: Value, exit_code: i32) -> 
         };
     };
 
+    let extended = managed
+        || ["backend", "scope", "coverage", "reason", "next", "degraded"]
+            .iter()
+            .any(|k| detail_value.get(k).is_some());
+    if extended && detail_value.get("scope").and_then(Value::as_str) != Some("notes") {
+        return failure(
+            source,
+            codes::KB_QUERY_FAILED,
+            "kb_notes_scope_unconfirmed",
+            "The KB reader did not confirm notes scope.".into(),
+        );
+    }
     let mut warnings = Vec::new();
-    if envelope.get("degraded").and_then(Value::as_bool) == Some(true) {
+    // Version 1 legacy used the top-level flag specifically for rerank.
+    if !extended && envelope.get("degraded").and_then(Value::as_bool) == Some(true) {
         warnings.push(WarningEntry {
             scope: "source",
             source_id: Some(source.source_id.clone()),
@@ -806,17 +846,22 @@ fn finish_envelope(request: &KbRequest<'_>, envelope: Value, exit_code: i32) -> 
     let root_sha = root_sha256(&source.root);
     let mut hits = Vec::new();
     let mut unresolved = 0u64;
-    let rows = envelope
-        .get("results")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    for row in &rows {
+    let mut filtered = 0;
+    let Some(rows) = envelope.get("results").and_then(Value::as_array) else {
+        return failure(
+            source,
+            codes::KB_QUERY_FAILED,
+            "kb_results_invalid",
+            "KB results must be an array.".into(),
+        );
+    };
+    for row in rows {
         if let Some(terms) = request.exact_terms {
             if !row_carries_all_terms(row, terms) {
                 // S5.1 whole-term gate: the child's BM25 recall may return
                 // candidates that only match part of the query. Rows dropped
                 // here are a filter decision, not a resolution failure.
+                filtered += 1;
                 continue;
             }
         }
@@ -827,6 +872,28 @@ fn finish_envelope(request: &KbRequest<'_>, envelope: Value, exit_code: i32) -> 
     }
 
     let mut detail = Map::new();
+    let mut coverage = reader_detail(&detail_value);
+    let complete = coverage.get("coverage").and_then(Value::as_str) == Some("complete");
+    let incomplete = extended && !complete;
+    if let Some(degraded) = envelope.get("degraded").and_then(Value::as_bool) {
+        if !coverage.contains_key("degraded") {
+            coverage.insert("degraded".into(), degraded.into());
+        }
+    }
+    if filtered > 0 {
+        coverage.insert("exact_filtered".into(), Value::from(filtered));
+    }
+    if !coverage.contains_key("coverage") {
+        coverage.insert("coverage".into(), Value::from("unknown"));
+    }
+    let reason = coverage
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    detail.insert("coverage".into(), Value::Object(coverage));
+    if let Some(reason) = &reason {
+        detail.insert("reason".into(), Value::from(reason.clone()));
+    }
     detail.insert(
         "kb_contract_version".into(),
         Value::from(KB_CONTRACT_VERSION),
@@ -849,7 +916,23 @@ fn finish_envelope(request: &KbRequest<'_>, envelope: Value, exit_code: i32) -> 
                 "{unresolved} KB hit(s) could not be resolved to a unique text range"
             )),
         )
+    } else if incomplete {
+        if reason.is_none() {
+            detail.insert("reason".into(), Value::from("kb_coverage_incomplete"));
+        }
+        (
+            status::PARTIAL,
+            Some(codes::KB_QUERY_FAILED),
+            Some("KB search coverage is incomplete.".into()),
+        )
     } else if hits.is_empty() {
+        detail.entry("reason").or_insert_with(|| {
+            Value::from(if filtered > 0 {
+                "exact_terms_filtered"
+            } else {
+                "no_match"
+            })
+        });
         (status::EMPTY, None, None)
     } else {
         (status::OK, None, None)
@@ -866,6 +949,28 @@ fn finish_envelope(request: &KbRequest<'_>, envelope: Value, exit_code: i32) -> 
         side_effects: Vec::new(),
         violations: Vec::new(),
     }
+}
+
+/// Keep the existing top-level v1 detail keys. Only bounded diagnostic labels
+/// and a short recovery instruction enter the provider-specific coverage object.
+fn reader_detail(input: &Value) -> Map<String, Value> {
+    let mut out = Map::new();
+    for key in ["backend", "mode", "scope", "reason", "next"] {
+        if let Some(s) = input
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && s.len() <= 200 && !s.chars().any(char::is_control))
+        {
+            out.insert(key.to_owned(), Value::from(s));
+        }
+    }
+    if let Some(s @ ("complete" | "partial")) = input.get("coverage").and_then(Value::as_str) {
+        out.insert("coverage".into(), Value::from(s));
+    }
+    if let Some(b) = input.get("degraded").and_then(Value::as_bool) {
+        out.insert("degraded".into(), Value::from(b));
+    }
+    out
 }
 
 fn build_hit(
@@ -885,12 +990,7 @@ fn build_hit(
     }
     let score = row.get("score").and_then(Value::as_f64);
 
-    let full = join_inside(request.read_root, &rel_path)?;
-    let metadata = std::fs::metadata(&full).ok()?;
-    if metadata.len() > MAX_KB_NOTE_BYTES {
-        return None;
-    }
-    let bytes = std::fs::read(&full).ok()?;
+    let bytes = note_bytes(request.read_root, &rel_path)?;
     let offset = unique_match(&bytes, chunk_text.as_bytes())?;
     let range = TextRange::from_span(&bytes, offset, offset + chunk_text.len());
     // The hash comes from the bytes already in hand; re-streaming the same file
@@ -947,12 +1047,19 @@ fn map_child_failure(
         .and_then(|value| value.get("error"))
         .and_then(|error| error.get("code"))
         .and_then(Value::as_str)
+        .filter(|s| s.len() <= 80 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
         .unwrap_or_default()
         .to_string();
     // Frozen `detail` key set only: the ask-side code lives in `reason`, the
     // recall-side code in `code`. The child's own `error.detail.ask_code`
     // remains in its stdout for offline diagnosis.
     let mut detail = Map::new();
+    if let Some(input) = envelope.and_then(|v| v.get("detail")) {
+        let coverage = reader_detail(input);
+        if !coverage.is_empty() {
+            detail.insert("coverage".into(), Value::Object(coverage));
+        }
+    }
     detail.insert("reason".into(), Value::String(ask_code.clone()));
     detail.insert("code".into(), Value::String(code.to_string()));
     detail.insert("kb_contract_version".into(), Value::Null);
@@ -1462,14 +1569,6 @@ fn normalize_rel_path(raw: &str) -> Option<String> {
         return None;
     }
     Some(normalized)
-}
-
-fn join_inside(root: &Path, rel_path: &str) -> Option<PathBuf> {
-    let mut path = PathBuf::from(root);
-    for part in rel_path.split('/') {
-        path.push(part);
-    }
-    Some(path)
 }
 
 /// Exactly one occurrence, or nothing. Never "take the first".

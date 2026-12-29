@@ -187,8 +187,28 @@ pub struct InterpreterConfig {
     pub embedding: Option<EmbeddingModelSpec>,
 }
 
+/// The location is not part of configuration identity. Identical files at
+/// different paths carry the same revision and must compare equal.
+#[derive(Clone, Debug, Eq)]
+pub(crate) struct ConfigFile {
+    path: std::path::PathBuf,
+    digest: String,
+}
+impl ConfigFile {
+    pub(crate) fn still_current(&self) -> bool {
+        crate::recall::hash::file_sha256_streaming(&self.path).is_ok_and(|now| now == self.digest)
+    }
+}
+impl PartialEq for ConfigFile {
+    fn eq(&self, other: &Self) -> bool {
+        self.digest == other.digest
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecallConfig {
+    // Long-running writers re-read a file-backed policy before committing.
+    pub(crate) origin: Option<ConfigFile>,
     /// The version read from the file: `1` (normalized in memory), 2 or 3.
     pub version: u32,
     pub(crate) automatic_recall: AutomaticRecall,
@@ -266,6 +286,10 @@ pub struct UnsupportedSource {
 }
 
 impl RecallConfig {
+    pub(crate) fn still_current(&self) -> bool {
+        self.origin.as_ref().is_none_or(ConfigFile::still_current)
+    }
+
     /// One `WARN_SOURCE_KIND_UNSUPPORTED` per skipped source, for responses.
     pub fn unsupported_source_warnings(
         &self,
@@ -389,6 +413,10 @@ pub fn load_config(path: &Path) -> Result<RecallConfig, RecallError> {
     if config.version == CONFIG_VERSION_V3 && !AutomaticRecall::unique_keys(&text) {
         config.automatic_recall = AutomaticRecall::default();
     }
+    config.origin = Some(ConfigFile {
+        path: path.to_path_buf(),
+        digest: crate::recall::hash::sha256_hex(text.as_bytes()),
+    });
     Ok(config)
 }
 
@@ -675,6 +703,7 @@ impl RecallConfig {
             .and_then(|raw| AutomaticRecall::parse(raw, &sources))
             .unwrap_or_default();
         Ok(RecallConfig {
+            origin: None,
             version,
             automatic_recall,
             sources,

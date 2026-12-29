@@ -42,6 +42,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Instant;
 
+mod batch;
+mod checkpoint;
+mod projection;
+pub(super) use checkpoint::incomplete;
+pub(super) use projection::top;
+
 pub const VECTORS_MAGIC: [u8; 4] = *b"AMLV";
 /// Version 2 added the projector version to the header and the embedding-input
 /// hash to every row. Version 3 adds the per-session block: `session_id →
@@ -75,6 +81,40 @@ pub const CONTEXT_USER_MAX_CHARS: usize = 300;
 /// The Archive semantic generation keeps using `plan.generation_key()` alone.
 pub fn live_generation_key(plan: &EmbeddingPlan) -> String {
     format!("{};ctx={EMBED_INPUT_RULE}", plan.generation_key())
+}
+
+/// Keep both the old payload format and its official model identifier. Bind new
+/// stamps to the deployment separately. Never include a path or URL verbatim.
+fn deployment(plan: &EmbeddingPlan) -> String {
+    let files = plan.spec.model_path.as_ref().map(|path| {
+        let root = Path::new(path);
+        let mut stamps = vec![super::stamp::platform_file_stamp_full(root)];
+        if root.is_dir() {
+            for component in [
+                "model.onnx",
+                "model.safetensors",
+                "pytorch_model.bin",
+                "config.json",
+                "tokenizer.json",
+            ] {
+                stamps.push(super::stamp::platform_file_stamp_full(
+                    &root.join(component),
+                ));
+            }
+        }
+        stamps
+    });
+    let binding = format!("{:?}|{:?}|{files:?}", plan.spec.model_path, plan.ollama_url);
+    sha256_hex(binding.as_bytes())
+}
+
+fn model_matches(stamp: &VectorsStamp, plan: &EmbeddingPlan) -> bool {
+    match stamp.deployment_sha256.as_ref() {
+        Some(hash) => hash == &deployment(plan),
+        // The legacy model id is all the configured default endpoint
+        // guaranteed. A custom local artifact has no verifiable fingerprint.
+        None => plan.spec.model_path.is_none(),
+    }
 }
 
 /// One embedding input: the session title, the preceding user turn (assistant
@@ -132,12 +172,24 @@ pub struct VectorReport {
     pub embedded: u64,
     pub duration_ms: u64,
     pub bytes: u64,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    progress: Option<Coverage>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+struct Coverage {
+    code: &'static str,
+    total: u64,
+    processed: u64,
+    pending: u64,
+    quarantined: u64,
 }
 
 impl VectorReport {
     pub fn skipped(reason: &str) -> VectorReport {
         VectorReport {
             status: "skipped".to_string(),
+            progress: None,
             reason: Some(reason.to_string()),
             generation_key: String::new(),
             projector_version: super::EMBEDDING_PROJECTOR_VERSION.to_string(),
@@ -151,8 +203,19 @@ impl VectorReport {
     }
 
     fn degraded(reason: String, plan: &EmbeddingPlan) -> VectorReport {
+        let code = match reason.as_str() {
+            "current_source_unavailable" | "index_not_ready" => "current_source_unavailable",
+            _ => "checkpoint_failed",
+        };
         VectorReport {
             status: "degraded".to_string(),
+            progress: Some(Coverage {
+                code,
+                total: 0,
+                processed: 0,
+                pending: 0,
+                quarantined: 0,
+            }),
             reason: Some(reason),
             generation_key: live_generation_key(plan),
             projector_version: super::EMBEDDING_PROJECTOR_VERSION.to_string(),
@@ -282,6 +345,7 @@ fn skip_sessions(bytes: &[u8], cursor: &mut usize, count: usize) -> Result<(), (
 struct Entry {
     offset: usize,
     text_sha256: String,
+    order: usize,
 }
 
 /// A loaded cache. Rows are decoded lazily, one unit at a time, so a query never
@@ -294,9 +358,39 @@ pub struct VectorCache {
     bytes: Vec<u8>,
     row_bytes: usize,
     entries: BTreeMap<String, Entry>,
+    deployment_key: String,
+    projection: std::sync::Mutex<Option<std::sync::Arc<projection::Projection>>>,
 }
 
 impl VectorCache {
+    pub(crate) fn deployment_matches(&self, plan: &EmbeddingPlan) -> bool {
+        self.deployment_key == deployment(plan)
+    }
+
+    /// A numeric tie-break with exactly the same order as doc_key.
+    pub(super) fn decoded(
+        &self,
+        key: &str,
+        digest: &str,
+    ) -> Result<Option<(usize, VectorRow)>, ()> {
+        let Some(entry) = self.entries.get(key) else {
+            return Ok(None);
+        };
+        if entry.text_sha256 != digest {
+            return Err(());
+        }
+        Ok(VectorRow::from_bytes(
+            &self.bytes[entry.offset..entry.offset + self.row_bytes],
+            self.dimension,
+        )
+        .map(|row| (entry.order, row)))
+    }
+
+    pub(super) fn matches_unit(&self, key: &str, digest: &str, order: usize) -> bool {
+        self.entries
+            .get(key)
+            .is_some_and(|entry| entry.order == order && entry.text_sha256 == digest)
+    }
     /// Load and validate one cache file against the configured model.
     ///
     /// Every failure is an explicit reason (`vectors_missing`,
@@ -306,6 +400,7 @@ impl VectorCache {
     /// `vectors_corrupt`); the caller degrades the semantic branch and keeps the
     /// lexical one.
     pub fn load(path: &Path, plan: &EmbeddingPlan) -> Result<VectorCache, &'static str> {
+        let deployment_key = deployment(plan);
         let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -346,6 +441,7 @@ impl VectorCache {
                 Entry {
                     offset: cursor,
                     text_sha256,
+                    order: 0,
                 },
             );
             cursor += row_bytes;
@@ -354,11 +450,17 @@ impl VectorCache {
             || stamp_declared_digest_failed(
                 &path.with_file_name(super::VECTORS_STAMP_FILENAME),
                 Some(&bytes),
+                plan,
             )
         {
             return Err("vectors_corrupt");
         }
+        for (order, entry) in entries.values_mut().enumerate() {
+            entry.order = order;
+        }
         Ok(VectorCache {
+            deployment_key,
+            projection: std::sync::Mutex::new(None),
             generation_key: header.generation_key,
             projector_version: header.projector_version,
             dimension: header.dimension,
@@ -537,6 +639,7 @@ pub fn digest_file(path: &Path) -> VectorDigest {
 /// One conversation unit's metadata: everything the embedding input depends on
 /// **except the body**. Selecting these columns never materialises `units.text`.
 struct UnitMeta {
+    ts: i64,
     doc_key: String,
     text_sha256: String,
     session_id: String,
@@ -565,7 +668,7 @@ impl UnitMeta {
 /// `fulltext::migrate_narrow_columns`). The regression suite asserts this
 /// statement's plan never touches `units`.
 pub const CONVERSATION_METADATA_SQL: &str =
-    "SELECT doc_key, text_sha256, session_id, role, title FROM conversation_units \
+    "SELECT doc_key, text_sha256, session_id, role, title, ts FROM conversation_units \
      ORDER BY session_id, ts, rowid";
 
 /// `doc_key → (session_id, text_sha256, role, title)` for every conversation
@@ -577,6 +680,7 @@ fn conversation_metadata(conn: &Connection) -> rusqlite::Result<Vec<UnitMeta>> {
     let mut statement = conn.prepare(CONVERSATION_METADATA_SQL)?;
     let rows = statement.query_map([], |row| {
         Ok(UnitMeta {
+            ts: row.get::<_, Option<i64>>(5)?.unwrap_or_default(),
             doc_key: row.get(0)?,
             text_sha256: row.get(1)?,
             session_id: row.get(2)?,
@@ -596,6 +700,8 @@ fn conversation_metadata(conn: &Connection) -> rusqlite::Result<Vec<UnitMeta>> {
 /// byte corruption of `vectors.bin` reliably fall back to the full rebuild.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct VectorsStamp {
+    #[serde(default)]
+    deployment_sha256: Option<String>,
     generation_key: String,
     projector_version: String,
     dimension: u64,
@@ -689,6 +795,7 @@ fn vectors_unchanged_report(
     let generation_key = live_generation_key(plan);
     let projector_version = super::EMBEDDING_PROJECTOR_VERSION;
     if stamp.generation_key != generation_key
+        || !model_matches(&stamp, plan)
         || stamp.projector_version != projector_version
         || stamp.dimension != plan.spec.dimension
     {
@@ -749,6 +856,7 @@ fn vectors_unchanged_report(
     crate::cost::counter("vectors.embedded", 0);
     crate::cost::counter("vectors.cache_bytes_read", total_read);
     Some(VectorReport {
+        progress: None,
         status: "unchanged".to_string(),
         reason: None,
         generation_key,
@@ -858,13 +966,20 @@ struct PreviousCache {
 /// it is forbidden (`W1-F5`). No stamp at all is not damage (a fresh source,
 /// or one where the full-text stage never ran): the normal header checks in
 /// [`load_previous`] govern reuse in that case.
-fn stamp_declared_digest_failed(stamp_path: &Path, payload: Option<&[u8]>) -> bool {
+fn stamp_declared_digest_failed(
+    stamp_path: &Path,
+    payload: Option<&[u8]>,
+    plan: &EmbeddingPlan,
+) -> bool {
     let Ok(stamp_bytes) = std::fs::read(stamp_path) else {
-        return false;
+        return plan.spec.model_path.is_some();
     };
     let Ok(stamp) = serde_json::from_slice::<VectorsStamp>(&stamp_bytes) else {
-        return false;
+        return true;
     };
+    if !model_matches(&stamp, plan) {
+        return true;
+    }
     // A stamp without a readable payload means the cache file vanished or
     // cannot be read between the two probes: there is nothing to reuse
     // either way, and the safest answer is the empty cache.
@@ -983,6 +1098,22 @@ fn decode_hex(hex: &str) -> Option<Vec<u8>> {
 }
 
 #[cfg(test)]
+pub(crate) fn empty_stamp_for_test(plan: &EmbeddingPlan, payload: &[u8]) -> Vec<u8> {
+    serde_json::to_vec(&VectorsStamp {
+        deployment_sha256: Some(deployment(plan)),
+        generation_key: live_generation_key(plan),
+        projector_version: super::EMBEDDING_PROJECTOR_VERSION.to_string(),
+        dimension: plan.spec.dimension,
+        count: 0,
+        sessions: 0,
+        bytes: payload.len() as u64,
+        inputs_sha256: sha256_hex(b""),
+        payload_sha256: sha256_hex(payload),
+    })
+    .expect("serialize valid fixture manifest")
+}
+
+#[cfg(test)]
 pub(crate) fn empty_bytes_for_test(plan: &EmbeddingPlan) -> Vec<u8> {
     serialize(
         &live_generation_key(plan),
@@ -1020,12 +1151,41 @@ pub fn build(
     full_text_unchanged: bool,
 ) -> VectorReport {
     let started = Instant::now();
+    if !source.enabled || !source.index || config.source(&source.source_id) != Some(source) {
+        return VectorReport::skipped("source_not_authorized");
+    }
     let Ok(cache_root) = super::configured_cache_root(config) else {
         return VectorReport::degraded("cache_root_missing".to_string(), plan);
     };
-    let (conn, _path, state) = super::open_for_query(config, source);
-    if state != super::IndexState::Ready {
-        return VectorReport::degraded("index_not_ready".to_string(), plan);
+    let mut stage = checkpoint::Stage::new(&cache_root, &source.source_id);
+    let opened = match super::open_for_query_handle(config, source) {
+        Ok(index) if index.state == super::IndexState::Ready => index,
+        _ => return VectorReport::degraded("index_not_ready".to_string(), plan),
+    };
+    let conn = opened.conn;
+    let identity = super::stamp::file_stamp_identity(&opened.path);
+    let version = || {
+        conn.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+            .ok()
+    };
+    let start_version = version();
+    let binding = deployment(plan);
+    let generation_key = live_generation_key(plan);
+    let current = || {
+        start_version.is_some()
+            && version() == start_version
+            && identity.is_some()
+            && super::stamp::file_stamp_identity(&opened.path) == identity
+            && super::resolve_active_index(&cache_root, &source.source_id)
+                .as_ref()
+                .ok()
+                == Some(&opened.path)
+            && super::build::current_vector_access(config, source, plan)
+            && live_generation_key(plan) == generation_key
+            && deployment(plan) == binding
+    };
+    if !current() {
+        return VectorReport::degraded("current_source_unavailable".into(), plan);
     }
     // `IDX-04` unchanged skip: the full-text round changed nothing, the cache
     // file exists and its header, byte size and trailing row still describe the
@@ -1039,14 +1199,26 @@ pub fn build(
         if let Some(report) =
             vectors_unchanged_report(&conn, &vectors_file, &stamp_file, plan, started)
         {
+            if !current() {
+                return VectorReport::degraded("current_source_unavailable".into(), plan);
+            }
             crate::cost::counter("vectors.unchanged_skip", 1);
+            if let Err(reason) = stage.clear() {
+                return VectorReport::degraded(reason, plan);
+            }
             return report;
         }
     }
     // One read snapshot for both passes: the metadata pass and the body pass
     // must describe the same index even if a concurrent `index` run commits in
     // between (it waits for this read transaction).
-    let snapshot = conn.unchecked_transaction().ok();
+    let revision = super::build::vector_revision(config, source);
+    if revision.is_none() {
+        return VectorReport::degraded("current_source_unavailable".into(), plan);
+    }
+    let Ok(snapshot) = conn.unchecked_transaction() else {
+        return VectorReport::degraded("index_snapshot_missing".into(), plan);
+    };
     let units = match conversation_metadata(&conn) {
         Ok(units) => units,
         Err(error) => return VectorReport::degraded(format!("index_query_failed: {error}"), plan),
@@ -1060,7 +1232,8 @@ pub fn build(
     // rows from it are still wrong rows. The previous cache is discarded
     // wholesale, so zero rows are reused and no fresh stamp is published for
     // damaged bytes; the build re-embeds everything the stamp claimed.
-    let stamp_failed_digest = stamp_declared_digest_failed(&stamp_file, previous_bytes.as_deref());
+    let stamp_failed_digest =
+        stamp_declared_digest_failed(&stamp_file, previous_bytes.as_deref(), plan);
     if stamp_failed_digest {
         crate::cost::counter("vectors.cache_digest_mismatch_discarded", 1);
     }
@@ -1095,7 +1268,7 @@ pub fn build(
     // Recompute the inputs of the sessions that changed (bodies read: those
     // sessions only).
     let mut input_hashes: Vec<Option<String>> = vec![None; units.len()];
-    let mut pending: BTreeMap<String, String> = BTreeMap::new();
+    let mut pending = BTreeMap::new();
     let mut units_read = 0u64;
     for group in &groups {
         if group.reusable {
@@ -1127,7 +1300,7 @@ pub fn build(
             );
             let hash = sha256_hex(input.as_bytes());
             if !previous.by_input.contains_key(&hash) && !pending.contains_key(&hash) {
-                pending.insert(hash.clone(), input);
+                pending.insert(hash.clone(), (input, unit.role == ROLE_USER));
             }
             input_hashes[group.start + offset] = Some(hash);
             if unit.role == ROLE_USER {
@@ -1136,7 +1309,6 @@ pub fn build(
         }
     }
 
-    let mut degraded: Option<String> = None;
     // §A: the vector stage's read side — the units whose bodies were read (not
     // the whole corpus) and the session split.
     crate::cost::counter("vectors.units_read", units_read);
@@ -1150,32 +1322,53 @@ pub fn build(
             .unwrap_or(0),
     );
 
-    let mut embedded_inputs: BTreeSet<String> = BTreeSet::new();
-    let hashes: Vec<String> = pending.keys().cloned().collect();
-    for chunk in hashes.chunks(MAX_BATCH) {
-        let texts: Vec<String> = chunk
-            .iter()
-            .map(|hash| pending.get(hash).cloned().unwrap_or_default())
-            .collect();
-        match plan.embed_batch(&texts) {
-            Ok(vectors) => {
-                for (hash, vector) in chunk.iter().zip(vectors) {
-                    previous
-                        .by_input
-                        .insert(hash.clone(), quantize_vector(&vector));
-                    embedded_inputs.insert(hash.clone());
-                }
-            }
-            Err(error) => {
-                degraded = Some(match error.detail {
-                    Some(detail) => format!("{}: {}", error.reason, detail),
-                    None => error.reason,
-                });
-                break;
-            }
-        }
+    if !current() {
+        return VectorReport::degraded("current_source_unavailable".into(), plan);
     }
-
+    if let Err(reason) = stage.resume(
+        &opened.meta,
+        &config.domain,
+        plan,
+        &mut pending,
+        &mut previous,
+    ) {
+        return VectorReport::degraded(reason, plan);
+    }
+    let mut embedded_inputs: BTreeSet<String> = BTreeSet::new();
+    // The narrow input projection is immutable for this attempt. Do not hold a
+    // SQL read transaction during slow inference. Check the same connection's
+    // data_version, the active file identity and authorization before saving.
+    drop(snapshot);
+    let mut isolated = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let queue = batch::order(units.iter().zip(&input_hashes).filter_map(|(unit, key)| {
+        let key = key.as_deref()?;
+        (pending.contains_key(key) && seen.insert(key)).then_some((unit.ts, key))
+    }));
+    drop(seen);
+    let mut work = batch::Work {
+        plan,
+        previous: &mut previous,
+        stage: &mut stage,
+        embedded: &mut embedded_inputs,
+        isolated: &mut isolated,
+        current: &current,
+    };
+    let mut degraded = work.run(queue, pending).err();
+    if !current() {
+        degraded = Some("current_source_unavailable".into());
+    } else if degraded.is_none() && !isolated.is_empty() {
+        degraded = Some("isolated_items".into());
+    }
+    let phase = match degraded.as_deref() {
+        Some("current_source_unavailable") => "invalidated",
+        Some("isolated_items") => "quarantined",
+        Some(_) => "degraded",
+        None => "publishing",
+    };
+    if let Err(error) = stage.progress(phase) {
+        return VectorReport::degraded(error, plan);
+    }
     let mut rows: Vec<(&str, &str, &str, Vec<u8>)> = Vec::with_capacity(units.len());
     let mut embedded = 0u64;
     let mut reused = 0u64;
@@ -1210,16 +1403,36 @@ pub fn build(
     }
     crate::cost::counter("vectors.rows_reused", reused);
     crate::cost::counter("vectors.embedded", embedded);
-    // Release the snapshot before writing (a query connection holds a read lock
-    // only while the transaction is open).
-    drop(snapshot);
+    drop(previous.by_input);
+    drop(embedded_inputs);
 
+    if rows.len() != units.len() {
+        degraded.get_or_insert_with(|| "vectors_incomplete".into());
+    }
     if let Some(reason) = degraded {
+        let quarantined = input_hashes
+            .iter()
+            .flatten()
+            .filter(|key| isolated.contains(*key))
+            .count() as u64;
+        let code = match reason.as_str() {
+            "isolated_items" => "isolated_items",
+            "current_source_unavailable" => "current_source_unavailable",
+            e if e.starts_with("vectors_checkpoint") => "checkpoint_failed",
+            _ => "service_unavailable",
+        };
         // A partial cache would silently under-cover the corpus. Keep whatever
         // valid cache exists (query-time content hashes reject changed rows) and
         // report the failure; the full-text index stays usable either way.
         return VectorReport {
             status: "degraded".to_string(),
+            progress: Some(Coverage {
+                code,
+                total: units.len() as u64,
+                processed: rows.len() as u64,
+                pending: (units.len() - rows.len()) as u64,
+                quarantined,
+            }),
             reason: Some(reason),
             generation_key: live_generation_key(plan),
             projector_version: super::EMBEDDING_PROJECTOR_VERSION.to_string(),
@@ -1250,6 +1463,20 @@ pub fn build(
             return VectorReport::degraded(format!("vectors_encode_failed: {reason}"), plan)
         }
     };
+    // Re-open the active generation with today's scope. The original index
+    // writer lock remains held until publication. Neither a pointer switch
+    // nor an in-place edit during an external call may inherit its result.
+    let digest = inputs_digest_from_units(&units);
+    let verified = super::open_for_query_handle(config, source).is_ok_and(|fresh| {
+        fresh.state == super::IndexState::Ready
+            && fresh.path == opened.path
+            && fresh.meta == opened.meta
+            && stream_inputs_digest(&fresh.conn).is_ok_and(|(_, _, hash)| hash == digest)
+    });
+    if !verified || super::build::vector_revision(config, source) != revision || !current() {
+        let _ = stage.progress("invalidated");
+        return VectorReport::degraded("current_source_unavailable".into(), plan);
+    }
     let unchanged = previous_bytes.as_deref() == Some(encoded.as_slice());
     let directory = super::sanitize_source_id(&source.source_id);
     if !unchanged {
@@ -1264,13 +1491,14 @@ pub fn build(
     // the unchanged fast path validates both input generation and full payload
     // bytes (`W1-F5`).
     let stamp = VectorsStamp {
+        deployment_sha256: Some(binding.clone()),
         generation_key: live_generation_key(plan),
         projector_version: super::EMBEDDING_PROJECTOR_VERSION.to_string(),
         dimension: plan.spec.dimension,
         count: rows.len() as u64,
         sessions: sessions.len() as u64,
         bytes: encoded.len() as u64,
-        inputs_sha256: inputs_digest_from_units(&units),
+        inputs_sha256: digest,
         payload_sha256: sha256_hex(&encoded),
     };
     let stamp_needs_write = !unchanged
@@ -1286,10 +1514,21 @@ pub fn build(
                 directory.as_str(),
                 super::VECTORS_STAMP_FILENAME,
             ];
-            let _ = crate::cache_store::write_atomic(&cache_root, &stamp_components, &stamp_bytes);
+            if let Err(e) =
+                crate::cache_store::write_atomic(&cache_root, &stamp_components, &stamp_bytes)
+            {
+                return VectorReport::degraded(format!("vectors_stamp_failed: {e}"), plan);
+            }
         }
     }
 
+    if !current() {
+        let _ = stage.progress("invalidated");
+        return VectorReport::degraded("current_source_unavailable".into(), plan);
+    }
+    if let Err(reason) = stage.clear() {
+        return VectorReport::degraded(reason, plan);
+    }
     // A file from another generation is not "updated": every vector is new.
     let status = if unchanged {
         "unchanged"
@@ -1299,6 +1538,7 @@ pub fn build(
         "built"
     };
     VectorReport {
+        progress: None,
         status: status.to_string(),
         reason: None,
         generation_key: live_generation_key(plan),
