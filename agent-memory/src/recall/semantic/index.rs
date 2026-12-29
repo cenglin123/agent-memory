@@ -346,14 +346,16 @@ pub(in crate::recall) struct VectorScale {
 }
 
 impl VectorScale {
-    pub(in crate::recall) fn decode_into(bytes: &[u8], values: &mut [i8]) -> Option<Self> {
-        if values.is_empty() || bytes.len() != quantized_row_bytes(values.len()) {
+    pub(in crate::recall) fn checked_scale(bytes: &[u8], dimension: usize) -> Option<f32> {
+        if dimension == 0 || bytes.len() != quantized_row_bytes(dimension) {
             return None;
         }
         let scale = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        if !scale.is_finite() || scale <= 0.0 {
-            return None;
-        }
+        (scale.is_finite() && scale > 0.0).then_some(scale)
+    }
+
+    pub(in crate::recall) fn decode_into(bytes: &[u8], values: &mut [i8]) -> Option<Self> {
+        let scale = Self::checked_scale(bytes, values.len())?;
         let packed = &bytes[VECTOR_SCALE_BYTES..];
         let (pairs, tail) = values.as_chunks_mut::<2>();
         for (&byte, pair) in packed.iter().zip(pairs) {
