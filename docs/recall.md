@@ -820,10 +820,18 @@ store: a read-only search cannot create an `applied` or `confirmed` event.
   `row_sha256` drift is a `WARN_FILE_STALE` warning only. The carrier must be
   inside the configured `storage` (not merely inside `root`), so a ref pointing
   at an unconfigured `archived_sessions` tree is rejected with
-  `REF_LOCATOR_MISSING`; plain and `.zst` siblings follow the same rule. Search
-  and readback share one 64 MiB decompressed ceiling: a record ending past it is
-  not emitted (`partial`, `detail.reason = "read_limit"`), and oversize lines
-  charge the bytes actually read to the byte budget. `--strict-snapshot`
+  `REF_LOCATOR_MISSING`; plain and `.zst` siblings follow the same rule.
+  Direct lexical scans cap the decompressed carrier at 64 MiB. Hitting that
+  limit can yield `partial` with `detail.reason = "read_limit"`. Oversize
+  lines charge the bytes actually read to the byte budget. From 0.3.9 a
+  full-range reference with row and range fingerprints can locate a record
+  beyond the first 64 MiB of a live rollout. The bounded reader can scan up
+  to 4 GiB of decompressed input, including the prefix. The single-record
+  limit remains 64 MiB. A reference without the required fields retains
+  the smaller scan limit. Reads still check the selected storage, session,
+  record coordinate and projected text. A limit error is `REF_READ_FAILED`
+  with `detail.reason = "read_limit"`.
+  `--strict-snapshot`
   is refused for Codex (`DB_UNAVAILABLE`, reason
   `strict_snapshot_unsupported_for_codex_home`): copying a Codex home would
   clone `auth.json` and the live append tree. No observed-root window is
@@ -998,6 +1006,20 @@ appears in the query detail (`detail.exact.skipped_oversize` /
 superset of the scan for those rows.
 
 ### Index refresh
+
+For the Windows 0.3.9 candidate, a compatible store is reused only after
+checking the source and the selection evidence. A missing selection digest
+alone grants no access. Changed scope, content, index format or vector
+profile can require new work. Pending or quarantined embeddings leave a
+lexical result with an explicit coverage limit. A checkpoint is progress,
+not a successful refresh.
+
+For supported JSONL inputs, an observed malformed complete record can leave
+`partial` coverage and `RECORD_SKIPPED` even if another record matches. Check
+coverage on misses as well as hits. An in-progress tail is retried from a
+safe offset. A repaired session must pass a rescan. A legacy store that
+never recorded an earlier error cannot certify historical completeness.
+Use the [upgrade and recovery guide](deployment.md) before changing a live installation.
 
 The index is not refreshed by a query: `memory_search`/`memory_read` only read
 an existing file, and `coverage.stale_since` only reports that a source has
@@ -1488,8 +1510,8 @@ trustworthy without reading a body (`src/recall/fulltext/stamp.rs`):
 |---|---|---|---|---|---|
 | unchanged | unchanged | same / unknown | not read | skip | — |
 | unchanged | unchanged | **different** | not read | whole-file rescan | `index.full_rescan.file_identity_changed` |
-| unchanged | changed | same / unknown | both match, `offset == size` | record the new mtime, read nothing | `index.mtime_only_refresh` |
-| unchanged | changed | same / unknown | both match, `offset < size` | read `[offset, size)` — the uncommitted tail | `index.tail_completion` |
+| unchanged | changed | same / unknown | probes and full digest match, `offset == size` | update the stamp and reuse the rows | `index.mtime_only_refresh` |
+| unchanged | changed | same / unknown | probes and committed digest match, `offset < size` | read `[offset, size)` — the uncommitted tail | `index.tail_completion` |
 | unchanged | changed | same / unknown | differ | whole-file rescan | `index.full_rescan.probe_mismatch` |
 | unchanged | changed | same / unknown | absent (pre-004a entry) | whole-file rescan | `index.full_rescan.same_size_mtime_changed` |
 | grew | forward | same / unknown | both match | append from the recorded offset | — |
@@ -1501,7 +1523,16 @@ trustworthy without reading a body (`src/recall/fulltext/stamp.rs`):
 | DSH carrier name changed | any | any | not read | whole-file rescan (generation switch) | `index.full_rescan.file_identity_changed` |
 | DSH grew, but lost logical lines | any | any | not read | whole-file rescan (the cursor is invalid) | `index.full_rescan.dsh_line_regression` |
 
-The table is the documentation of `fulltext::watermark`; three rules matter:
+DSH appends must also pass a digest check against the entire previously
+committed physical prefix. A shortened logical stream or a missing or
+different digest causes a rescan of that carrier. The decoder hashes its
+existing input buffer. Complete nonblank lines that cannot be parsed keep
+the session in partial coverage until a clean reread or removal. An upgrade
+checks carriers whose old metadata lacks this record check. It can keep
+the indexed rows of a healthy, unchanged session. Gaps in archived DSH
+records remain associated with their selected archive generation.
+
+For the ordinary incremental path, three rules matter:
 
 - **the size+mtime-unchanged path reads no probe**, so an untouched file costs
   two `stat` fields per round (that is what makes the 30-minute refresh cheap);
@@ -1512,17 +1543,17 @@ The table is the documentation of `fulltext::watermark`; three rules matter:
 - **an unreadable window is a mismatch**: the build never resumes on a prefix it
   could not verify.
 
-**Blind spot (declared).** Detection is bounded verification, like
-`capture_jsonl`'s: **the middle of a carrier is never probed — whatever the
-length** (probing it would cost the file size on every round). Concretely:
+**Limits of change detection.** A change that preserves file identity,
+length, mtime and all available change stamps can evade an unchanged-file
+check. The table summarizes the common cases. Additional checks apply.
 
-- **equal length**: a rewrite whose first 8192 bytes and whose 8192 bytes ending
-  at the committed offset are byte-identical, that keeps the file identity, and
-  that lands in the middle, is indistinguishable from an unchanged file. It is
-  reported as `index.mtime_only_refresh`, which therefore means *"no change
-  visible to the probes"*, not "the bytes are provably identical";
-- **growth**: a rewrite of the middle below the committed offset is not seen
-  either; the append resumes there exactly as it did before the probes existed;
+- **equal length**. A timestamp change requires the committed digest to
+  match before reusing the prefix. Missing or mismatched digests cause
+  a rescan, including when the two short probes agree.
+- **growth**. An ordinary growing, seekable JSONL file can still hide a
+  middle edit outside both probe windows. Known malformed or oversize
+  gaps require a verified prefix before appending. Growing compressed
+  Codex logs are rescanned. DSH uses the full prefix check above.
 - **past the committed offset**: no probe covers those bytes. A trailing fragment
   that becomes a complete line *and* moves the mtime is read back
   (`index.tail_completion`, tail bytes only); one completed **without** moving the
@@ -1601,6 +1632,10 @@ nothing outside the renamed session.
 `archive.enabled=false` 仅关闭独立归档查询，授权的活源仍可从已配置的归档补缺。
 彻底停止补缺时先停采集，从配置和查询顺序中移除归档源，重新载入配置并重建索引。
 停止使用仍持有旧配置的进程。原文、备份及历史回答仍需按原权限保管。
+
+**0.3.9 候选。** 大型归档补缺按受限数据流处理。选中一代载体连同追加段的总上限为 4 GiB。
+完整对象读入内存的普通路径仍保留 64 MiB 限制。发现缺件、校验错误或超限时检查覆盖诊断，
+保留原件和已验证的恢复点。不能用一次命中推断此前缺失的会话已全部补齐。
 
 使用归档投影时，读取前核对当前域、已登记会话和清单内容指纹。旧登记不完整时重建，
 投影出错时不发布部分结果。清单核对会增加大归档的查询成本。
@@ -1787,6 +1822,12 @@ them so an exact query can include or exclude them with `session_kinds`.
   window was the limiting factor.
 
 ### Conversation vector cache (L5b)
+
+One-shot processes with at least 65,536 entries and at most 1,024 dimensions
+decode one row at a time into a fixed buffer per scoring worker. A persistent
+MCP process can reuse a verified projection. Both paths check the source,
+authorization, row identity and content before accepting a score. The on-disk
+format, the exhaustive search over eligible rows and the ranking rules are unchanged.
 
 Only `role ∈ {user, assistant}` and `kind = text` units are embedded; tool inputs
 and outputs stay lexical (they are where identifier facts live, and embedding
