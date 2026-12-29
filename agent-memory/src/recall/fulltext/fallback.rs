@@ -125,26 +125,128 @@ struct InventoryFile {
     groups: Vec<CarrierGroup>,
 }
 
+/// Read ahead for large inventories without changing the on-disk serial
+/// digest. At most six lanes, four queued prefixes per lane. Oversized files
+/// are finished by the consumer using the very same handle. Never use file
+/// length or timestamps to decide which bytes to hash.
+struct ManifestPrefix {
+    bytes: Vec<u8>,
+    tail: Option<std::fs::File>,
+    proof: Option<[u8; 32]>,
+}
+
+impl ManifestPrefix {
+    fn read(path: &Path, prove: bool) -> std::io::Result<Self> {
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        const LIMIT: u64 = 128 * 1024;
+        let mut file = std::fs::File::open(path)?;
+        let mut bytes = Vec::new();
+        (&mut file).take(LIMIT).read_to_end(&mut bytes)?;
+        let tail = (bytes.len() as u64 == LIMIT).then_some(file);
+        let proof = (prove && tail.is_none()).then(|| Sha256::digest(&bytes).into());
+        Ok(Self { bytes, tail, proof })
+    }
+}
+
+fn read_inventory(
+    entries: &[(String, PathBuf)],
+    prove: bool,
+    mut absorb: impl FnMut(&str, &[u8], Option<[u8; 32]>),
+) -> Result<(), String> {
+    use std::io::Read;
+    let lanes = crate::parallel::worker_count(6);
+    let failed =
+        |path: &Path, e: std::io::Error| format!("manifest {} unreadable: {e}", path.display());
+    if entries.len() < 128 || lanes == 1 {
+        for (name, path) in entries {
+            let bytes = std::fs::read(path).map_err(|e| failed(path, e))?;
+            absorb(name, &bytes, None);
+        }
+        return Ok(());
+    }
+    std::thread::scope(|scope| {
+        let mut readers = Vec::with_capacity(lanes);
+        for lane in 0..lanes {
+            let (tx, rx) = std::sync::mpsc::sync_channel(4);
+            let work = entries.iter().skip(lane).step_by(lanes);
+            std::thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    for (_, path) in work {
+                        if tx.send(ManifestPrefix::read(path, prove)).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .map_err(|e| format!("manifest reader unavailable: {e}"))?;
+            readers.push(rx);
+        }
+        // Always consume in the caller's order, including the first failure.
+        // Dropping the receivers also releases blocked producers on an error.
+        for (i, (name, path)) in entries.iter().enumerate() {
+            let mut chunk = readers[i % lanes]
+                .recv()
+                .map_err(|_| "manifest reader stopped")?
+                .map_err(|e| failed(path, e))?;
+            if let Some(mut tail) = chunk.tail {
+                tail.read_to_end(&mut chunk.bytes)
+                    .map_err(|e| failed(path, e))?;
+            }
+            absorb(name, &chunk.bytes, chunk.proof);
+        }
+        Ok(())
+    })
+}
+
 /// Manifest-set fingerprint: hashes the effective access domain together with
 /// every committed manifest file's name and exact bytes (no JSON parsing), so
 /// revising a manifest under its existing name or changing the access domain
 /// always invalidates cached inventory and zero-write probes (`W1-F3`).
 fn manifest_set_fingerprint(domain: &str, entries: &[(String, PathBuf)]) -> Result<String, String> {
+    use crate::mcp_runtime::{InventoryDigest, McpRuntime};
     use sha2::{Digest, Sha256};
+    let runtime = McpRuntime::get().filter(|_| (32..=16_384).contains(&entries.len()));
+    let cached = runtime.and_then(|r| r.inventory_digest.lock().ok()?.clone());
+    if let Some(prior) = cached {
+        if prior.domain == domain
+            && prior.entries == entries
+            && crate::archive::verify_contents(entries.len(), |i| {
+                Some((entries[i].1.as_path(), &prior.hashes[i]))
+            })
+        {
+            return Ok(prior.digest.clone());
+        }
+    }
+
+    // Keep the historical serial fingerprint on disk. The per-file proofs
+    // come from the very same bytes, never a second (racy) read.
+    let mut hashes = Vec::new();
     let mut hasher = Sha256::new();
     hasher.update(b"fallback-inventory-v3\0");
     hasher.update(domain.as_bytes());
     hasher.update(b"\0");
-    for (name, path) in entries {
+    read_inventory(entries, runtime.is_some(), |name, bytes, proof| {
         hasher.update(name.as_bytes());
         hasher.update(b"\0");
-        let bytes = std::fs::read(path)
-            .map_err(|error| format!("manifest {} unreadable: {error}", path.display()))?;
+        if runtime.is_some() {
+            hashes.push(proof.unwrap_or_else(|| Sha256::digest(bytes).into()));
+        }
         hasher.update((bytes.len() as u64).to_le_bytes());
-        hasher.update(&bytes);
+        hasher.update(bytes);
         hasher.update(b"\0");
+    })?;
+    let digest = crate::recall::hash::hex_lookup(&hasher.finalize());
+    if let Some(runtime) = runtime {
+        if let Ok(mut slot) = runtime.inventory_digest.lock() {
+            *slot = Some(Arc::new(InventoryDigest {
+                domain: domain.to_owned(),
+                entries: entries.to_vec(),
+                hashes,
+                digest: digest.clone(),
+            }));
+        }
     }
-    Ok(crate::recall::hash::hex_lookup(&hasher.finalize()))
+    Ok(digest)
 }
 
 /// Rows and registration are published together. Never adopt the partial
@@ -3423,6 +3525,29 @@ impl ReadEvidence {
             ) {
                 continue;
             }
+            let selected = select_group_manifests(group);
+            if provider.is_some_and(|expected| selected.iter().any(|m| m.provider != expected)) {
+                continue;
+            }
+            // Reject unrelated spellings cheaply. Keep all link, canonical
+            // spelling (including 8.3), exact path and record checks for a
+            // possible match. The directory entry alone never admits a path.
+            if kind != "dsh_jsonl" {
+                let physical = Path::new(path);
+                let logical = if kind == "compressed_jsonl_file" {
+                    crate::codex_rollout_file::logical_path(physical)
+                } else {
+                    physical.to_path_buf()
+                };
+                if crate::recall::port::reader::rel_from_strings(
+                    live_root,
+                    &logical.to_string_lossy(),
+                )
+                .is_some_and(|name| !source_path_matches(&name, rel_path))
+                {
+                    continue;
+                }
+            }
             let rel = if kind == "dsh_jsonl" {
                 if rel_from_root(live_root, Path::new(path)).is_none() {
                     continue;
@@ -3441,10 +3566,6 @@ impl ReadEvidence {
                 rel
             };
             if !source_path_matches(&rel, rel_path) {
-                continue;
-            }
-            let selected = select_group_manifests(group);
-            if provider.is_some_and(|expected| selected.iter().any(|m| m.provider != expected)) {
                 continue;
             }
             if let Some(record_sha) = record_sha256 {
@@ -3788,6 +3909,55 @@ fn private_session_connection() -> Result<rusqlite::Connection, String> {
 #[cfg(test)]
 mod archive_checkpoint_tests {
     use super::*;
+
+    #[test]
+    fn read_ahead_preserves_serial_proof_and_first_error() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let mut expected = Sha256::new();
+        expected.update(b"fallback-inventory-v3\0lab\0");
+        let mut files = Vec::new();
+        let mut fixtures = Vec::new();
+        for i in 0..143 {
+            let name = format!("{i:04}.json");
+            let mut fixture = tempfile::Builder::new()
+                .prefix(&name)
+                .tempfile_in(dir.path())
+                .unwrap();
+            let length = if i < 4 { 128 * 1024 + i - 1 } else { i };
+            let body = vec![i as u8; length];
+            std::io::Write::write_all(&mut fixture, &body).unwrap();
+            let path = fixture.path().to_path_buf();
+            fixtures.push(Some(fixture.into_temp_path()));
+            expected.update(name.as_bytes());
+            expected.update(b"\0");
+            expected.update((length as u64).to_le_bytes());
+            expected.update(&body);
+            expected.update(b"\0");
+            files.push((name, path));
+        }
+        assert_eq!(
+            manifest_set_fingerprint("lab", &files).unwrap(),
+            format!("{:x}", expected.finalize())
+        );
+        let mut seen = 0;
+        read_inventory(&files, true, |name, bytes, proof| {
+            assert_eq!(name, files[seen].0);
+            assert_eq!(bytes, std::fs::read(&files[seen].1).unwrap());
+            if let Some(digest) = proof {
+                assert_eq!(digest[..], Sha256::digest(bytes)[..]);
+            }
+            seen += 1;
+        })
+        .unwrap();
+        assert_eq!(seen, files.len());
+        for i in [3, 8] {
+            fixtures[i].take().unwrap().close().unwrap();
+        }
+        assert!(manifest_set_fingerprint("lab", &files)
+            .unwrap_err()
+            .contains("0003.json"));
+    }
 
     #[test]
     fn guarded_mirror_rows_distinguish_oversize_invalid_and_complete() {

@@ -13,6 +13,80 @@ use std::{fs, io::Write, path::PathBuf};
 
 mod support;
 #[test]
+fn query_cannot_join_an_old_access_check_to_new_rows() {
+    use agent_memory::recall::fulltext::{hybrid, open_for_query_handle, query};
+    use agent_memory::recall::semantic::embed::SemanticQuery;
+    let fixture = Fixture::new();
+    fixture.index_text();
+    let source = fixture.cfg.source("cx").unwrap();
+    let opened = open_for_query_handle(&fixture.cfg, source);
+    let index = opened.as_ref().unwrap();
+    let map: i64 = index
+        .conn
+        .query_row("PRAGMA main.mmap_size", [], |r| r.get(0))
+        .unwrap();
+    let limit = if cfg!(target_pointer_width = "64") {
+        1 << 30
+    } else {
+        1 << 28
+    };
+    assert!((0..=limit).contains(&map));
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    assert_eq!(
+        map, limit,
+        "bundled Windows reader should accept the requested cap"
+    );
+    let writer = rusqlite::Connection::open(&index.path).unwrap();
+    let exact = |q: &str| {
+        query::search(
+            source,
+            &opened,
+            None,
+            q,
+            &query::ExactFilters::default(),
+            10,
+            0,
+            256,
+        )
+    };
+    let semantic = SemanticQuery::new(None, "Synthetic input");
+    let mixed = || {
+        hybrid::search(
+            source,
+            &opened,
+            "Synthetic input",
+            &hybrid::HybridFilters::default(),
+            10,
+            0,
+            256,
+            &semantic,
+        )
+    };
+    assert!(matches!(
+        exact("Synthetic input"),
+        query::ExactSearch::Hits(_)
+    ));
+    assert!(matches!(mixed(), hybrid::HybridSearch::Hits(_)));
+    writer
+        .execute_batch("BEGIN; UPDATE conversation_units SET title='not published'; ROLLBACK;")
+        .unwrap();
+    assert!(matches!(
+        exact("Synthetic input"),
+        query::ExactSearch::Hits(_)
+    ));
+    writer
+        .execute("UPDATE conversation_units SET title='published'", [])
+        .unwrap();
+    assert!(
+        matches!(mixed(),hybrid::HybridSearch::Fallback(r) if r.detail.as_deref()==Some("source_changed"))
+    );
+    for q in ["Synthetic input", "ab"] {
+        assert!(
+            matches!(exact(q),query::ExactSearch::Fallback(r) if r.detail.as_deref()==Some("source_changed") && r.title_hits.is_empty())
+        );
+    }
+}
+#[test]
 fn hot_projection_is_exact_and_invalidates_on_a_non_header_sql_edit() {
     use agent_memory::recall::fulltext::active_index_path;
     use agent_memory::recall::search::{memory_search, SearchRequest};

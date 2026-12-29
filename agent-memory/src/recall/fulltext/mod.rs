@@ -2361,6 +2361,41 @@ pub struct OpenedIndex {
     pub cache_root: PathBuf,
     pub meta: IndexMeta,
     pub state: IndexState,
+    // Guard internal readers against combining a previous access check with
+    // a new set of rows. Captured before metadata, never persisted.
+    generation: i64,
+    opened_file: Option<stamp::PlatformFileStamp>,
+}
+
+impl OpenedIndex {
+    fn still_current(&self, source: &SourceConfig) -> bool {
+        // SQLite data_version covers commits to this database by another
+        // connection, not a pointer switch or replacement of the file.
+        if !resolve_active_index_typed(&self.cache_root, &source.source_id)
+            .is_ok_and(|now| now == self.path)
+        {
+            return false;
+        }
+        let Some(before) = self.opened_file.as_ref() else {
+            return false;
+        };
+        let Some(now) = stamp::platform_file_stamp_full(&self.path) else {
+            return false;
+        };
+        let same_file = if before.meta.identity.is_some() || before.unix_identity.is_some() {
+            before.meta.identity == now.meta.identity && before.unix_identity == now.unix_identity
+        } else {
+            before == &now
+        };
+        same_file && data_version(&self.conn) == Some(self.generation)
+    }
+}
+
+// Compare only on one open connection. Avoid holding a read transaction
+// across external embedding calls, which would stall the background writer.
+fn data_version(conn: &Connection) -> Option<i64> {
+    conn.query_row("PRAGMA main.data_version", [], |row| row.get(0))
+        .ok()
 }
 
 /// Open the index of `source` read-only for a query.
@@ -2474,15 +2509,24 @@ pub(super) fn open_for_scoped_query(
         }
     };
     // Fixed read-only query settings for the AM-owned index (never a host DB):
-    // no writes, temporary b-trees in RAM, a bounded page cache, and a 256 MiB
-    // memory map. `mmap_size` is only ever set on AM's own `fts*.sqlite` under
+    // No writes. Limit the read-only mapping to 1 GiB of address space on
+    // 64-bit builds; only pages actually touched are faulted into memory.
+    // Keep the 256 MiB ceiling on narrower address spaces.
+    // `mmap_size` is only ever set on AM's own `fts*.sqlite` under
     // `cache_root` — re-verified above, after the open (`V-12` / `INV-R2` /
     // `FIN-F03`).
     let _ = conn.busy_timeout(Duration::from_secs(5));
+    let map_limit: i64 = if cfg!(target_pointer_width = "64") {
+        1 << 30
+    } else {
+        1 << 28
+    };
+    let _ = conn.pragma_update(None, "mmap_size", map_limit);
     let _ = conn.execute_batch(
-        "PRAGMA mmap_size = 268435456; PRAGMA query_only = ON; \
-         PRAGMA temp_store = MEMORY; PRAGMA cache_size = -32000;",
+        "PRAGMA query_only = ON; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -32000;",
     );
+    let generation = data_version(&conn).ok_or(IndexState::Corrupt("index_meta_unreadable"))?;
+    let opened_file = stamp::platform_file_stamp_full(&path);
     let meta = match IndexMeta::load(&conn) {
         Ok(Some(meta)) => meta,
         Ok(None) => return Err(IndexState::Corrupt("index_meta_missing")),
@@ -2490,6 +2534,8 @@ pub(super) fn open_for_scoped_query(
     };
     let state = resolve_index_state(&conn, source, config, &meta, live_only);
     Ok(OpenedIndex {
+        generation,
+        opened_file,
         conn,
         path,
         cache_root,

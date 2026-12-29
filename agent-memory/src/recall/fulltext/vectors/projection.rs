@@ -5,7 +5,8 @@ use super::super::{
     stamp::{platform_file_stamp_full, PlatformFileStamp},
     OpenedIndex,
 };
-use super::{VectorCache, VectorRow};
+use super::VectorCache;
+use crate::recall::semantic::index::VectorScale;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -38,7 +39,11 @@ impl Drop for Reservation {
 struct Record {
     rowid: i64,
     ordinal: usize,
-    vector: VectorRow,
+}
+
+struct Decoded {
+    values: Vec<i8>,
+    scales: Vec<VectorScale>,
 }
 
 pub(in crate::recall::fulltext) struct Projection {
@@ -46,6 +51,7 @@ pub(in crate::recall::fulltext) struct Projection {
     source: String,
     built_at: i64,
     rows: Vec<Record>,
+    decoded: Decoded,
     eligible: bool,
     stale: u64,
     _budget: Reservation,
@@ -78,56 +84,120 @@ impl Projection {
             return Ok(Some(old.clone()));
         }
         *resident = None;
-        // Account for each decoded row and its allocator overhead. Large
-        // deployments and exhausted budgets use the exact SQL path.
-        let bytes = cache
-            .units
-            .saturating_mul(cache.dimension + std::mem::size_of::<Record>() + 32);
+        // Three contiguous allocations. For duplicate keys or invalid rows
+        // use the original SQL path, which also handles incomplete caches.
+        if cache.entries.rows.len() != cache.units {
+            return Ok(None);
+        }
+        let bytes = cache.units.saturating_mul(
+            cache.dimension + std::mem::size_of::<Record>() + std::mem::size_of::<VectorScale>(),
+        );
         let Some(budget) = Reservation::try_acquire(bytes) else {
             return Ok(None);
         };
-        let mut new = Self {
+        // Decoding doesn't need a DB handle. Only the caller reads the SQL
+        // snapshot and decides which rows and digests still match. No scores
+        // are computed for unauthorized, discarded or stale entries.
+        let decode = || Decoded::from_cache(cache);
+        let (linked, decoded) =
+            if cache.bytes.len() >= 8 * 1024 * 1024 && crate::parallel::worker_count(2) > 1 {
+                std::thread::scope(|scope| {
+                    let job = std::thread::Builder::new().spawn_scoped(scope, decode);
+                    let linked = Self::link(index, cache);
+                    let values = match job {
+                        Ok(job) => job.join().ok().flatten(),
+                        Err(_) => decode(),
+                    };
+                    (linked, values)
+                })
+            } else {
+                (Self::link(index, cache), decode())
+            };
+        let (Some((rows, stale, eligible)), Some(decoded)) = (linked?, decoded) else {
+            return Ok(None);
+        };
+        if identity(index).as_ref() != Some(&stamp) {
+            return Ok(None);
+        }
+        let built = Arc::new(Self {
             stamp,
             source: index.meta.source_id.clone(),
             built_at: index.meta.built_at_ms,
-            rows: Vec::with_capacity(cache.units),
-            eligible: false,
-            stale: 0,
+            rows,
+            decoded,
+            eligible,
+            stale,
             _budget: budget,
-        };
+        });
+        *resident = Some(built.clone());
+        Ok(Some(built))
+    }
+
+    fn link(
+        index: &OpenedIndex,
+        cache: &VectorCache,
+    ) -> rusqlite::Result<Option<(Vec<Record>, u64, bool)>> {
+        let mut rows = Vec::new();
+        if rows.try_reserve_exact(cache.units).is_err() {
+            return Ok(None);
+        }
+        let mut stale = 0;
         let mut statement = index.conn.prepare(
             "SELECT rowid,doc_key,text_sha256,session_id,message_id FROM conversation_units",
         )?;
         let mut cursor = statement.query([])?;
+        let mut position = 0;
         while let Some(row) = cursor.next()? {
-            new.eligible = true;
-            let key: String = row.get(1)?;
-            let text: String = row.get(2)?;
-            // Preserve the ordinary cursor's errors on malformed turn metadata,
-            // including non-winners. Only current winners are read again.
-            let _: String = row.get(3)?;
-            let _: Option<String> = row.get(4)?;
-            match cache.decoded(&key, &text) {
-                Ok(Some((ordinal, vector))) => {
-                    if new.rows.len() == cache.units {
+            // Borrow the current SQL row. On malformed or non-UTF8 metadata
+            // use the ordinary scoped cursor so its failure is preserved.
+            let (Ok(key), Ok(text), Ok(_)) = (
+                row.get_ref(1)?.as_str(),
+                row.get_ref(2)?.as_str(),
+                row.get_ref(3)?.as_str(),
+            ) else {
+                return Ok(None);
+            };
+            if row.get_ref(4)?.as_str_or_null().is_err() {
+                return Ok(None);
+            }
+            let hint = position;
+            position += 1;
+            match cache.validated_ordinal(key, text, hint) {
+                Ok(Some(ordinal)) => {
+                    if rows.len() == cache.units {
                         return Ok(None);
                     }
-                    new.rows.push(Record {
+                    rows.push(Record {
                         rowid: row.get(0)?,
                         ordinal,
-                        vector,
-                    })
+                    });
                 }
-                Err(()) => new.stale += 1,
+                Err(()) => stale += 1,
                 Ok(None) => {}
             }
         }
-        if identity(index).as_ref() != Some(&new.stamp) {
-            return Ok(None);
+        Ok(Some((rows, stale, position != 0)))
+    }
+}
+
+impl Decoded {
+    fn from_cache(cache: &VectorCache) -> Option<Self> {
+        let size = cache.units.checked_mul(cache.dimension)?;
+        let mut values = Vec::new();
+        let mut scales = Vec::new();
+        values.try_reserve_exact(size).ok()?;
+        scales.try_reserve_exact(cache.units).ok()?;
+        values.resize(size, 0);
+        for (entry, out) in cache
+            .entries
+            .rows
+            .iter()
+            .zip(values.chunks_exact_mut(cache.dimension))
+        {
+            let bytes = &cache.bytes[entry.offset..entry.offset + cache.row_bytes];
+            scales.push(VectorScale::decode_into(bytes, out)?);
         }
-        let built = Arc::new(new);
-        *resident = Some(built.clone());
-        Ok(Some(built))
+        Some(Self { values, scales })
     }
 }
 
@@ -142,7 +212,9 @@ pub(in crate::recall::fulltext) fn top(
     norm: f32,
     limit: usize,
 ) -> rusqlite::Result<Option<Ranked>> {
-    if crate::mcp_runtime::McpRuntime::get().is_none() || !index.conn.is_autocommit() {
+    // A short-lived caller can use the exact same bounded top-K path.
+    // Its projection dies with its per-call cache.
+    if !index.conn.is_autocommit() {
         return Ok(None);
     }
     let Some(stamp) = identity(index) else {
@@ -160,7 +232,10 @@ pub(in crate::recall::fulltext) fn top(
     };
     let mut scored = Vec::with_capacity(view.rows.len());
     for row in &view.rows {
-        let score = row.vector.similarity(query, norm);
+        let slot = cache.entries.by_key[row.ordinal];
+        let start = slot * cache.dimension;
+        let values = &view.decoded.values[start..start + cache.dimension];
+        let score = view.decoded.scales[slot].similarity(values, query, norm);
         if !score.is_finite() {
             return Ok(None);
         }

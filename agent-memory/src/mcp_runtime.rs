@@ -98,11 +98,28 @@ impl EmbeddingCache {
     }
 }
 
+/// A single active archive. No authorization decisions, raw objects, or
+/// query results are memoized. Each use requires full content verification.
+pub(crate) struct InventoryDigest {
+    pub domain: String,
+    pub entries: Vec<(String, PathBuf)>,
+    pub hashes: Vec<[u8; 32]>,
+    pub digest: String,
+}
+
+struct ParsedArchive {
+    root: PathBuf,
+    snapshot: Arc<crate::archive::ManifestSnapshot>,
+    used: std::time::Instant,
+}
+
 /// Process-wide MCP caches.
 pub struct McpRuntime {
     config: Mutex<Option<CachedConfig>>,
     vectors: Mutex<HashMap<PathBuf, ResidentVectors>>,
     embeddings: Mutex<EmbeddingCache>,
+    pub(crate) inventory_digest: Mutex<Option<Arc<InventoryDigest>>>,
+    parsed_archive: Mutex<Option<ParsedArchive>>,
     snapshots: Mutex<HashMap<PathBuf, Arc<Mutex<SnapshotWatcher>>>>,
 }
 
@@ -115,6 +132,8 @@ impl McpRuntime {
             config: Mutex::new(None),
             vectors: Mutex::new(HashMap::new()),
             embeddings: Mutex::new(EmbeddingCache::default()),
+            inventory_digest: Mutex::new(None),
+            parsed_archive: Mutex::new(None),
             snapshots: Mutex::new(HashMap::new()),
         }
     }
@@ -131,6 +150,66 @@ impl McpRuntime {
         ENABLED
             .load(Ordering::SeqCst)
             .then(|| RUNTIME.get_or_init(McpRuntime::new))
+    }
+
+    /// An untrusted parse candidate. Callers must still verify the names
+    /// and hashes against the entire current set and reapply the domain.
+    pub(crate) fn archive_candidate(
+        &self,
+        root: &Path,
+    ) -> Option<Arc<crate::archive::ManifestSnapshot>> {
+        let mut guard = self.parsed_archive.lock().ok()?;
+        let entry = guard.as_mut()?;
+        if entry.root != root {
+            return None;
+        }
+        entry.used = std::time::Instant::now();
+        Some(Arc::clone(&entry.snapshot))
+    }
+
+    /// Do not keep a large parse alive in every idle client. One transient
+    /// sleeper per occupied slot drops it after inactivity, without a timer
+    /// per request, disk writes, or holding a mutex over an I/O operation.
+    pub(crate) fn remember_archive(
+        &'static self,
+        root: &Path,
+        snapshot: &Arc<crate::archive::ManifestSnapshot>,
+    ) {
+        const IDLE: std::time::Duration = std::time::Duration::from_secs(60);
+        let Ok(mut guard) = self.parsed_archive.lock() else {
+            return;
+        };
+        if guard.is_none()
+            && std::thread::Builder::new()
+                .name("am-archive-release".into())
+                .spawn(move || loop {
+                    let Ok(mut guard) = self.parsed_archive.lock() else {
+                        return;
+                    };
+                    let Some(entry) = guard.as_ref() else {
+                        return;
+                    };
+                    let delay = IDLE.saturating_sub(entry.used.elapsed());
+                    if delay.is_zero() {
+                        let old = guard.take();
+                        drop(guard);
+                        drop(old);
+                        return;
+                    }
+                    drop(guard);
+                    std::thread::sleep(delay);
+                })
+                .is_err()
+        {
+            return;
+        }
+        let old = guard.replace(ParsedArchive {
+            root: root.to_owned(),
+            snapshot: Arc::clone(snapshot),
+            used: std::time::Instant::now(),
+        });
+        drop(guard);
+        drop(old);
     }
 
     /// Load `recall.json`, reusing the cached value while its platform stamp

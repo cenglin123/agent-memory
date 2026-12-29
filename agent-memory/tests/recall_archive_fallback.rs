@@ -1829,6 +1829,120 @@ fn repeated_index_runs_stay_deduplicated() {
     }
 }
 
+/// Install the process-wide MCP runtime in a child so the rest of this
+/// integration binary exercises the CLI paths exactly as before.
+#[test]
+fn resident_archive_rechecks_bytes_membership_and_domain() {
+    const CHILD: &str = "AM_TEST_RESIDENT_FALLBACK_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "resident_archive_rechecks_bytes_membership_and_domain",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let world = build_world("resident-revoke");
+    for i in 0..130 {
+        let log = world
+            .claude_root
+            .join("proj")
+            .join(format!("aaaaaaaa-1111-4111-8111-{i:012}.jsonl"));
+        write_lines(
+            &log,
+            &[claude_line(
+                &format!("extra-{i}"),
+                &format!("msg-{i}"),
+                "synthetic collateral",
+            )],
+        );
+    }
+    let config = world.write_config(&world.config_value(false, true, None));
+    world.capture_all(&config);
+    fs::remove_file(&world.codex_a).unwrap();
+    world.index(&config);
+    let archive = Archive::open(&world.archive_root).unwrap();
+    let entries = archive.manifest_entries().unwrap();
+    assert!(entries.len() > 128);
+    agent_memory::mcp_runtime::McpRuntime::install();
+    let before = World::tree_hash(&world.cache_root);
+    let q = json!({"query":"needlecodexarchive","mode":"exact","sources":["codex"]});
+    let hit = world.search(&config, q.clone());
+    let reference = first_ref(hit_by_needle(&hit, "needlecodexarchive")).clone();
+    let digest = reference["locator"]["archive_fallback"]["record_sha256"]
+        .as_str()
+        .unwrap();
+    let path = entries
+        .iter()
+        .map(|(_, p)| p)
+        .find(|p| fs::read_to_string(p).unwrap().contains(digest))
+        .unwrap();
+    let original = fs::read_to_string(path).unwrap();
+    let denied = original.replace("\"default\"", "\"another\"");
+    assert_ne!(denied, original);
+    assert_eq!(denied.len(), original.len());
+    let time = fs::metadata(path).unwrap().modified().unwrap();
+    let rewrite = |text: &str| {
+        fs::write(path, text).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        assert_eq!(fs::metadata(path).unwrap().modified().unwrap(), time);
+    };
+    let cfg = load_config(&config).unwrap();
+    let check = |allow: bool, foreign: bool| {
+        let mut query = q.clone();
+        let mut read = json!({"ref":reference, "max_bytes":65536});
+        if foreign {
+            query["domain"] = json!("another");
+            read["domain"] = json!("another");
+        }
+        let found = memory_search(&cfg, &SearchRequest::parse(&query).unwrap());
+        let result = memory_read(&cfg, &ReadRequest::parse(&read).unwrap());
+        assert_eq!(
+            found
+                .results
+                .iter()
+                .any(|h| h.snippet.contains("needlecodexarchive")),
+            allow
+        );
+        assert_eq!(result.exit_code == 0, allow);
+        if allow {
+            assert_eq!(result.text.as_deref(), Some(CODEX_TEXT_A));
+        }
+    };
+    check(true, false);
+    let builds = agent_memory::archive::snapshot_stats().builds;
+    check(true, false);
+    assert_eq!(agent_memory::archive::snapshot_stats().builds, builds);
+    check(false, true);
+    check(true, false);
+    rewrite(&denied);
+    check(false, false);
+    rewrite(&original);
+    check(true, false);
+    let extra = path.with_file_name("zz-denied.json");
+    assert!(!extra.exists());
+    fs::write(&extra, denied.as_bytes()).unwrap();
+    check(false, false);
+    fs::remove_file(&extra).unwrap();
+    check(true, false);
+    rewrite("{");
+    check(false, false);
+    rewrite(&original);
+    check(true, false);
+    fs::remove_file(path).unwrap();
+    check(false, false);
+    assert_eq!(World::tree_hash(&world.cache_root), before);
+}
+
 #[test]
 fn changing_access_blocks_cached_archive_hits_mirrors_and_refs_without_refresh() {
     let world = build_world("access-change");

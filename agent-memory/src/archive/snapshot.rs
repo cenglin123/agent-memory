@@ -358,6 +358,52 @@ fn sha_hash(sha: &str) -> u64 {
 // Reading the manifest files
 // ---------------------------------------------------------------------------
 
+/// Compare each actual file with the digest of the bytes that produced the
+/// cached result. Never infer absence of edits from directory stamps. Work
+/// stealing keeps a single large rollout from delaying a whole block of files.
+/// Each worker has one bounded read buffer. A failed comparison is a miss.
+pub(crate) fn verify_contents<'a>(
+    count: usize,
+    expected: impl Fn(usize) -> Option<(&'a std::path::Path, &'a [u8; 32])> + Sync,
+) -> bool {
+    use std::io::Read;
+    use std::sync::atomic::AtomicUsize;
+
+    let workers = crate::parallel::worker_count(count.div_ceil(64).clamp(1, 12));
+    let next = AtomicUsize::new(0);
+    let lanes: Vec<_> = (0..workers).collect();
+    crate::parallel::map_ordered(&lanes, workers, |_, _| {
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= count {
+                return true;
+            }
+            let Some((path, digest)) = expected(i) else {
+                return false;
+            };
+            let Ok(mut f) = std::fs::File::open(path) else {
+                return false;
+            };
+            let mut sha = Sha256::new();
+            loop {
+                match f.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(n) => sha.update(&buffer[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => return false,
+                }
+            }
+            let actual: [u8; 32] = sha.finalize().into();
+            if &actual != digest {
+                return false;
+            }
+        }
+    })
+    .into_iter()
+    .all(|matched| matched)
+}
+
 /// Files below this count are parsed on the calling thread: the thread hand-off
 /// would cost more than the reads.
 const PARALLEL_MIN_FILES: usize = 32;
@@ -375,11 +421,7 @@ fn parse_manifests(files: &[ManifestFile]) -> Result<Vec<(Manifest, [u8; 32])>, 
     let workers = if files.len() < PARALLEL_MIN_FILES {
         1
     } else {
-        std::thread::available_parallelism()
-            .map(|cores| cores.get())
-            .unwrap_or(1)
-            .min(MAX_PARSE_WORKERS)
-            .min(files.len())
+        crate::parallel::worker_count(MAX_PARSE_WORKERS).min(files.len())
     };
     if workers <= 1 {
         let mut parsed = Vec::with_capacity(files.len());
@@ -625,24 +667,10 @@ impl ManifestSnapshot {
         if self.files.len() != files.len() || self.file_hashes.len() != files.len() {
             return false;
         }
-        for (((name, _), expected_hash), file) in self
-            .files
-            .iter()
-            .zip(self.file_hashes.iter())
-            .zip(files.iter())
-        {
-            if name != &file.name {
-                return false;
-            }
-            let Ok(raw) = std::fs::read(&file.path) else {
-                return false;
-            };
-            let actual: [u8; 32] = Sha256::digest(&raw).into();
-            if &actual != expected_hash {
-                return false;
-            }
-        }
-        true
+        verify_contents(files.len(), |i| {
+            (self.files[i].0 == files[i].name)
+                .then_some((files[i].path.as_path(), &self.file_hashes[i]))
+        })
     }
 
     /// The manifest files appended after this snapshot, or `None` when the

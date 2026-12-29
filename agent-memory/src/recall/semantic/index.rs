@@ -338,11 +338,16 @@ pub struct VectorRow {
     norm: f32,
 }
 
-impl VectorRow {
-    /// Decode one int4 row. Shared with the live-source vector cache (L5b),
-    /// which stores rows in exactly this layout.
-    pub fn from_bytes(bytes: &[u8], dimension: usize) -> Option<Self> {
-        if dimension == 0 || bytes.len() != quantized_row_bytes(dimension) {
+/// A decoded row can borrow a slice of a bounded, contiguous allocation.
+/// Keep the same arithmetic and the same odd-dimension padding as VectorRow.
+pub(in crate::recall) struct VectorScale {
+    scale: f32,
+    norm: f32,
+}
+
+impl VectorScale {
+    pub(in crate::recall) fn decode_into(bytes: &[u8], values: &mut [i8]) -> Option<Self> {
+        if values.is_empty() || bytes.len() != quantized_row_bytes(values.len()) {
             return None;
         }
         let scale = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
@@ -350,10 +355,41 @@ impl VectorRow {
             return None;
         }
         let packed = &bytes[VECTOR_SCALE_BYTES..];
-        let values: Vec<i8> = (0..dimension)
-            .map(|index| decode_nibble(packed[index / 2], index % 2 == 1))
-            .collect();
-        let norm = norm_i8_scaled(&values, scale);
+        let (pairs, tail) = values.as_chunks_mut::<2>();
+        for (&byte, pair) in packed.iter().zip(pairs) {
+            pair[0] = decode_nibble(byte, false);
+            pair[1] = decode_nibble(byte, true);
+        }
+        if let [last] = tail {
+            *last = decode_nibble(*packed.last()?, false);
+        }
+        let norm = norm_i8_scaled(values, scale);
+        Some(Self { scale, norm })
+    }
+
+    pub(in crate::recall) fn similarity(
+        &self,
+        values: &[i8],
+        query: &[f32],
+        query_norm: f32,
+    ) -> f64 {
+        if self.norm == 0.0 || query_norm == 0.0 || query.len() != values.len() {
+            return 0.0;
+        }
+        let dot: f32 = dot_i8_f32_scaled(values, self.scale, query);
+        (dot as f64) / (self.norm as f64 * query_norm as f64)
+    }
+}
+
+impl VectorRow {
+    /// Decode one int4 row. Shared with the live-source vector cache (L5b),
+    /// which stores rows in exactly this layout.
+    pub fn from_bytes(bytes: &[u8], dimension: usize) -> Option<Self> {
+        if dimension == 0 || bytes.len() != quantized_row_bytes(dimension) {
+            return None;
+        }
+        let mut values = vec![0; dimension];
+        let VectorScale { scale, norm } = VectorScale::decode_into(bytes, &mut values)?;
         Some(VectorRow {
             scale,
             values,
@@ -361,13 +397,13 @@ impl VectorRow {
         })
     }
 
-    /// Cosine similarity. Zero vectors score 0 instead of `NaN`.
+    /// Cosine similarity. Zero vectors score 0 instead of NaN.
     pub fn similarity(&self, query: &[f32], query_norm: f32) -> f64 {
-        if self.norm == 0.0 || query_norm == 0.0 || query.len() != self.values.len() {
-            return 0.0;
+        VectorScale {
+            scale: self.scale,
+            norm: self.norm,
         }
-        let dot: f32 = dot_i8_f32_scaled(&self.values, self.scale, query);
-        (dot as f64) / (self.norm as f64 * query_norm as f64)
+        .similarity(&self.values, query, query_norm)
     }
 }
 
@@ -395,10 +431,10 @@ fn dot_i8_f32_scaled(values: &[i8], scale: f32, query: &[f32]) -> f32 {
         // (`FIN-F19` audit round 3) — a helper that re-probes the feature
         // independently cannot detect a dispatch that silently calls the
         // scalar kernel.
-        DOT_BACKEND_SELECTED.store(DOT_BACKEND_AVX2, std::sync::atomic::Ordering::SeqCst);
+        record_dot_backend(DOT_BACKEND_AVX2);
         return unsafe { dot_i8_f32_scaled_avx2(values, scale, query) } as f32;
     }
-    DOT_BACKEND_SELECTED.store(DOT_BACKEND_REFERENCE, std::sync::atomic::Ordering::SeqCst);
+    record_dot_backend(DOT_BACKEND_REFERENCE);
     dot_i8_f32_scaled_reference(values, scale, query) as f32
 }
 
@@ -411,6 +447,16 @@ const DOT_BACKEND_REFERENCE: u8 = 2;
 /// (`FIN-F19` audit round 3). `UNKNOWN` means no dispatch ran yet.
 static DOT_BACKEND_SELECTED: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(DOT_BACKEND_UNKNOWN);
+
+// The diagnostic still records the actual dispatch branch. Rewriting
+// the same global byte on every row forces all source workers to contend
+// for one cache line, even though the selected branch has not changed.
+fn record_dot_backend(backend: u8) {
+    use std::sync::atomic::Ordering;
+    if DOT_BACKEND_SELECTED.load(Ordering::SeqCst) != backend {
+        DOT_BACKEND_SELECTED.store(backend, Ordering::SeqCst);
+    }
+}
 
 /// Which kernel the dot dispatch selects on this machine: `"avx2"` on an
 /// AVX2-capable x86_64, otherwise the portable reference. The parity test

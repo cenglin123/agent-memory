@@ -944,6 +944,9 @@ pub(crate) fn search_with_coverage(
             outer.insert("coverage".into(), coverage);
         }
     }
+    if !opened.still_current(source) {
+        return HybridSearch::Fallback(FallbackReason::of(&IndexState::Stale("source_changed")));
+    }
     HybridSearch::Hits(Box::new(SourceOutcome {
         source_id: source.source_id.clone(),
         status: status_value,
@@ -961,6 +964,26 @@ pub(crate) fn search_with_coverage(
 mod tests {
     use super::*;
     use crate::recall::fulltext::parse_terms;
+
+    #[test]
+    fn data_version_distinguishes_interleaved_commits_from_rollbacks() {
+        use crate::recall::fulltext::data_version;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot.sqlite");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch("CREATE TABLE t(value); INSERT INTO t VALUES (1)")
+            .unwrap();
+        let reader =
+            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let generation = data_version(&reader).unwrap();
+        writer
+            .execute_batch("BEGIN; UPDATE t SET value=2; ROLLBACK;")
+            .unwrap();
+        assert_eq!(data_version(&reader), Some(generation));
+        writer.execute_batch("UPDATE t SET value=3;").unwrap();
+        assert_ne!(data_version(&reader).unwrap(), generation);
+    }
 
     fn parts(query: &str) -> Vec<String> {
         lexical_parts(&parse_terms(query)).parts

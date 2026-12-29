@@ -237,6 +237,11 @@ pub(crate) fn search_with_coverage(
             .into_iter()
             .map(|hit| hit.row.into_hit(source, &terms, snippet_bytes, mark_origin))
             .collect();
+        if !opened.still_current(source) {
+            return ExactSearch::Fallback(FallbackReason::of(&super::IndexState::Stale(
+                "source_changed",
+            )));
+        }
         if let Some(reason) = stale_device_page(source, &title_hits) {
             return ExactSearch::Fallback(reason);
         }
@@ -266,6 +271,9 @@ pub(crate) fn search_with_coverage(
         snippet_bytes,
         mark_origin,
     ) {
+        Ok(_) if !opened.still_current(source) => ExactSearch::Fallback(FallbackReason::of(
+            &super::IndexState::Stale("source_changed"),
+        )),
         Ok(outcome) => match stale_device_page(source, &outcome.hits) {
             Some(reason) => ExactSearch::Fallback(reason),
             None => ExactSearch::Hits(Box::new(outcome)),

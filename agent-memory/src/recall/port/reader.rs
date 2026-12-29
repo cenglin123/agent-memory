@@ -374,7 +374,7 @@ pub fn final_path_of_open_file(_file: &std::fs::File) -> std::io::Result<PathBuf
     ))
 }
 
-fn rel_from_strings(root: &str, child: &str) -> Option<String> {
+pub(crate) fn rel_from_strings(root: &str, child: &str) -> Option<String> {
     let root = root.replace('\\', "/");
     let child = child.replace('\\', "/");
     let root_trimmed = root.trim_end_matches('/');

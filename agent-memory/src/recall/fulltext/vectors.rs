@@ -341,15 +341,101 @@ fn skip_sessions(bytes: &[u8], cursor: &mut usize, count: usize) -> Result<(), (
     Ok(())
 }
 
-/// Reusable content row: the embedding-input hash plus its quantized bytes.
+/// Byte ranges in the validated payload. Keys and digests are never copied
+/// into a second owned string for every row. The file layout is unchanged.
 struct Entry {
+    key_start: usize,
     offset: usize,
-    text_sha256: String,
     order: usize,
 }
 
-/// A loaded cache. Rows are decoded lazily, one unit at a time, so a query never
-/// materialises every vector.
+impl Entry {
+    fn key<'a>(&self, bytes: &'a [u8]) -> &'a [u8] {
+        &bytes[self.key_start..self.offset - 64]
+    }
+
+    fn current(&self, bytes: &[u8], digest: &str) -> bool {
+        const HEX: &[u8] = b"0123456789abcdef";
+        let stored = &bytes[self.offset - 64..self.offset - 32];
+        digest.len() == 64
+            && stored
+                .iter()
+                .zip(digest.as_bytes().as_chunks::<2>().0)
+                .all(|(&b, text)| {
+                    text[0] == HEX[(b >> 4) as usize] && text[1] == HEX[(b & 15) as usize]
+                })
+    }
+}
+
+struct Entries {
+    rows: Vec<Entry>,
+    by_key: Vec<usize>,
+}
+
+impl Entries {
+    fn parse(
+        bytes: &[u8],
+        mut cursor: usize,
+        count: usize,
+        row_bytes: usize,
+    ) -> Result<Self, &'static str> {
+        // Check the fixed lower bound before allocating based on a file header.
+        if count > bytes.len().saturating_sub(cursor) / (2 + 64 + row_bytes) {
+            return Err("vectors_corrupt");
+        }
+        let mut rows = Vec::with_capacity(count);
+        for _ in 0..count {
+            let len = bytes.get(cursor..cursor + 2).ok_or("vectors_corrupt")?;
+            let key_start = cursor + 2;
+            let end = key_start + u16::from_le_bytes([len[0], len[1]]) as usize;
+            let key = bytes.get(key_start..end).ok_or("vectors_corrupt")?;
+            std::str::from_utf8(key).map_err(|_| "vectors_corrupt")?;
+            let offset = end + 64;
+            cursor = offset + row_bytes;
+            if cursor > bytes.len() {
+                return Err("vectors_corrupt");
+            }
+            rows.push(Entry {
+                key_start,
+                offset,
+                order: usize::MAX,
+            });
+        }
+        if cursor != bytes.len() {
+            return Err("vectors_corrupt");
+        }
+        let mut by_key: Vec<usize> = (0..count).collect();
+        // Match BTreeMap insertion exactly, including last value wins for a
+        // duplicate key. Only the winning physical entry gets an ordinal.
+        by_key.sort_unstable_by(|a, b| {
+            rows[*a]
+                .key(bytes)
+                .cmp(rows[*b].key(bytes))
+                .then_with(|| b.cmp(a))
+        });
+        by_key.dedup_by_key(|i| rows[*i].key(bytes));
+        for (order, &i) in by_key.iter().enumerate() {
+            rows[i].order = order;
+        }
+        Ok(Self { rows, by_key })
+    }
+
+    fn find(&self, bytes: &[u8], key: &str, hint: usize) -> Option<&Entry> {
+        // Build order is often rowid order. It is a hint only: repairs,
+        // partial coverage and deletions may rearrange either side.
+        if let Some(row) = self.rows.get(hint) {
+            if row.order != usize::MAX && row.key(bytes) == key.as_bytes() {
+                return Some(row);
+            }
+        }
+        let rank = self
+            .by_key
+            .binary_search_by(|&i| self.rows[i].key(bytes).cmp(key.as_bytes()))
+            .ok()?;
+        self.rows.get(self.by_key[rank])
+    }
+}
+
 pub struct VectorCache {
     pub generation_key: String,
     pub projector_version: String,
@@ -357,7 +443,7 @@ pub struct VectorCache {
     pub units: usize,
     bytes: Vec<u8>,
     row_bytes: usize,
-    entries: BTreeMap<String, Entry>,
+    entries: Entries,
     deployment_key: String,
     projection: std::sync::Mutex<Option<std::sync::Arc<projection::Projection>>>,
 }
@@ -368,28 +454,21 @@ impl VectorCache {
     }
 
     /// A numeric tie-break with exactly the same order as doc_key.
-    pub(super) fn decoded(
-        &self,
-        key: &str,
-        digest: &str,
-    ) -> Result<Option<(usize, VectorRow)>, ()> {
-        let Some(entry) = self.entries.get(key) else {
+    fn validated_ordinal(&self, key: &str, digest: &str, hint: usize) -> Result<Option<usize>, ()> {
+        let Some(entry) = self.entries.find(&self.bytes, key, hint) else {
             return Ok(None);
         };
-        if entry.text_sha256 != digest {
+        if !entry.current(&self.bytes, digest) {
             return Err(());
         }
-        Ok(VectorRow::from_bytes(
-            &self.bytes[entry.offset..entry.offset + self.row_bytes],
-            self.dimension,
-        )
-        .map(|row| (entry.order, row)))
+        Ok(Some(entry.order))
     }
 
     pub(super) fn matches_unit(&self, key: &str, digest: &str, order: usize) -> bool {
-        self.entries
-            .get(key)
-            .is_some_and(|entry| entry.order == order && entry.text_sha256 == digest)
+        self.entries.by_key.get(order).is_some_and(|&i| {
+            let row = &self.entries.rows[i];
+            row.key(&self.bytes) == key.as_bytes() && row.current(&self.bytes, digest)
+        })
     }
     /// Load and validate one cache file against the configured model.
     ///
@@ -423,48 +502,39 @@ impl VectorCache {
         }
         skip_sessions(&bytes, &mut cursor, header.sessions).map_err(|_| "vectors_corrupt")?;
         let row_bytes = quantized_row_bytes(header.dimension);
-        let mut entries = BTreeMap::new();
-        for _ in 0..header.count {
-            let doc_key = read_string(&bytes, &mut cursor).map_err(|_| "vectors_corrupt")?;
-            if cursor + 64 > bytes.len() {
-                return Err("vectors_corrupt");
-            }
-            // The row keeps the *text* hash: it answers "is this vector still
-            // about this unit's body?" without rebuilding the context.
-            let text_sha256 = hex_from_bytes(&bytes[cursor..cursor + 32]);
-            cursor += 64; // text hash + input hash
-            if cursor + row_bytes > bytes.len() {
-                return Err("vectors_corrupt");
-            }
-            entries.insert(
-                doc_key,
-                Entry {
-                    offset: cursor,
-                    text_sha256,
-                    order: 0,
-                },
-            );
-            cursor += row_bytes;
-        }
-        if cursor != bytes.len()
-            || stamp_declared_digest_failed(
+        let check = || {
+            stamp_declared_digest_failed(
                 &path.with_file_name(super::VECTORS_STAMP_FILENAME),
                 Some(&bytes),
                 plan,
             )
-        {
+        };
+        let parse = || Entries::parse(&bytes, cursor, header.count, row_bytes);
+        let (entries, corrupt) =
+            if bytes.len() >= 8 * 1024 * 1024 && crate::parallel::worker_count(2) > 1 {
+                std::thread::scope(|scope| {
+                    let job = std::thread::Builder::new().spawn_scoped(scope, check);
+                    let rows = parse();
+                    let damaged = match job {
+                        Ok(job) => job.join().unwrap_or(true),
+                        Err(_) => check(),
+                    };
+                    (rows, damaged)
+                })
+            } else {
+                (parse(), check())
+            };
+        if corrupt {
             return Err("vectors_corrupt");
         }
-        for (order, entry) in entries.values_mut().enumerate() {
-            entry.order = order;
-        }
+        let entries = entries?;
         Ok(VectorCache {
             deployment_key,
             projection: std::sync::Mutex::new(None),
             generation_key: header.generation_key,
             projector_version: header.projector_version,
             dimension: header.dimension,
-            units: entries.len(),
+            units: entries.by_key.len(),
             bytes,
             row_bytes,
             entries,
@@ -481,10 +551,10 @@ impl VectorCache {
         query: &[f32],
         query_norm: f32,
     ) -> Similarity {
-        let Some(entry) = self.entries.get(doc_key) else {
+        let Some(entry) = self.entries.find(&self.bytes, doc_key, usize::MAX) else {
             return Similarity::Missing;
         };
-        if entry.text_sha256 != text_sha256 {
+        if !entry.current(&self.bytes, text_sha256) {
             return Similarity::Stale;
         }
         let Some(row) = VectorRow::from_bytes(
@@ -1555,6 +1625,35 @@ pub fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offset_directory_matches_sorted_keys_and_last_write_wins() {
+        let mut bytes = vec![1, 2, 3];
+        for (key, tag) in [("z", 1), ("甲", 2), ("ab", 3), ("z", 4), ("a", 5)] {
+            push_string(&mut bytes, key).unwrap();
+            bytes.extend_from_slice(&[0xab; 32]);
+            bytes.extend_from_slice(&[tag; 32]);
+            bytes.extend_from_slice(&[tag; 8]);
+        }
+        let rows = Entries::parse(&bytes, 3, 5, 8).unwrap();
+        assert_eq!(rows.by_key, vec![4, 2, 3, 1]);
+        for hint in [0, 1, 2, 3, 4, usize::MAX] {
+            let z = rows.find(&bytes, "z", hint).unwrap();
+            assert_eq!(bytes[z.offset], 4);
+            assert_eq!(z.order, 2);
+            assert!(z.current(&bytes, &"ab".repeat(32)));
+            for bad in ["AB".repeat(32), "ab".repeat(31), "ac".repeat(32)] {
+                assert!(!z.current(&bytes, &bad));
+            }
+            assert_eq!(rows.find(&bytes, "甲", hint).unwrap().order, 3);
+            assert!(rows.find(&bytes, "a0", hint).is_none());
+        }
+        assert!(Entries::parse(&bytes, 3, u32::MAX as usize, 8).is_err());
+        assert!(Entries::parse(&bytes[..bytes.len() - 1], 3, 5, 8).is_err());
+        assert!(Entries::parse(&bytes, 3, 4, 8).is_err());
+        bytes[5] = 0xff;
+        assert!(Entries::parse(&bytes, 3, 5, 8).is_err());
+    }
 
     #[test]
     fn embedding_input_carries_title_and_the_preceding_user_turn() {

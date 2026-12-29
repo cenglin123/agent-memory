@@ -46,6 +46,7 @@ use crate::zstd_pool;
 
 mod snapshot;
 
+pub(crate) use snapshot::verify_contents;
 use snapshot::{note_copy, note_list, FileStamp, ManifestFile};
 pub use snapshot::{snapshot_stats, ManifestSnapshot, SnapshotStats};
 
@@ -2682,12 +2683,32 @@ impl Archive {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.as_ref().map(Arc::clone)
         };
+        // Opening a fresh read handle still validates the archive root. Only
+        // the last bounded set of parsed manifests is eligible for reuse.
+        // Hash every file before installing a previously parsed snapshot on
+        // this handle, including files for other providers and domains.
+        let resident = crate::mcp_runtime::McpRuntime::get().filter(|_| {
+            (32..=16_384).contains(&files.len())
+                && files
+                    .iter()
+                    .try_fold(0u64, |n, f| n.checked_add(f.stamp.len))
+                    .is_some_and(|size| size <= 320 * 1024 * 1024)
+        });
+        let shared = candidate.is_none();
+        let candidate = candidate.or_else(|| resident?.archive_candidate(&self.root));
         if let Some(snapshot) = candidate {
             if snapshot.matches_verified_content(&files) {
+                if shared {
+                    *self.snapshot.lock().unwrap_or_else(|s| s.into_inner()) =
+                        Some(Arc::clone(&snapshot));
+                }
                 return Ok(snapshot);
             }
         }
         let snapshot = Arc::new(ManifestSnapshot::parse(&files)?);
+        if let Some(runtime) = resident {
+            runtime.remember_archive(&self.root, &snapshot);
+        }
         *self
             .snapshot
             .lock()
