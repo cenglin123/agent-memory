@@ -1303,6 +1303,16 @@ impl Report {
     pub fn new() -> Report {
         Report::default()
     }
+
+    pub(super) fn disclose_dsh_gaps(&mut self, invalid: &BTreeMap<String, u64>) {
+        self.gaps.invalid = invalid.values().fold(0u64, |n, x| n.saturating_add(*x));
+        if self.gaps.invalid > 0 && self.reason.is_none() {
+            self.reason = Some(format!(
+                "archive DSH incomplete: {} invalid records",
+                self.gaps.invalid
+            ));
+        }
+    }
 }
 
 /// The registration reason of a zero-row archive projection: the carrier holds
@@ -2163,6 +2173,8 @@ pub(super) fn apply_dsh(
     context: &FallbackContext,
     source: &SourceConfig,
     writer: &mut Writer<'_>,
+    validate_registered: bool,
+    invalid: &mut BTreeMap<String, u64>,
 ) -> Result<Report, String> {
     let mut report = Report::new();
     if let Some(reason) = context.provider_error("dsh") {
@@ -2222,9 +2234,18 @@ pub(super) fn apply_dsh(
     // One manifest snapshot for every carrier rebuild of this run.
     let mut batch: Option<EvidenceBatch<'_>> = None;
     let mut skipped: BTreeSet<String> = BTreeSet::new();
+    // Keep a negative observation only while this exact archive carrier
+    // is still selected, still needed, and its registration is current.
+    let prior = std::mem::take(invalid);
     for (rel, group, missing) in &carriers {
+        if missing.is_empty() {
+            continue;
+        }
         let pending = partition_archive_work(writer, missing, &fingerprints, &mut skipped)?;
-        if pending.is_empty() {
+        if pending.is_empty() && !validate_registered {
+            if let Some(count) = prior.get(&group.fingerprint) {
+                invalid.insert(group.fingerprint.clone(), *count);
+            }
             continue;
         }
         for session in &pending {
@@ -2245,10 +2266,16 @@ pub(super) fn apply_dsh(
             .and_then(|parent| parent.file_name())
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_default();
-        let Some(meta) = dsh::scan_meta(&log, &dir_name) else {
+        let Some((meta, bad)) = dsh::checked_meta(&log, &dir_name) else {
             report.carriers_skipped += 1;
             continue;
         };
+        if bad > 0 && missing.contains(&meta.session_id) {
+            invalid.insert(group.fingerprint.clone(), bad);
+        }
+        if pending.is_empty() {
+            continue;
+        }
         let whitelist: BTreeSet<String> = pending.iter().cloned().collect();
         if !whitelist.contains(&meta.session_id) {
             report.carriers_skipped += 1;

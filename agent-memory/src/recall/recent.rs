@@ -2428,17 +2428,21 @@ fn collect_dsh(
             unreadable += 1;
             continue;
         }
-        let meta = dsh::scan_meta_with_header(&header, &log, &dir_name);
+        let meta = dsh::checked_meta_with_header(&header, &log, &dir_name);
         if log.state == dsh::DshReadState::Corrupt {
             // An interior corrupt frame means the tail after it is not the real
             // tail; the session is disclosed as unreadable instead of guessed.
             unreadable += 1;
             continue;
         }
-        let Some(meta) = meta else {
+        let Some((meta, invalid)) = meta else {
             unsupported += 1;
             continue;
         };
+        if invalid > 0 {
+            // Keep independently readable turns but disclose incomplete evidence.
+            unreadable += 1;
+        }
         let last_activity_ms = meta
             .conversation_ms
             .or(meta.any_ms)

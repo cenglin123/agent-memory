@@ -4713,6 +4713,21 @@ fn dsh_gaps(meta: &IndexMeta) -> Result<BTreeMap<String, DshGap>, BuildError> {
     }
 }
 
+fn dsh_records_checked(meta: &IndexMeta) -> bool {
+    meta.watermark
+        .get("dsh_records_checked")
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+fn dsh_archive_gaps(meta: &IndexMeta) -> Result<BTreeMap<String, u64>, BuildError> {
+    match meta.watermark.get("dsh_archive_invalid") {
+        Some(value) => serde_json::from_value(value.clone())
+            .map_err(|_| BuildError::Failed("invalid dsh archive coverage".into())),
+        None => Ok(BTreeMap::new()),
+    }
+}
+
 fn dsh_gap_counts(
     detail: &mut Value,
     gaps: &BTreeMap<String, DshGap>,
@@ -4800,6 +4815,10 @@ fn build_dsh(
             .reset()
             .map_err(|error| BuildError::Failed(format!("index clear failed: {error}")))?;
     }
+    // Before record coverage was tracked a complete frame stamp could
+    // include invalid JSON. Certify retained carriers once without replacing
+    // healthy units or vectors. All new or changed carriers are read below.
+    let records_checked = previous.as_ref().is_some_and(dsh_records_checked);
     let mut old_gaps = match &previous {
         Some(meta) if !rebuild && !identity_changed => dsh_gaps(meta)?,
         _ => BTreeMap::new(),
@@ -4828,7 +4847,8 @@ fn build_dsh(
             continue;
         };
         if let Some(gap) = old_gaps.remove(&session.rel_path) {
-            if file_stamp_unchanged(&gap.stamp, &meta_stamp)
+            if records_checked
+                && file_stamp_unchanged(&gap.stamp, &meta_stamp)
                 && !relabelled.contains(&session.rel_path)
             {
                 pending.insert(session.rel_path.clone(), gap);
@@ -4860,6 +4880,24 @@ fn build_dsh(
                 identity.as_deref(),
                 &session.path,
             )
+        };
+        let plan = if !records_checked
+            && matches!(
+                &plan,
+                CarrierPlan::Unchanged { .. } | CarrierPlan::MtimeOnly
+            ) {
+            cost::counter("index.dsh_record_checks", 1);
+            match dsh::open_log(&session.path, &session.rel_path) {
+                Ok(log)
+                    if log.state == dsh::DshReadState::Complete
+                        && matches!(dsh::checked_meta(&log, &session.dir_name), Some((_, 0))) =>
+                {
+                    plan
+                }
+                _ => CarrierPlan::Rescan("dsh_record_gap"),
+            }
+        } else {
+            plan
         };
         let (mut start_line, mut must_rebuild) = match plan {
             CarrierPlan::Unchanged { fill: false } => continue,
@@ -4925,8 +4963,8 @@ fn build_dsh(
         // arrive after the messages it names (`session/title`). A rename must
         // therefore re-project the session, not relabel it: an in-place relabel
         // would leave the digests describing the old title.
-        let scanned_meta = dsh::scan_meta(&log, &session.dir_name);
-        if let Some(meta) = &scanned_meta {
+        let scanned_meta = dsh::checked_meta(&log, &session.dir_name);
+        if let Some((meta, _)) = &scanned_meta {
             if !must_rebuild
                 && start_line > 0
                 && dsh_title_changed(&tx, &session.rel_path, meta, redactor)
@@ -4956,7 +4994,7 @@ fn build_dsh(
                 }
             }
         }
-        let Some(meta) = scanned_meta else {
+        let Some((meta, invalid)) = scanned_meta else {
             unsupported_sessions += 1;
             match log.state {
                 dsh::DshReadState::PartialTail => unclassified_tails += 1,
@@ -4983,7 +5021,7 @@ fn build_dsh(
                 })?;
             }
         }
-        if log.state == dsh::DshReadState::Complete {
+        if invalid == 0 && log.state == dsh::DshReadState::Complete {
             let (head_probe, anchor_probe) = fresh_probes(&session.path, size, None);
             watermark.files.insert(
                 session.rel_dir.clone(),
@@ -5027,7 +5065,7 @@ fn build_dsh(
                         file_identity: identity.unwrap_or_default(),
                         change_time_ns,
                     },
-                    partial_tail: log.state == dsh::DshReadState::PartialTail,
+                    partial_tail: invalid == 0 && log.state == dsh::DshReadState::PartialTail,
                 },
             );
         }
@@ -5056,9 +5094,27 @@ fn build_dsh(
     // the detail block, never the live build.
     writer.prune_private(true)?;
     let mut archive_report = super::fallback::Report::new();
+    let mut archive_invalid = BTreeMap::new();
     if let Some(context) = fallback {
-        archive_report = super::fallback::apply_dsh(context, source, &mut writer)
-            .map_err(|error| BuildError::Failed(format!("archive projection failed: {error}")))?;
+        let validate_registered = !records_checked
+            || previous
+                .as_ref()
+                .and_then(|m| m.fallback.as_ref())
+                .is_none();
+        if let Some(old) = previous
+            .as_ref()
+            .filter(|_| !rebuild && !identity_changed && !validate_registered)
+        {
+            archive_invalid = dsh_archive_gaps(old)?;
+        }
+        archive_report = super::fallback::apply_dsh(
+            context,
+            source,
+            &mut writer,
+            validate_registered,
+            &mut archive_invalid,
+        )
+        .map_err(|error| BuildError::Failed(format!("archive projection failed: {error}")))?;
     }
     writer.prune_private(false)?;
 
@@ -5073,6 +5129,16 @@ fn build_dsh(
     meta.redacted_units = counts.redacted_units;
     meta.redacted_fields = counts.redacted_fields;
     meta.watermark = serde_json::to_value(&watermark).unwrap_or(Value::Null);
+    let mut detail = json!({ "files": watermark.files.len() });
+    if !archive_invalid.is_empty() {
+        corrupt_sessions += archive_invalid.len() as u64;
+        meta.watermark["dsh_archive_invalid"] = json!(archive_invalid);
+    }
+    dsh_gap_counts(&mut detail, &pending, unclassified_tails, corrupt_sessions);
+    if let Some(count) = detail.get("corrupt_sessions") {
+        meta.watermark["corrupt_sessions"] = count.clone();
+    }
+    meta.watermark["dsh_records_checked"] = json!(true);
     if !pending.is_empty() {
         meta.watermark["dsh_pending"] = json!(pending);
     }
@@ -5106,12 +5172,13 @@ fn build_dsh(
     tx.commit()
         .map_err(|error| BuildError::Failed(format!("index commit failed: {error}")))?;
 
-    let mut detail = json!({ "files": watermark.files.len() });
-    dsh_gap_counts(&mut detail, &pending, unclassified_tails, corrupt_sessions);
     if unsupported_sessions > 0 {
         detail["unsupported_sessions"] = json!(unsupported_sessions);
     }
     if let Some(context) = fallback {
+        // Coverage is distinct from the registration proving which
+        // authorized carrier supplied the independently readable rows.
+        archive_report.disclose_dsh_gaps(&archive_invalid);
         detail["archive"] = context.detail(&archive_report, identity_reason);
     }
     Ok(Stats {
@@ -7812,6 +7879,9 @@ fn dsh_unchanged_probe(
     {
         return Ok(None);
     }
+    if !dsh_records_checked(&meta) {
+        return Ok(None);
+    }
     let watermark: super::watermark::DshWatermark =
         match serde_json::from_value(meta.watermark.clone()) {
             Ok(watermark) => watermark,
@@ -7828,6 +7898,13 @@ fn dsh_unchanged_probe(
         return Ok(None);
     }
     let gaps = dsh_gaps(&meta)?;
+    let archive_invalid = dsh_archive_gaps(&meta)?;
+    if meta.corrupt_sessions()
+        != (archive_invalid.len() + gaps.values().filter(|g| !g.partial_tail).count()) as u64
+    {
+        // An unreadable carrier without a usable file stamp needs a fresh check.
+        return Ok(None);
+    }
     let mut matched_gaps = 0usize;
     // Per carrier: the exact `decide_dsh` unchanged verdict (size and mtime
     // equal, identity unchanged, no missing field to fill), with no log opened.
@@ -7895,7 +7972,7 @@ fn dsh_unchanged_probe(
                 Ok(live_sessions) => live_sessions,
                 Err(_) => return Ok(None),
             };
-            let report = match context.unchanged_report_dsh(&conn, &live_sessions) {
+            let mut report = match context.unchanged_report_dsh(&conn, &live_sessions) {
                 Ok(Some(report)) => report,
                 Ok(None) | Err(_) => return Ok(None),
             };
@@ -7907,6 +7984,7 @@ fn dsh_unchanged_probe(
             if context.available() && !archive_count_matches {
                 return Ok(None);
             }
+            report.disclose_dsh_gaps(&archive_invalid);
             Some((context, report))
         }
     };
@@ -7916,7 +7994,7 @@ fn dsh_unchanged_probe(
     let (rows, redacted_units, redacted_fields) =
         (meta.rows, meta.redacted_units, meta.redacted_fields);
     let mut detail = json!({ "files": watermark.files.len() });
-    dsh_gap_counts(&mut detail, &gaps, 0, 0);
+    dsh_gap_counts(&mut detail, &gaps, 0, archive_invalid.len() as u64);
     if !inventory.unsupported.is_empty() {
         detail["unsupported_sessions"] = json!(inventory.unsupported.len() as u64);
     }

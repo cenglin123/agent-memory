@@ -877,3 +877,53 @@ fn deleted_dsh_session_is_indexed_from_archive_and_reads_back() {
     assert_eq!(read["ok"], true, "{read}");
     assert!(read["text"].as_str().unwrap_or_default().contains(SENTINEL));
 }
+
+#[test]
+fn dsh_archive_gap_survives_registered_fast_path_and_clears_when_live() {
+    let world = world("dsh-archive-gap");
+    let carrier = session_dir(&world.dsh_root).join("session.v4.jsonl.zstd");
+    let mut lines = base_lines(SENTINEL);
+    lines.insert(2, "{invalid".into());
+    write_frames(&carrier, &[frame_of(&lines)]);
+    let config = world.config(false);
+    world.capture_raw(&config);
+    fs::remove_file(&carrier).unwrap();
+    for pass in 0..3 {
+        let reports = world.index(&config);
+        let dsh = world.index_report(&reports, "dsh");
+        let arch = &dsh["detail"]["archive"];
+        assert_eq!(arch["status"], "failed", "{dsh}");
+        assert_eq!(arch["invalid_rows"], 1, "{dsh}");
+        assert_eq!(dsh["detail"]["corrupt_sessions"], 1, "{dsh}");
+        if pass > 0 {
+            assert_eq!(dsh["added"], 0, "{dsh}");
+            assert_eq!(dsh["removed"], 0, "{dsh}");
+        }
+        let parsed = load_config(&config).unwrap();
+        let q = SearchRequest::parse(&json!({"query": SENTINEL,"mode":"exact","sources":["dsh"]}))
+            .unwrap();
+        let res = memory_search(&parsed, &q);
+        assert_eq!(res.exit_code, 10, "{res:?}");
+        let v = serde_json::to_value(res).unwrap();
+        assert_eq!(v["errors"][0]["code"], codes::RECORD_SKIPPED, "{v}");
+        let h = hit_with_needle(&v, SENTINEL);
+        assert_eq!(h["origin"], "archive");
+        assert!(world.read(&config, &h["ref"])["text"]
+            .as_str()
+            .unwrap()
+            .contains(SENTINEL));
+    }
+    write_frames(&carrier, &[frame_of(&base_lines(SENTINEL))]);
+    for _ in 0..2 {
+        let reports = world.index(&config);
+        let dsh = world.index_report(&reports, "dsh");
+        assert_eq!(dsh["detail"]["archive"]["invalid_rows"], 0, "{dsh}");
+        assert_eq!(dsh["detail"]["archive"]["status"], "ok");
+        assert!(dsh["detail"].get("corrupt_sessions").is_none());
+        let out = world.search(
+            &config,
+            json!({"query":SENTINEL,"mode":"exact","sources":["dsh"]}),
+        );
+        assert_eq!(hit_with_needle(&out, SENTINEL)["origin"], "live");
+    }
+}

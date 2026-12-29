@@ -995,8 +995,14 @@ fn read_first_frame(path: &Path, rel_path: &str) -> Result<(Vec<u8>, usize), Str
 /// Derive the session facts from the header plus every event line. Returns
 /// `None` for a header this build does not understand (`SCHEMA_UNSUPPORTED`).
 pub fn scan_meta(log: &DshLog, dir_name: &str) -> Option<DshSessionMeta> {
+    checked_meta(log, dir_name).map(|(meta, _)| meta)
+}
+
+/// The frame decoder cannot establish whether the complete JSON records
+/// inside a frame are readable. Count rejected records in the existing pass.
+pub(crate) fn checked_meta(log: &DshLog, dir_name: &str) -> Option<(DshSessionMeta, u64)> {
     let header = parse_header(log.first_line()?)?;
-    scan_meta_with_header(&header, log, dir_name)
+    checked_meta_with_header(&header, log, dir_name)
 }
 
 /// [`scan_meta`] for a tail log whose first retained line is not the header.
@@ -1005,6 +1011,15 @@ pub fn scan_meta_with_header(
     log: &DshLog,
     dir_name: &str,
 ) -> Option<DshSessionMeta> {
+    checked_meta_with_header(header, log, dir_name).map(|(meta, _)| meta)
+}
+
+pub(crate) fn checked_meta_with_header(
+    header: &DshHeader,
+    log: &DshLog,
+    dir_name: &str,
+) -> Option<(DshSessionMeta, u64)> {
+    let mut invalid = 0;
     if header.version > DSH_MAX_GENERATION {
         return None;
     }
@@ -1014,6 +1029,9 @@ pub fn scan_meta_with_header(
     let mut any_ms: Option<i64> = None;
     for line in log.lines() {
         let Ok(value) = serde_json::from_slice::<Value>(line.bytes) else {
+            if !line.bytes.iter().all(u8::is_ascii_whitespace) {
+                invalid += 1;
+            }
             continue;
         };
         if let Some(time) = event_time(&value) {
@@ -1058,14 +1076,17 @@ pub fn scan_meta_with_header(
         }
         None => String::new(),
     };
-    Some(DshSessionMeta {
-        session_id: header.session_id.clone(),
-        session_kind,
-        title,
-        cwd: header.cwd.clone(),
-        conversation_ms,
-        any_ms,
-    })
+    Some((
+        DshSessionMeta {
+            session_id: header.session_id.clone(),
+            session_kind,
+            title,
+            cwd: header.cwd.clone(),
+            conversation_ms,
+            any_ms,
+        },
+        invalid,
+    ))
 }
 
 /// One searchable projection of one DSH event.
@@ -1373,10 +1394,14 @@ pub fn search_at(
             corrupt_sessions += 1;
             health.skip(0);
         }
-        let Some(meta) = scan_meta(&log, &session.dir_name) else {
+        let Some((meta, invalid)) = checked_meta(&log, &session.dir_name) else {
             health.skip_without_bytes();
             continue;
         };
+        if invalid > 0 && log.state != DshReadState::Corrupt {
+            corrupt_sessions += 1;
+            health.skip(0);
+        }
         if is_worker(&meta) {
             continue;
         }

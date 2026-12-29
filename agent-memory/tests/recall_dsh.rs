@@ -1397,3 +1397,148 @@ fn canonical_v1_and_v2_names_are_explicitly_unsupported() {
     );
     assert!(response["results"].as_array().expect("results").is_empty());
 }
+
+#[test]
+fn malformed_dsh_json_is_not_a_complete_migration() {
+    use agent_memory::recall::fulltext::{active_index_path, freshness::health_report_options};
+    for zipped in [false, true] {
+        let env = support::TestEnv::new();
+        let root = env.root("dsh-records");
+        let cache = env.root("dsh-records-cache");
+        let dir = root.join(PROJECT).join(format!("session-{INTERACTIVE}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(if zipped {
+            "session.v4.jsonl.zstd"
+        } else {
+            "session.v4.jsonl"
+        });
+        let cfg = load(
+            &env,
+            "dsh-records",
+            config_value(vec![source("dsh", &root)], vec!["dsh"], Some(&cache)),
+        );
+        let t = ts("2026-11-07T09:00:00Z");
+        let a = vec![
+            header(4, INTERACTIVE, json!({})),
+            event("user/message", 1, t, user_v4("copperamber first")),
+        ];
+        let b = event("user/message", 2, t + 1, user_v4("copperamber second"));
+        let last = event("user/message", 3, t + 2, user_v4("copperamber last"));
+        let encode = |v: &[String]| -> Vec<u8> {
+            if zipped {
+                frame_of(v)
+            } else {
+                (v.join("\n") + "\n").into_bytes()
+            }
+        };
+        let prefix = encode(&a);
+        let broken = encode(&[
+            "{bad".to_owned(),
+            " \t".to_owned(),
+            "{second".into(),
+            last.clone(),
+        ]);
+        let clean = encode(&[b, " \t".into(), last]);
+        let store =
+            |tail: &[u8]| std::fs::write(&path, [prefix.as_slice(), tail].concat()).unwrap();
+        let check = |n: u64, damaged: bool| {
+            let indexed = index_all(&cfg, None, false).unwrap();
+            let report = &indexed[0];
+            let detail = report.detail.as_ref().unwrap();
+            assert_eq!(report.rows, n, "{report:?}");
+            assert_eq!(
+                detail["corrupt_sessions"].as_u64().unwrap_or(0),
+                u64::from(damaged),
+                "{report:?}"
+            );
+            let (_, code, h) = health_report_options(
+                &cfg,
+                &cfg.sources[0],
+                &active_index_path(&cache, "dsh"),
+                None,
+                true,
+            );
+            assert_eq!(code, if damaged { 8 } else { 0 }, "{h}");
+            assert_eq!(h["integrity"], "ok");
+            for (mode, word) in [
+                ("exact", "copperamber"),
+                ("hybrid", "copperamber"),
+                ("exact", "quietmagenta"),
+            ] {
+                let q = search_value(&cfg, json!({"query":word,"sources":["dsh"],"mode":mode}));
+                if damaged {
+                    assert_eq!(status_of(&q, "dsh"), "partial", "{q}");
+                    assert_eq!(detail_of(&q, "dsh")[mode]["corrupt_sessions"], 1, "{q}");
+                    assert_eq!(q["errors"][0]["code"], "RECORD_SKIPPED", "{q}");
+                } else {
+                    assert!(
+                        detail_of(&q, "dsh")[mode].get("corrupt_sessions").is_none(),
+                        "{q}"
+                    );
+                }
+                if word == "copperamber" && n > 0 && mode == "exact" {
+                    let rr = read(&cfg, q["results"][0]["ref"].clone());
+                    assert!(rr.ok);
+                }
+            }
+            (report.added, report.removed)
+        };
+        store(&broken);
+        let scanning = load(
+            &env,
+            "dsh-direct-gap",
+            config_value(vec![source("dsh", &root)], vec!["dsh"], None),
+        );
+        let direct = search_value(&scanning, json!({"query":"copperamber"}));
+        assert_eq!(status_of(&direct, "dsh"), "partial", "{direct}");
+        assert_eq!(detail_of(&direct, "dsh")["coverage"]["corrupt_sessions"], 1);
+        let tail = recent(&scanning, json!({"limit":5}));
+        assert_eq!(tail.source_status[0].status, status::PARTIAL);
+        check(2, true);
+        assert_eq!(check(2, true), (0, 0));
+        let other = root
+            .join(PROJECT)
+            .join(format!("session-{WORKER}"))
+            .join("session.v4.jsonl.zstd");
+        write_log(
+            &other,
+            &[
+                header(4, WORKER, json!({})),
+                event("user/message", 1, t, user_v4("coexisting")),
+            ],
+            1,
+        );
+        assert_eq!(check(3, true), (1, 0));
+        std::fs::remove_file(&other).unwrap();
+        check(2, true);
+        store(&clean);
+        check(3, false);
+        assert_eq!(check(3, false), (0, 0));
+        store(&[]);
+        check(1, false);
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(&broken)
+            .unwrap();
+        check(2, true);
+        assert_eq!(check(2, true), (0, 0));
+        std::fs::remove_file(&path).unwrap();
+        check(0, false);
+        store(&clean);
+        check(3, false);
+        let active = active_index_path(&cache, "dsh");
+        // An older writer advanced complete line numbers even when it discarded
+        // malformed records. A clean legacy carrier needs validation, not reinsertion.
+        let mark_legacy = || {
+            let db = rusqlite::Connection::open(&active).unwrap();
+            db.execute_batch("UPDATE meta SET value=json_remove(value,'$.dsh_records_checked') WHERE key='watermark'").unwrap();
+        };
+        mark_legacy();
+        assert_eq!(check(3, false), (0, 0));
+        let db = rusqlite::Connection::open(&active).unwrap();
+        let recorded:i64=db.query_row("SELECT json_extract(value,'$.dsh_records_checked') FROM meta WHERE key='watermark'",[],|r| r.get(0)).unwrap();
+        assert_eq!(recorded, 1);
+    }
+}
