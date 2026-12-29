@@ -497,3 +497,44 @@ fn a_forged_ref_outside_the_allow_list_is_rejected() {
     assert!(refused.segments.is_empty(), "{refused:?}");
     assert_eq!(refused.exit_code, 5, "{refused:?}");
 }
+
+#[test]
+fn narrowing_selection_rejects_cached_hits_and_refs_before_refresh() {
+    let env = support::TestEnv::new();
+    let root = env.root("narrow");
+    let cache = env.root("cache");
+    let a = root.join("one.md");
+    let b = root.join("two.md");
+    write_text(&a, "keepmarker");
+    write_text(&b, "restrictedmarker");
+    let path = config(
+        &env,
+        memfiles_source(vec![p(&a), p(&b)], Some(&root), true),
+        &cache,
+    );
+    let _ = build(&path);
+    let query = |mode: &str| json!({"query":"restrictedmarker","mode":mode});
+    let hits = search(&path, query("exact"));
+    assert_eq!(hits.results.len(), 1, "{hits:?}");
+    let reference = serde_json::to_value(&hits.results[0].reference).unwrap();
+    let path = config(
+        &env,
+        memfiles_source(vec![p(&a)], Some(&root), true),
+        &cache,
+    );
+    for refreshed in [false, true] {
+        if refreshed {
+            let _ = build(&path);
+        }
+        for mode in ["auto", "exact", "hybrid"] {
+            let response = search(&path, query(mode));
+            assert!(
+                response.results.is_empty(),
+                "{mode} {refreshed} {response:?}"
+            );
+        }
+        assert!(read(&path, reference.clone()).segments.is_empty());
+    }
+    let ok = search(&path, json!({"query":"keepmarker","mode":"exact"}));
+    assert_eq!(ok.results.len(), 1, "{ok:?}");
+}

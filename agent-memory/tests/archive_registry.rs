@@ -448,7 +448,7 @@ fn zero_row_sessions_are_registered_and_skipped_on_the_next_run() {
         let entry = world.registry_row(source_id, zero_session);
         assert_eq!(
             entry.rule_version.as_deref(),
-            Some("fallback-1"),
+            Some(agent_memory::recall::fulltext::FALLBACK_RULE_VERSION),
             "{source_id}"
         );
         assert_eq!(
@@ -566,7 +566,11 @@ fn legacy_registration_rows_are_processed_once_and_completed() {
     );
 
     let zero = world.registry_row("codex", "zero-codex");
-    assert_eq!(zero.rule_version.as_deref(), Some("fallback-1"), "{zero:?}");
+    assert_eq!(
+        zero.rule_version.as_deref(),
+        Some(agent_memory::recall::fulltext::FALLBACK_RULE_VERSION),
+        "{zero:?}"
+    );
     assert_eq!(zero.projected_units, Some(0), "{zero:?}");
     assert!(
         zero.carrier_fingerprint

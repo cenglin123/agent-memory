@@ -47,6 +47,9 @@ pub fn resolve_sqlite(
         Some(value) => PathBuf::from(value),
         None => root.join("opencode.db"),
     };
+    if crate::recall::host_instr::has_link_on_path(&db_path) {
+        return Err(PortError::Io("linked database carrier".into()));
+    }
     if !db_path.exists() {
         return Ok(None);
     }

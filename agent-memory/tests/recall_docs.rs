@@ -461,6 +461,7 @@ fn unique_base(tag: &str) -> PathBuf {
 
 #[test]
 fn collect_files_never_follows_a_reparse_point() {
+    let _env = support::TestEnv::new();
     let base = unique_base("files-reparse");
     std::fs::create_dir_all(base.join("real")).expect("mkdir real");
     std::fs::write(base.join("real/note.md"), "# t\n").expect("write note");
@@ -500,6 +501,7 @@ fn collect_files_never_follows_a_reparse_point() {
 
 #[test]
 fn the_snapshot_never_follows_a_reparse_point() {
+    let _env = support::TestEnv::new();
     let base = unique_base("snapshot-reparse");
     std::fs::create_dir_all(base.join("real")).expect("mkdir real");
     std::fs::write(base.join("real/inside.md"), "x").expect("write inside");
@@ -537,6 +539,7 @@ fn the_snapshot_never_follows_a_reparse_point() {
 
 #[test]
 fn the_snapshot_stops_at_the_depth_ceiling_instead_of_descending_forever() {
+    let _env = support::TestEnv::new();
     let base = unique_base("snapshot-depth");
     // 70 nested segments: past the 64-segment ceiling the walker must give up
     // explicitly rather than loop or overflow.
@@ -560,4 +563,45 @@ fn the_snapshot_stops_at_the_depth_ceiling_instead_of_descending_forever() {
         "segments beyond the ceiling are not collected: {rels:?}"
     );
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn narrowing_selection_rejects_cached_hits_and_refs_before_refresh() {
+    let env = support::TestEnv::new();
+    let root = env.root("narrow");
+    let cache = env.root("cache");
+    write(&root, "one.md", "keepmarker");
+    write(&root, "two.md", "restrictedmarker");
+    let path = docs_config(
+        &env,
+        &root,
+        &cache,
+        docs_source(&root, json!([]), json!([])),
+    );
+    let _ = index_all(&load_config(&path).unwrap(), None, false).unwrap();
+    let query = |mode: &str| json!({"query":"restrictedmarker","mode":mode});
+    let hits = search(&path, query("exact"));
+    assert_eq!(hits.results.len(), 1, "{hits:?}");
+    let reference = serde_json::to_value(&hits.results[0].reference).unwrap();
+    let path = docs_config(
+        &env,
+        &root,
+        &cache,
+        docs_source(&root, json!([]), json!(["two.md"])),
+    );
+    for refreshed in [false, true] {
+        if refreshed {
+            let _ = index_all(&load_config(&path).unwrap(), None, false).unwrap();
+        }
+        for mode in ["auto", "exact", "hybrid"] {
+            let response = search(&path, query(mode));
+            assert!(
+                response.results.is_empty(),
+                "{mode} {refreshed} {response:?}"
+            );
+        }
+        assert!(read(&path, reference.clone()).segments.is_empty());
+    }
+    let ok = search(&path, json!({"query":"keepmarker","mode":"exact"}));
+    assert_eq!(ok.results.len(), 1, "{ok:?}");
 }

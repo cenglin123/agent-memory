@@ -1777,6 +1777,13 @@ pub fn health_report_options(
         insert_index_repair(&mut out, config_path, &source.source_id, false, None);
         return ("metadata_unavailable".into(), 8, Value::Object(out));
     }
+    if let super::IndexState::Stale(reason) =
+        super::resolve_index_state(&index, source, config, &meta, false)
+    {
+        out.insert("status".into(), json!("metadata_unavailable"));
+        insert_index_repair(&mut out, config_path, &source.source_id, true, Some(reason));
+        return ("metadata_unavailable".into(), 8, Value::Object(out));
+    }
     // The live source-side probe below exists for OpenCode only. Every other
     // indexable kind still gets the full structural health report above plus
     // its build-time freshness snapshot; their staleness confirmation grows

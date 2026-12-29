@@ -404,6 +404,10 @@ fn push_enum_error(errors: &mut Vec<SourceError>, path: &Path, code: &str) {
 /// Recursive directory walk: deterministic order, symlinks never followed,
 /// entries below the top level that cannot be listed are reported and skipped.
 fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>, errors: &mut Vec<SourceError>) {
+    if crate::recall::host_instr::has_link_on_path(dir) {
+        push_enum_error(errors, dir, CODE_ENUM_IO);
+        return;
+    }
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(_) => {
@@ -414,8 +418,8 @@ fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>, errors: &mut Vec<SourceError>) {
     let mut paths: Vec<(PathBuf, bool)> = Vec::new();
     for entry in entries {
         match entry {
-            Ok(entry) => match entry.file_type() {
-                Ok(kind) if kind.is_symlink() => continue,
+            Ok(entry) => match entry.metadata() {
+                Ok(kind) if crate::recall::port::reader::is_link_or_reparse(&kind) => continue,
                 Ok(kind) => paths.push((entry.path(), kind.is_dir())),
                 Err(_) => push_enum_error(errors, &entry.path(), CODE_ENUM_IO),
             },
@@ -492,7 +496,9 @@ fn enumerate_source(source: &SourceConfig) -> Enumerated {
                 Some(storage) => PathBuf::from(storage),
                 None => root.join("storage"),
             };
-            if db.is_file() {
+            if crate::recall::host_instr::has_link_on_path(&db) {
+                push_enum_error(&mut errors, &db, CODE_ENUM_IO);
+            } else if db.is_file() {
                 has_sqlite = true;
                 files.push(db.clone());
             }

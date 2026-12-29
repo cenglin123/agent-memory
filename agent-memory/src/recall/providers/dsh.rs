@@ -140,8 +140,8 @@ pub struct DshInventory {
 
 fn is_dir_entry(entry: &std::fs::DirEntry) -> bool {
     entry
-        .file_type()
-        .map(|kind| kind.is_dir() && !kind.is_symlink())
+        .metadata()
+        .map(|kind| kind.is_dir() && !crate::recall::port::reader::is_link_or_reparse(&kind))
         .unwrap_or(false)
 }
 
@@ -164,6 +164,9 @@ fn inventory_inner(
     root: &Path,
     mut veto: Option<&mut dyn FnMut(String)>,
 ) -> Result<DshInventory, String> {
+    if crate::recall::host_instr::has_link_on_path(root) {
+        return Err("linked dsh source".to_string());
+    }
     let entries = std::fs::read_dir(root)
         .map_err(|error| format!("dsh root cannot be enumerated: {error}"))?;
     let mut projects: Vec<PathBuf> = Vec::new();
@@ -201,10 +204,12 @@ fn inventory_inner(
             let mut future: Option<u32> = None;
             let mut unsupported_names = Vec::new();
             for file in files.flatten() {
-                let Ok(file_type) = file.file_type() else {
+                let Ok(file_type) = file.metadata() else {
                     continue;
                 };
-                if file_type.is_symlink() || !file_type.is_file() {
+                if crate::recall::port::reader::is_link_or_reparse(&file_type)
+                    || !file_type.is_file()
+                {
                     continue;
                 }
                 let name = file.file_name().to_string_lossy().to_string();

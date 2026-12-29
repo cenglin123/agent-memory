@@ -1772,6 +1772,12 @@ fn rebuild_reason(
     if meta.projector_version != projector_version(source.kind) {
         return Some("projector_version_changed");
     }
+    if !super::selection_matches(meta, source) {
+        return Some("source_selection_changed");
+    }
+    if fallback.is_none() && meta.fallback.is_some() {
+        return Some("fallback_removed");
+    }
     if let Some(fallback) = fallback {
         if let Some(reason) = fallback.rebuild_reason(previous) {
             return Some(reason);
@@ -2163,7 +2169,9 @@ fn opencode_unchanged_probe(
         return Ok(None);
     }
     let identity = fallback.map(|context| context.identity());
-    if rebuild_reason(Some(&meta), source, identity.as_ref(), redactor).is_some() {
+    if !super::fallback::registry_valid(&conn, &meta)
+        || rebuild_reason(Some(&meta), source, identity.as_ref(), redactor).is_some()
+    {
         return Ok(None);
     }
     let watermark: SqliteWatermark =
@@ -2372,6 +2380,9 @@ fn build_opencode(
         Some(value) => PathBuf::from(value),
         None => Path::new(&source.root).join("opencode.db"),
     };
+    if crate::recall::host_instr::has_link_on_path(&db_path) {
+        return Err(BuildError::Unavailable("linked database carrier".into()));
+    }
     if !db_path.is_file() {
         return Err(BuildError::Unavailable(format!(
             "opencode database does not exist: {}",
@@ -2473,7 +2484,13 @@ fn build_opencode(
         .and_then(|meta| serde_json::from_value::<SqliteWatermark>(meta.watermark.clone()).ok());
     let mut writer = Writer::new(&tx, &source.source_id, redactor);
     let identity = fallback.as_ref().map(|context| context.identity());
-    let identity_reason = rebuild_reason(previous.as_ref(), source, identity.as_ref(), redactor);
+    let identity_reason = rebuild_reason(previous.as_ref(), source, identity.as_ref(), redactor)
+        .or_else(|| {
+            previous
+                .as_ref()
+                .filter(|meta| !super::fallback::registry_valid(&tx, meta))
+                .map(|_| "fallback_registry_incomplete")
+        });
     // A `MAX(rowid)` below the recorded one means the rowid space was renumbered
     // (VACUUM on a table without an INTEGER PRIMARY KEY) or the database was
     // replaced: the tail pointer no longer names a position, so the round falls
@@ -3008,7 +3025,7 @@ fn build_opencode(
     let mut archive_report = super::fallback::Report::new();
     if let Some(context) = fallback {
         archive_report = super::fallback::apply_opencode(context, source, &tx, &mut writer)
-            .unwrap_or_else(|error| super::fallback::Report::failed(error));
+            .map_err(|error| BuildError::Failed(format!("archive projection failed: {error}")))?;
     }
 
     let finalize = cost::phase("finalize");
@@ -3080,11 +3097,11 @@ fn build_opencode(
     })
     .unwrap_or(Value::Null);
     if let Some(context) = fallback {
-        if context.available() {
+        if context.available() && archive_report.reason.is_none() {
             meta.fallback = Some(context.meta(archive_report.archive_only_sessions));
         }
     }
-    meta.store(&tx)
+    meta.store_for_source(source, &tx)
         .map_err(|error| BuildError::Failed(format!("index meta write failed: {error}")))?;
     // The freshness configuration this snapshot was taken under (an additive
     // `meta` row; the index digest never reads `meta`). The unchanged probe
@@ -4253,7 +4270,13 @@ fn build_dsh(
     let previous = IndexMeta::load(&tx)
         .map_err(|error| BuildError::Failed(format!("index meta unreadable: {error}")))?;
     let identity = fallback.as_ref().map(|context| context.identity());
-    let identity_reason = rebuild_reason(previous.as_ref(), source, identity.as_ref(), redactor);
+    let identity_reason = rebuild_reason(previous.as_ref(), source, identity.as_ref(), redactor)
+        .or_else(|| {
+            previous
+                .as_ref()
+                .filter(|meta| !super::fallback::registry_valid(&tx, meta))
+                .map(|_| "fallback_registry_incomplete")
+        });
     let identity_changed = previous.is_none() || identity_reason.is_some();
     let mut watermark = if rebuild || identity_changed {
         DshWatermark::new()
@@ -4489,7 +4512,7 @@ fn build_dsh(
     let mut archive_report = super::fallback::Report::new();
     if let Some(context) = fallback {
         archive_report = super::fallback::apply_dsh(context, source, &mut writer)
-            .unwrap_or_else(super::fallback::Report::failed);
+            .map_err(|error| BuildError::Failed(format!("archive projection failed: {error}")))?;
     }
 
     let finalize = cost::phase("finalize");
@@ -4504,11 +4527,11 @@ fn build_dsh(
     meta.redacted_fields = counts.redacted_fields;
     meta.watermark = serde_json::to_value(&watermark).unwrap_or(Value::Null);
     if let Some(context) = fallback {
-        if context.available() {
+        if context.available() && archive_report.reason.is_none() {
             meta.fallback = Some(context.meta(archive_report.archive_only_sessions));
         }
     }
-    meta.store(&tx)
+    meta.store_for_source(source, &tx)
         .map_err(|error| BuildError::Failed(format!("index meta write failed: {error}")))?;
     // After `meta` is rewritten (that write clears the table): the narrow-table
     // fingerprint the next open compares against.
@@ -5067,7 +5090,13 @@ fn build_jsonl(
     let previous = IndexMeta::load(&tx)
         .map_err(|error| BuildError::Failed(format!("index meta unreadable: {error}")))?;
     let identity = fallback.as_ref().map(|context| context.identity());
-    let identity_reason = rebuild_reason(previous.as_ref(), source, identity.as_ref(), redactor);
+    let identity_reason = rebuild_reason(previous.as_ref(), source, identity.as_ref(), redactor)
+        .or_else(|| {
+            previous
+                .as_ref()
+                .filter(|meta| !super::fallback::registry_valid(&tx, meta))
+                .map(|_| "fallback_registry_incomplete")
+        });
     let identity_changed = previous.is_none() || identity_reason.is_some();
     let mut watermark = if rebuild || identity_changed {
         JsonlWatermark::new()
@@ -5287,7 +5316,7 @@ fn build_jsonl(
     let mut archive_report = super::fallback::Report::new();
     if let Some(context) = fallback {
         archive_report = super::fallback::apply_jsonl(context, source, &mut writer, &mut titles)
-            .unwrap_or_else(|error| super::fallback::Report::failed(error));
+            .map_err(|error| BuildError::Failed(format!("archive projection failed: {error}")))?;
     }
     // Persist labels seen this round even when the carrier produced no unit
     // (a title-only append, or a Codex thread title in the external index).
@@ -5307,11 +5336,11 @@ fn build_jsonl(
     meta.redacted_fields = counts.redacted_fields;
     meta.watermark = serde_json::to_value(&watermark).unwrap_or(Value::Null);
     if let Some(context) = fallback {
-        if context.available() {
+        if context.available() && archive_report.reason.is_none() {
             meta.fallback = Some(context.meta(archive_report.archive_only_sessions));
         }
     }
-    meta.store(&tx)
+    meta.store_for_source(source, &tx)
         .map_err(|error| BuildError::Failed(format!("index meta write failed: {error}")))?;
     // After `meta` is rewritten (that write clears the table): the narrow-table
     // fingerprint the next open compares against.
@@ -5683,7 +5712,7 @@ pub(crate) fn codex_files(source: &SourceConfig) -> Result<Vec<(String, PathBuf)
         Some(value) => PathBuf::from(value),
         None => root.join("sessions"),
     };
-    if !storage.is_dir() {
+    if crate::recall::host_instr::has_link_on_path(&storage) || !storage.is_dir() {
         return Err(BuildError::Unavailable(format!(
             "codex storage directory is not available: {}",
             storage.display()
@@ -5716,8 +5745,9 @@ fn collect_files(root: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     let mut paths: Vec<(PathBuf, bool)> = Vec::new();
     for entry in entries {
         let entry = entry?;
-        let file_type = entry.file_type()?;
-        if file_type.is_symlink() {
+        let metadata = entry.metadata()?;
+        let file_type = metadata.file_type();
+        if crate::recall::port::reader::is_link_or_reparse(&metadata) {
             continue;
         }
         paths.push((entry.path(), file_type.is_dir()));
@@ -6060,7 +6090,7 @@ fn build_file_set(
         .map_err(|error| BuildError::Failed(format!("watermark serialize failed: {error}")))?;
     meta.redacted_units = counts.redacted_units;
     meta.redacted_fields = counts.redacted_fields;
-    meta.store(&tx)
+    meta.store_for_source(source, &tx)
         .map_err(|error| BuildError::Failed(format!("index meta write failed: {error}")))?;
     super::record_narrow_fingerprint(&tx)
         .map_err(|error| BuildError::Failed(format!("index fingerprint write failed: {error}")))?;
@@ -6489,7 +6519,7 @@ fn build_files(
     meta.redacted_units = counts.redacted_units;
     meta.redacted_fields = counts.redacted_fields;
     meta.watermark = serde_json::to_value(&watermark).unwrap_or(Value::Null);
-    meta.store(&tx)
+    meta.store_for_source(source, &tx)
         .map_err(|error| BuildError::Failed(format!("index meta write failed: {error}")))?;
     // After `meta` is rewritten (that write clears the table): the narrow-table
     // fingerprint the next open compares against.
@@ -6622,7 +6652,7 @@ fn build_hermes(
         })
         .unwrap_or(Value::Null);
         meta.watermark["db_path_sha256"] = json!(sha256_hex(db_path.replace('\\', "/").as_bytes()));
-        meta.store(&tx)
+        meta.store_for_source(source, &tx)
             .map_err(|error| BuildError::Failed(format!("index meta write failed: {error}")))?;
         super::record_narrow_fingerprint(&tx).map_err(|error| {
             BuildError::Failed(format!("index fingerprint write failed: {error}"))
@@ -6905,7 +6935,7 @@ fn build_hermes(
     })
     .unwrap_or(Value::Null);
     meta.watermark["db_path_sha256"] = json!(sha256_hex(db_path.replace('\\', "/").as_bytes()));
-    meta.store(&tx)
+    meta.store_for_source(source, &tx)
         .map_err(|error| BuildError::Failed(format!("index meta write failed: {error}")))?;
     super::record_narrow_fingerprint(&tx)
         .map_err(|error| BuildError::Failed(format!("index fingerprint write failed: {error}")))?;
@@ -6959,7 +6989,9 @@ fn dsh_unchanged_probe(
         return Ok(None);
     }
     let identity = fallback.map(|context| context.identity());
-    if rebuild_reason(Some(&meta), source, identity.as_ref(), redactor).is_some() {
+    if !super::fallback::registry_valid(&conn, &meta)
+        || rebuild_reason(Some(&meta), source, identity.as_ref(), redactor).is_some()
+    {
         return Ok(None);
     }
     let watermark: super::watermark::DshWatermark =
@@ -7310,13 +7342,14 @@ fn jsonl_unchanged_probe(
     if meta.last_build_failed {
         return Ok(None);
     }
-    if rebuild_reason(
-        Some(&meta),
-        source,
-        fallback.map(|c| c.identity()).as_ref(),
-        redactor,
-    )
-    .is_some()
+    if !super::fallback::registry_valid(&conn, &meta)
+        || rebuild_reason(
+            Some(&meta),
+            source,
+            fallback.map(|c| c.identity()).as_ref(),
+            redactor,
+        )
+        .is_some()
     {
         return Ok(None);
     }
@@ -7602,4 +7635,18 @@ fn hermes_unchanged_probe(
         reason: None,
         detail: Some(json!({ "unchanged": true, "db": db_path })),
     }))
+}
+
+#[test]
+fn opencode_live_prune_does_not_remove_archive_evidence() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE doc_keys(session_id TEXT,message_id TEXT,doc_key TEXT,origin TEXT);
+        INSERT INTO doc_keys VALUES('s','m','evidence','archive');",
+    )
+    .unwrap();
+    let redactor = Redactor::builtin();
+    let mut writer = Writer::new(&conn, "oc", &redactor);
+    assert_eq!(writer.prune_message("s", "m", &[]).unwrap(), 0);
+    assert!(writer.archive_rows_present("s"));
 }

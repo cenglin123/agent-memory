@@ -310,10 +310,11 @@ struct CodexSession {
 }
 
 pub(crate) fn codex_storage_dir(source: &SourceConfig, read_root: &Path) -> Option<PathBuf> {
-    match &source.storage {
-        Some(value) => remap_child(read_root, &source.root, value),
-        None => Some(read_root.join("sessions")),
-    }
+    let dir = match &source.storage {
+        Some(value) => remap_child(read_root, &source.root, value)?,
+        None => read_root.join("sessions"),
+    };
+    (!crate::recall::host_instr::has_link_on_path(&dir)).then_some(dir)
 }
 
 pub(crate) fn codex_db_path(source: &SourceConfig, read_root: &Path) -> Option<PathBuf> {
@@ -358,9 +359,9 @@ fn collect_rollout_files(
             Ok(entry) => entry,
             Err(err) => return Err(err),
         };
-        match entry.file_type() {
-            Ok(kind) if kind.is_symlink() => continue,
-            Ok(kind) => paths.push((entry.path(), kind.is_dir())),
+        match entry.metadata() {
+            Ok(meta) if crate::recall::port::reader::is_link_or_reparse(&meta) => continue,
+            Ok(meta) => paths.push((entry.path(), meta.is_dir())),
             Err(_) => {
                 health.error();
             }

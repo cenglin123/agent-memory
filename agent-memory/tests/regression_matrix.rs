@@ -1664,13 +1664,11 @@ fn opencode_row_grown_oversize_in_place_is_equivalent_and_counted_currently() {
     );
 }
 
-/// The prune only ever deletes `origin = 'live'` units. A session that comes back
-/// from the archive can hold archive-origin rows for the same message while it is
-/// already being reconciled; emptying the host row must not delete that evidence.
-/// (The sanctioned removal of archive rows is `remove_archive_session`, not the
-/// live projection.)
+/// Simulate unregistered archive rows left behind when projection fails.
+/// The live prune itself is tested in build::opencode_live_prune_does_not_remove_archive_evidence.
+/// The next index pass must discard unregistered rows before reusing live data.
 #[test]
-fn opencode_prune_never_drops_archive_origin_rows() {
+fn opencode_index_rebuilds_unregistered_archive_rows() {
     let env = support::TestEnv::new();
     let (root, db) = opencode_sessions_fixture(&env, "oc-prune-archive", 2, 1, 64);
     let (incremental, _rebuilt, _pair) = opencode_configs(&env, "oc-prune-archive", &root, false);
@@ -1725,7 +1723,10 @@ fn opencode_prune_never_drops_archive_origin_rows() {
             |row| row.get(0),
         )
         .expect("count archive rows");
-    assert_eq!(archive_rows, 1, "the archive-origin row survived the prune");
+    assert_eq!(
+        archive_rows, 0,
+        "a partial archive projection must be invalidated"
+    );
 }
 
 /// The **tail** half of the same rule, isolated: a message is deleted and

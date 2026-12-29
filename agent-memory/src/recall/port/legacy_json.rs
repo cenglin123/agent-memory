@@ -196,6 +196,9 @@ impl LegacyReader {
             .join("part")
             .join(message_id)
             .join(format!("{part_id}.json"));
+        if crate::recall::host_instr::has_link_on_path(&path) {
+            return Err(PortError::NotFound("linked legacy carrier".into()));
+        }
         let file_len = std::fs::metadata(&path)
             .map(|meta| meta.len())
             .map_err(|err| {
@@ -344,13 +347,16 @@ fn list_json_files(dir: &Path) -> Result<Vec<PathBuf>, PortError> {
         return Ok(Vec::new());
     }
     let mut files = Vec::new();
+    if crate::recall::host_instr::has_link_on_path(dir) {
+        return Err(PortError::Io("linked legacy directory".into()));
+    }
     let entries = std::fs::read_dir(dir).map_err(|err| PortError::Io(err.to_string()))?;
     for entry in entries {
         let entry = entry.map_err(|err| PortError::Io(err.to_string()))?;
         let file_type = entry
-            .file_type()
+            .metadata()
             .map_err(|err| PortError::Io(err.to_string()))?;
-        if file_type.is_symlink() || !file_type.is_file() {
+        if super::reader::is_link_or_reparse(&file_type) || !file_type.is_file() {
             continue;
         }
         let path = entry.path();
@@ -362,13 +368,16 @@ fn list_json_files(dir: &Path) -> Result<Vec<PathBuf>, PortError> {
 }
 
 fn walk_json_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), PortError> {
+    if crate::recall::host_instr::has_link_on_path(dir) {
+        return Err(PortError::Io("linked legacy directory".into()));
+    }
     let entries = std::fs::read_dir(dir).map_err(|err| PortError::Io(err.to_string()))?;
     for entry in entries {
         let entry = entry.map_err(|err| PortError::Io(err.to_string()))?;
         let file_type = entry
-            .file_type()
+            .metadata()
             .map_err(|err| PortError::Io(err.to_string()))?;
-        if file_type.is_symlink() {
+        if super::reader::is_link_or_reparse(&file_type) {
             continue;
         }
         let path = entry.path();

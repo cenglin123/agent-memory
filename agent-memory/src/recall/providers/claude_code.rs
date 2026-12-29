@@ -414,16 +414,19 @@ fn assistant_units(content: Option<&Value>) -> ClaudeRecordOutcome {
 /// forward-slash relative paths. Subagent transcripts are included; callers
 /// decide whether to use them.
 pub fn transcript_files(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    if crate::recall::host_instr::has_link_on_path(root) {
+        return Err("linked claude code source".to_string());
+    }
     let entries = std::fs::read_dir(root)
         .map_err(|error| format!("claude code root cannot be enumerated: {error}"))?;
     let mut projects: Vec<PathBuf> = Vec::new();
     for entry in entries {
         let entry =
             entry.map_err(|error| format!("claude code root cannot be enumerated: {error}"))?;
-        let Ok(file_type) = entry.file_type() else {
+        let Ok(file_type) = entry.metadata() else {
             continue;
         };
-        if file_type.is_dir() && !file_type.is_symlink() {
+        if file_type.is_dir() && !crate::recall::port::reader::is_link_or_reparse(&file_type) {
             projects.push(entry.path());
         }
     }
@@ -438,10 +441,10 @@ pub fn transcript_files(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
             continue;
         };
         for entry in entries.flatten() {
-            let Ok(file_type) = entry.file_type() else {
+            let Ok(file_type) = entry.metadata() else {
                 continue;
             };
-            if file_type.is_symlink() {
+            if crate::recall::port::reader::is_link_or_reparse(&file_type) {
                 continue;
             }
             let path = entry.path();
@@ -458,14 +461,18 @@ pub fn transcript_files(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
             }
             // `<project>/<session>/subagents/*.jsonl`
             let subagents = path.join("subagents");
+            if crate::recall::host_instr::has_link_on_path(&subagents) {
+                continue;
+            }
             let Ok(sub_entries) = std::fs::read_dir(&subagents) else {
                 continue;
             };
             for sub in sub_entries.flatten() {
-                let Ok(sub_type) = sub.file_type() else {
+                let Ok(sub_type) = sub.metadata() else {
                     continue;
                 };
-                if sub_type.is_symlink() || !sub_type.is_file() {
+                if crate::recall::port::reader::is_link_or_reparse(&sub_type) || !sub_type.is_file()
+                {
                     continue;
                 }
                 let sub_name = sub.file_name().to_string_lossy().to_string();

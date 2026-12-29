@@ -4228,7 +4228,7 @@ fn resolve_codex_carrier(read_root: &Path, rel_path: &str) -> Result<PathBuf, Re
         // The sibling is a new final path component; a link there is refused
         // exactly like one in the plain path.
         if std::fs::symlink_metadata(&sibling)
-            .map(|meta| meta.file_type().is_symlink())
+            .map(|meta| crate::recall::port::reader::is_link_or_reparse(&meta))
             .unwrap_or(false)
         {
             return Err(RecallError::new(
@@ -4264,7 +4264,7 @@ fn safe_rollout_join(root: &Path, rel_path: &str) -> Option<PathBuf> {
         }
         path.push(component);
         match std::fs::symlink_metadata(&path) {
-            Ok(meta) if meta.file_type().is_symlink() => return None,
+            Ok(meta) if crate::recall::port::reader::is_link_or_reparse(&meta) => return None,
             Ok(_) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return None,

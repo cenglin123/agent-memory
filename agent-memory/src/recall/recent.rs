@@ -30,7 +30,7 @@ use crate::recall::contract::{
 use crate::recall::fulltext::build::{
     claude_record_units, codex_files, codex_marker_from_reader, codex_record_units,
     dsh_record_units, opencode_part_units, opencode_units, truncate_chars, workbuddy_record_units,
-    BuildError, CodexMarker,
+    BuildError,
 };
 use crate::recall::fulltext::{
     claude_session_kind_with_entrypoint, codex_session_kind, opencode_session_kind, rfc3339,
@@ -2646,7 +2646,7 @@ fn collect_codex(
 ) -> Collected {
     let root = Path::new(&source.root);
     let storage = codex_storage_dir(source, root).unwrap_or_default();
-    if automatic.is_some() {
+    {
         let db = source
             .db
             .as_ref()
@@ -2792,6 +2792,24 @@ fn collect_codex(
                 }
             }
             thread.rollout_path = None;
+            true
+        });
+    } else {
+        // The DB may still name a rollout in a previously configured tree.
+        // Resolve only against the inventory before stat/reading, including
+        // carriers whose names do not encode a UUID.
+        let inventory: HashMap<_, _> = files
+            .iter()
+            .filter(|(rel, _)| !is_retired_codex_rel(rel))
+            .map(|(_, path)| (path.as_path(), path))
+            .collect();
+        threads.retain_mut(|thread| {
+            if let Some(candidate) = thread.rollout_path.as_mut() {
+                let Some(path) = inventory.get(candidate.as_path()) else {
+                    return false;
+                };
+                candidate.clone_from(*path);
+            }
             true
         });
     }
@@ -2988,31 +3006,23 @@ fn codex_candidate(
     };
     // Read marker and tail from one validated handle. Reopening a
     // pathname after the inventory check could switch the carrier.
-    let mut verified = None;
-    let marker = if automatic.is_some() {
-        let file = std::fs::File::open(&path)?;
-        let Some(storage) = codex_storage_dir(source, root) else {
-            return Ok(None);
-        };
-        #[cfg(windows)]
-        let opened = super::port::reader::final_path_of_open_file(&file)?;
-        #[cfg(not(windows))]
-        let opened = path.clone();
-        if !crate::session_export::is_single_link_file(&file)
-            || !super::port::reader::path_within_root(&storage, &opened)
-            || super::host_instr::has_link_on_path(&path)
-            || super::port::reader::metadata_identity(&file.metadata()?)
-                != super::port::reader::metadata_identity(&std::fs::symlink_metadata(&path)?)
-        {
-            return Ok(None);
-        }
-        let mut reader = BufReader::with_capacity(64 * 1024, file);
-        let marker = codex_marker_from_reader(&mut reader);
-        verified = Some(reader.into_inner());
-        marker
-    } else {
-        read_codex_marker(&path)
+    let mut file = std::fs::File::open(&path)?;
+    let Some(storage) = codex_storage_dir(source, root) else {
+        return Ok(None);
     };
+    #[cfg(windows)]
+    let opened = super::port::reader::final_path_of_open_file(&file)?;
+    #[cfg(not(windows))]
+    let opened = path.clone();
+    if !crate::session_export::is_single_link_file(&file)
+        || !super::port::reader::path_within_root(&storage, &opened)
+        || super::host_instr::has_link_on_path(&path)
+        || super::port::reader::metadata_identity(&file.metadata()?)
+            != super::port::reader::metadata_identity(&std::fs::symlink_metadata(&path)?)
+    {
+        return Ok(None);
+    }
+    let marker = codex_marker_from_reader(&mut BufReader::with_capacity(64 * 1024, &mut file));
     let session_id = marker
         .as_ref()
         .and_then(|marker| marker.session_id.clone())
@@ -3045,11 +3055,8 @@ fn codex_candidate(
 
     let mut turns: Vec<RawTurn> = Vec::new();
     if request.tail_turns > 0 {
-        let tail = if let Some(file) = verified.as_mut() {
-            read_tail_lines_from_file(file, RECENT_TAIL_WINDOW_BYTES, !request.fast_scan)?
-        } else {
-            read_tail_lines(&path, RECENT_TAIL_WINDOW_BYTES, !request.fast_scan)?
-        };
+        let tail =
+            read_tail_lines_from_file(&mut file, RECENT_TAIL_WINDOW_BYTES, !request.fast_scan)?;
         let mut seen: HashSet<String> = HashSet::new();
         for line in tail.lines.iter().rev() {
             let Ok(value) = serde_json::from_slice::<Value>(&line.bytes) else {
@@ -3104,12 +3111,6 @@ fn codex_candidate(
         last_activity_ms,
         tail: turns,
     }))
-}
-
-fn read_codex_marker(path: &Path) -> Option<CodexMarker> {
-    let file = std::fs::File::open(path).ok()?;
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
-    codex_marker_from_reader(&mut reader)
 }
 
 fn load_codex_threads(
@@ -4069,6 +4070,18 @@ mod tests {
             .unwrap();
             let ids = automatic_session_ids(&view, "c").unwrap();
             assert_eq!(ids.contains(id), allowed, "{:?}", path);
+            let manual = memory_recent(
+                &config,
+                &RecentRequest {
+                    tail_turns: 1,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                manual.sessions.iter().any(|s| s.session_id == id),
+                allowed,
+                "manual {path:?}"
+            );
         };
         check(&sibling.join(&file), false);
         check(
@@ -4094,7 +4107,41 @@ mod tests {
             &format!("copy-{file}"),
             &format!("{body}\n"),
         );
-        check(&valid, false);
+        // Automatic use must reject an ambiguous ID. The manual DB still
+        // names a unique, in-scope file in this last case.
+        assert!(!automatic_session_ids(&view, "c").unwrap().contains(id));
+        let alias = root.join("redirected");
+        assert!(make_dir_link(&alias, &outside));
+        let _alias_guard = DirLink(alias.clone());
+        let mut redirected = config.sources[0].clone();
+        redirected.storage = Some(alias.to_string_lossy().into_owned());
+        assert!(codex_files(&redirected).is_err());
+        assert!(codex_storage_dir(&redirected, &root).is_none());
+    }
+
+    #[test]
+    fn session_inventory_refuses_redirected_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("claude");
+        let project = root.join("project");
+        let session = project.join("session");
+        let elsewhere = temp.path().join("unrelated");
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        crate::test_support::write_file(elsewhere.join("agent-hidden.jsonl"), "hidden").unwrap();
+        let link = session.join("subagents");
+        assert!(make_dir_link(&link, &elsewhere));
+        let _guard = DirLink(link.clone());
+        assert!(
+            crate::recall::providers::claude_code::transcript_files(&root)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(crate::recall::providers::dsh::inventory(&link).is_err());
+        assert!(
+            crate::recall::port::reader::resolve_sqlite(&link, link.to_str().unwrap(), None)
+                .is_err()
+        );
     }
 
     #[test]

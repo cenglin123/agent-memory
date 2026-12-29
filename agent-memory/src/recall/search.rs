@@ -1135,10 +1135,22 @@ fn run_source_inner(
     };
     // Resolve explicit `legacy` mode before touching `fts.sqlite` so a locked
     // cache never imposes a busy-wait on an explicit legacy scan (`W1-F20`).
+    // A cached fallback projection is authorized for the build domain only.
+    // Match an explicit request domain on every subsequent index lookup too.
+    let selected;
+    let config = if domain.effective == config.domain {
+        config
+    } else {
+        selected = RecallConfig {
+            domain: domain.effective.to_string(),
+            ..config.clone()
+        };
+        &selected
+    };
     let explicit_legacy = request.mode == SearchMode::Legacy;
     let opened: Option<Result<fulltext::OpenedIndex, fulltext::IndexState>> =
         if source.kind.is_indexable() && !explicit_legacy {
-            Some(fulltext::open_for_query_handle(config, source))
+            Some(fulltext::open_for_scoped_query(config, source, automatic))
         } else {
             None
         };

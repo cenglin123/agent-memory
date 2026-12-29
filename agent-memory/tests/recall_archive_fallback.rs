@@ -1586,3 +1586,264 @@ fn repeated_index_runs_stay_deduplicated() {
         assert_eq!(seen.len(), 1, "exactly one hit for the archived session");
     }
 }
+
+#[test]
+fn changing_access_blocks_cached_archive_hits_mirrors_and_refs_without_refresh() {
+    let world = build_world("access-change");
+    let settings = world.config_value(false, true, Some(embedding()));
+    let config = world.write_config(&settings);
+    world.capture_all(&config);
+    fs::remove_file(&world.claude_b).unwrap();
+    fs::remove_file(&world.codex_a).unwrap();
+    {
+        let db = rusqlite::Connection::open(&world.opencode_db).unwrap();
+        db.execute_batch(
+            "DELETE FROM session_message WHERE session_id='oc-ses-b';
+            DELETE FROM session_v2 WHERE id='oc-ses-b';",
+        )
+        .unwrap();
+    }
+    world.index(&config);
+    let mut cases = Vec::new();
+    for (source, needle) in [
+        ("claude_code", "needleclaudearchive"),
+        ("opencode", "needleopencodearchive"),
+        ("codex", "needlecodexarchive"),
+    ] {
+        let query = json!({"query": needle,"mode":"exact","sources":[source]});
+        let response = world.search(&config, query.clone());
+        let hit = hit_by_needle(&response, needle);
+        assert_eq!(hit["origin"], "archive");
+        world.read(&config, first_ref(hit));
+        cases.push((query, first_ref(hit).clone()));
+    }
+    let denied = |domain: Option<&str>| {
+        let loaded = load_config(&config).unwrap();
+        for (q, r) in &cases {
+            let mut request = json!({"ref": r, "max_bytes":65536});
+            if let Some(d) = domain {
+                request["domain"] = json!(d);
+            }
+            let result = memory_read(&loaded, &ReadRequest::parse(&request).unwrap());
+            assert!(result.segments.is_empty(), "unexpected read: {result:?}");
+            for mode in ["exact", "hybrid", "auto"] {
+                let mut q = q.clone();
+                q["mode"] = json!(mode);
+                if let Some(d) = domain {
+                    q["domain"] = json!(d);
+                }
+                let result = memory_search(&loaded, &SearchRequest::parse(&q).unwrap());
+                assert!(
+                    result.results.iter().all(|hit| hit
+                        .reference
+                        .locator
+                        .archive_fallback
+                        .is_none()
+                        && !hit.snippet.contains(q["query"].as_str().unwrap())),
+                    "unauthorized hit for {q}: {result:?}"
+                );
+            }
+        }
+    };
+    denied(Some("another"));
+    world.write_config(&world.config_value(false, false, Some(embedding())));
+    denied(None);
+    world.write_config(&settings);
+    let archive = agent_memory::archive::Archive::open(&world.archive_root).unwrap();
+    let mut count = 0;
+    for (_, path) in archive.manifest_entries().unwrap() {
+        let mut m: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        // Restrict just the record for a JSONL carrier, the object for SQLite.
+        let key = if m["source"]["kind"] == "sqlite" {
+            "objects"
+        } else {
+            "records"
+        };
+        for r in m[key].as_array_mut().unwrap() {
+            r["access"] = json!(["another"]);
+            count += 1;
+        }
+        fs::write(&path, serde_json::to_vec(&m).unwrap()).unwrap();
+    }
+    assert!(count > 0);
+    denied(None);
+    world.index(&config);
+    denied(None);
+    let live = world.search(
+        &config,
+        json!({"query":"needleclaudelive","mode":"exact","sources":["claude_code"]}),
+    );
+    assert_eq!(hit_by_needle(&live, "needleclaudelive")["origin"], "live");
+}
+
+#[test]
+fn same_root_switch_of_storage_and_db_rejects_prior_carriers() {
+    let world = build_world("switch-db");
+    let mut settings = world.config_value(false, true, None);
+    let config = world.write_config(&settings);
+    world.capture_all(&config);
+    world.index(&config);
+    let mut hits = Vec::new();
+    for (source, needle) in [
+        ("codex", "needlecodexarchive"),
+        ("opencode", "needleopencodearchive"),
+    ] {
+        let q = json!({"query":needle,"sources":[source],"mode":"exact"});
+        let reply = world.search(&config, q.clone());
+        let hit = hit_by_needle(&reply, needle);
+        hits.push((q, first_ref(hit).clone()));
+    }
+    let new_dir = world.codex_root.join("selected");
+    write_lines(
+        &new_dir.join("rollout-new.jsonl"),
+        &[
+            codex_meta("codex-ses-new"),
+            codex_message(1, "freshselection"),
+        ],
+    );
+    let new_db = world.opencode_root.join("next.db");
+    fs::copy(&world.opencode_db, &new_db).unwrap();
+    rusqlite::Connection::open(&new_db).unwrap().execute_batch(
+        "DELETE FROM session_message WHERE session_id='oc-ses-b'; DELETE FROM session_v2 WHERE id='oc-ses-b';"
+    ).unwrap();
+    settings["sources"][1]["storage"] = json!(new_dir);
+    settings["sources"][2]["db"] = json!(new_db);
+    world.write_config(&settings);
+    for refresh in [false, true] {
+        if refresh {
+            world.index(&config);
+        }
+        let loaded = load_config(&config).unwrap();
+        for (q, r) in &hits {
+            let req = ReadRequest::parse(&json!({"ref":r})).unwrap();
+            assert!(memory_read(&loaded, &req).segments.is_empty(), "{q}");
+            let result = memory_search(&loaded, &SearchRequest::parse(q).unwrap());
+            assert!(
+                result.results.is_empty(),
+                "refresh={refresh} {q} {result:?}"
+            );
+        }
+    }
+    let found = world.search(
+        &config,
+        json!({"query":"freshselection","sources":["codex"],"mode":"exact"}),
+    );
+    hit_by_needle(&found, "freshselection");
+}
+
+#[test]
+fn incomplete_registry_cannot_return_or_readopt_archived_rows() {
+    let world = build_world("checkpoint-incomplete-registry");
+    let config = world.write_config(&world.config_value(false, true, Some(embedding())));
+    world.capture_all(&config);
+    fs::remove_file(&world.claude_b).unwrap();
+    world.index(&config);
+    let query = || {
+        world.search(
+            &config,
+            json!({"query":"needleclaudearchive","mode":"exact","sources":["claude_code"]}),
+        )
+    };
+    assert_eq!(
+        hit_by_needle(&query(), "needleclaudearchive")["origin"],
+        "archive"
+    );
+    let active =
+        agent_memory::recall::fulltext::resolve_active_index(&world.cache_root, "claude_code")
+            .unwrap();
+    let db = rusqlite::Connection::open(&active).unwrap();
+    assert_eq!(db.execute("DELETE FROM archive_sessions", []).unwrap(), 1);
+    drop(db);
+    let response = memory_search(
+        &load_config(&config).unwrap(),
+        &SearchRequest::parse(
+            &json!({"query":"needleclaudearchive","mode":"exact","sources":["claude_code"]}),
+        )
+        .unwrap(),
+    );
+    assert!(response.results.is_empty());
+    let archive = Archive::open(&world.archive_root).unwrap();
+    for (_, file) in archive.manifest_entries().unwrap() {
+        let mut m: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        if m["provider"] == "claude" {
+            for r in m["records"].as_array_mut().unwrap() {
+                r["access"] = json!(["unrelated"]);
+            }
+            fs::write(&file, serde_json::to_vec(&m).unwrap()).unwrap();
+        }
+    }
+    world.index(&config);
+    let active =
+        agent_memory::recall::fulltext::resolve_active_index(&world.cache_root, "claude_code")
+            .unwrap();
+    let db = rusqlite::Connection::open(&active).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM doc_keys WHERE origin='archive'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    let response = memory_search(
+        &load_config(&config).unwrap(),
+        &SearchRequest::parse(
+            &json!({"query":"needleclaudearchive","mode":"exact","sources":["claude_code"]}),
+        )
+        .unwrap(),
+    );
+    assert!(response.results.is_empty());
+    let good = world.search(
+        &config,
+        json!({"query":"needleclaudelive","mode":"exact","sources":["claude_code"]}),
+    );
+    assert_eq!(hit_by_needle(&good, "needleclaudelive")["origin"], "live");
+}
+
+#[test]
+fn unreadable_object_does_not_poison_the_inventory_after_recovery() {
+    let world = build_world("checkpoint-object-recovery");
+    let config = world.write_config(&world.config_value(false, true, Some(embedding())));
+    world.capture_all(&config);
+    fs::remove_file(&world.claude_b).unwrap();
+    let archive = Archive::open(&world.archive_root).unwrap();
+    let manifests = archive.manifests().unwrap();
+    let carrier = manifests
+        .iter()
+        .find(|m| m.source.path.contains("bbbbbbbb-2222"))
+        .unwrap();
+    let sha = &carrier.objects[0].sha256;
+    let plain = world
+        .archive_root
+        .join("archive/objects")
+        .join(&sha[..2])
+        .join(&sha[2..4])
+        .join(sha);
+    let path = if plain.exists() {
+        plain
+    } else {
+        plain.with_extension("zst")
+    };
+    let held = world.archive_root.join("temporarily-unavailable");
+    fs::rename(&path, &held).unwrap();
+    let reports = world.index(&config);
+    assert_eq!(
+        world.index_report(&reports, "claude_code")["detail"]["archive"]["status"],
+        "failed"
+    );
+    fs::rename(&held, &path).unwrap();
+    let reports = world.index(&config);
+    assert_eq!(
+        world.index_report(&reports, "claude_code")["detail"]["archive"]["status"],
+        "ok"
+    );
+    let result = world.search(
+        &config,
+        json!({"query":"needleclaudearchive","mode":"exact","sources":["claude_code"]}),
+    );
+    assert_eq!(
+        hit_by_needle(&result, "needleclaudearchive")["origin"],
+        "archive"
+    );
+}

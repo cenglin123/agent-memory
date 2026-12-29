@@ -132,7 +132,7 @@ struct InventoryFile {
 fn manifest_set_fingerprint(domain: &str, entries: &[(String, PathBuf)]) -> Result<String, String> {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
-    hasher.update(b"fallback-inventory-v2\0");
+    hasher.update(b"fallback-inventory-v3\0");
     hasher.update(domain.as_bytes());
     hasher.update(b"\0");
     for (name, path) in entries {
@@ -145,6 +145,66 @@ fn manifest_set_fingerprint(domain: &str, entries: &[(String, PathBuf)]) -> Resu
         hasher.update(b"\0");
     }
     Ok(crate::recall::hash::hex_lookup(&hasher.finalize()))
+}
+
+/// Rows and registration are published together. Never adopt the partial
+/// contents of an interrupted/legacy projection under a new access stamp.
+pub(super) fn registry_valid(conn: &rusqlite::Connection, meta: &super::IndexMeta) -> bool {
+    let registered = meta.fallback.as_ref().is_some_and(|stored| {
+        stored.archive_only_sessions > 0 && stored.rule_version == super::FALLBACK_RULE_VERSION
+    });
+    conn.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM doc_keys d WHERE d.origin='archive' AND
+         (NOT ?1 OR NOT EXISTS(SELECT 1 FROM archive_sessions a
+             WHERE a.session_id=d.session_id AND a.projected_units>0)))",
+        [registered],
+        |row| row.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
+/// Check the actual rows, including remnants of an interrupted or degraded
+/// refresh. This path is read-only: do not populate inventory on a query.
+pub(super) fn cached_access_current(
+    conn: &rusqlite::Connection,
+    config: &RecallConfig,
+    meta: &super::IndexMeta,
+    live_only: bool,
+) -> bool {
+    if !registry_valid(conn, meta) {
+        return false;
+    }
+    // Automatic search always subtracts every registered archive session
+    // before ranking. A projected v3 configuration has no archive authority.
+    if live_only {
+        return true;
+    }
+    match conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM doc_keys WHERE origin='archive')",
+        [],
+        |row| row.get::<_, bool>(0),
+    ) {
+        Ok(false) => return true,
+        Ok(true) => {}
+        Err(_) => return false,
+    }
+    let Some(stored) = &meta.fallback else {
+        return false;
+    };
+    if stored.archive_only_sessions == 0
+        || stored.rule_version != super::FALLBACK_RULE_VERSION
+        || configured_archive_root(config).as_deref() != Some(stored.archive_root.as_str())
+    {
+        return false;
+    }
+    let Ok(archive) = archive_provider::open(Path::new(&stored.archive_root)) else {
+        return false;
+    };
+    let Ok(entries) = archive.manifest_entries() else {
+        return false;
+    };
+    manifest_set_fingerprint(&config.domain, &entries)
+        .is_ok_and(|current| current == stored.inventory_fingerprint)
 }
 
 /// Content and effective-access fingerprint of one carrier group's evidence.
@@ -160,7 +220,7 @@ fn group_fingerprint(
 ) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
-    hasher.update(b"fallback-group-v2\0");
+    hasher.update(b"fallback-group-v3\0");
     hasher.update(batch.domain.as_bytes());
     hasher.update(b"\0");
     let kind = selected
@@ -268,9 +328,28 @@ pub(crate) struct EvidenceSnapshot {
 }
 
 impl EvidenceSnapshot {
-    fn load(archive: &Archive) -> Result<EvidenceSnapshot, String> {
-        let manifests = archive.manifests().map_err(|error| error.to_string())?;
-        let access = archive_provider::object_access(&manifests);
+    fn load(archive: &Archive, domain: &str) -> Result<EvidenceSnapshot, String> {
+        let manifests = archive
+            .manifests_verified_content()
+            .map_err(|error| error.to_string())?;
+        let mut access = archive_provider::object_access(&manifests);
+        // Fallback reconstructs *whole* carriers. Only expose one when every
+        // record in it is visible, including restrictions on duplicate records.
+        // Only materialize exceptions for this request's domain. The ordinary
+        // case (one owner and no restrictions) needs no per-record map.
+        let denied: BTreeSet<&str> = manifests
+            .iter()
+            .flat_map(|m| &m.records)
+            .filter(|r| !r.access.iter().any(|d| d == domain))
+            .map(|r| r.sha256.as_str())
+            .collect();
+        if !denied.is_empty() {
+            for record in manifests.iter().flat_map(|m| &m.records) {
+                if denied.contains(record.sha256.as_str()) {
+                    access.remove(&record.object);
+                }
+            }
+        }
         Ok(EvidenceSnapshot { manifests, access })
     }
 }
@@ -444,7 +523,7 @@ impl FallbackContext {
                 .archive
                 .as_ref()
                 .ok_or_else(|| "archive unavailable".to_string())?;
-            EvidenceSnapshot::load(archive)
+            EvidenceSnapshot::load(archive, &self.domain)
         });
         loaded.as_ref().map_err(|error| error.clone())
     }
@@ -485,7 +564,7 @@ impl FallbackContext {
     pub fn detail(&self, report: &Report, identity_reason: Option<&'static str>) -> Value {
         let empty_carriers: u64 = report.unretrievable.values().sum();
         let mut value = json!({
-            "status": if self.available() { "ok" } else { "failed" },
+            "status": if self.available() && report.reason.is_none() { "ok" } else { "failed" },
             "rule_version": self.rule_version,
             "inventory_fingerprint": self.fingerprint,
             "archive_root": self.archive_root,
@@ -543,6 +622,20 @@ impl FallbackContext {
         let mut groups: Vec<CarrierGroup> = Vec::new();
         for (path, group) in &by_source {
             let selected = select_group_manifests(group);
+            // An inaccessible carrier is intentionally absent. An accessible one
+            // that fails to load must be retried even if manifests are unchanged.
+            if selected
+                .iter()
+                .flat_map(|manifest| &manifest.objects)
+                .any(|object| {
+                    !batch
+                        .access
+                        .get(&object.sha256)
+                        .is_some_and(|labels| labels.contains(batch.domain))
+                })
+            {
+                continue;
+            }
             let group_fp = group_fingerprint(&selected, group, &batch);
             let provider = selected
                 .last()
@@ -555,6 +648,9 @@ impl FallbackContext {
             let carrier = selected
                 .last()
                 .and_then(|manifest| manifest.source.carrier.clone());
+            if selected.iter().any(|m| m.provider != provider) {
+                return Err("archive carrier has conflicting providers".to_string());
+            }
             if let Some(cached) =
                 cached_group(cache_root, &group_fp, &provider, &kind, carrier.as_deref())
             {
@@ -591,12 +687,7 @@ impl FallbackContext {
                     store_group(cache_root, &group);
                     groups.push(group);
                 }
-                Err(error) => {
-                    // One unreadable carrier never blocks the inventory; the
-                    // gap is visible as missing archive sessions until the
-                    // next fingerprint change re-derives the group.
-                    let _ = error;
-                }
+                Err(error) => return Err(format!("archive inventory incomplete: {error}")),
             }
         }
         let state = InventoryFile {
@@ -972,13 +1063,6 @@ impl Report {
     pub fn new() -> Report {
         Report::default()
     }
-
-    pub fn failed(reason: String) -> Report {
-        Report {
-            reason: Some(reason),
-            ..Report::default()
-        }
-    }
 }
 
 /// The registration reason of a zero-row archive projection: the carrier holds
@@ -1138,6 +1222,18 @@ fn carrier_rel(live_root: &str, carrier_path: &str, kind: &str) -> Option<String
         path.to_path_buf()
     };
     rel_from_root(live_root, &logical)
+}
+
+fn admitted_jsonl(source: &SourceConfig, group: &CarrierGroup) -> Option<String> {
+    if source.kind == SourceKind::Codex {
+        let storage = source
+            .storage
+            .as_ref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(&source.root).join("sessions"));
+        rel_from_root(storage.to_str()?, Path::new(&group.path))?;
+    }
+    carrier_rel(&source.root, &group.path, &group.kind)
 }
 
 /// Rebuild one carrier group's bytes through the run's manifest snapshot.
@@ -1305,7 +1401,7 @@ impl FallbackContext {
         let Some(group) = select_sqlite_group(&groups, &db_path) else {
             let mut report = Report::new();
             report.carriers_skipped = groups.len() as u64;
-            report.reason = Some("no matching archived sqlite source".to_string());
+            // No matching carrier is a valid empty fallback for this live source.
             return Ok(Some(report));
         };
         let wanted: BTreeSet<String> = group
@@ -1418,7 +1514,7 @@ impl FallbackContext {
             Vec::new();
         let mut wanted: BTreeSet<String> = BTreeSet::new();
         for group in self.groups_for(provider) {
-            let Some(rel) = carrier_rel(&source.root, &group.path, &group.kind) else {
+            let Some(rel) = admitted_jsonl(source, &group) else {
                 report.carriers_skipped += 1;
                 continue;
             };
@@ -1502,7 +1598,7 @@ pub(super) fn apply_jsonl(
     let mut carriers: Vec<(String, CarrierGroup, BTreeSet<String>, BTreeSet<String>)> = Vec::new();
     let mut wanted: BTreeSet<String> = BTreeSet::new();
     for group in context.groups_for(provider) {
-        let Some(rel) = carrier_rel(&source.root, &group.path, &group.kind) else {
+        let Some(rel) = admitted_jsonl(source, &group) else {
             report.carriers_skipped += 1;
             continue;
         };
@@ -1692,7 +1788,7 @@ pub(super) fn apply_opencode(
             report.removed += 1;
         }
         report.carriers_skipped += groups.len() as u64;
-        report.reason = Some("no matching archived sqlite source".to_string());
+        // No matching carrier is a valid empty fallback for this live source.
         return Ok(report);
     };
     let wanted: BTreeSet<String> = group
@@ -1790,7 +1886,7 @@ pub(super) fn apply_opencode(
 /// archive-fallback locator marker.
 pub(super) fn apply_dsh(
     context: &FallbackContext,
-    _source: &SourceConfig,
+    source: &SourceConfig,
     writer: &mut Writer<'_>,
 ) -> Result<Report, String> {
     let mut report = Report::new();
@@ -1806,6 +1902,10 @@ pub(super) fn apply_dsh(
     let mut carriers: Vec<(String, CarrierGroup, BTreeSet<String>)> = Vec::new();
     let mut wanted: BTreeSet<String> = BTreeSet::new();
     for group in context.groups_for("dsh") {
+        if rel_from_root(&source.root, Path::new(&group.path)).is_none() {
+            report.carriers_skipped += 1;
+            continue;
+        }
         // The generation carrier is a capture fact (`source.carrier`); a group
         // without one is not readable evidence and is never guessed from the
         // directory name.
@@ -1927,25 +2027,21 @@ pub(super) fn apply_dsh(
     Ok(report)
 }
 
+fn source_path_matches(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        a.replace('\\', "/")
+            .eq_ignore_ascii_case(&b.replace('\\', "/"))
+    } else {
+        a == b
+    }
+}
+
 fn select_sqlite_group(groups: &[CarrierGroup], db_path: &Path) -> Option<CarrierGroup> {
-    let mut normalized: BTreeMap<String, &CarrierGroup> = BTreeMap::new();
-    for group in groups {
-        let key = group.path.replace('/', "\\").to_ascii_lowercase();
-        normalized.insert(key, group);
-    }
-    let candidates = [db_path
-        .to_string_lossy()
-        .replace('/', "\\")
-        .to_ascii_lowercase()];
-    for candidate in candidates {
-        if let Some(group) = normalized.get(&candidate) {
-            return Some((*group).clone());
-        }
-    }
-    if groups.len() == 1 {
-        return Some(groups[0].clone());
-    }
-    None
+    let mut candidates = groups
+        .iter()
+        .filter(|g| g.kind == "sqlite" && source_path_matches(&g.path, &db_path.to_string_lossy()));
+    let found = candidates.next()?;
+    candidates.next().is_none().then(|| found.clone())
 }
 
 // ---------------------------------------------------------------------------
@@ -2442,30 +2538,30 @@ impl MirrorState {
 
     /// True when this state describes the given source's current evidence
     /// (same layout, same baseline generation, no pending delta batch).
-    fn is_current(&self, archive: &Archive, source_path: &str) -> bool {
+    fn is_current(&self, batch: &EvidenceBatch<'_>, source_path: &str) -> bool {
         if self.schema != MIRROR_SCHEMA_VERSION || self.source_path != source_path {
             return false;
         }
-        let Ok(baselines) = crate::evidence::sqlite_baselines(archive, source_path) else {
+        let group = batch.manifests_for(source_path);
+        if group_fingerprint(&select_group_manifests(&group), &group, batch)
+            != self.group_fingerprint
+        {
+            return false;
+        }
+        let baselines = crate::evidence::sqlite_baselines_in(batch.manifests, source_path);
+        let Some(baseline) = baselines.last() else {
             return false;
         };
-        let Some(baseline) = baselines
+        if baseline.baseline_digest != self.baseline_digest {
+            return false;
+        }
+        let max_seq = crate::evidence::sqlite_delta_batch_metas_in(batch.manifests, source_path)
             .iter()
-            .find(|baseline| baseline.baseline_digest == self.baseline_digest)
-        else {
-            return false;
-        };
-        let max_seq = crate::evidence::sqlite_delta_batch_metas(archive, source_path)
-            .map(|metas| {
-                metas
-                    .iter()
-                    .filter(|meta| meta.baseline_generation == baseline.baseline_generation)
-                    .map(|meta| meta.capture_seq)
-                    .max()
-                    .unwrap_or(baseline.capture_seq)
-            })
+            .filter(|meta| meta.baseline_generation == baseline.baseline_generation)
+            .map(|meta| meta.capture_seq)
+            .max()
             .unwrap_or(baseline.capture_seq);
-        self.last_capture_seq >= max_seq
+        self.last_capture_seq == max_seq
     }
 
     fn store(&self, conn: &rusqlite::Connection) -> Result<(), String> {
@@ -3003,12 +3099,19 @@ impl ReadEvidence {
         rel_path: &str,
         record_sha256: Option<&str>,
     ) -> Result<Vec<u8>, RecallError> {
-        let manifests = self
-            .archive
-            .manifests()
-            .map_err(|error| read_failed(error.to_string()))?;
+        self.rebuild_typed_carrier(live_root, rel_path, record_sha256, None)
+    }
+
+    fn rebuild_typed_carrier(
+        &self,
+        live_root: &str,
+        rel_path: &str,
+        record_sha256: Option<&str>,
+        provider: Option<&str>,
+    ) -> Result<Vec<u8>, RecallError> {
+        let snapshot = EvidenceSnapshot::load(&self.archive, &self.domain).map_err(read_failed)?;
         let mut by_source: BTreeMap<&str, Vec<&Manifest>> = BTreeMap::new();
-        for manifest in manifests.iter() {
+        for manifest in snapshot.manifests.iter() {
             by_source
                 .entry(manifest.source.path.as_str())
                 .or_default()
@@ -3026,6 +3129,9 @@ impl ReadEvidence {
                 continue;
             }
             let rel = if kind == "dsh_jsonl" {
+                if rel_from_root(live_root, Path::new(path)).is_none() {
+                    continue;
+                }
                 // A DSH group's `path` is the session directory; the ref names
                 // the generation carrier recorded by the capture, so the live
                 // root's current location does not matter here.
@@ -3039,10 +3145,13 @@ impl ReadEvidence {
                 };
                 rel
             };
-            if !rel.eq_ignore_ascii_case(rel_path) {
+            if !source_path_matches(&rel, rel_path) {
                 continue;
             }
             let selected = select_group_manifests(group);
+            if provider.is_some_and(|expected| selected.iter().any(|m| m.provider != expected)) {
+                continue;
+            }
             if let Some(record_sha) = record_sha256 {
                 let present = selected.iter().any(|manifest| {
                     manifest
@@ -3057,7 +3166,6 @@ impl ReadEvidence {
                     ));
                 }
             }
-            let snapshot = EvidenceSnapshot::load(&self.archive).map_err(read_failed)?;
             let batch = EvidenceBatch::new(&self.archive, &snapshot, &self.domain);
             return rebuild_jsonl_bytes(&batch, &selected).map_err(read_failed);
         }
@@ -3075,9 +3183,18 @@ impl ReadEvidence {
     /// the shared mirror).
     fn evidence_db(
         &self,
+        source: &SourceConfig,
         session_id: &str,
         temp: &Path,
     ) -> Result<(PathBuf, Option<PathBuf>), RecallError> {
+        let snapshot = EvidenceSnapshot::load(&self.archive, &self.domain).map_err(read_failed)?;
+        let batch = EvidenceBatch::new(&self.archive, &snapshot, &self.domain);
+        let configured = source
+            .db
+            .as_ref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(&source.root).join("opencode.db"));
+        let matches = |path: &str| source_path_matches(path, &configured.to_string_lossy());
         if let Some(cache_root) = &self.cache_root {
             let dir = cache_root.join("archive-inventory").join("rows");
             if let Ok(entries) = std::fs::read_dir(&dir) {
@@ -3091,7 +3208,8 @@ impl ReadEvidence {
                     let Some(state) = MirrorState::load(&mirror) else {
                         continue;
                     };
-                    if !state.is_current(&self.archive, &state.source_path) {
+                    if !matches(&state.source_path) || !state.is_current(&batch, &state.source_path)
+                    {
                         continue;
                     }
                     let Ok(index) = MirrorReader::open(&mirror) else {
@@ -3104,24 +3222,13 @@ impl ReadEvidence {
             }
         }
 
-        // No current mirror holds the session: materialize the evidence state
-        // (delete-keeping, V1+V2 tables) into the temporary file per source.
-        let manifests = self
-            .archive
-            .manifests()
-            .map_err(|error| read_failed(error.to_string()))?;
-        let mut sqlite_sources: Vec<String> = Vec::new();
-        for manifest in manifests.iter() {
-            if manifest.source.kind == "sqlite"
-                && !sqlite_sources
-                    .iter()
-                    .any(|path| path == &manifest.source.path)
-            {
-                sqlite_sources.push(manifest.source.path.clone());
-            }
-        }
-        sqlite_sources.sort();
-        let snapshot = EvidenceSnapshot::load(&self.archive).map_err(read_failed)?;
+        // A matching session ID in another database is not a grant.
+        let sqlite_sources: BTreeSet<String> = batch
+            .manifests
+            .iter()
+            .filter(|m| m.source.kind == "sqlite" && matches(&m.source.path))
+            .map(|m| m.source.path.clone())
+            .collect();
         for source_path in &sqlite_sources {
             let _ = std::fs::remove_file(temp);
             let created = rusqlite::Connection::open(temp)
@@ -3192,7 +3299,8 @@ pub fn read_fallback(
     source: &SourceConfig,
     request: &crate::recall::read::ReadRequest,
 ) -> Result<crate::recall::read::ReadOutcome, RecallError> {
-    let evidence = ReadEvidence::open(config)?;
+    let mut evidence = ReadEvidence::open(config)?;
+    evidence.domain = request.effective_domain(config);
     match source.kind {
         SourceKind::Opencode => evidence.read_opencode(source, request),
         SourceKind::Codex => evidence.read_codex(source, request),
@@ -3211,8 +3319,12 @@ impl ReadEvidence {
         source: &SourceConfig,
         request: &crate::recall::read::ReadRequest,
     ) -> Result<crate::recall::read::ReadOutcome, RecallError> {
-        let _ = source;
         let reference = &request.reference;
+        if reference.rel_path != opencode_rel_path(source) {
+            return Err(read_failed(
+                "archive reference is outside the current database",
+            ));
+        }
         if !matches!(
             reference.schema_gen.as_str(),
             SCHEMA_SQLITE_V2 | crate::recall::contract::SCHEMA_SQLITE_V1
@@ -3235,7 +3347,7 @@ impl ReadEvidence {
             })?;
         let (temp, temp_dir) = fallback_temp_file("opencode-readback", "db")?;
         let result = (|| {
-            let (db, _owned) = self.evidence_db(session_id, &temp)?;
+            let (db, _owned) = self.evidence_db(source, session_id, &temp)?;
             let outcome = match reference.schema_gen.as_str() {
                 crate::recall::contract::SCHEMA_SQLITE_V1 => {
                     let reader =
@@ -3281,13 +3393,28 @@ impl ReadEvidence {
         request: &crate::recall::read::ReadRequest,
     ) -> Result<crate::recall::read::ReadOutcome, RecallError> {
         let reference = &request.reference;
+        let storage = source
+            .storage
+            .as_ref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(&source.root).join("sessions"));
+        let carrier = Path::new(&source.root).join(&reference.rel_path);
+        if rel_from_root(&storage.to_string_lossy(), &carrier).is_none() {
+            return Err(read_failed(
+                "archive reference is outside the current storage",
+            ));
+        }
         let record_sha = reference
             .locator
             .archive_fallback
             .as_ref()
             .and_then(|archive| archive.record_sha256.clone());
-        let bytes =
-            self.rebuild_jsonl_carrier(&source.root, &reference.rel_path, record_sha.as_deref())?;
+        let bytes = self.rebuild_typed_carrier(
+            &source.root,
+            &reference.rel_path,
+            record_sha.as_deref(),
+            Some("codex"),
+        )?;
         crate::recall::read::scan_codex_stream(Cursor::new(bytes), request)
     }
 
@@ -3302,8 +3429,12 @@ impl ReadEvidence {
             .archive_fallback
             .as_ref()
             .and_then(|archive| archive.record_sha256.clone());
-        let bytes =
-            self.rebuild_jsonl_carrier(&source.root, &reference.rel_path, record_sha.as_deref())?;
+        let bytes = self.rebuild_typed_carrier(
+            &source.root,
+            &reference.rel_path,
+            record_sha.as_deref(),
+            Some("claude"),
+        )?;
         crate::recall::read::scan_claude_stream(Cursor::new(bytes), request)
     }
 
@@ -3327,8 +3458,12 @@ impl ReadEvidence {
             .archive_fallback
             .as_ref()
             .and_then(|archive| archive.record_sha256.clone());
-        let bytes =
-            self.rebuild_jsonl_carrier(&source.root, &reference.rel_path, record_sha.as_deref())?;
+        let bytes = self.rebuild_typed_carrier(
+            &source.root,
+            &reference.rel_path,
+            record_sha.as_deref(),
+            Some("dsh"),
+        )?;
         let log = dsh::log_from_logical(&reference.rel_path, bytes);
         crate::recall::read::scan_dsh_log(&log, request)
     }

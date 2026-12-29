@@ -83,7 +83,7 @@ pub const INDEX_SCHEMA_VERSION: u32 = 6;
 /// Version of the **archive fallback rules** that add evidence-backed units for
 /// sessions missing from the live source. A different value means archive rows
 /// in an existing index were built by other rules: the index is rebuilt.
-pub const FALLBACK_RULE_VERSION: &str = "fallback-1";
+pub const FALLBACK_RULE_VERSION: &str = "fallback-2";
 
 /// Version of the **projection rules** that turn source records into index
 /// units, independent of the storage layout. Bump it whenever a projection fix
@@ -1278,6 +1278,17 @@ impl IndexMeta {
         }))
     }
 
+    fn store_for_source(
+        &mut self,
+        source: &SourceConfig,
+        conn: &Connection,
+    ) -> rusqlite::Result<()> {
+        if let Some(digest) = selection_digest(source) {
+            self.watermark["selection_sha256"] = Value::String(digest);
+        }
+        self.store(conn)
+    }
+
     pub fn store(&self, conn: &Connection) -> rusqlite::Result<()> {
         conn.execute("DELETE FROM meta", [])?;
         // `W1-F28`: the frozen watermark shape belongs to schema 5 and below;
@@ -2340,6 +2351,14 @@ pub fn open_for_query_handle(
     config: &RecallConfig,
     source: &SourceConfig,
 ) -> Result<OpenedIndex, IndexState> {
+    open_for_scoped_query(config, source, false)
+}
+
+pub(super) fn open_for_scoped_query(
+    config: &RecallConfig,
+    source: &SourceConfig,
+    live_only: bool,
+) -> Result<OpenedIndex, IndexState> {
     let cache_root = configured_cache_root(config).map_err(|_| IndexState::Missing)?;
     // A present but corrupt/symlinked pointer fails closed; retry up to three
     // times when a concurrent rebuild rotated `current.json` and swept the old
@@ -2448,7 +2467,7 @@ pub fn open_for_query_handle(
         Ok(None) => return Err(IndexState::Corrupt("index_meta_missing")),
         Err(_) => return Err(IndexState::Corrupt("index_meta_unreadable")),
     };
-    let state = resolve_index_state(&conn, source, config, &meta);
+    let state = resolve_index_state(&conn, source, config, &meta, live_only);
     Ok(OpenedIndex {
         conn,
         path,
@@ -2482,12 +2501,31 @@ fn unreachable_connection() -> Connection {
     Connection::open_in_memory().expect("in-memory sqlite is always available")
 }
 
+// These selectors can narrow a source without changing its ID or root.
+// Keep their digest in the existing per-source watermark, never in user refs.
+fn selection_digest(source: &SourceConfig) -> Option<String> {
+    let selection = match source.kind {
+        SourceKind::Codex | SourceKind::Opencode => json!([source.db, source.storage]),
+        SourceKind::Docs => json!([source.include, source.exclude]),
+        SourceKind::Memfiles => json!(source.files),
+        _ => return None,
+    };
+    Some(sha256_hex(selection.to_string().as_bytes()))
+}
+
+fn selection_matches(meta: &IndexMeta, source: &SourceConfig) -> bool {
+    selection_digest(source).is_none_or(|expected| {
+        meta.watermark["selection_sha256"].as_str() == Some(expected.as_str())
+    })
+}
+
 /// Validate the stored identity, schema and generation of an opened index.
 fn resolve_index_state(
     conn: &Connection,
     source: &SourceConfig,
     config: &RecallConfig,
     meta: &IndexMeta,
+    live_only: bool,
 ) -> IndexState {
     if meta.schema_version != INDEX_SCHEMA_VERSION {
         return IndexState::Stale("index_schema_version");
@@ -2532,6 +2570,30 @@ fn resolve_index_state(
         }
         if state == "rebuild_failed" {
             return IndexState::Stale("rebuild_failed");
+        }
+    }
+    if !fallback::cached_access_current(conn, config, meta, live_only) {
+        return IndexState::Stale("archive_access_changed");
+    }
+    if !selection_matches(meta, source) {
+        return IndexState::Stale("source_selection_changed");
+    }
+    if source.kind == SourceKind::Memfiles {
+        // A bounded glob walk can leave old rows in the index even when its
+        // configured patterns did not change. Admit only currently enumerated files.
+        let Ok(current) = crate::recall::memfiles::require_files(source) else {
+            return IndexState::Stale("source_selection_unavailable");
+        };
+        let allowed: std::collections::HashSet<_> = current
+            .files
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if !meta.watermark["files"]
+            .as_object()
+            .is_some_and(|files| files.keys().all(|name| allowed.contains(name.as_str())))
+        {
+            return IndexState::Stale("source_selection_changed");
         }
     }
     if source.kind == SourceKind::Hermes && !hermes_index_matches_db(conn, source, meta) {
