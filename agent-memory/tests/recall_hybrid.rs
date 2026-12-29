@@ -1536,6 +1536,36 @@ fn cli_and_mcp_agree_on_hybrid_envelopes() {
 }
 
 #[test]
+fn wholly_stale_vectors_report_degradation_and_keep_the_lexical_match() {
+    let env = support::TestEnv::new();
+    let (_oc, config_path) = channels_fixture(&env);
+    let config = load_config(&config_path).unwrap();
+    index_all(&config, None, false).unwrap();
+    let index = active_index_path(
+        std::path::Path::new(config.cache_root.as_deref().unwrap()),
+        "oc",
+    );
+    let db = rusqlite::Connection::open(index).unwrap();
+    assert!(
+        db.execute(
+            "UPDATE conversation_units SET text_sha256 = lower(hex(zeroblob(32)))",
+            []
+        )
+        .unwrap()
+            > 0
+    );
+    drop(db);
+    let response = search_request(&config_path, hybrid_request("缓存 失效 py3"));
+    let hybrid = &detail_of(&response, "oc")["hybrid"];
+    assert_eq!(hybrid["semantic"], "degraded", "{hybrid}");
+    assert_eq!(hybrid["reason"], "vectors_missing", "{hybrid}");
+    assert!(
+        !response["results"].as_array().unwrap().is_empty(),
+        "{response}"
+    );
+}
+
+#[test]
 fn vectors_unchanged_fastpath_skips_valid_and_rebuilds_corrupt() {
     let env = support::TestEnv::new();
     let (_oc, config_path) = channels_fixture(&env);

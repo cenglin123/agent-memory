@@ -2505,7 +2505,30 @@ fn unreachable_connection() -> Connection {
 // Keep their digest in the existing per-source watermark, never in user refs.
 fn selection_digest(source: &SourceConfig) -> Option<String> {
     let selection = match source.kind {
-        SourceKind::Codex | SourceKind::Opencode => json!([source.db, source.storage]),
+        SourceKind::Codex => {
+            let root = Path::new(&source.root);
+            let linked = crate::recall::host_instr::has_link_on_path;
+            json!([
+                source.db,
+                source.storage,
+                linked(
+                    &source
+                        .db
+                        .as_ref()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| root.join("state_5.sqlite"))
+                ),
+                linked(
+                    &source
+                        .storage
+                        .as_ref()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| root.join("sessions"))
+                ),
+                linked(&root.join("session_index.jsonl"))
+            ])
+        }
+        SourceKind::Opencode => json!([source.db, source.storage]),
         SourceKind::Docs => json!([source.include, source.exclude]),
         SourceKind::Memfiles => json!(source.files),
         _ => return None,

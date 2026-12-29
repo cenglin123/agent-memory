@@ -1847,3 +1847,85 @@ fn unreadable_object_does_not_poison_the_inventory_after_recovery() {
         "archive"
     );
 }
+
+#[cfg(any(windows, unix))]
+#[test]
+fn scope_repair_does_not_relabel_a_retired_codex_carrier_through_a_link() {
+    let world = build_world("redirected-carrier");
+    let mut settings = world.config_value(false, true, None);
+    let config = world.write_config(&settings);
+    world.capture_all(&config);
+    fs::remove_file(&world.codex_a).unwrap();
+    world.index(&config);
+    let q = json!({"query":"needlecodexarchive","sources":["codex"],"mode":"exact"});
+    let reply = world.search(&config, q.clone());
+    let reference = first_ref(hit_by_needle(&reply, "needlecodexarchive"));
+    let old = world.codex_a.parent().unwrap();
+    let new = world.codex_root.join("sessions").join("selected");
+    fs::create_dir(&new).unwrap();
+    fs::remove_dir(old).unwrap();
+    #[cfg(windows)]
+    assert!(std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference='Stop'; New-Item -ItemType Junction -Path $env:AM_TEST_LINK -Target $env:AM_TEST_TARGET | Out-Null"])
+        .env("AM_TEST_LINK",old).env("AM_TEST_TARGET",&new).status().unwrap().success());
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&new, old).unwrap();
+    settings["sources"][1]["storage"] = json!(new);
+    world.write_config(&settings);
+    let loaded = load_config(&config).unwrap();
+    let req = ReadRequest::parse(&json!({"ref":reference})).unwrap();
+    let before = memory_read(&loaded, &req).segments.is_empty();
+    world.index(&config);
+    let after = memory_read(&loaded, &req).segments.is_empty();
+    let no_hit = memory_search(&loaded, &SearchRequest::parse(&q).unwrap())
+        .results
+        .is_empty();
+    #[cfg(windows)]
+    fs::remove_dir(old).unwrap();
+    #[cfg(unix)]
+    fs::remove_file(old).unwrap();
+    assert_eq!((before, after, no_hit), (true, true, true));
+}
+
+#[test]
+fn scope_repair_reappearing_live_session_cannot_inherit_a_revoked_archive_label() {
+    let world = build_world("archive-title");
+    let config = world.write_config(&world.config_value(false, true, None));
+    write_lines(
+        &world.claude_b,
+        &[
+            json!({"type":"ai-title","aiTitle":"oldsecretmarker","sessionId":"cla-ses-b"})
+                .to_string(),
+            claude_line("cla-ses-b", "u-b1", CLAUDE_TEXT_B),
+        ],
+    );
+    world.capture_all(&config);
+    fs::remove_file(&world.claude_b).unwrap();
+    world.index(&config);
+    let q = json!({"query":"oldsecretmarker","sources":["claude_code"],"mode":"exact"});
+    let prior = world.search(&config, q.clone());
+    assert_eq!(prior["results"][0]["origin"], "archive", "{prior}");
+    let archive = Archive::open(&world.archive_root).unwrap();
+    for (_, path) in archive.manifest_entries().unwrap() {
+        let mut manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        if let Some(records) = manifest["records"].as_array_mut() {
+            for record in records {
+                record["access"] = json!(["another"]);
+            }
+            fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        }
+    }
+    write_lines(
+        &world.claude_b,
+        &[claude_line("cla-ses-b", "u-b2", "replacementvisible")],
+    );
+    world.index(&config);
+    let active = world.search(
+        &config,
+        json!({"query":"replacementvisible","sources":["claude_code"],"mode":"exact"}),
+    );
+    assert_eq!(active["results"][0]["origin"], "live", "{active}");
+    let stale = world.search(&config, q);
+    assert_eq!(stale["results"], json!([]), "{stale}");
+    assert!(!active.to_string().contains("oldsecretmarker"));
+}

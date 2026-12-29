@@ -1380,7 +1380,17 @@ impl<'a> Writer<'a> {
             "SELECT rowid, doc_key FROM doc_keys WHERE session_id = ?1 AND origin = 'archive'",
             params![session_id],
         )?;
-        self.remove_rows(rows)
+        self.remove_rows(rows)?;
+        // A label from the old projection cannot outlive that projection.
+        // Keep labels already observed on live rows in this transaction.
+        if !self.titles.contains_key(session_id) {
+            self.conn.execute(
+                "DELETE FROM sessions WHERE session_id = ?1 AND EXISTS \
+                 (SELECT 1 FROM archive_sessions WHERE session_id = ?1)",
+                params![session_id],
+            )?;
+        }
+        Ok(())
     }
 
     /// True when the index already holds archive-fallback rows for a session.
@@ -5117,6 +5127,14 @@ fn build_jsonl(
     // the bytes this round reads.
     let mut titles = load_session_titles(&tx)
         .map_err(|error| BuildError::Failed(format!("session labels unreadable: {error}")))?;
+    // Retired labels have their own authorization and are never defaults
+    // for a reappearing live file, even when it has the same session id.
+    for session in writer
+        .archive_sessions()
+        .map_err(|e| BuildError::Failed(e.to_string()))?
+    {
+        titles.remove(&session);
+    }
     if source.kind == SourceKind::Codex {
         for (session_id, title) in codex::load_titles(Path::new(&source.root), source) {
             titles.insert(
@@ -5610,7 +5628,8 @@ pub(crate) fn scan_jsonl_reader<R: std::io::BufRead>(
             _ => None,
         };
         if let Some((session_id, title)) = observed_title {
-            if !session_id.is_empty() {
+            if !session_id.is_empty() && session_filter.is_none_or(|set| set.contains(&session_id))
+            {
                 titles.insert(
                     session_id,
                     crate::providers::utils::truncate_summary(

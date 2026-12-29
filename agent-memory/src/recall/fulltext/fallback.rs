@@ -1216,6 +1216,11 @@ fn session_fingerprints<'a>(
 /// live builder would use once Codex decompresses them again).
 fn carrier_rel(live_root: &str, carrier_path: &str, kind: &str) -> Option<String> {
     let path = Path::new(carrier_path);
+    // A deleted carrier must not migrate into a newly selected directory
+    // through a replacement junction (including its nearest existing parent).
+    if crate::recall::host_instr::has_link_on_path(path) {
+        return None;
+    }
     let logical = if kind == "compressed_jsonl_file" {
         crate::codex_rollout_file::logical_path(path)
     } else {
@@ -1231,6 +1236,11 @@ fn admitted_jsonl(source: &SourceConfig, group: &CarrierGroup) -> Option<String>
             .as_ref()
             .map(PathBuf::from)
             .unwrap_or_else(|| Path::new(&source.root).join("sessions"));
+        if crate::recall::host_instr::has_link_on_path(&storage)
+            || crate::recall::host_instr::has_link_on_path(Path::new(&group.path))
+        {
+            return None;
+        }
         rel_from_root(storage.to_str()?, Path::new(&group.path))?;
     }
     carrier_rel(&source.root, &group.path, &group.kind)
@@ -3399,7 +3409,10 @@ impl ReadEvidence {
             .map(PathBuf::from)
             .unwrap_or_else(|| Path::new(&source.root).join("sessions"));
         let carrier = Path::new(&source.root).join(&reference.rel_path);
-        if rel_from_root(&storage.to_string_lossy(), &carrier).is_none() {
+        if crate::recall::host_instr::has_link_on_path(&storage)
+            || crate::recall::host_instr::has_link_on_path(&carrier)
+            || rel_from_root(&storage.to_string_lossy(), &carrier).is_none()
+        {
             return Err(read_failed(
                 "archive reference is outside the current storage",
             ));

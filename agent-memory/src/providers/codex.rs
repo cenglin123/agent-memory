@@ -148,7 +148,7 @@ fn load_thread_titles_from_session_index(index_path: &Path) -> HashMap<String, S
     titles
 }
 
-fn load_thread_titles_from_db(db_path: &Path) -> HashMap<String, String> {
+pub(crate) fn load_thread_titles_from_db(db_path: &Path) -> HashMap<String, String> {
     if !db_path.exists() {
         return HashMap::new();
     }

@@ -325,6 +325,7 @@ pub(crate) fn codex_db_path(source: &SourceConfig, read_root: &Path) -> Option<P
             default.is_file().then_some(default)
         }
     }
+    .filter(|path| !crate::recall::host_instr::has_link_on_path(path))
 }
 
 fn remap_child(read_root: &Path, config_root: &str, value: &str) -> Option<PathBuf> {
@@ -338,6 +339,12 @@ fn remap_child(read_root: &Path, config_root: &str, value: &str) -> Option<PathB
 pub(crate) fn load_titles(read_root: &Path, source: &SourceConfig) -> HashMap<String, String> {
     let index = read_root.join("session_index.jsonl");
     let dbs: Vec<PathBuf> = codex_db_path(source, read_root).into_iter().collect();
+    if crate::recall::host_instr::has_link_on_path(&index) {
+        return dbs
+            .iter()
+            .flat_map(|p| crate::providers::codex::load_thread_titles_from_db(p))
+            .collect();
+    }
     load_thread_titles_from_paths(&index, &dbs)
 }
 
