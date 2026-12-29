@@ -9,7 +9,7 @@
 
 [共享方法正式交付与小范围接入](reports/2026/20261227-workflow-rollout.md)已在两处开发项目试用。知识库只在隔离的授权副本上使用。
 
-[多项目共用工作方法](reports/2026/20261227-workflow-release.md)可随 [Windows 0.3.7](releases/0.3.7.md) 选装。按[操作指南](../scripts/workflows/README.md)绑定项目，日常按需查询。默认直接维护正文。
+[多项目共用工作方法](reports/2026/20261227-workflow-release.md)可随 Windows 套件选装。按[操作指南](../scripts/workflows/README.md)绑定项目，日常按需查询。默认直接维护正文。
 
 [索引健康检查](plans/completed/20261226-index-health.md)在 0.3.6 中提供 `source_lag_seconds`。查看 OpenCode 消息类型的源侧时间差时，请按[字段说明](recall.md)区分实时探测、搜索快照和未知值。
 
