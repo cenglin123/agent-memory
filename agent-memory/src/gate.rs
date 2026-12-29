@@ -412,8 +412,8 @@ pub type QueryUserNotificationStateFn = unsafe extern "system" fn(*mut i32) -> i
 /// unavailable and disclosed, exactly like a failing call.
 #[derive(Clone, Copy)]
 pub(crate) struct GuiProbes {
-    last_input_info: GetLastInputInfoFn,
-    notification_state: QueryUserNotificationStateFn,
+    last_input_info: Result<GetLastInputInfoFn, Unavailable>,
+    notification_state: Result<QueryUserNotificationStateFn, Unavailable>,
 }
 
 /// Why a GUI symbol could not be resolved.
@@ -473,41 +473,39 @@ const USER32: &str = "user32.dll";
 #[cfg(any(windows, test))]
 const SHELL32: &str = "shell32.dll";
 
-/// Resolve both calls through `loader`, in a fixed order (user32 first), so a
-/// missing library or symbol always produces the same disclosure.
+/// Resolve each GUI call independently so a missing DLL or export only affects its own signal.
 #[cfg(any(windows, test))]
-fn resolve_gui_probes<L: SymbolLoader>(loader: &L) -> Result<GuiProbes, Unavailable> {
+fn resolve_gui_probes<L: SymbolLoader>(loader: &L) -> GuiProbes {
     use std::ffi::c_void;
-    let user32 = loader
-        .library(USER32)
-        .ok_or(Unavailable::LibraryMissing(USER32))?;
-    let shell32 = loader
-        .library(SHELL32)
-        .ok_or(Unavailable::LibraryMissing(SHELL32))?;
-    // Kept short so the chain stays on one element per line under rustfmt: the
-    // two answers name the library and the symbol the disclosure reports.
-    let missing = |library, symbol| Unavailable::SymbolMissing { library, symbol };
-    let last_input_info = loader
-        .symbol(user32, "GetLastInputInfo")
-        .ok_or_else(|| missing(USER32, "GetLastInputInfo"))?;
-    let notification_state = loader
-        .symbol(shell32, "SHQueryUserNotificationState")
-        .ok_or_else(|| missing(SHELL32, "SHQueryUserNotificationState"))?;
+
+    fn load<S: SymbolLoader>(
+        loader: &S,
+        library: &'static str,
+        symbol: &'static str,
+    ) -> Result<*mut c_void, Unavailable> {
+        let module = loader
+            .library(library)
+            .ok_or(Unavailable::LibraryMissing(library))?;
+        loader
+            .symbol(module, symbol)
+            .ok_or(Unavailable::SymbolMissing { library, symbol })
+    }
+
     // SAFETY: `GetProcAddress` answers with the address of the export that was
     // asked for, and the two signatures below are the documented ones
     // (`BOOL GetLastInputInfo(PLASTINPUTINFO)`, `HRESULT
     // SHQueryUserNotificationState(QUERY_USER_NOTIFICATION_STATE*)`). A loader
     // that answered with an unrelated address would violate `SymbolLoader`.
-    Ok(unsafe {
-        GuiProbes {
-            last_input_info: std::mem::transmute::<*mut c_void, GetLastInputInfoFn>(
-                last_input_info,
-            ),
-            notification_state: std::mem::transmute::<*mut c_void, QueryUserNotificationStateFn>(
-                notification_state,
-            ),
-        }
-    })
+    let last_input_info = load(loader, USER32, "GetLastInputInfo")
+        .map(|address| unsafe { std::mem::transmute::<*mut c_void, GetLastInputInfoFn>(address) });
+    let notification_state =
+        load(loader, SHELL32, "SHQueryUserNotificationState").map(|address| unsafe {
+            std::mem::transmute::<*mut c_void, QueryUserNotificationStateFn>(address)
+        });
+    GuiProbes {
+        last_input_info,
+        notification_state,
+    }
 }
 
 #[cfg(windows)]
@@ -577,17 +575,17 @@ mod win {
 /// `LoadLibraryW` per probe, and a failed lookup is not retried inside one
 /// process, so the disclosed label cannot flap between rounds.
 #[cfg(windows)]
-fn gui_probes() -> Result<GuiProbes, String> {
-    static CACHE: std::sync::OnceLock<Result<GuiProbes, Unavailable>> = std::sync::OnceLock::new();
-    match CACHE.get_or_init(|| resolve_gui_probes(&win::System)) {
-        Ok(probes) => Ok(*probes),
-        Err(error) => Err(error.reason()),
-    }
+fn gui_probes() -> GuiProbes {
+    static CACHE: std::sync::OnceLock<GuiProbes> = std::sync::OnceLock::new();
+    *CACHE.get_or_init(|| resolve_gui_probes(&win::System))
 }
 
 #[cfg(not(windows))]
-fn gui_probes() -> Result<GuiProbes, String> {
-    Err(Unavailable::NotWindows.reason())
+fn gui_probes() -> GuiProbes {
+    GuiProbes {
+        last_input_info: Err(Unavailable::NotWindows),
+        notification_state: Err(Unavailable::NotWindows),
+    }
 }
 
 /// `GetTickCount` of this host (`0` on non-Windows, where no probe resolves).
@@ -604,13 +602,14 @@ fn current_ticks() -> u32 {
 
 /// Read `dwTime` from one resolved `GetLastInputInfo` answer.
 fn last_input_tick(probes: &GuiProbes) -> Result<u32, String> {
+    let last_input_info = probes.last_input_info.map_err(|error| error.reason())?;
     let mut info = LastInputInfo {
         cb_size: std::mem::size_of::<LastInputInfo>() as u32,
         dw_time: 0,
     };
     // SAFETY: `info` is a valid, writable LASTINPUTINFO with cbSize set, and
     // `last_input_info` is the documented `GetLastInputInfo` (see `GuiProbes`).
-    let ok = unsafe { (probes.last_input_info)(&mut info) };
+    let ok = unsafe { last_input_info(&mut info) };
     if ok == 0 {
         return Err("GetLastInputInfo failed".to_string());
     }
@@ -627,31 +626,29 @@ fn idle_ms_from(last_input: u32, ticks_now: u32) -> u64 {
     u64::from(ticks_now.wrapping_sub(last_input))
 }
 
-fn idle_ms() -> Result<u64, String> {
-    let probes = gui_probes()?;
+/// Read idle time through resolved probes. `ticks` is sampled only after the
+/// last-input call, so an input landing between the reads can only shorten it.
+fn idle_ms_with<F: FnOnce() -> u32>(probes: &GuiProbes, ticks: F) -> Result<u64, String> {
     // Order matters: the last-input tick is read first, the current tick
     // second. Sampling `GetTickCount` before `GetLastInputInfo` lets an input
     // arriving between the two calls produce `dwTime > ticks`, and a plain
     // subtraction then underflows to ~49.7 days of "idle".
-    let last_input = last_input_tick(&probes)?;
-    let ticks_now = current_ticks();
+    let last_input = last_input_tick(probes)?;
+    let ticks_now = ticks();
     Ok(idle_ms_from(last_input, ticks_now))
 }
 
 /// The notification state from one resolved `SHQueryUserNotificationState`.
 fn notification_state_with(probes: &GuiProbes) -> Result<i32, String> {
+    let notification_state = probes.notification_state.map_err(|error| error.reason())?;
     let mut state: i32 = 0;
     // SAFETY: `state` is a valid, writable QUERY_USER_NOTIFICATION_STATE, and
     // `notification_state` is the documented call (see `GuiProbes`).
-    let hr = unsafe { (probes.notification_state)(&mut state) };
+    let hr = unsafe { notification_state(&mut state) };
     if hr < 0 {
         return Err("SHQueryUserNotificationState failed".to_string());
     }
     Ok(state)
-}
-
-fn notification_state() -> Result<i32, String> {
-    notification_state_with(&gui_probes()?)
 }
 
 #[cfg(windows)]
@@ -714,18 +711,24 @@ pub fn observe() -> GateObservation {
     if let Some(observation) = test_observation() {
         return observation;
     }
+    observe_with(&gui_probes(), current_ticks, ac_power)
+}
+
+fn observe_with(
+    probes: &GuiProbes,
+    ticks: impl FnOnce() -> u32,
+    read_power: impl FnOnce() -> Result<bool, String>,
+) -> GateObservation {
     let mut observation = GateObservation::default();
-    // A signal whose runtime symbol could not be resolved, whose call failed, or
-    // that a non-Windows host cannot answer is `None` plus the reason: the job
-    // still runs, and the report says why the signal is missing.
-    match idle_ms() {
+    // An unavailable signal is disclosed. Other signals can still defer the job.
+    match idle_ms_with(probes, ticks) {
         Ok(idle) => {
             observation.idle_ms = Some(idle);
             observation.label("idle", "GetLastInputInfo");
         }
         Err(reason) => observation.label("idle", &format!("unavailable: {reason}")),
     }
-    match notification_state() {
+    match notification_state_with(probes) {
         Ok(state) => {
             observation.notification_state = Some(state);
             observation.fullscreen = Some(notification_state_is_fullscreen(state));
@@ -733,7 +736,7 @@ pub fn observe() -> GateObservation {
         }
         Err(reason) => observation.label("fullscreen", &format!("unavailable: {reason}")),
     }
-    match ac_power() {
+    match read_power() {
         Ok(on_ac) => {
             observation.on_ac_power = Some(on_ac);
             observation.label("power", "GetSystemPowerStatus");
@@ -1057,8 +1060,9 @@ mod tests {
 
     #[test]
     fn resolved_symbols_are_the_ones_the_probes_then_call() {
-        let probes =
-            resolve_gui_probes(&FakeLoader::complete()).expect("both libraries and symbols");
+        let probes = resolve_gui_probes(&FakeLoader::complete());
+        assert!(probes.last_input_info.is_ok());
+        assert!(probes.notification_state.is_ok());
         // "Resolved" only means something if the addresses are the calls the
         // probes make: the stand-ins answer with fixed values. The fake
         // `GetLastInputInfo` reports dw_time 4_242.
@@ -1094,75 +1098,107 @@ mod tests {
         assert_eq!(idle_ms_from(4_294_967_295, 2_000), 2_001);
     }
 
-    /// The report path of an unresolvable signal: `null` plus an
-    /// `unavailable: …` label, and the job still runs.
-    fn assert_disclosed_never_blocking(label: &str) {
-        let mut observation = GateObservation::default();
-        for signal in ["idle", "fullscreen", "power"] {
-            observation.label(signal, label);
-        }
+    /// With AC power available, only the surviving GUI signal can defer the job.
+    fn assert_one_gui_call_missing(
+        loader: FakeLoader,
+        library: &'static str,
+        expected: Unavailable,
+    ) {
+        let probes = resolve_gui_probes(&loader);
+        let observation = observe_with(&probes, || 4_242 + 20, || Ok(true));
         let decision = assess(&observation, &GatePolicy::default(), 0, None, 0);
-        assert_eq!(decision.action, GateAction::Run, "{decision:?}");
-        assert!(
-            !decision.blocked,
-            "an unavailable probe never blocks: {decision:?}"
-        );
-        for signal in ["idle", "fullscreen", "power"] {
+        assert_eq!(decision.action, GateAction::Defer, "{decision:?}");
+        assert_eq!(decision.on_ac_power, Some(true));
+        let (unavailable, blocking) = if library == USER32 {
+            assert_eq!(probes.last_input_info.err(), Some(expected));
+            assert_eq!(decision.idle_ms, None);
+            assert_eq!(decision.fullscreen, Some(true));
+            assert_eq!(decision.notification_state, Some(QUNS_PRESENTATION_MODE));
             assert_eq!(
-                decision.detection.get(signal).map(String::as_str),
-                Some(label)
+                decision.detection["fullscreen"],
+                "SHQueryUserNotificationState"
             );
-            let prefix = format!("{signal}_undisclosed");
-            assert!(
-                decision
-                    .reasons
-                    .iter()
-                    .any(|reason| reason.starts_with(&prefix)),
-                "{signal} must be disclosed: {decision:?}"
-            );
-        }
-    }
-
-    /// `Ok` carries resolved function pointers, which have no `Debug`: match
-    /// instead of `expect_err`.
-    fn resolution_error(loader: &FakeLoader) -> Unavailable {
-        match resolve_gui_probes(loader) {
-            Ok(_) => panic!("the symbols are missing, resolution must fail"),
-            Err(error) => error,
-        }
+            ("idle", "fullscreen_app:")
+        } else {
+            assert_eq!(probes.notification_state.err(), Some(expected));
+            assert_eq!(decision.idle_ms, Some(20));
+            assert_eq!(decision.fullscreen, None);
+            assert_eq!(decision.notification_state, None);
+            assert_eq!(decision.detection["idle"], "GetLastInputInfo");
+            ("fullscreen", "idle_below_threshold:")
+        };
+        let label = format!("unavailable: {}", expected.reason());
+        assert_eq!(decision.detection[unavailable], label);
+        assert!(decision
+            .reasons
+            .contains(&format!("{unavailable}_undisclosed: {label}")));
+        assert!(decision.reasons.iter().any(|r| r.starts_with(blocking)));
     }
 
     #[test]
     fn a_missing_gui_library_is_disclosed_and_never_fatal() {
-        for missing in [USER32, SHELL32] {
-            let error = resolution_error(&FakeLoader::without_library(missing));
-            assert_eq!(error, Unavailable::LibraryMissing(missing));
-            let label = format!("unavailable: {}", error.reason());
-            assert!(label.contains(missing), "{label}");
-            assert_disclosed_never_blocking(&label);
+        for library in [USER32, SHELL32] {
+            let error = Unavailable::LibraryMissing(library);
+            assert!(error.reason().contains(library));
+            assert_one_gui_call_missing(FakeLoader::without_library(library), library, error);
         }
     }
 
     #[test]
     fn a_missing_gui_symbol_is_disclosed_and_never_fatal() {
-        for (missing, library) in [
+        for (symbol, library) in [
             ("GetLastInputInfo", USER32),
             ("SHQueryUserNotificationState", SHELL32),
         ] {
-            let error = resolution_error(&FakeLoader::without_symbol(missing));
-            assert_eq!(
-                error,
-                Unavailable::SymbolMissing {
-                    library,
-                    symbol: missing
-                }
+            let error = Unavailable::SymbolMissing { library, symbol };
+            assert!(error.reason().contains(symbol) && error.reason().contains(library));
+            assert_one_gui_call_missing(FakeLoader::without_symbol(symbol), library, error);
+        }
+    }
+
+    #[test]
+    fn both_gui_probes_missing_are_disclosed_and_do_not_block() {
+        let mut loader = FakeLoader::complete();
+        loader.libraries.clear();
+        let probes = resolve_gui_probes(&loader);
+        let observation = observe_with(&probes, || panic!("input is missing"), || Ok(true));
+        let decision = assess(&observation, &GatePolicy::default(), 0, None, 0);
+        assert_eq!(decision.action, GateAction::Run, "{decision:?}");
+        assert!(!decision.blocked);
+        assert_eq!(decision.idle_ms, None);
+        assert_eq!(decision.fullscreen, None);
+        for (signal, library) in [("idle", USER32), ("fullscreen", SHELL32)] {
+            let label = format!(
+                "unavailable: {}",
+                Unavailable::LibraryMissing(library).reason()
             );
-            let label = format!("unavailable: {}", error.reason());
-            assert!(
-                label.contains(missing) && label.contains(library),
-                "{label}"
-            );
-            assert_disclosed_never_blocking(&label);
+            assert_eq!(decision.detection[signal], label);
+            assert!(decision
+                .reasons
+                .contains(&format!("{signal}_undisclosed: {label}")));
+        }
+        let on_battery = observe_with(&probes, || 0, || Ok(false));
+        assert_eq!(
+            assess(&on_battery, &GatePolicy::default(), 0, None, 0).action,
+            GateAction::Defer
+        );
+    }
+
+    #[test]
+    fn all_unavailable_signals_are_disclosed_and_never_block() {
+        let probes = GuiProbes {
+            last_input_info: Err(Unavailable::NotWindows),
+            notification_state: Err(Unavailable::NotWindows),
+        };
+        let observation = observe_with(&probes, || 0, || Err(Unavailable::NotWindows.reason()));
+        let decision = assess(&observation, &GatePolicy::default(), 0, None, 0);
+        assert_eq!(decision.action, GateAction::Run, "{decision:?}");
+        for signal in ["idle", "fullscreen", "power"] {
+            assert_eq!(decision.detection[signal], "unavailable: not Windows");
+            assert!(decision
+                .reasons
+                .iter()
+                .any(|r| r.starts_with(&format!("{signal}_undisclosed:"))));
         }
     }
 
@@ -1173,7 +1209,15 @@ mod tests {
         // read the two signals on a real host: both DLLs load and export the
         // two documented symbols. A call that then fails is disclosed, not
         // fatal, so only the resolution is asserted here.
-        let probes = resolve_gui_probes(&win::System).expect("user32/shell32 export both calls");
+        let probes = resolve_gui_probes(&win::System);
+        assert!(
+            probes.last_input_info.is_ok(),
+            "user32.dll must export GetLastInputInfo"
+        );
+        assert!(
+            probes.notification_state.is_ok(),
+            "shell32.dll must export SHQueryUserNotificationState"
+        );
         let _ = notification_state_with(&probes);
         let _ = last_input_tick(&probes);
     }
