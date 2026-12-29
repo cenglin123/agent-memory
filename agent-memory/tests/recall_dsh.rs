@@ -1542,3 +1542,70 @@ fn malformed_dsh_json_is_not_a_complete_migration() {
         assert_eq!(recorded, 1);
     }
 }
+
+#[test]
+fn growth_cannot_hide_a_dsh_middle_rewrite_or_keep_its_old_hit() {
+    use agent_memory::recall::fulltext::active_index_path;
+    let env = support::TestEnv::new();
+    let root = env.root("dsh-long");
+    let cache = env.root("dsh-long-cache");
+    let path = root
+        .join(PROJECT)
+        .join(format!("session-{INTERACTIVE}"))
+        .join("session.v4.jsonl");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let cfg = load(
+        &env,
+        "dsh-append-rewrite",
+        config_value(vec![source("dsh", &root)], vec!["dsh"], Some(&cache)),
+    );
+    let t = ts("2026-11-07T09:00:00Z");
+    let user = |n, word: &str| event("user/message", n, t + n as i64, user_v4(word));
+    let head = format!(
+        "{}\n{}\n",
+        header(4, INTERACTIVE, json!({})),
+        user(1, &"a".repeat(10000))
+    );
+    let mut tail = format!("\n{}\n", user(3, &"b".repeat(10000)));
+    let original = user(2, "amberbefore");
+    let revised = user(2, "jadechanged");
+    assert_eq!(revised.len(), original.len());
+    let broken = "!".repeat(original.len());
+    let store =
+        |body: &str, tail: &str| std::fs::write(&path, format!("{head}{body}{tail}")).unwrap();
+    let hit = |word: &str| {
+        search_value(&cfg, json!({"query":word,"mode":"exact","sources":["dsh"]}))["results"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    store(&original, &tail);
+    index_all(&cfg, None, false).unwrap();
+    assert_eq!(hit("amberbefore"), 1);
+    tail += &format!("{}\n", user(4, "addedcopper"));
+    store(&broken, &tail);
+    for _ in 0..2 {
+        let out = index_all(&cfg, None, false).unwrap();
+        assert_eq!(out[0].detail.as_ref().unwrap()["corrupt_sessions"], 1);
+        assert_eq!(hit("amberbefore"), 0);
+        assert_eq!(hit("addedcopper"), 1);
+        assert_eq!(out[0].rows, 3);
+    }
+    store(&original, &tail);
+    index_all(&cfg, None, false).unwrap();
+    let db = rusqlite::Connection::open(active_index_path(&cache, "dsh")).unwrap();
+    db.execute_batch(
+        "UPDATE meta SET value=json_remove(value,'$.dsh_records_checked') WHERE key='watermark'",
+    )
+    .unwrap();
+    drop(db);
+    tail += &format!("{}\n", user(5, "addedagain"));
+    store(&revised, &tail);
+    for _ in 0..2 {
+        let out = index_all(&cfg, None, false).unwrap();
+        assert_eq!(out[0].rows, 5);
+        assert_eq!(hit("amberbefore"), 0);
+        assert_eq!(hit("jadechanged"), 1);
+        assert_eq!(hit("addedagain"), 1);
+    }
+}

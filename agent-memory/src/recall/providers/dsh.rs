@@ -459,16 +459,12 @@ fn frame_spans(bytes: &[u8]) -> (Vec<(usize, usize)>, DshReadState, u64) {
 /// [`DSH_SCAN_LIMIT_BYTES`] of the logical stream (counting dropped lines so
 /// absolute indices stay exact); otherwise the head is kept and decoding stops
 /// at the ceiling (`truncated`), so a frame is never fully materialized.
-///
-/// `fast_scan` (tail reads of `--brief`, where no refs are emitted) may skip
-/// interior frames: it decodes frame 0 plus the trailing frames that cover the
-/// window. Any condition that makes that unsafe (single frame, interior
-/// corruption, a frame decode failure) falls back to the full streaming read.
+/// A build can inspect the exact physical bytes that it is about to decode.
 fn decode_stream(
     path: &Path,
     rel_path: &str,
     keep_tail: bool,
-    _fast_scan: bool,
+    inspect: Option<&mut dyn FnMut(&[u8])>,
 ) -> Result<DshLog, String> {
     let metadata = std::fs::metadata(path).map_err(|error| format!("{rel_path}: {error}"))?;
     if metadata.len() > DSH_PHYSICAL_LIMIT_BYTES {
@@ -478,6 +474,9 @@ fn decode_stream(
         ));
     }
     let bytes = std::fs::read(path).map_err(|error| format!("{rel_path}: {error}"))?;
+    if let Some(visit) = inspect {
+        visit(&bytes);
+    }
     let compressed = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -740,20 +739,28 @@ fn decode_frame(
 /// [`DSH_PHYSICAL_LIMIT_BYTES`]; the decompressed stream by
 /// [`DSH_SCAN_LIMIT_BYTES`].
 pub fn open_log(path: &Path, rel_path: &str) -> Result<DshLog, String> {
-    decode_stream(path, rel_path, false, false)
+    decode_stream(path, rel_path, false, None)
+}
+
+pub(crate) fn open_index_log(
+    path: &Path,
+    rel_path: &str,
+    inspect: &mut dyn FnMut(&[u8]),
+) -> Result<DshLog, String> {
+    decode_stream(path, rel_path, false, Some(inspect))
 }
 
 /// Read one log file keeping only its logical tail (the `memory_recent` path).
 /// Line indices remain absolute: dropped lines are counted, not renumbered.
 pub fn open_tail(path: &Path, rel_path: &str) -> Result<DshLog, String> {
-    decode_stream(path, rel_path, true, false)
+    decode_stream(path, rel_path, true, None)
 }
 
 /// [`open_tail`] for a caller that never emits refs (`--brief`): streams the
 /// full frame sequence with a reused decompression context and O(1) tail ring,
 /// preserving exact interior corruption detection and logical-size caps.
 pub fn open_tail_fast(path: &Path, rel_path: &str) -> Result<DshLog, String> {
-    decode_stream(path, rel_path, true, true)
+    decode_stream(path, rel_path, true, None)
 }
 
 // ---------------------------------------------------------------------------

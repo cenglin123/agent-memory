@@ -4940,7 +4940,30 @@ fn build_dsh(
                 (0, true)
             }
         };
-        let log = match dsh::open_log(&session.path, &session.rel_path) {
+        // The decoder already has the whole bounded carrier. Verify the
+        // committed prefix before skipping lines and stamp the same buffer,
+        // with no second file read.
+        let mut full_sha256 = String::new();
+        let mut physical_len = 0;
+        let mut prefix_matches = false;
+        let log = match dsh::open_index_log(&session.path, &session.rel_path, &mut |bytes| {
+            use crate::recall::hash::hex_lookup;
+            use sha2::{Digest, Sha256};
+            physical_len = bytes.len() as u64;
+            let mut hasher = Sha256::new();
+            let mut remainder = bytes;
+            if let Some(entry) = recorded
+                .as_ref()
+                .filter(|old| start_line > 0 && old.size <= physical_len)
+            {
+                let (prefix, tail) = bytes.split_at(entry.size as usize);
+                hasher.update(prefix);
+                prefix_matches = hex_lookup(&hasher.clone().finalize()) == entry.full_sha256;
+                remainder = tail;
+            }
+            hasher.update(remainder);
+            full_sha256 = hex_lookup(&hasher.finalize());
+        }) {
             Ok(log) => log,
             Err(_) => {
                 corrupt_sessions += 1;
@@ -4948,6 +4971,9 @@ fn build_dsh(
                 continue;
             }
         };
+        if physical_len != size {
+            return Err(BuildError::Failed("source_changed_during_build".into()));
+        }
         if start_line > log.line_count() {
             // The file grew but lost lines (restored/rewritten prefix, or a
             // watermark written by a build that counted differently): the
@@ -4956,6 +4982,11 @@ fn build_dsh(
             if !must_rebuild {
                 note_rescan_reason("dsh_line_regression");
             }
+            start_line = 0;
+            must_rebuild = true;
+        }
+        if start_line > 0 && !prefix_matches {
+            note_rescan_reason("full_digest_mismatch");
             start_line = 0;
             must_rebuild = true;
         }
@@ -5046,10 +5077,7 @@ fn build_dsh(
                             .map(|entry| entry.change_time_ns)
                             .unwrap_or(0),
                     ),
-                    // The whole-carrier digest the next mtime-only round
-                    // verifies (`W1-F2`). An unreadable carrier stores the
-                    // empty digest: the next same-length round rescans.
-                    full_sha256: full_file_sha256(&session.path).unwrap_or_default(),
+                    full_sha256,
                 },
             );
         } else {
@@ -5502,10 +5530,7 @@ fn decide_dsh(
         None,
     ) {
         Probes::Mismatch => CarrierPlan::Rescan("probe_mismatch"),
-        // Same declared blind spot as `decide_jsonl`'s growing branch (`W1-F2`):
-        // the probes never see the committed middle, so an equal-length in-place
-        // rewrite there followed by appended bytes is served as an append. The
-        // recovery stays `agent-memory index --rebuild`.
+        // Provisional until the decoder verifies the entire old byte prefix.
         Probes::Match | Probes::Absent => CarrierPlan::Append {
             offset: entry.size,
             lines: entry.lines,

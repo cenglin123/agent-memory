@@ -2941,9 +2941,9 @@ impl Order {
 ///   stores a fresh digest. An edit that keeps the size *and* the mtime and
 ///   change time remains invisible to every round — that remains the declared
 ///   blind spot;
-/// * growth: a rewrite of the middle below the committed offset is not seen
-///   either; the append resumes there exactly as it did before the probes
-///   existed;
+/// * growth: seekable JSONL probes can miss a middle rewrite below
+///   the committed offset. DSH verifies the full old prefix before resuming
+///   within the decoded carrier;
 /// * past the committed offset: no probe covers those bytes. A trailing fragment
 ///   that becomes a complete line *and* moves the mtime is read back
 ///   (`index.tail_completion`, tail bytes only); one completed without moving the
