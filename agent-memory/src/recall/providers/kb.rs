@@ -78,7 +78,9 @@ mod win32_job {
     const CREATE_SUSPENDED: u32 = 0x0000_0004;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
+    #[cfg(not(am_main_thread_handle))]
     const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
+    #[cfg(not(am_main_thread_handle))]
     const THREAD_SUSPEND_RESUME: u32 = 0x0002;
     const INVALID_HANDLE_VALUE: Handle = -1;
 
@@ -115,6 +117,7 @@ mod win32_job {
         peak_job_memory_used: usize,
     }
 
+    #[cfg(not(am_main_thread_handle))]
     #[repr(C)]
     #[derive(Default)]
     struct ThreadEntry32 {
@@ -137,11 +140,16 @@ mod win32_job {
             size: u32,
         ) -> i32;
         fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+        #[cfg(not(am_main_thread_handle))]
         fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> Handle;
+        #[cfg(not(am_main_thread_handle))]
         fn Thread32First(snapshot: Handle, entry: *mut ThreadEntry32) -> i32;
+        #[cfg(not(am_main_thread_handle))]
         fn Thread32Next(snapshot: Handle, entry: *mut ThreadEntry32) -> i32;
+        #[cfg(not(am_main_thread_handle))]
         fn OpenThread(desired_access: u32, inherit_handle: i32, thread_id: u32) -> Handle;
         fn ResumeThread(thread: Handle) -> u32;
+        fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
         fn CloseHandle(handle: Handle) -> i32;
     }
 
@@ -198,7 +206,25 @@ mod win32_job {
         bind_raw_process(child.as_raw_handle() as Handle)
     }
 
-    fn resume_process_threads(pid: u32) -> std::io::Result<()> {
+    #[cfg(am_main_thread_handle)]
+    fn resume_main_thread(child: &Child) -> std::io::Result<()> {
+        use std::os::windows::process::ChildExt;
+
+        let main = child.main_thread_handle();
+        // SAFETY: the process owns this borrowed primary-thread handle until
+        // Child is dropped. The job is already bound. Do not close the handle
+        // or resume any other thread, including one suspended by a debugger.
+        let prior = unsafe { ResumeThread(main.as_raw_handle() as Handle) };
+        match prior {
+            1 => Ok(()),
+            u32::MAX => Err(std::io::Error::last_os_error()),
+            _ => Err(std::io::Error::other("unexpected child suspend count")),
+        }
+    }
+
+    #[cfg(not(am_main_thread_handle))]
+    fn resume_main_thread(child: &Child) -> std::io::Result<()> {
+        let pid = child.id();
         let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
         if snap == 0 || snap == INVALID_HANDLE_VALUE {
             return Err(std::io::Error::last_os_error());
@@ -249,24 +275,82 @@ mod win32_job {
     /// child executes a single instruction, and then resume its main thread.
     /// Kills the suspended child immediately on any failure (`FIN-F09`).
     pub(super) fn spawn_in_job(cmd: &mut Command) -> std::io::Result<(Child, usize)> {
+        spawn_with(cmd, bind, resume_main_thread)
+    }
+
+    fn spawn_with(
+        cmd: &mut Command,
+        bind_child: impl FnOnce(&Child) -> usize,
+        resume: impl FnOnce(&Child) -> std::io::Result<()>,
+    ) -> std::io::Result<(Child, usize)> {
         cmd.creation_flags(CREATE_SUSPENDED);
         let mut child = cmd.spawn()?;
-        let job = bind_raw_process(child.as_raw_handle() as Handle);
+        let job = bind_child(&child);
         if job == 0 {
-            let _ = child.kill();
-            let _ = child.wait();
+            super::stop_child(&mut child);
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Other,
                 "failed to bind suspended child process to job object",
             ));
         }
-        if let Err(err) = resume_process_threads(child.id()) {
+        if let Err(err) = resume(&child) {
             kill_tree(job);
-            let _ = child.kill();
-            let _ = child.wait();
+            super::stop_child(&mut child);
             return Err(err);
         }
         Ok((child, job))
+    }
+
+    /// Return as soon as the owned process signals. Child::try_wait still
+    /// determines its actual status. Never perform an unbounded native wait.
+    pub(super) fn wait_for_signal(child: &Child, millis: u32) -> bool {
+        // SAFETY: Child keeps the process handle alive for this call.
+        let status = unsafe { WaitForSingleObject(child.as_raw_handle() as Handle, millis) };
+        matches!(status, 0 | 258) // WAIT_OBJECT_0 or WAIT_TIMEOUT
+    }
+
+    #[test]
+    fn startup_failures_terminate_the_suspended_child() {
+        use std::os::windows::io::AsHandle;
+        use std::process::Stdio;
+        use std::time::{Duration, Instant};
+
+        for fail_on_bind in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let mut command = Command::new("cmd.exe");
+            command
+                .current_dir(root.path())
+                .args(["/D", "/C", "echo ran>unexpected.txt"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut handle = None;
+            let mut called = false;
+            let started = Instant::now();
+            let result = spawn_with(
+                &mut command,
+                |child| {
+                    handle = Some(child.as_handle().try_clone_to_owned().unwrap());
+                    if fail_on_bind {
+                        0
+                    } else {
+                        bind(child)
+                    }
+                },
+                |_| {
+                    called = true;
+                    Err(std::io::Error::other("test failure before resume"))
+                },
+            );
+            assert!(result.is_err());
+            assert_ne!(called, fail_on_bind);
+            let owned = handle.expect("created process handle");
+            // SAFETY: waiting on our own duplicate. It cannot refer to a re-used PID.
+            let exit = unsafe { WaitForSingleObject(owned.as_raw_handle() as Handle, 1000) };
+            assert_eq!(exit, 0, "failed child still running");
+            assert!(started.elapsed() < Duration::from_secs(5));
+            assert!(!root.path().join("unexpected.txt").exists());
+        }
     }
 
     /// Close the job handle: with `KILL_ON_JOB_CLOSE` armed this kills every
@@ -1181,6 +1265,33 @@ const PIPE_KILL_GRACE_MS: u64 = 1_500;
 /// lag behind; `wait()` has no deadline and is never the tool of choice.
 pub(crate) const PROCESS_REAP_GRACE_MS: u64 = 1_000;
 
+/// Use a short finite process wait on Windows so that a successful result
+/// does not have to sit through the remainder of a polling interval.
+fn wait_before_poll(_child: &Child, remaining: Duration) {
+    let interval = remaining.min(Duration::from_millis(POLL_INTERVAL_MS));
+    #[cfg(windows)]
+    if interval.as_millis() > 0 && win32_job::wait_for_signal(_child, interval.as_millis() as u32) {
+        return;
+    }
+    std::thread::sleep(interval);
+}
+
+/// The caller releases its job first. A failed spawn or pipe write must not
+/// hang the caller trying to reap a child that has not finished exiting.
+fn stop_child(child: &mut Child) {
+    let _ = child.kill();
+    let deadline = Instant::now() + Duration::from_millis(PROCESS_REAP_GRACE_MS);
+    while let Ok(None) = child.try_wait() {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        wait_before_poll(child, remaining);
+    }
+}
+
 /// Hard cap for one pipe's collected bytes. A reader detached from the wait
 /// path (a job-binding failure with a live grandchild holding the pipe) must
 /// never buffer an unbounded `read_to_end`; ask.py's envelope is far below
@@ -1218,18 +1329,29 @@ struct ReaderSlotReservation {
     stderr: ReaderSlotGuard,
 }
 
-fn try_reserve_reader_slots() -> Option<ReaderSlotReservation> {
+#[allow(
+    deprecated,
+    reason = "Rust 1.89 provides only the old name for try_update"
+)]
+fn reserve_reader_count(count: usize) -> bool {
     OUTSTANDING_ORPHAN_READERS
-        .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
             current
-                .checked_add(2)
+                .checked_add(count)
                 .filter(|&next| next <= MAX_OUTSTANDING_ORPHAN_READERS)
         })
-        .ok()
-        .map(|_| ReaderSlotReservation {
-            stdout: ReaderSlotGuard,
-            stderr: ReaderSlotGuard,
-        })
+        .is_ok()
+}
+
+fn try_reserve_reader_slots() -> Option<ReaderSlotReservation> {
+    // Do not construct guards on failure: dropping them releases real slots.
+    if !reserve_reader_count(2) {
+        return None;
+    }
+    Some(ReaderSlotReservation {
+        stdout: ReaderSlotGuard,
+        stderr: ReaderSlotGuard,
+    })
 }
 
 /// Reserve 2 reader slots, first reclaiming idle warm KB workers and then
@@ -1264,14 +1386,10 @@ fn try_reserve_reader_slots_until(deadline: Instant) -> Option<ReaderSlotReserva
 /// Reserve a single pipe-reader slot for a warm KB worker's stdout thread so
 /// warm workers share the exact `F5` orphan-reader ceiling.
 pub(crate) fn try_reserve_single_reader_slot() -> Option<ReaderSlotGuard> {
-    OUTSTANDING_ORPHAN_READERS
-        .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-            current
-                .checked_add(1)
-                .filter(|&next| next <= MAX_OUTSTANDING_ORPHAN_READERS)
-        })
-        .ok()
-        .map(|_| ReaderSlotGuard)
+    if !reserve_reader_count(1) {
+        return None;
+    }
+    Some(ReaderSlotGuard)
 }
 
 /// Spawn one pipe reader, transferring ownership of its pre-reserved slot so
@@ -1460,26 +1578,11 @@ fn run_with_job_reserved(
                     // the caller forever, and the job close came too late to
                     // help the wait.
                     job.kill_tree();
-                    let _ = child.kill();
                     timed_out = true;
-                    // Bounded reap: poll `try_wait` under a total cutoff
-                    // instead of the unbounded `child.wait()`. Whatever is
-                    // still alive after the budget is detached; the caller
-                    // already sees `timed_out` and no status.
-                    let reap_deadline =
-                        Instant::now() + Duration::from_millis(PROCESS_REAP_GRACE_MS);
-                    loop {
-                        match child.try_wait() {
-                            Ok(Some(_)) => break,
-                            Ok(None) if Instant::now() < reap_deadline => {
-                                std::thread::sleep(Duration::from_millis(POLL_INTERVAL_MS));
-                            }
-                            _ => break,
-                        }
-                    }
+                    stop_child(&mut child);
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(POLL_INTERVAL_MS));
+                wait_before_poll(&child, deadline.saturating_duration_since(Instant::now()));
             }
             Err(_) => {
                 // The wait itself failed and the child's state is unknown, so
@@ -1631,9 +1734,15 @@ mod tests {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let child = command.spawn().expect("spawn cmd");
+        let _guard = READER_SLOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let initial = outstanding_orphan_readers();
+        let slots = try_reserve_reader_slots().expect("reserve both readers");
+        let (child, job) = ProcessTreeJob::spawn_in_job(&mut command).expect("bind before resume");
         let started = Instant::now();
-        let run = wait_with_timeout(child, 1_000);
+        let run = run_with_job_reserved(child, 1_000, job, Some(slots));
+        assert_eq!(outstanding_orphan_readers(), initial);
         let elapsed = started.elapsed();
         assert!(run.timed_out);
         assert!(
@@ -1656,9 +1765,9 @@ mod tests {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let child = command.spawn().expect("spawn cmd");
+        let (child, job) = ProcessTreeJob::spawn_in_job(&mut command).expect("bind before resume");
         let started = Instant::now();
-        let run = wait_with_timeout(child, 30_000);
+        let run = run_with_job(child, 30_000, job);
         let elapsed = started.elapsed();
         assert!(!run.timed_out, "the direct child exited: {run:?}");
         assert_eq!(run.status, Some(0), "cmd exits cleanly");
@@ -1763,6 +1872,9 @@ mod tests {
     /// cleanly (no child is started, no allocation beyond the check).
     #[test]
     fn a_saturated_orphan_reader_ceiling_refuses_new_kb_spawns() {
+        let _guard = READER_SLOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let baseline = outstanding_orphan_readers();
         // With 3 of 4 slots occupied, reserving 2 slots MUST fail (never overshooting 4).
         set_outstanding_orphan_readers(MAX_OUTSTANDING_ORPHAN_READERS - 1);
@@ -1777,6 +1889,8 @@ mod tests {
         let held = try_reserve_reader_slots().expect("2 slots fit inside cap 4");
         assert_eq!(outstanding_orphan_readers(), MAX_OUTSTANDING_ORPHAN_READERS);
         assert!(try_reserve_reader_slots().is_none());
+        assert!(try_reserve_single_reader_slot().is_none());
+        assert_eq!(outstanding_orphan_readers(), MAX_OUTSTANDING_ORPHAN_READERS);
         drop(held);
         assert_eq!(
             outstanding_orphan_readers(),

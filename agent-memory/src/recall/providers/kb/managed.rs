@@ -221,8 +221,7 @@ pub(super) fn authorize(
         .is_some_and(|mut pipe| writeln!(pipe, "{line}").is_ok());
     if !wrote {
         job.kill_tree();
-        let _ = child.kill();
-        let _ = child.wait();
+        super::stop_child(&mut child);
         return Err("kb_reference_write_failed");
     }
     let remaining = deadline
