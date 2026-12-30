@@ -107,9 +107,15 @@ pub(crate) struct InventoryDigest {
     pub digest: String,
 }
 
+#[derive(Clone)]
+pub(crate) enum ArchiveParse {
+    Complete(Arc<crate::archive::ManifestSnapshot>),
+    Directory(Arc<crate::archive::ReadDirectory>),
+}
+
 struct ParsedArchive {
     root: PathBuf,
-    snapshot: Arc<crate::archive::ManifestSnapshot>,
+    snapshot: ArchiveParse,
     used: std::time::Instant,
 }
 
@@ -154,27 +160,20 @@ impl McpRuntime {
 
     /// An untrusted parse candidate. Callers must still verify the names
     /// and hashes against the entire current set and reapply the domain.
-    pub(crate) fn archive_candidate(
-        &self,
-        root: &Path,
-    ) -> Option<Arc<crate::archive::ManifestSnapshot>> {
+    pub(crate) fn archive_candidate(&self, root: &Path) -> Option<ArchiveParse> {
         let mut guard = self.parsed_archive.lock().ok()?;
         let entry = guard.as_mut()?;
         if entry.root != root {
             return None;
         }
         entry.used = std::time::Instant::now();
-        Some(Arc::clone(&entry.snapshot))
+        Some(entry.snapshot.clone())
     }
 
     /// Do not keep a large parse alive in every idle client. One transient
     /// sleeper per occupied slot drops it after inactivity, without a timer
     /// per request, disk writes, or holding a mutex over an I/O operation.
-    pub(crate) fn remember_archive(
-        &'static self,
-        root: &Path,
-        snapshot: &Arc<crate::archive::ManifestSnapshot>,
-    ) {
+    pub(crate) fn remember_archive(&'static self, root: &Path, snapshot: ArchiveParse) {
         const IDLE: std::time::Duration = std::time::Duration::from_secs(60);
         let Ok(mut guard) = self.parsed_archive.lock() else {
             return;
@@ -205,7 +204,7 @@ impl McpRuntime {
         }
         let old = guard.replace(ParsedArchive {
             root: root.to_owned(),
-            snapshot: Arc::clone(snapshot),
+            snapshot,
             used: std::time::Instant::now(),
         });
         drop(guard);

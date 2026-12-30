@@ -360,6 +360,31 @@ fn live_dir_identity(root: &Path) -> Option<DirIdentity> {
         .map(|_| DirIdentity::Present)
 }
 
+/// A request-local veto, never a substitute for content validation. Arm
+/// and drain the existing overlapped watcher on the same calling thread.
+/// Callers that cannot arm it must use an independent content check.
+#[cfg(windows)]
+pub(crate) struct ChangeVeto {
+    handle: WatcherHandle,
+    identity: DirIdentity,
+}
+
+#[cfg(windows)]
+impl ChangeVeto {
+    pub(crate) fn begin(path: &Path) -> Option<Self> {
+        let handle = WatcherHandle::open(path);
+        if !handle.armed() {
+            return None;
+        }
+        let identity = handle.watched_identity()?;
+        Some(Self { handle, identity })
+    }
+
+    pub(crate) fn clear(mut self, path: &Path) -> bool {
+        live_dir_identity(path) == Some(self.identity) && self.handle.poll() == Ok(false)
+    }
+}
+
 pub struct SnapshotWatcher {
     root: PathBuf,
     root_identity: Option<DirIdentity>,

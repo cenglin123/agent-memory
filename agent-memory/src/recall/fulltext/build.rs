@@ -1177,6 +1177,10 @@ pub(crate) struct ArchiveRegistration {
 /// an encrypted compaction, or a session created and never used).
 pub const UNRETRIEVABLE_EMPTY_CARRIER: &str = "empty_carrier";
 
+const INSERT_CONVERSATION: &str =
+    "INSERT INTO conversation_units(rowid, doc_key, text_sha256, session_id, \
+    message_id, ts, role, session_kind, title) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)";
+
 pub(crate) struct Writer<'a> {
     conn: &'a Connection,
     source_id: &'a str,
@@ -1231,6 +1235,7 @@ impl<'a> Writer<'a> {
             .conn
             .prepare_cached("DELETE FROM conversation_units WHERE rowid = ?1")?;
         if let Some(job) = self.job {
+            job.flush_conversations(self.conn)?;
             job.forget(&rows);
         }
         for (rowid, key) in rows {
@@ -1592,22 +1597,22 @@ impl<'a> Writer<'a> {
             // touching the tool-text payloads that dominate an FTS5 full scan.
             // `title` is denormalised here so the vector stage can read its
             // metadata without joining into the FTS5 table.
-            let mut insert_conversation = self.conn.prepare_cached(
-                "INSERT INTO conversation_units(rowid, doc_key, text_sha256, session_id, \
-                 message_id, ts, role, session_kind, title) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            )?;
-            insert_conversation.execute(params![
-                rowid,
-                key,
-                text_sha256,
-                unit.session_id,
-                unit.locator_message_id(),
-                unit.timestamp_ms,
-                unit.role,
-                unit.session_kind,
-                title,
-            ])?;
+            if let Some(job) = self.job {
+                job.queue_conversation(self.conn, rowid, key, &text_sha256, unit, title)?;
+            } else {
+                let mut insert_conversation = self.conn.prepare_cached(INSERT_CONVERSATION)?;
+                insert_conversation.execute(params![
+                    rowid,
+                    key,
+                    text_sha256,
+                    unit.session_id,
+                    unit.locator_message_id(),
+                    unit.timestamp_ms,
+                    unit.role,
+                    unit.session_kind,
+                    title,
+                ])?;
+            }
         }
         if let Some(job) = self.job {
             job.record(
@@ -2541,13 +2546,7 @@ fn opencode_unchanged_probe(
             None
         }
         Some(context) => {
-            let stored_ok = match &meta.fallback {
-                Some(stored) => {
-                    stored.inventory_fingerprint == context.identity().inventory_fingerprint
-                }
-                None => false,
-            };
-            if !stored_ok {
+            if !context.inventory_current(&meta) {
                 return Ok(None);
             }
             let live_sessions = match opencode_probe_live_sessions(&conn) {
@@ -3453,7 +3452,7 @@ fn build_opencode(
     .unwrap_or(Value::Null);
     if let Some(context) = fallback {
         if context.available() && archive_report.reason.is_none() {
-            meta.fallback = Some(context.meta(archive_report.archive_only_sessions));
+            context.record_inventory(&mut meta, archive_report.archive_only_sessions);
         }
     }
     if job.is_some() {
@@ -5172,7 +5171,7 @@ fn build_dsh(
     }
     if let Some(context) = fallback {
         if context.available() && archive_report.reason.is_none() {
-            meta.fallback = Some(context.meta(archive_report.archive_only_sessions));
+            context.record_inventory(&mut meta, archive_report.archive_only_sessions);
         }
     }
     if job.is_some() {
@@ -6146,7 +6145,7 @@ fn build_jsonl(
     }
     if let Some(context) = fallback {
         if context.available() && archive_report.reason.is_none() {
-            meta.fallback = Some(context.meta(archive_report.archive_only_sessions));
+            context.record_inventory(&mut meta, archive_report.archive_only_sessions);
         }
     }
     if job.is_some() {
@@ -7984,13 +7983,7 @@ fn dsh_unchanged_probe(
             None
         }
         Some(context) => {
-            let stored_ok = match &meta.fallback {
-                Some(stored) => {
-                    stored.inventory_fingerprint == context.identity().inventory_fingerprint
-                }
-                None => false,
-            };
-            if !stored_ok {
+            if !context.inventory_current(&meta) {
                 return Ok(None);
             }
             let live_sessions = match opencode_probe_unit_backed(&conn) {
@@ -8373,13 +8366,7 @@ fn jsonl_unchanged_probe(
             None
         }
         Some(context) => {
-            let stored_ok = match &meta.fallback {
-                Some(stored) => {
-                    stored.inventory_fingerprint == context.identity().inventory_fingerprint
-                }
-                None => false,
-            };
-            if !stored_ok {
+            if !context.inventory_current(&meta) {
                 return Ok(None);
             }
             let live_sessions = match opencode_probe_unit_backed(&conn) {

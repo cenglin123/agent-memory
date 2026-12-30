@@ -131,11 +131,115 @@ pub(super) fn clear_published(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+// In a private generation interleaving each narrow row with the wide FTS
+// insert scatters the metadata pages read by every vector identity check.
+// Keep only masked metadata for one bounded group in the same transaction.
+// This is not part of the durable cursor. All cursor hashes and commits use
+// the real table, and a failed insert must abort the current transaction.
+const GROUP_ROWS: usize = 1024;
+const GROUP_BYTES: usize = 1024 * 1024;
+
+struct Conversation {
+    rowid: i64,
+    text_sha256: String,
+    session_id: String,
+    message_id: Option<String>,
+    ts: i64,
+    role: &'static str,
+    session_kind: &'static str,
+    title: String,
+}
+
+#[derive(Default)]
+struct Conversations {
+    rows: std::collections::BTreeMap<String, Conversation>,
+    string_bytes: usize,
+}
+
+impl Conversations {
+    fn push(
+        &mut self,
+        db: &Connection,
+        rowid: i64,
+        key: &str,
+        text_sha256: &str,
+        unit: &Unit,
+        title: &str,
+    ) -> rusqlite::Result<()> {
+        let message = unit.locator_message_id();
+        let bytes = key.len()
+            + text_sha256.len()
+            + unit.session_id.len()
+            + message.map_or(0, str::len)
+            + title.len();
+        if self.rows.len() >= GROUP_ROWS || self.string_bytes + bytes > GROUP_BYTES {
+            self.flush(db)?;
+        }
+        if bytes > GROUP_BYTES {
+            db.prepare_cached(super::INSERT_CONVERSATION)?
+                .execute(params![
+                    rowid,
+                    key,
+                    text_sha256,
+                    unit.session_id,
+                    message,
+                    unit.timestamp_ms,
+                    unit.role,
+                    unit.session_kind,
+                    title,
+                ])?;
+            return Ok(());
+        }
+        let row = Conversation {
+            rowid,
+            text_sha256: text_sha256.to_owned(),
+            session_id: unit.session_id.clone(),
+            message_id: message.map(str::to_owned),
+            ts: unit.timestamp_ms,
+            role: unit.role,
+            session_kind: unit.session_kind,
+            title: title.to_owned(),
+        };
+        if self.rows.insert(key.to_owned(), row).is_some() {
+            // try_reuse must make earlier values visible before any replacement.
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        self.string_bytes += bytes;
+        Ok(())
+    }
+
+    fn flush(&mut self, db: &Connection) -> rusqlite::Result<()> {
+        if self.rows.is_empty() {
+            return Ok(());
+        }
+        let mut statement = db.prepare_cached(super::INSERT_CONVERSATION)?;
+        let mut entries: Vec<_> = self.rows.iter().collect();
+        entries.sort_unstable_by_key(|(_, row)| row.rowid);
+        for (key, row) in entries {
+            statement.execute(params![
+                row.rowid,
+                key,
+                row.text_sha256,
+                row.session_id,
+                row.message_id,
+                row.ts,
+                row.role,
+                row.session_kind,
+                row.title,
+            ])?;
+        }
+        self.rows.clear();
+        self.string_bytes = 0;
+        Ok(())
+    }
+}
+
 pub(super) struct Job {
     origin: Option<crate::recall::config::ConfigFile>,
     manual: Cell<bool>,
     last_commit: Cell<u64>,
     pending: RefCell<Vec<i64>>,
+    conversations: RefCell<Conversations>,
     sequence: Cell<u64>,
     chain: RefCell<String>,
     root: PathBuf,
@@ -149,6 +253,33 @@ pub(super) struct Job {
     pub(super) seen: RefCell<HashSet<i64>>,
 }
 impl Job {
+    pub(super) fn queue_conversation(
+        &self,
+        db: &Connection,
+        rowid: i64,
+        key: &str,
+        text_sha256: &str,
+        unit: &Unit,
+        title: &str,
+    ) -> rusqlite::Result<()> {
+        self.conversations
+            .borrow_mut()
+            .push(db, rowid, key, text_sha256, unit, title)
+    }
+
+    pub(super) fn flush_conversations(&self, db: &Connection) -> rusqlite::Result<()> {
+        self.conversations.borrow_mut().flush(db)
+    }
+
+    fn require_flushed(&self) -> Result<(), BuildError> {
+        if !self.conversations.borrow().rows.is_empty() {
+            return Err(BuildError::Failed(
+                "private conversation rows not flushed".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn start(
         origin: Option<crate::recall::config::ConfigFile>,
         root: &Path,
@@ -169,6 +300,7 @@ impl Job {
             manual: Cell::new(false),
             last_commit: Cell::new(0),
             pending: RefCell::default(),
+            conversations: RefCell::default(),
             sequence: Cell::new(0),
             chain: RefCell::default(),
             root: root.into(),
@@ -347,6 +479,7 @@ impl Job {
         db: &Connection,
         fingerprint: &str,
     ) -> Result<Option<serde_json::Value>, BuildError> {
+        self.require_flushed()?;
         self.manual.set(true);
         let restored = if self.resumed > 0 {
             self.recover_cursor(db, fingerprint).ok()
@@ -475,6 +608,7 @@ impl Job {
         }
         let _phase = cost::phase("index.save_cursor");
         let save = || -> rusqlite::Result<()> {
+            self.flush_conversations(db)?;
             let ids = self.pending.take();
             if ids.is_empty() && self.sequence.get() == 0 {
                 return Ok(());
@@ -509,6 +643,7 @@ impl Job {
     }
 
     pub(super) fn seal(&self, db: &Connection) -> Result<(), BuildError> {
+        self.require_flushed()?;
         db.execute_batch(
             "INSERT OR REPLACE INTO meta(key,value) SELECT key,value FROM temp.saved_migration;
             DROP TABLE temp.saved_migration;",
@@ -542,6 +677,7 @@ impl Job {
     }
 
     fn commit(&self, conn: &Connection) -> rusqlite::Result<()> {
+        self.flush_conversations(conn)?;
         self.write_receipt(conn)?;
         self.last_commit.set(self.processed.get());
         // The outer Transaction owns the current (last, possibly incomplete)
@@ -605,6 +741,10 @@ impl Writer<'_> {
         };
         if !job.seeded && job.resumed == 0 && self.inserted_rebuilt.insert(key.into()) {
             return Ok(false);
+        }
+        // A repeated key must see the earlier metadata, even within this batch.
+        if job.conversations.borrow().rows.contains_key(key) {
+            job.flush_conversations(self.conn)?;
         }
         let (text, input, output) = match unit.kind {
             super::UNIT_KIND_TOOL_INPUT => ("", body, ""),
@@ -688,6 +828,8 @@ impl Writer<'_> {
 
     pub(super) fn prune_private(&mut self, live_only: bool) -> Result<(), BuildError> {
         let Some(job) = self.job else { return Ok(()) };
+        job.flush_conversations(self.conn)
+            .map_err(|e| BuildError::Failed(format!("write private conversation rows: {e}")))?;
         job.manual.set(false);
         job.pending.borrow_mut().clear();
         let mut clean = || -> rusqlite::Result<()> {
@@ -733,5 +875,270 @@ impl Writer<'_> {
             Ok(())
         };
         clean().map_err(|e| BuildError::Failed(format!("migration verification failed: {e}")))
+    }
+}
+
+#[cfg(test)]
+mod conversation_tests {
+    use super::*;
+    use crate::recall::{
+        config::RecallConfig,
+        contract::{ROLE_TOOL, ROLE_USER, UNIT_KIND_TEXT, UNIT_KIND_TOOL_OUTPUT},
+        fulltext::{create_schema, redact::Redactor},
+    };
+
+    fn database() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        create_schema(&db).unwrap();
+        db
+    }
+
+    fn job(root: &Path) -> Job {
+        let cfg = RecallConfig::from_value(&json!({
+            "version": 2, "domain":"default",
+            "sources":[{"source_id":"fixture","kind":"codex","enabled":true,"root":root}],
+            "source_order":["fixture"],
+            "interpreter":{"kb":{"command":"C:/python.exe"}},
+            "telemetry":{"enabled":false}
+        }))
+        .unwrap();
+        let dir = source_dir(root, "fixture");
+        fs::create_dir_all(&dir).unwrap();
+        Job::start(
+            None,
+            root,
+            &cfg.sources[0],
+            &dir.join("fts.sqlite.tmp.0.39"),
+            None,
+            "test",
+        )
+        .unwrap()
+    }
+
+    fn note(i: usize) -> Unit {
+        Unit {
+            session_id: "s".into(),
+            session_kind: "interactive",
+            text: format!("sample {i}"),
+            rel_path: format!("r{i}.jsonl"),
+            origin: "live",
+            role: ROLE_USER,
+            kind: UNIT_KIND_TEXT,
+            ..Default::default()
+        }
+    }
+
+    fn count(db: &Connection) -> usize {
+        db.query_row("SELECT count(*) FROM conversation_units", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+        .try_into()
+        .unwrap()
+    }
+
+    #[test]
+    fn bounded_groups_and_no_missing_tail() {
+        let db = database();
+        let mut holder = Conversations::default();
+        let u = note(0);
+        for i in 1..=GROUP_ROWS + 1 {
+            holder
+                .push(&db, i as i64, &format!("k{i}"), "h", &u, "")
+                .unwrap();
+            if i >= GROUP_ROWS - 1 {
+                assert_eq!(count(&db), if i > GROUP_ROWS { GROUP_ROWS } else { 0 });
+            }
+        }
+        holder.flush(&db).unwrap();
+        holder.flush(&db).unwrap();
+        assert_eq!(count(&db), GROUP_ROWS + 1);
+        let full = "x".repeat(GROUP_BYTES - 3);
+        holder.push(&db, 2000, "a", "h", &u, &full).unwrap();
+        assert_eq!(holder.string_bytes, GROUP_BYTES);
+        holder.push(&db, 2001, "b", "h", &u, "").unwrap();
+        assert_eq!(holder.string_bytes, 3);
+        holder.push(&db, 2002, "cc", "h", &u, &full).unwrap();
+        assert!(holder.rows.is_empty());
+        assert_eq!(holder.string_bytes, 0);
+        assert_eq!(count(&db), GROUP_ROWS + 4);
+    }
+
+    #[test]
+    fn duplicate_edit_and_removal_precede_row_id_reuse() {
+        let t = tempfile::tempdir().unwrap();
+        let j = job(t.path());
+        let db = database();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let r = Redactor::builtin();
+        let mut w = Writer::new(&db, "fixture", &r);
+        w.job = Some(&j);
+        assert!(j
+            .restore(&db, "original")
+            .map_err(|e| e.message())
+            .unwrap()
+            .is_none());
+        let mut u = note(1);
+        w.insert(&u).unwrap();
+        assert_eq!(count(&db), 0);
+        assert!(j.require_flushed().is_err());
+        w.insert(&u).unwrap();
+        assert_eq!(count(&db), 1);
+        assert_eq!(j.reused.get(), 1);
+        u.text = "revision".to_owned();
+        w.insert(&u).unwrap();
+        w.insert(&note(2)).unwrap();
+        w.remove_doc_key(&note(2).doc_key("fixture")).unwrap();
+        w.insert(&note(3)).unwrap();
+        j.checkpoint(&db, "original", &json!({"next":4}))
+            .map_err(|e| e.message())
+            .unwrap();
+        assert_eq!(count(&db), 2);
+        let mut statement = db
+            .prepare(
+                "SELECT c.doc_key, c.text_sha256, u.text FROM conversation_units c \
+            JOIN units u ON u.rowid=c.rowid ORDER BY c.doc_key",
+            )
+            .unwrap();
+        let check = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            check,
+            [u, note(3)]
+                .iter()
+                .map(|n| (
+                    n.doc_key("fixture"),
+                    sha256_hex(n.text.as_bytes()),
+                    n.text.clone()
+                ))
+                .collect::<Vec<_>>()
+        );
+        drop(statement);
+        drop(w);
+        let mut j = j;
+        j.resumed = j.processed.get();
+        assert_eq!(
+            j.recover_cursor(&db, "original").unwrap().0,
+            json!({"next":4})
+        );
+        db.execute("UPDATE conversation_units SET title='wrong'", [])
+            .unwrap();
+        assert!(j.recover_cursor(&db, "original").is_err());
+    }
+
+    #[test]
+    fn non_conversation_can_commit_a_group_and_cleanup_writes_the_tail() {
+        let t = tempfile::tempdir().unwrap();
+        let j = job(t.path());
+        let db = database();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let r = Redactor::builtin();
+        let mut w = Writer::new(&db, "fixture", &r);
+        w.job = Some(&j);
+        w.insert(&note(1)).unwrap();
+        j.bytes.set(BYTES - 1);
+        w.insert(&Unit {
+            role: ROLE_TOOL,
+            kind: UNIT_KIND_TOOL_OUTPUT,
+            ..note(2)
+        })
+        .unwrap();
+        assert_eq!(count(&db), 1);
+        assert_eq!(j.last_commit.get(), 2);
+        w.insert(&note(3)).unwrap();
+        w.prune_private(true).map_err(|e| e.message()).unwrap();
+        assert_eq!(count(&db), 2);
+        w.insert(&note(4)).unwrap();
+        w.prune_private(false).map_err(|e| e.message()).unwrap();
+        assert_eq!(count(&db), 3);
+        assert!(j.require_flushed().is_ok());
+    }
+
+    #[test]
+    fn same_location_can_leave_and_reenter_the_conversation_mirror() {
+        use crate::recall::contract::{ROLE_ASSISTANT, ROLE_SYSTEM};
+        let dir = tempfile::tempdir().unwrap();
+        let j = job(dir.path());
+        let db = database();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let r = Redactor::builtin();
+        let mut w = Writer::new(&db, "fixture", &r);
+        w.job = Some(&j);
+        j.restore(&db, "role").map_err(|e| e.message()).unwrap();
+        let mut row = note(5);
+        let key = row.doc_key("fixture");
+        w.insert(&row).unwrap();
+        row.role = ROLE_SYSTEM;
+        assert_eq!(row.doc_key("fixture"), key);
+        w.insert(&row).unwrap();
+        assert_eq!(count(&db), 0);
+        row.role = ROLE_ASSISTANT;
+        assert_eq!(row.doc_key("fixture"), key);
+        w.insert(&row).unwrap();
+        j.checkpoint(&db, "role", &json!(5))
+            .map_err(|e| e.message())
+            .unwrap();
+        let result: (String,String,String)=db.query_row(
+            "SELECT c.doc_key,c.role,u.role FROM conversation_units c JOIN units u ON u.rowid=c.rowid",
+            [], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!(result, (key, ROLE_ASSISTANT.into(), ROLE_ASSISTANT.into()));
+        assert_eq!(count(&db), 1);
+        drop(w);
+        let mut j = j;
+        j.resumed = j.processed.get();
+        assert_eq!(j.recover_cursor(&db, "role").unwrap().0, json!(5));
+    }
+
+    #[test]
+    fn rejected_group_cannot_move_the_checkpoint_or_complete_a_receipt() {
+        let t = tempfile::tempdir().unwrap();
+        let j = job(t.path());
+        let db = database();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let r = Redactor::builtin();
+        let mut w = Writer::new(&db, "fixture", &r);
+        w.job = Some(&j);
+        j.restore(&db, "same").map_err(|e| e.message()).unwrap();
+        w.insert(&note(0)).unwrap();
+        j.checkpoint(&db, "same", &json!(1))
+            .map_err(|e| e.message())
+            .unwrap();
+        let allowed = |what: &str| {
+            db.query_row("SELECT value FROM meta WHERE key=?1", [what], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap()
+        };
+        let previous = (allowed("migration_receipt"), allowed("migration_cursor"));
+        db.execute_batch(
+            "CREATE TEMP TRIGGER fail_group BEFORE INSERT ON conversation_units
+            WHEN NEW.rowid>2 BEGIN SELECT RAISE(ABORT,'denied'); END;",
+        )
+        .unwrap();
+        w.insert(&note(1)).unwrap();
+        w.insert(&note(2)).unwrap();
+        assert!(j.checkpoint(&db, "same", &json!(3)).is_err());
+        assert_eq!(j.pending.borrow().len(), 2);
+        assert_eq!(j.last_commit.get(), 1);
+        assert!(j.seal(&db).is_err());
+        db.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(count(&db), 1);
+        assert_eq!(
+            previous,
+            (allowed("migration_receipt"), allowed("migration_cursor"))
+        );
+        let docs: i64 = db
+            .query_row("SELECT count(*) FROM doc_keys", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(docs, 1);
     }
 }

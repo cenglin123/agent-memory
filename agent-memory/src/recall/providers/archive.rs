@@ -287,27 +287,31 @@ pub(crate) fn load_units(manifests: &[Manifest]) -> Vec<Unit> {
 /// unreadable), computed once from the manifest snapshot a caller already holds
 /// instead of re-listing the manifests for every object read.
 pub(crate) fn object_access(manifests: &[Manifest]) -> BTreeMap<String, BTreeSet<String>> {
+    intersect_objects(manifests.iter().flat_map(|manifest| &manifest.objects))
+}
+
+pub(crate) fn intersect_objects<'a>(
+    objects: impl Iterator<Item = &'a crate::archive::ManifestObject>,
+) -> BTreeMap<String, BTreeSet<String>> {
     let mut map: BTreeMap<String, Option<BTreeSet<String>>> = BTreeMap::new();
-    for manifest in manifests {
-        for object in &manifest.objects {
-            let entry = map.entry(object.sha256.clone()).or_insert_with(|| {
-                if object.access.is_empty() {
-                    None
-                } else {
-                    Some(object.access.iter().cloned().collect())
-                }
-            });
-            // `or_insert_with` already consumed this reference for a new entry;
-            // every later reference narrows the intersection.
-            if let Some(existing) = entry.as_mut() {
-                if object.access.is_empty() {
-                    *entry = None;
-                    continue;
-                }
-                existing.retain(|label| object.access.iter().any(|value| value == label));
-                if existing.is_empty() {
-                    *entry = None;
-                }
+    for object in objects {
+        let entry = map.entry(object.sha256.clone()).or_insert_with(|| {
+            if object.access.is_empty() {
+                None
+            } else {
+                Some(object.access.iter().cloned().collect())
+            }
+        });
+        // `or_insert_with` already consumed this reference for a new entry;
+        // every later reference narrows the intersection.
+        if let Some(existing) = entry.as_mut() {
+            if object.access.is_empty() {
+                *entry = None;
+                continue;
+            }
+            existing.retain(|label| object.access.iter().any(|value| value == label));
+            if existing.is_empty() {
+                *entry = None;
             }
         }
     }
@@ -673,7 +677,7 @@ impl Spool {
             .map_err(|e| ArchiveError::Integrity(format!("archive staging: {e}")))?;
         archive
             .reader(domain)
-            .stage_verified(sha, len, limit, &mut file)?;
+            .stage_verified(sha, len, limit, &mut file, None)?;
         Ok(Self { file, len })
     }
 

@@ -44,11 +44,13 @@ use crate::error::AppError;
 use crate::model::ContentRef;
 use crate::zstd_pool;
 
+mod fallback_view;
+pub(crate) use fallback_view::{ReadDirectory, ReadView};
 mod snapshot;
 
-pub(crate) use snapshot::verify_contents;
 use snapshot::{note_copy, note_list, FileStamp, ManifestFile};
 pub use snapshot::{snapshot_stats, ManifestSnapshot, SnapshotStats};
+pub(crate) use snapshot::{verify_contents, visit_contents};
 
 mod records;
 pub use records::{
@@ -2695,7 +2697,10 @@ impl Archive {
                     .is_some_and(|size| size <= 320 * 1024 * 1024)
         });
         let shared = candidate.is_none();
-        let candidate = candidate.or_else(|| resident?.archive_candidate(&self.root));
+        let candidate = candidate.or_else(|| match resident?.archive_candidate(&self.root)? {
+            crate::mcp_runtime::ArchiveParse::Complete(s) => Some(s),
+            crate::mcp_runtime::ArchiveParse::Directory(_) => None,
+        });
         if let Some(snapshot) = candidate {
             if snapshot.matches_verified_content(&files) {
                 if shared {
@@ -2707,7 +2712,10 @@ impl Archive {
         }
         let snapshot = Arc::new(ManifestSnapshot::parse(&files)?);
         if let Some(runtime) = resident {
-            runtime.remember_archive(&self.root, &snapshot);
+            runtime.remember_archive(
+                &self.root,
+                crate::mcp_runtime::ArchiveParse::Complete(Arc::clone(&snapshot)),
+            );
         }
         *self
             .snapshot
@@ -4041,11 +4049,15 @@ impl<'a> ReadHandle<'a> {
         expected: u64,
         limit: u64,
         output: &mut dyn io::Write,
+        view: Option<&ReadView>,
     ) -> Result<(), ArchiveError> {
         if !is_valid_sha256(sha) {
             return Err(ArchiveError::NotFound("invalid object address".into()));
         }
-        self.archive.object_accessible(sha, &self.domain)?;
+        match view {
+            Some(view) => view.check(self.archive, &self.domain, Some(sha))?,
+            None => self.archive.object_accessible(sha, &self.domain)?,
+        }
         if expected > limit {
             return Err(ArchiveError::LimitExceeded(limit));
         }

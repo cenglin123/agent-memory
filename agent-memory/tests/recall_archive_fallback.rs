@@ -1868,6 +1868,65 @@ fn resident_archive_rechecks_bytes_membership_and_domain() {
     let archive = Archive::open(&world.archive_root).unwrap();
     let entries = archive.manifest_entries().unwrap();
     assert!(entries.len() > 128);
+    {
+        let path = agent_memory::recall::fulltext::resolve_active_index(&world.cache_root, "codex")
+            .unwrap();
+        let db =
+            rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        let watermark: String = db
+            .query_row("SELECT value FROM meta WHERE key='watermark'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let mut value: Value = serde_json::from_str(&watermark).unwrap();
+        let proof = value
+            .as_object_mut()
+            .unwrap()
+            .remove("archive_manifest_set_sha256")
+            .unwrap();
+        assert_eq!(proof.as_str().unwrap().len(), 64);
+        // A compatible pre-proof projection has all rows and its original
+        // digest. A read must not write the new key. The next normal
+        // refresh must add it without rebuilding or changing documents.
+        drop(db);
+        let path = agent_memory::recall::fulltext::resolve_active_index(&world.cache_root, "codex")
+            .unwrap();
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute(
+            "UPDATE meta SET value=?1 WHERE key='watermark'",
+            [value.to_string()],
+        )
+        .unwrap();
+        drop(db);
+        let prior = World::tree_hash(&world.cache_root);
+        let response = world.search(
+            &config,
+            json!({"query":"needlecodexarchive","mode":"exact","sources":["codex"]}),
+        );
+        assert_eq!(
+            hit_by_needle(&response, "needlecodexarchive")["origin"],
+            "archive"
+        );
+        assert_eq!(World::tree_hash(&world.cache_root), prior);
+        let updates = world.index(&config);
+        let stats = world.index_report(&updates, "codex");
+        assert_eq!(stats["added"], 0);
+        assert_eq!(stats["removed"], 0);
+        assert_eq!(stats["rebuilt"], false);
+        let db = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let current: String = db
+            .query_row("SELECT value FROM meta WHERE key='watermark'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let parsed: Value = serde_json::from_str(&current).unwrap();
+        assert_eq!(parsed["archive_manifest_set_sha256"], proof);
+    }
     agent_memory::mcp_runtime::McpRuntime::install();
     let before = World::tree_hash(&world.cache_root);
     let q = json!({"query":"needlecodexarchive","mode":"exact","sources":["codex"]});
@@ -2331,5 +2390,104 @@ fn health_respects_disabled_and_redirected_opencode_sources() {
     for item in [disabled, redirected] {
         assert!(item.2.get("kinds").is_none(), "{item:?}");
         assert!(!item.2.to_string().contains("sample_sessions"));
+    }
+}
+
+/// An otherwise unrelated manifest can become a new restrictive reference
+/// after initial checks. Restore mtime and length so directory stamps alone
+/// cannot distinguish the change. Cover both the mirror and file paths.
+#[cfg(all(windows, feature = "test-hooks"))]
+#[test]
+fn changed_unrelated_manifest_vetoes_delivery_of_jsonl_and_sqlite() {
+    use agent_memory::recall::test_hooks::set_hook;
+    let world = build_world("late-ref");
+    let config = world.write_config(&world.config_value(false, true, None));
+    for i in 0..130 {
+        let log = world
+            .claude_root
+            .join("proj")
+            .join(format!("aaaaaaaa-1111-4111-8111-{i:012}.jsonl"));
+        write_lines(
+            &log,
+            &[claude_line(
+                &format!("case-{i}"),
+                &format!("msg-{i}"),
+                "synthetic collateral",
+            )],
+        );
+    }
+    world.capture_all(&config);
+    fs::remove_file(&world.codex_a).unwrap();
+    rusqlite::Connection::open(&world.opencode_db).unwrap().execute_batch(
+        "DELETE FROM session_message WHERE session_id='oc-ses-b'; DELETE FROM session_v2 WHERE id='oc-ses-b';"
+    ).unwrap();
+    world.index(&config);
+    let cfg = load_config(&config).unwrap();
+    let archive = Archive::open(&world.archive_root).unwrap();
+    let manifests = archive.manifests().unwrap();
+    assert!(manifests.len() > 128);
+    for (provider, needle) in [
+        ("codex", "needlecodexarchive"),
+        ("opencode", "needleopencodearchive"),
+    ] {
+        let response = world.search(
+            &config,
+            json!({"query":needle,"sources":[provider],"mode":"exact"}),
+        );
+        let hit = hit_by_needle(&response, needle);
+        assert_eq!(hit["origin"], "archive");
+        let req = ReadRequest::parse(&json!({"ref":hit["ref"],"max_bytes":65536})).unwrap();
+        let target = manifests
+            .iter()
+            .find(|m| {
+                m.provider == provider
+                    && !m.objects.is_empty()
+                    && (provider == "opencode"
+                        || m.records.iter().any(|r| {
+                            Some(r.sha256.as_str())
+                                == hit["ref"]["locator"]["archive_fallback"]["record_sha256"]
+                                    .as_str()
+                        }))
+            })
+            .unwrap();
+        let mut foreign = target.clone();
+        foreign.source.path = "unrelated synthetic".to_string();
+        foreign.capture_id = "guard-test".to_owned();
+        for o in &mut foreign.objects {
+            o.access = vec!["foreign".to_owned()];
+        }
+        let deny = serde_json::to_vec(&foreign).unwrap();
+        for o in &mut foreign.objects {
+            o.access = vec!["default".to_owned()];
+            o.sha256 = "b".repeat(64);
+        }
+        let allow = serde_json::to_vec(&foreign).unwrap();
+        assert_eq!(allow.len(), deny.len());
+        let changed = world.archive_root.join("archive/manifests/zz-race.json");
+        fs::write(&changed, &allow).unwrap();
+        let time = fs::metadata(&changed).unwrap().modified().unwrap();
+        assert_eq!(memory_read(&cfg, &req).exit_code, 0);
+        let path = changed.clone();
+        set_hook(
+            "archive_fallback_before_delivery",
+            Some(std::sync::Arc::new(move || {
+                fs::write(&path, &deny).unwrap();
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_modified(time)
+                    .unwrap();
+            })),
+        );
+        let result = memory_read(&cfg, &req);
+        set_hook("archive_fallback_before_delivery", None);
+        assert_eq!(time, fs::metadata(&changed).unwrap().modified().unwrap());
+        assert_ne!(fs::read(&changed).unwrap(), allow);
+        assert_ne!(result.exit_code, 0);
+        assert!(result.text.is_none());
+        assert_ne!(memory_read(&cfg, &req).exit_code, 0);
+        fs::remove_file(changed).unwrap();
+        assert_eq!(memory_read(&cfg, &req).exit_code, 0);
     }
 }

@@ -203,10 +203,53 @@ fn read_inventory(
 /// revising a manifest under its existing name or changing the access domain
 /// always invalidates cached inventory and zero-write probes (`W1-F3`).
 fn manifest_set_fingerprint(domain: &str, entries: &[(String, PathBuf)]) -> Result<String, String> {
+    Ok(inventory_digests(domain, entries, false)?.0)
+}
+
+// This optional watermark is bound to the existing inventory fingerprint.
+// Older builds ignore it. It is only emitted on a regular, successful index
+// write, never by opening a cache or observing an old database at query time.
+pub(super) const MANIFEST_PROOF: &str = "archive_manifest_set_sha256";
+
+fn proof_eligible(count: usize) -> bool {
+    (128..=16_384).contains(&count)
+}
+
+fn inventory_proof(
+    domain: &str,
+    fingerprint: &str,
+    entries: &[(String, PathBuf)],
+    hashes: &[[u8; 32]],
+) -> String {
+    use sha2::{Digest, Sha256};
+    assert_eq!(entries.len(), hashes.len());
+    let mut sha = Sha256::new();
+    sha.update(b"fallback-manifest-set-v1\0");
+    for value in [domain, fingerprint] {
+        sha.update((value.len() as u64).to_le_bytes());
+        sha.update(value.as_bytes());
+    }
+    sha.update((entries.len() as u64).to_le_bytes());
+    for ((name, _), digest) in entries.iter().zip(hashes) {
+        sha.update((name.len() as u64).to_le_bytes());
+        sha.update(name.as_bytes());
+        sha.update(digest);
+    }
+    crate::recall::hash::hex_lookup(&sha.finalize())
+}
+
+fn inventory_digests(
+    domain: &str,
+    entries: &[(String, PathBuf)],
+    for_index: bool,
+) -> Result<(String, Option<String>), String> {
     use crate::mcp_runtime::{InventoryDigest, McpRuntime};
     use sha2::{Digest, Sha256};
     let runtime = McpRuntime::get().filter(|_| (32..=16_384).contains(&entries.len()));
-    let cached = runtime.and_then(|r| r.inventory_digest.lock().ok()?.clone());
+    let issue = for_index && proof_eligible(entries.len());
+    let cached = runtime
+        .filter(|_| !issue)
+        .and_then(|r| r.inventory_digest.lock().ok()?.clone());
     if let Some(prior) = cached {
         if prior.domain == domain
             && prior.entries == entries
@@ -214,7 +257,7 @@ fn manifest_set_fingerprint(domain: &str, entries: &[(String, PathBuf)]) -> Resu
                 Some((entries[i].1.as_path(), &prior.hashes[i]))
             })
         {
-            return Ok(prior.digest.clone());
+            return Ok((prior.digest.clone(), None));
         }
     }
 
@@ -225,10 +268,11 @@ fn manifest_set_fingerprint(domain: &str, entries: &[(String, PathBuf)]) -> Resu
     hasher.update(b"fallback-inventory-v3\0");
     hasher.update(domain.as_bytes());
     hasher.update(b"\0");
-    read_inventory(entries, runtime.is_some(), |name, bytes, proof| {
+    let need_hashes = issue || runtime.is_some();
+    read_inventory(entries, need_hashes, |name, bytes, proof| {
         hasher.update(name.as_bytes());
         hasher.update(b"\0");
-        if runtime.is_some() {
+        if need_hashes {
             hashes.push(proof.unwrap_or_else(|| Sha256::digest(bytes).into()));
         }
         hasher.update((bytes.len() as u64).to_le_bytes());
@@ -236,6 +280,7 @@ fn manifest_set_fingerprint(domain: &str, entries: &[(String, PathBuf)]) -> Resu
         hasher.update(b"\0");
     })?;
     let digest = crate::recall::hash::hex_lookup(&hasher.finalize());
+    let proof = issue.then(|| inventory_proof(domain, &digest, entries, &hashes));
     if let Some(runtime) = runtime {
         if let Ok(mut slot) = runtime.inventory_digest.lock() {
             *slot = Some(Arc::new(InventoryDigest {
@@ -246,7 +291,39 @@ fn manifest_set_fingerprint(domain: &str, entries: &[(String, PathBuf)]) -> Resu
             }));
         }
     }
-    Ok(digest)
+    Ok((digest, proof))
+}
+
+// No count, timestamp or cached byte substitutes for reading every manifest.
+// Missing or incompatible watermarks take the original serial verification
+// path. An actual I/O failure denies the projection for this request.
+fn inventory_matches(
+    domain: &str,
+    entries: &[(String, PathBuf)],
+    legacy: &str,
+    proof: Option<&str>,
+) -> bool {
+    if let Some(stored) = proof.filter(|s| proof_eligible(entries.len()) && s.len() == 64) {
+        let slots: Vec<_> = (0..entries.len()).map(|_| OnceLock::new()).collect();
+        if !crate::archive::visit_contents(
+            entries.len(),
+            |i| Some((entries[i].1.as_path(), &slots[i])),
+            |slot, digest| slot.set(digest).is_ok(),
+        ) {
+            return false;
+        }
+        let Some(hashes) = slots
+            .into_iter()
+            .map(OnceLock::into_inner)
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
+        };
+        if inventory_proof(domain, legacy, entries, &hashes) == stored {
+            return true;
+        }
+    }
+    manifest_set_fingerprint(domain, entries).is_ok_and(|current| current == legacy)
 }
 
 /// Rows and registration are published together. Never adopt the partial
@@ -305,8 +382,15 @@ pub(super) fn cached_access_current(
     let Ok(entries) = archive.manifest_entries() else {
         return false;
     };
-    manifest_set_fingerprint(&config.domain, &entries)
-        .is_ok_and(|current| current == stored.inventory_fingerprint)
+    let proof = (meta.schema_version == super::INDEX_SCHEMA_VERSION)
+        .then(|| meta.watermark.get(MANIFEST_PROOF).and_then(Value::as_str))
+        .flatten();
+    inventory_matches(
+        &config.domain,
+        &entries,
+        &stored.inventory_fingerprint,
+        proof,
+    )
 }
 
 /// Content and effective-access fingerprint of one carrier group's evidence.
@@ -407,6 +491,27 @@ pub(crate) fn select_group_manifests<'a>(group: &[&'a Manifest]) -> Vec<&'a Mani
 // Batch evidence reader
 // ---------------------------------------------------------------------------
 
+enum EvidenceManifests {
+    Complete(Arc<crate::archive::ManifestSnapshot>),
+    Read(crate::archive::ReadView),
+}
+
+impl EvidenceManifests {
+    fn as_slice(&self) -> &[Manifest] {
+        match self {
+            Self::Complete(full) => full.as_slice(),
+            Self::Read(view) => &view.manifests,
+        }
+    }
+
+    fn view(&self) -> Option<&crate::archive::ReadView> {
+        match self {
+            Self::Complete(_) => None,
+            Self::Read(view) => Some(view),
+        }
+    }
+}
+
 /// One committed-manifest snapshot for a run: every manifest is read and
 /// parsed **at most once per source build**. The strictest per-object access
 /// intersection is computed on the same pass, so N object reads cost one
@@ -424,7 +529,7 @@ pub(crate) fn select_group_manifests<'a>(group: &[&'a Manifest]) -> Vec<&'a Mani
 pub(crate) struct EvidenceSnapshot {
     /// The archive's shared manifest snapshot (parsed once per change, never
     /// per object read).
-    manifests: Arc<crate::archive::ManifestSnapshot>,
+    manifests: EvidenceManifests,
     /// Strictest per-object intersection of that snapshot: a **pre-filter** and
     /// a fingerprint input, never the authorization for a byte (`W1-F27`; see
     /// [`EvidenceBatch::check_access`]).
@@ -461,7 +566,32 @@ impl EvidenceSnapshot {
             .map(|o| (o.sha256.clone(), o.bytes))
             .collect();
         Ok(EvidenceSnapshot {
-            manifests,
+            manifests: EvidenceManifests::Complete(manifests),
+            access,
+            sizes,
+        })
+    }
+
+    fn for_read(
+        archive: &Archive,
+        domain: &str,
+        possible: impl Fn(&str, &str, &str, Option<&str>) -> bool,
+    ) -> Result<Self, String> {
+        let Some(view) = archive
+            .fallback_view(domain, possible)
+            .map_err(|e| e.to_string())?
+        else {
+            return Self::load(archive, domain);
+        };
+        // The small view proved every record across the set carries the
+        // same single label. Still intersect ALL object references.
+        let access = archive_provider::intersect_objects(view.objects());
+        let sizes = view
+            .objects()
+            .map(|o| (o.sha256.clone(), o.bytes))
+            .collect();
+        Ok(Self {
+            manifests: EvidenceManifests::Read(view),
             access,
             sizes,
         })
@@ -472,6 +602,7 @@ impl EvidenceSnapshot {
 pub(crate) struct EvidenceBatch<'a> {
     pub(crate) archive: &'a Archive,
     pub(crate) manifests: &'a [Manifest],
+    view: Option<&'a crate::archive::ReadView>,
     access: &'a BTreeMap<String, BTreeSet<String>>,
     sizes: &'a BTreeMap<String, u64>,
     domain: &'a str,
@@ -486,10 +617,19 @@ impl<'a> EvidenceBatch<'a> {
         EvidenceBatch {
             archive,
             manifests: snapshot.manifests.as_slice(),
+            view: snapshot.manifests.view(),
             access: &snapshot.access,
             sizes: &snapshot.sizes,
             domain,
         }
+    }
+
+    fn check_group(&self) -> Result<(), RecallError> {
+        if let Some(view) = self.view {
+            view.check(self.archive, self.domain, None)
+                .map_err(|e| read_failed(e.to_string()))?;
+        }
+        Ok(())
     }
 
     /// The same fail-closed predicate as `ReadHandle::read_object` (strictest
@@ -556,6 +696,7 @@ pub struct FallbackContext {
     domain: String,
     cache_root: Option<PathBuf>,
     fingerprint: String,
+    manifest_proof: Option<String>,
     inventory: Option<InventoryFile>,
     archive: Option<Archive>,
     /// The manifest snapshot of this run, loaded on first need and reused by
@@ -597,6 +738,7 @@ impl FallbackContext {
             domain,
             cache_root,
             fingerprint: String::new(),
+            manifest_proof: None,
             inventory: None,
             archive: None,
             snapshot: OnceLock::new(),
@@ -629,13 +771,14 @@ impl FallbackContext {
                 return;
             }
         };
-        self.fingerprint = match manifest_set_fingerprint(&self.domain, &entries) {
-            Ok(fingerprint) => fingerprint,
-            Err(error) => {
-                self.error = Some(error);
-                return;
-            }
-        };
+        (self.fingerprint, self.manifest_proof) =
+            match inventory_digests(&self.domain, &entries, true) {
+                Ok(digests) => digests,
+                Err(error) => {
+                    self.error = Some(error);
+                    return;
+                }
+            };
         self.archive = Some(archive);
         let derived = self.derive_inventory();
         match derived {
@@ -689,6 +832,37 @@ impl FallbackContext {
             rule_version: self.rule_version,
             archive_root: self.archive_root.clone(),
             inventory_fingerprint: self.fingerprint.clone(),
+        }
+    }
+
+    /// A compatible pre-proof index is still readable. Its next writer
+    /// must take the normal unchanged transaction once, instead of the
+    /// read-only probe, to add a proof derived from the current bytes.
+    pub(super) fn inventory_current(&self, meta: &super::IndexMeta) -> bool {
+        let Some(stored) = &meta.fallback else {
+            return false;
+        };
+        if stored.inventory_fingerprint != self.fingerprint {
+            return false;
+        }
+        if stored.archive_only_sessions > 0 && meta.schema_version == super::INDEX_SCHEMA_VERSION {
+            if let Some(proof) = &self.manifest_proof {
+                return meta.watermark.get(MANIFEST_PROOF).and_then(Value::as_str)
+                    == Some(proof.as_str());
+            }
+        }
+        true
+    }
+
+    pub(super) fn record_inventory(&self, meta: &mut super::IndexMeta, sessions: u64) {
+        meta.fallback = Some(self.meta(sessions));
+        if let Some(watermark) = meta.watermark.as_object_mut() {
+            watermark.remove(MANIFEST_PROOF);
+            if sessions > 0 && meta.schema_version == super::INDEX_SCHEMA_VERSION {
+                if let Some(proof) = &self.manifest_proof {
+                    watermark.insert(MANIFEST_PROOF.into(), Value::String(proof.clone()));
+                }
+            }
         }
     }
 
@@ -1210,7 +1384,7 @@ impl Carrier {
         for &(sha, size) in objects {
             batch.check_access(sha).map_err(evidence_error)?;
             reader
-                .stage_verified(sha, size, MAX_CARRIER_BYTES, out)
+                .stage_verified(sha, size, MAX_CARRIER_BYTES, out, batch.view)
                 .map_err(evidence_error)?;
         }
         Ok(())
@@ -3533,9 +3707,39 @@ impl ReadEvidence {
         record_sha256: Option<&str>,
         provider: Option<&str>,
     ) -> Result<Carrier, RecallError> {
-        let snapshot = EvidenceSnapshot::load(&self.archive, &self.domain).map_err(read_failed)?;
+        let snapshot = if let Some(expected) = provider {
+            EvidenceSnapshot::for_read(
+                &self.archive,
+                &self.domain,
+                |actual, kind, path, carrier| {
+                    // This can only reject a path the complete reader below
+                    // would skip. Retain directory carriers and both possible
+                    // spellings of a file across capture generations.
+                    if kind == "dsh_jsonl"
+                        && carrier.is_some_and(|s| source_path_matches(s, rel_path))
+                    {
+                        return true;
+                    }
+                    if actual != expected {
+                        return false;
+                    }
+                    let possible = |p: &str| {
+                        !crate::recall::port::reader::rel_from_strings(live_root, p)
+                            .is_some_and(|name| !source_path_matches(&name, rel_path))
+                    };
+                    possible(path)
+                        || possible(
+                            &crate::codex_rollout_file::logical_path(Path::new(path))
+                                .to_string_lossy(),
+                        )
+                },
+            )
+        } else {
+            EvidenceSnapshot::load(&self.archive, &self.domain)
+        }
+        .map_err(read_failed)?;
         let mut by_source: BTreeMap<&str, Vec<&Manifest>> = BTreeMap::new();
-        for manifest in snapshot.manifests.iter() {
+        for manifest in snapshot.manifests.as_slice() {
             by_source
                 .entry(manifest.source.path.as_str())
                 .or_default()
@@ -3610,7 +3814,9 @@ impl ReadEvidence {
                 }
             }
             let batch = EvidenceBatch::new(&self.archive, &snapshot, &self.domain);
-            return stage_jsonl(&batch, &selected).map_err(read_failed);
+            let staged = stage_jsonl(&batch, &selected).map_err(read_failed)?;
+            batch.check_group()?;
+            return Ok(staged);
         }
         Err(RecallError::new(
             codes::REF_LOCATOR_MISSING,
@@ -3626,14 +3832,16 @@ impl ReadEvidence {
         source: &SourceConfig,
         session_id: &str,
     ) -> Result<rusqlite::Connection, RecallError> {
-        let snapshot = EvidenceSnapshot::load(&self.archive, &self.domain).map_err(read_failed)?;
-        let batch = EvidenceBatch::new(&self.archive, &snapshot, &self.domain);
         let configured = source
             .db
             .as_ref()
             .map(PathBuf::from)
             .unwrap_or_else(|| Path::new(&source.root).join("opencode.db"));
         let matches = |path: &str| source_path_matches(path, &configured.to_string_lossy());
+        let snapshot =
+            EvidenceSnapshot::for_read(&self.archive, &self.domain, |_, _, path, _| matches(path))
+                .map_err(read_failed)?;
+        let batch = EvidenceBatch::new(&self.archive, &snapshot, &self.domain);
         if let Some(cache_root) = &self.cache_root {
             let dir = cache_root.join("archive-inventory").join("rows");
             if let Ok(entries) = std::fs::read_dir(&dir) {
@@ -3655,6 +3863,7 @@ impl ReadEvidence {
                         continue;
                     };
                     if index.contains_session(session_id).unwrap_or(false) {
+                        batch.check_group()?;
                         return Ok(index.conn);
                     }
                 }
@@ -3714,6 +3923,7 @@ impl ReadEvidence {
             {
                 #[cfg(feature = "test-hooks")]
                 crate::recall::test_hooks::run_hook("archive_private_session_ready");
+                batch.check_group()?;
                 return Ok(index.conn);
             }
         }
@@ -3752,7 +3962,25 @@ pub fn read_fallback(
 ) -> Result<crate::recall::read::ReadOutcome, RecallError> {
     let mut evidence = ReadEvidence::open(config)?;
     evidence.domain = request.effective_domain(config);
-    match source.kind {
+    // A racing edit can add a restriction in a previously unrelated
+    // manifest, even if its size and write time are restored. Notifications
+    // are an extra veto, never a reason to skip any content check.
+    #[cfg(windows)]
+    let directory = evidence.archive.root().join("archive").join("manifests");
+    #[cfg(windows)]
+    let watch = crate::recall::snapshot::ChangeVeto::begin(&directory);
+    #[cfg(windows)]
+    let before = if watch.is_none() {
+        Some(
+            evidence
+                .archive
+                .manifests_verified_content()
+                .map_err(|e| read_failed(e.to_string()))?,
+        )
+    } else {
+        None
+    };
+    let result = match source.kind {
         SourceKind::Opencode => evidence.read_opencode(source, request),
         SourceKind::Codex => evidence.read_codex(source, request),
         SourceKind::ClaudeCode => evidence.read_claude(source, request),
@@ -3761,7 +3989,24 @@ pub fn read_fallback(
             codes::REF_SOURCE_MISMATCH,
             "archive-fallback refs exist only for opencode, codex, claude_code and dsh sources",
         )),
+    }?;
+    #[cfg(feature = "test-hooks")]
+    crate::recall::test_hooks::run_hook("archive_fallback_before_delivery");
+    #[cfg(windows)]
+    {
+        let clear = match (watch, before) {
+            (Some(w), _) => w.clear(&directory),
+            (None, Some(old)) => evidence
+                .archive
+                .manifests_verified_content()
+                .is_ok_and(|current| Arc::ptr_eq(&old, &current)),
+            _ => false,
+        };
+        if !clear {
+            return Err(read_failed("archive changed during read; retry"));
+        }
     }
+    Ok(result)
 }
 
 impl ReadEvidence {
@@ -3945,6 +4190,7 @@ mod archive_checkpoint_tests {
         expected.update(b"fallback-inventory-v3\0lab\0");
         let mut files = Vec::new();
         let mut fixtures = Vec::new();
+        let mut tail_fixture = None;
         for i in 0..143 {
             let name = format!("{i:04}.json");
             let mut fixture = tempfile::Builder::new()
@@ -3955,7 +4201,11 @@ mod archive_checkpoint_tests {
             let body = vec![i as u8; length];
             std::io::Write::write_all(&mut fixture, &body).unwrap();
             let path = fixture.path().to_path_buf();
-            fixtures.push(Some(fixture.into_temp_path()));
+            let (handle, temp_path) = fixture.into_parts();
+            if i == 2 {
+                tail_fixture = Some(handle);
+            }
+            fixtures.push(Some(temp_path));
             expected.update(name.as_bytes());
             expected.update(b"\0");
             expected.update((length as u64).to_le_bytes());
@@ -3978,9 +4228,54 @@ mod archive_checkpoint_tests {
         })
         .unwrap();
         assert_eq!(seen, files.len());
+        let (legacy, computed) = inventory_digests("lab", &files, true).unwrap();
+        let proof = computed.as_deref().unwrap();
+        assert_eq!(proof.len(), 64);
+        let leaves = files
+            .iter()
+            .map(|(_, path)| Sha256::digest(std::fs::read(path).unwrap()).into())
+            .collect::<Vec<_>>();
+        assert_eq!(inventory_proof("lab", &legacy, &files, &leaves), proof);
+        assert_eq!(manifest_set_fingerprint("lab", &files).unwrap(), legacy);
+        let allows =
+            |domain: &str, list: &[(String, PathBuf)], legacy: &str, supplied: Option<&str>| {
+                inventory_matches(domain, list, legacy, supplied)
+            };
+        assert!(allows("lab", &files, &legacy, Some(proof)));
+        assert!(allows("lab", &files, &legacy, None));
+        assert!(allows("lab", &files, &legacy, Some("bad")));
+        assert!(allows("lab", &files, &legacy, Some(&"0".repeat(64))));
+        assert!(!allows("alt", &files, &legacy, Some(proof)));
+        assert!(!allows("lab", &files, &"0".repeat(64), Some(proof)));
+        assert!(!allows("lab", &files[1..], &legacy, Some(proof)));
+        let mut swap = files.clone();
+        swap.swap(0, 1);
+        assert!(!allows("lab", &swap, &legacy, Some(proof)));
+        swap.swap(0, 1);
+        swap[1].0 = "renamed.json".into();
+        assert!(!allows("lab", &swap, &legacy, Some(proof)));
+        // The tail beyond the read-ahead limit is part of both proofs.
+        let path = &files[2].1;
+        let mut old = std::fs::read(path).unwrap();
+        assert!(old.len() > 128 * 1024);
+        let mtime = std::fs::metadata(path).unwrap().modified().unwrap();
+        *old.last_mut().unwrap() ^= 1;
+        let mut tail = tail_fixture.unwrap();
+        std::io::Seek::rewind(&mut tail).unwrap();
+        std::io::Write::write_all(&mut tail, &old).unwrap();
+        tail.set_modified(mtime).unwrap();
+        drop(tail);
+        assert_eq!(std::fs::metadata(path).unwrap().modified().unwrap(), mtime);
+        assert!(!allows("lab", &files, &legacy, Some(proof)));
+        let (other, modified) = inventory_digests("lab", &files, true).unwrap();
+        assert_ne!(other, legacy);
+        assert_ne!(modified, computed);
+        assert!(!allows("lab", &files, &legacy, modified.as_deref()));
+        assert!(allows("lab", &files, &other, Some(proof)));
         for i in [3, 8] {
             fixtures[i].take().unwrap().close().unwrap();
         }
+        assert!(!allows("lab", &files, &other, modified.as_deref()));
         assert!(manifest_set_fingerprint("lab", &files)
             .unwrap_err()
             .contains("0003.json"));

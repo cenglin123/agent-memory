@@ -24,7 +24,7 @@
 | 审计清单 | [audit-checklist.md](audit-checklist.md) |
 | README 迁移映射 | [migration-map.md](migration-map.md) |
 | 文档迁移报告 | [migration.md](migration.md) |
-| 候选 0.3.9 | [构建、升级和验收边界](releases/0.3.9.md) · [迁移计划](plans/active/20261229-smooth-upgrade.md) |
+| 候选 0.3.9 | [构建、升级和验收边界](releases/0.3.9.md) · [迁移计划](plans/active/20261229-smooth-upgrade.md) · [归档补缺与回读](recall.md) |
 | 发布 0.3.8 | [releases/0.3.8.md](releases/0.3.8.md) |
 | 发布 0.3.7 | [releases/0.3.7.md](releases/0.3.7.md) |
 | 发布 0.3.6 | [releases/0.3.6.md](releases/0.3.6.md) |

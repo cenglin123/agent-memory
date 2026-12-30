@@ -1159,6 +1159,9 @@ fn meta_key_rows(conn: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
 /// shape. Reads stay compatible in the other direction via `serde(default)`
 /// on the v2 fields.
 fn strip_watermark_v2_keys(value: &mut Value) {
+    if let Some(root) = value.as_object_mut() {
+        root.remove(fallback::MANIFEST_PROOF);
+    }
     let kind = value
         .get("kind")
         .and_then(Value::as_str)

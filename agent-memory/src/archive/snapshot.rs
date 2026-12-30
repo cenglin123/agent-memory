@@ -366,6 +366,16 @@ pub(crate) fn verify_contents<'a>(
     count: usize,
     expected: impl Fn(usize) -> Option<(&'a std::path::Path, &'a [u8; 32])> + Sync,
 ) -> bool {
+    visit_contents(count, expected, |digest, actual| *digest == actual)
+}
+
+/// Every file is opened once and hashed through EOF. A failed read or a
+/// rejected digest fails the entire visit, including an incomplete batch.
+pub(crate) fn visit_contents<'a, T>(
+    count: usize,
+    expected: impl Fn(usize) -> Option<(&'a std::path::Path, T)> + Sync,
+    accept: impl Fn(T, [u8; 32]) -> bool + Sync,
+) -> bool {
     use std::io::Read;
     use std::sync::atomic::AtomicUsize;
 
@@ -395,7 +405,7 @@ pub(crate) fn verify_contents<'a>(
                 }
             }
             let actual: [u8; 32] = sha.finalize().into();
-            if &actual != digest {
+            if !accept(digest, actual) {
                 return false;
             }
         }
@@ -418,27 +428,39 @@ const MAX_PARSE_WORKERS: usize = 8;
 /// merged back in listing order, so the snapshot content and the reported error
 /// are the ones a sequential read produces: the error of the lowest file index.
 fn parse_manifests(files: &[ManifestFile]) -> Result<Vec<(Manifest, [u8; 32])>, ArchiveError> {
+    parse_ordered(files, MAX_PARSE_WORKERS, parse_one)
+}
+
+pub(super) fn parse_ordered<T: Send + Sync>(
+    files: &[ManifestFile],
+    limit: usize,
+    parse: impl Fn(&ManifestFile) -> Result<T, ArchiveError> + Sync,
+) -> Result<Vec<T>, ArchiveError> {
     let workers = if files.len() < PARALLEL_MIN_FILES {
         1
     } else {
-        crate::parallel::worker_count(MAX_PARSE_WORKERS).min(files.len())
+        crate::parallel::worker_count(limit).min(files.len())
     };
     if workers <= 1 {
         let mut parsed = Vec::with_capacity(files.len());
         for file in files {
-            parsed.push(parse_one(file)?);
+            parsed.push(parse(file)?);
         }
         return Ok(parsed);
     }
-    let chunk = files.len().div_ceil(workers);
-    let mut slots: Vec<Option<Result<(Manifest, [u8; 32]), ArchiveError>>> =
-        (0..files.len()).map(|_| None).collect();
+    // File length is a scheduling hint only. Start the largest inputs early
+    // and let each worker take the next file when ready. A stale size cannot
+    // exclude a byte or change the first error returned in listing order.
+    let mut order: Vec<_> = (0..files.len()).collect();
+    order.sort_unstable_by_key(|&i| std::cmp::Reverse(files[i].stamp.len));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let slots: Vec<_> = (0..files.len()).map(|_| OnceLock::new()).collect();
     std::thread::scope(|scope| {
         let mut handles = Vec::new();
-        for (part, out) in files.chunks(chunk).zip(slots.chunks_mut(chunk)) {
-            handles.push(scope.spawn(move || {
-                for (slot, file) in out.iter_mut().zip(part.iter()) {
-                    *slot = Some(parse_one(file));
+        for _ in 0..workers {
+            handles.push(scope.spawn(|| {
+                while let Some(&i) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    assert!(slots[i].set(parse(&files[i])).is_ok());
                 }
             }));
         }
@@ -455,7 +477,7 @@ fn parse_manifests(files: &[ManifestFile]) -> Result<Vec<(Manifest, [u8; 32])>, 
     })?;
     let mut parsed = Vec::with_capacity(files.len());
     for slot in slots {
-        match slot {
+        match slot.into_inner() {
             // Every index is filled by its worker; a hole is a logic error, and a
             // manifest set that silently loses a body would lose references.
             None => {
@@ -471,7 +493,7 @@ fn parse_manifests(files: &[ManifestFile]) -> Result<Vec<(Manifest, [u8; 32])>, 
     Ok(parsed)
 }
 
-fn parse_one(file: &ManifestFile) -> Result<(Manifest, [u8; 32]), ArchiveError> {
+pub(super) fn parse_one(file: &ManifestFile) -> Result<(Manifest, [u8; 32]), ArchiveError> {
     let raw = std::fs::read(&file.path).map_err(|e| crate::error::AppError::io(&file.path, e))?;
     let digest: [u8; 32] = Sha256::digest(&raw).into();
     let manifest: Manifest = serde_json::from_slice(&raw)
@@ -1015,6 +1037,38 @@ mod tests {
 
     /// Every reference of a sha is found (whatever order the table probes in), and
     /// a sha that was never inserted yields nothing.
+    #[test]
+    fn skewed_manifest_sizes_preserve_listing_order_and_first_error() {
+        let root = tempfile::tempdir().unwrap();
+        let files: Vec<_> = (0..2 * PARALLEL_MIN_FILES)
+            .map(|i| {
+                let name = format!("{i:04}.json");
+                let path = root.path().join(&name);
+                let item = manifest(&name, "whole_file", &[], &[], &["test"]);
+                let mut bytes = serde_json::to_vec(&item).unwrap();
+                bytes.extend(std::iter::repeat_n(b' ', i * 89));
+                std::fs::write(&path, &bytes).unwrap();
+                let stamp = super::super::stamp_of(&std::fs::metadata(&path).unwrap());
+                ManifestFile { name, path, stamp }
+            })
+            .collect();
+        let parsed = parse_manifests(&files).unwrap();
+        assert_eq!(parsed.len(), files.len());
+        for (file, (item, hash)) in files.iter().zip(&parsed) {
+            assert_eq!(item.capture_id, file.name);
+            assert_eq!(
+                &hash[..],
+                Sha256::digest(std::fs::read(&file.path).unwrap()).as_slice()
+            );
+        }
+        // Keep the wrong old sizes. The last file could be scheduled first.
+        for i in [2, files.len() - 1] {
+            std::fs::write(&files[i].path, b"{").unwrap();
+        }
+        assert!(matches!(parse_manifests(&files),
+            Err(ArchiveError::Corrupt(msg)) if msg.contains(&files[2].name)));
+    }
+
     #[test]
     fn candidates_find_every_reference() {
         let mut table = RefTable::new();
