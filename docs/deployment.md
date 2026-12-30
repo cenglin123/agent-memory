@@ -107,4 +107,6 @@ powershell -ExecutionPolicy Bypass -File agent-memory/build/build-release.ps1
 
 ## 发布边界
 
+重要版本完成正式收件核验后，按[开发归档与恢复](governance/development-archive.md)归档。把构建输入、实际发布提交、回下载摘要及上一版回退依据关联到同一批次。与套件核对收件记录，在发布说明中注明批次和未验项。
+
 文档迁移、源码通过测试、发布构建、装机与部署是四个独立状态；本仓文档任务只验证前两者，不自动发布或替换运行时。

@@ -14,6 +14,8 @@
 
 ## 验收
 
+每次重要版本发布或研究阶段结束，按[开发归档与恢复](docs/governance/development-archive.md)与套件共用一份快照。交接时给出索引、校验与试恢复结果。未验完须留待办，保留原件。
+
 保留历史、命令与迁移去向，现行规则只写最终做法。运行 `python scripts/check_all.py --quiet` 和 `python scripts/audit.py check`。Rust 改动按 [CI](.github/workflows/ci.yml) 和[构建说明](docs/deployment.md)验证。源码、发布和部署分别取证。
 
 完工由新上下文子代理对照[审计清单](docs/governance/COMPLETION-AUDIT.md)只读复核，将 PASS 或 FAIL 和证据写入变更记录或审计清单。失败后修复并重新独立复核。获准提交时采用 Conventional Commits。

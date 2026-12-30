@@ -18,6 +18,7 @@
 | CLI | [cli.md](cli.md) |
 | 存储/账本/门禁 | [storage.md](storage.md) |
 | 部署与发布 | [deployment.md](deployment.md) |
+| 查开发经历、复现实验、找回工作树与回退包 | [开发归档与恢复](governance/development-archive.md) |
 | 治理合同 | [governance.md](governance.md) |
 | 当前状态 | [CURRENT.md](CURRENT.md) |
 | 变更记录 | [CHANGELOG.md](CHANGELOG.md) |
@@ -64,5 +65,5 @@
 ## 本地实验与归档
 
 - 正式源码保留在各自的 Git 仓库。跨仓实验用独立的本地工作目录，在 lab 下按日期和主题分组，记录基线提交、命令和结果。
-- 收尾时将复现材料、失败样例、验收回执和校验清单归入 archive，记录原路径与归档路径。跨盘迁移逐文件核对 SHA-256，核验后再移除原件。
+- 重要发布或研究阶段收尾按[开发归档与恢复](governance/development-archive.md)执行。在维护机核对私有归档盘，再从 `<archive-drive>/Project-Archives/agent-memory/README.md` 进入对应快照。
 - 工具、虚拟机交换目录与实验分开管理。清理前检查工作树、计划任务、挂载及运行引用。私有归档、历史会话、凭据与本机路径不得进入发布包或 Git。

@@ -47,6 +47,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-drift.ps1
 
 ## 4. 版本与交付
 
+- [ ] 重要发布或研究阶段结束时，按[开发归档与恢复](development-archive.md)从项目入口独立找到对应批次。核对全量摘要、代表性试恢复、失败与缺失材料。两仓记录指向同一批次。若清理，须有权限依据、逐项清单和清理后复验。
+
 - [ ] `Cargo.toml` / `build-manifest.json` / `assets/dist` / 已安装二进制 / 最新 tag
   五处版本与哈希一致（未发布开发态的 tag 落后属可解释 WARN）。
 - [ ] `docs/releases/<version>.md` 与 `docs/CHANGELOG.md` 覆盖当前版本。

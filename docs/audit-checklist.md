@@ -25,6 +25,8 @@
 
 ## 4. 独立验收
 
+- [ ] 重要发布和研究阶段的[开发档案](governance/development-archive.md)从入口可达，恢复路径指向隔离副本。未验或受限项目已在交接中说明。
+
 - [ ] 新上下文 reviewer 仅看 `AGENTS.md` 能回答：项目做什么、不能改什么、完工做什么、复杂任务去哪。
 - [ ] 按 README 从零构建/运行一次；命令成功。
 - [ ] reviewer 核对内容丢失、链接失效、命令失真；结论随交付记录。
@@ -36,3 +38,5 @@
 - 2026-12-06：IAD 文档迁移完成机械检查与独立入口测试；独立复查 **PASS**，结论与哈希证据见 [docs/migration.md](migration.md)。
 
 - OpenCode 索引健康检查的时差、时间缺失、探测超限和恢复通过独立源码复核。合成数据和三机验收范围见[验收记录](plans/completed/20261226-index-health.md)。
+
+- [开发归档与接手恢复](plans/completed/20261230-development-archive.md)文档增量独立复核 PASS。索引与全量摘要、试恢复和跨仓交接入口已核对。日常仓的原有构建差异见记录。
