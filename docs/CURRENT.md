@@ -4,10 +4,9 @@
 
 ## 当前任务
 
-[Windows 0.3.9 候选](releases/0.3.9.md)已完成本机隔离复验，暂缓发布。百万向量和已补齐摘要的大归档已复测，三种主要宿主完成隔离模型复核。知识库部分冷启动仍超过目标。真实主从机、实际调度、远端 CI 和渠道回下载等检查见[升级验收计划](plans/active/20261229-smooth-upgrade.md)。继续保留正式版本与恢复材料。
+[Windows x64 0.3.9](releases/0.3.9.md) 支持在现有授权下核验并接续索引迁移。升级、查看后台进度及回退请用[操作说明](deployment.md)。面向同一可信账户，保留 [0.3.8](releases/0.3.8.md) 及恢复材料。对外版本以对应的 [GitHub 发布页](https://github.com/cenglin123/agent-memory/releases/tag/v0.3.9) 与构建清单为准。
 
-[Windows 0.3.8 阶段版本](releases/0.3.8.md)面向同一可信账户。保留现有配置，升级后刷新索引并确认撤权。
-使用旧版本时请先阅读[升级与回退说明](deployment.md)。经验自动晋升和默认检索策略保持冻结。
+主机升级、关窗后续作、原文核验、实际定时增量与三种宿主的隔离模型检查均已有记录。知识库部分冷进程延迟高于目标，第二台设备待实际复验，见[升级验收计划](plans/active/20261229-smooth-upgrade.md)。经验自动晋升和默认检索策略保持冻结。
 
 [共享方法正式交付与小范围接入](reports/2026/20261227-workflow-rollout.md)已在两处开发项目试用。知识库只在隔离的授权副本上使用。
 
@@ -17,12 +16,12 @@
 
 [回忆提示与工具校验实测](reports/2026/20261224-context-budget.md)覆盖本地模型的工具选择、按会话查证及引用传递。相关校验和提示已纳入 [0.3.6 构建](releases/0.3.6.md)。
 
-[跨宿主决策与经验回忆](plans/active/20261217-distributable-memory.md)已纳入 Windows RC23b 的 AM 实现，并限制 evidence 的目录检查只使用进程工作目录。接收端通过 [v3 自动回忆配置](recall.md)控制来源和项目映射。RC23b 组件版本为 0.3.4。当前源码版本为 0.3.9，Windows 分发遵循[版本与构建规则](deployment.md)。三台设备的隔离回读有测试记录。候选的本机三宿主模型实测见[构建记录](releases/0.3.9.md)。其他设备和非 Windows 接收端仍需单独验证。
+[跨宿主决策与经验回忆](plans/active/20261217-distributable-memory.md)已纳入 Windows RC23b 的 AM 实现，并限制 evidence 的目录检查只使用进程工作目录。接收端通过 [v3 自动回忆配置](recall.md)控制来源和项目映射。RC23b 组件版本为 0.3.4。当前源码版本为 0.3.9，Windows 分发遵循[版本与构建规则](deployment.md)。三台设备的隔离回读有测试记录。本机三宿主模型实测见[构建记录](releases/0.3.9.md)。其他设备和非 Windows 接收端仍需单独验证。
 
 仓库治理与防漂移（`AM-REPO-GOVERNANCE-20261211`）：一次性报告已归档到
 [docs/reports/2026/](reports/2026/)，已完成计划已移入
 [plans/completed/](plans/completed/)，漂移检查见
-[docs/governance/DRIFT.md](governance/DRIFT.md)。已发布 Windows 核心的版本与校验值见 [0.3.8 构建记录](releases/0.3.8.md)。
+[docs/governance/DRIFT.md](governance/DRIFT.md)。已发布 Windows 核心的版本与校验值见 [0.3.9 构建记录](releases/0.3.9.md)。
 
 ## 当前模式
 
@@ -32,7 +31,7 @@
 
 ## 下一步
 
-1. 核对 0.3.9 收件及读回证据，跟踪[已按 0.3.8 使用范围分类的盲审项](releases/0.3.8.md)及原记录中的范围外风险。原记录见
+1. 补验第二台设备的同步与拒读，跟踪[已按 0.3.8 使用范围分类的盲审项](releases/0.3.8.md)及原记录中的范围外风险。原记录见
    [plans/active/20261210-blind-audit-full-system.md](plans/active/20261210-blind-audit-full-system.md)。
 2. 每次版本/发布/交付变更后跑 `scripts/check-drift.ps1`，FAIL 先修再继续。
 
