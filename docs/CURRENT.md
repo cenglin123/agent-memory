@@ -4,9 +4,9 @@
 
 ## 当前任务
 
-[Windows x64 0.3.9](releases/0.3.9.md) 支持在现有授权下核验并接续索引迁移。升级、查看后台进度及回退请用[操作说明](deployment.md)。面向同一可信账户，保留 [0.3.8](releases/0.3.8.md) 及恢复材料。对外版本以对应的 [GitHub 发布页](https://github.com/cenglin123/agent-memory/releases/tag/v0.3.9) 与构建清单为准。
+[Windows x64 0.3.10](releases/0.3.10.md) 支持在 OpenCode 持续写入时升级。升级、查看后台进度及回退请用[操作说明](deployment.md)。面向同一可信账户，保留 [0.3.9](releases/0.3.9.md) 及恢复材料。对外版本以对应的 [GitHub 发布页](https://github.com/cenglin123/agent-memory/releases/tag/v0.3.10) 与构建清单为准。
 
-主机升级、关窗后续作、原文核验、实际定时增量与三种宿主的隔离模型检查均已有记录。知识库部分冷进程延迟高于目标，第二台设备待实际复验，见[升级验收计划](plans/active/20261229-smooth-upgrade.md)。经验自动晋升和默认检索策略保持冻结。
+验收分开核对首代可用、后续同步、旧记录轮查、命中与原文回读，见[执行计划](plans/completed/20270101-live-upgrade.md)。[上一版](plans/active/20261229-smooth-upgrade.md)的三宿主模型检查、知识库部分冷启动延迟高于目标的记录与第二台设备待验范围单列。经验自动晋升和默认检索策略保持冻结。
 
 [共享方法正式交付与小范围接入](reports/2026/20261227-workflow-rollout.md)已在两处开发项目试用。知识库只在隔离的授权副本上使用。
 
@@ -16,12 +16,12 @@
 
 [回忆提示与工具校验实测](reports/2026/20261224-context-budget.md)覆盖本地模型的工具选择、按会话查证及引用传递。相关校验和提示已纳入 [0.3.6 构建](releases/0.3.6.md)。
 
-[跨宿主决策与经验回忆](plans/active/20261217-distributable-memory.md)已纳入 Windows RC23b 的 AM 实现，并限制 evidence 的目录检查只使用进程工作目录。接收端通过 [v3 自动回忆配置](recall.md)控制来源和项目映射。RC23b 组件版本为 0.3.4。当前源码版本为 0.3.9，Windows 分发遵循[版本与构建规则](deployment.md)。三台设备的隔离回读有测试记录。本机三宿主模型实测见[构建记录](releases/0.3.9.md)。其他设备和非 Windows 接收端仍需单独验证。
+[跨宿主决策与经验回忆](plans/active/20261217-distributable-memory.md)已纳入 Windows RC23b 的 AM 实现，并限制 evidence 的目录检查只使用进程工作目录。接收端通过 [v3 自动回忆配置](recall.md)控制来源和项目映射。RC23b 组件版本为 0.3.4。当前源码版本为 0.3.10，Windows 分发遵循[版本与构建规则](deployment.md)。三台设备的隔离回读有测试记录。上一版本机三宿主模型实测见[0.3.9 构建记录](releases/0.3.9.md)。其他设备和非 Windows 接收端仍需单独验证。
 
 仓库治理与防漂移（`AM-REPO-GOVERNANCE-20261211`）：一次性报告已归档到
 [docs/reports/2026/](reports/2026/)，已完成计划已移入
 [plans/completed/](plans/completed/)，漂移检查见
-[docs/governance/DRIFT.md](governance/DRIFT.md)。已发布 Windows 核心的版本与校验值见 [0.3.9 构建记录](releases/0.3.9.md)。
+[docs/governance/DRIFT.md](governance/DRIFT.md)。已发布 Windows 核心的版本与校验值见 [0.3.10 构建记录](releases/0.3.10.md)。
 
 ## 当前模式
 
