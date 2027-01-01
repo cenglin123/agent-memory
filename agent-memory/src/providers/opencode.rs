@@ -493,7 +493,9 @@ fn load_messages_sqlite_v2(
         let Ok(msg_value) = serde_json::from_str::<Value>(&data) else {
             continue;
         };
-        if !matches!(msg_type.as_str(), "user" | "assistant" | "system") {
+        if !matches!(msg_type.as_str(), "user" | "assistant" | "system")
+            || crate::recall::port::project::is_injected(&msg_value)
+        {
             continue;
         }
 

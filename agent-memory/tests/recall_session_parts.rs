@@ -145,6 +145,50 @@ fn recent_restores_an_assistant_turn_in_ordinal_order() {
 }
 
 #[test]
+fn recent_drops_an_injected_parent_before_projecting_its_children() {
+    let env = TestEnv::new();
+    let fixture = Fixture::new(
+        &env,
+        json!({"origin":"system","content":[{"type":"text","text":"internal-example"}]}),
+    );
+    let tail = fixture.tail();
+    assert_eq!(tail.len(), 1, "{tail:#?}");
+    assert_eq!(tail[0]["text"], QUESTION);
+    let source = format!("sqlite:{}:ses_parts", fixture.db.display());
+    let messages = agent_memory::providers::opencode::load_messages_sqlite(&source).unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].content, QUESTION);
+}
+
+#[test]
+fn recent_drops_conflicting_text_coordinates_and_keeps_the_next_ref() {
+    use agent_memory::recall::read::{memory_read, ReadRequest};
+    let env = TestEnv::new();
+    let fixture = Fixture::new(&env, json!({"content": []}));
+    let conn = Connection::open(&fixture.db).unwrap();
+    conn.execute_batch(
+        "ALTER TABLE session_part RENAME TO prior;
+         CREATE TABLE session_part AS SELECT * FROM prior;
+         INSERT INTO session_part SELECT * FROM prior
+         WHERE session_id='ses_parts' AND ordinal=0 AND type='text';",
+    )
+    .unwrap();
+    drop(conn);
+    let tail = fixture.tail();
+    assert_eq!(tail.len(), 2, "{tail:#?}");
+    assert_eq!(tail[1]["text"], SECOND);
+    assert_eq!(tail[1]["ref"]["locator"]["part_id"], "1");
+    let config = agent_memory::recall::config::load_config(&fixture.config).unwrap();
+    let request = ReadRequest::parse(&json!({"ref":tail[1]["ref"]})).unwrap();
+    let reply = memory_read(&config, &request);
+    assert_eq!(reply.text.as_deref(), Some(SECOND));
+    let source = format!("sqlite:{}:ses_parts", fixture.db.display());
+    let messages = agent_memory::providers::opencode::load_messages_sqlite(&source).unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[1].content, SECOND);
+}
+
+#[test]
 fn inline_content_takes_precedence_over_side_table_text() {
     let env = TestEnv::new();
     let fixture = Fixture::new(

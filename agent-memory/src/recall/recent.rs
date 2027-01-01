@@ -1301,7 +1301,7 @@ fn opencode_tail(
         let Ok(value) = serde_json::from_str::<Value>(&data) else {
             continue;
         };
-        if !value.is_object() {
+        if !value.is_object() || crate::recall::port::project::is_injected(&value) {
             continue;
         }
         if has_parts

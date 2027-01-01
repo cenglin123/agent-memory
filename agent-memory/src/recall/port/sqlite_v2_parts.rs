@@ -109,7 +109,8 @@ impl PartRow {
         let Some(value) = self.value() else {
             return false;
         };
-        !crate::recall::port::project::is_injected(&value)
+        value.get("type").and_then(Value::as_str) == Some(self.part_type.as_str())
+            && !crate::recall::port::project::is_injected(&value)
             && value.get("ignored").and_then(Value::as_bool) != Some(true)
             && value
                 .get("text")
@@ -163,7 +164,10 @@ pub(crate) fn visit_message(
     mut visit: impl FnMut(PartRow) -> bool,
 ) -> rusqlite::Result<()> {
     let types = match policy {
-        Policy::TextOnly => "type = 'text'",
+        // Select only unambiguous, addressable text before the consumer
+        // spends its character budget. Count malformed or oversized copies
+        // as well. The parent coordinates are fixed by the WHERE clause.
+        Policy::TextOnly => "type = 'text' GROUP BY ordinal, type HAVING COUNT(*) = 1",
         Policy::All => "type IN ('text','tool','reasoning')",
     };
     let sql = format!(
