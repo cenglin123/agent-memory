@@ -97,6 +97,263 @@ impl V2Reader {
         })
     }
 
+    /// Pin the parent, inline blocks and sidecar to one current read view.
+    /// The reader is request-local. Closing it also releases this read lock.
+    pub(crate) fn begin_live_read(&self) -> Result<(), PortError> {
+        self.conn
+            .execute_batch("BEGIN DEFERRED")
+            .map_err(map_sqlite_error)
+    }
+
+    /// Only fetch the named message and (if requested) its one part. Reuse
+    /// the index projections rather than trusting either a content pointer or
+    /// an unchanged sidecar in a message whose inline blocks have changed.
+    pub(crate) fn current_units(
+        &self,
+        locator: &Locator,
+        legacy_read: bool,
+    ) -> Result<Vec<crate::recall::fulltext::Unit>, PortError> {
+        self.project_message(locator, legacy_read, false)
+    }
+
+    /// Context follows the same authority as a point read. The old turn
+    /// scanner instead picks one representation per entire message. Never
+    /// use its unverified neighbors as text to deliver alongside a valid ref.
+    pub(crate) fn current_text_window(
+        &self,
+        session: &str,
+    ) -> Result<Vec<(Locator, String)>, PortError> {
+        let order = if self.has_seq { "seq,id" } else { "id" };
+        let mut ids = self
+            .conn
+            .prepare(&format!(
+                "SELECT id FROM session_message WHERE session_id=?1 ORDER BY {order}"
+            ))
+            .map_err(map_sqlite_error)?;
+        let rows = ids
+            .query_map([session], |r| r.get::<_, String>(0))
+            .map_err(map_sqlite_error)?;
+        let mut text = Vec::new();
+        for id in rows {
+            let id = id.map_err(map_sqlite_error)?;
+            let locator = Locator::v2(session, &id, "/content/0");
+            let mut units = self.project_message(&locator, true, true)?;
+            units.sort_by_key(|unit| unit.part_ordinal);
+            text.extend(
+                units
+                    .into_iter()
+                    .filter(|u| {
+                        u.kind == crate::recall::contract::UNIT_KIND_TEXT && !u.text.is_empty()
+                    })
+                    .map(|u| (u.locator, u.text)),
+            );
+        }
+        Ok(text)
+    }
+
+    fn project_message(
+        &self,
+        locator: &Locator,
+        legacy_read: bool,
+        context: bool,
+    ) -> Result<Vec<crate::recall::fulltext::Unit>, PortError> {
+        use crate::recall::fulltext::{build, opencode_session_kind};
+        use crate::recall::hash::sha256_hex;
+        use rusqlite::OptionalExtension;
+        let (Some(session), Some(message)) = (
+            locator.session_id.as_deref(),
+            locator.session_message_id.as_deref(),
+        ) else {
+            return Ok(Vec::new());
+        };
+        let parent = if self.parent_id_available {
+            "s.parent_id"
+        } else {
+            "NULL"
+        };
+        let seq = if self.has_seq { "m.seq" } else { "0" };
+        let mut statement = self
+            .conn
+            .prepare_cached(&format!(
+                "SELECT m.data, m.type, m.time_created, s.title, {parent}, {seq}
+             FROM session_message m JOIN session_v2 s ON s.id = m.session_id
+             WHERE m.id=?1 AND m.session_id=?2 AND length(CAST(m.data AS BLOB))<=?3"
+            ))
+            .map_err(map_sqlite_error)?;
+        let row = statement
+            .query_row(
+                rusqlite::params![message, session, MAX_ROW_BYTES as i64],
+                |r| {
+                    Ok((
+                        raw_bytes(r.get_ref(0)?).to_vec(),
+                        r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                        r.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+                    ))
+                },
+            )
+            .optional()
+            .map_err(map_sqlite_error)?;
+        let Some((bytes, role, created, title, parent, seq)) = row else {
+            return Ok(Vec::new());
+        };
+        let Ok(body) = serde_json::from_slice::<Value>(&bytes) else {
+            return Ok(Vec::new());
+        };
+        if !body.is_object() || crate::recall::port::project::is_injected(&body) {
+            return Ok(Vec::new());
+        }
+        let kind = opencode_session_kind(parent.as_deref(), title.as_deref());
+        let title = title.as_deref().unwrap_or_default();
+        // The original V2 scanner accepted content[] text for all roles.
+        // Preserve that read contract only for inline content refs. Never
+        // broaden the index projector or let this select sidecar identities.
+        let projection_role = if legacy_read
+            && locator.part_id.is_none()
+            && locator
+                .pointer
+                .as_deref()
+                .is_some_and(|p| p.starts_with("/content/"))
+            && !matches!(role.as_str(), "assistant" | "user")
+        {
+            "assistant"
+        } else {
+            role.as_str()
+        };
+        let (agent, model) = build::message_agent_model(&body);
+        let inline = build::opencode_units(
+            session,
+            message,
+            title,
+            kind,
+            &self.db_rel_path,
+            created,
+            projection_role,
+            &sha256_hex(&bytes),
+            &body,
+            seq,
+            agent.as_deref(),
+            model.as_deref(),
+        );
+        if context {
+            let Some(cols) = self.part_columns else {
+                return Ok(inline);
+            };
+            // Only the one text identity at an ordinal can be a neighbor.
+            // Two matching rows invalidate that identity, even if one of
+            // them cannot be parsed. Inline blocks always win a tie.
+            let mut side = std::collections::BTreeMap::new();
+            session_parts::visit_message(
+                &self.conn,
+                cols,
+                session,
+                message,
+                session_parts::Policy::TextOnly,
+                |part| {
+                    if inline
+                        .iter()
+                        .any(|unit| unit.part_ordinal == part.ordinal && unit.part_type == "text")
+                    {
+                        return true;
+                    }
+                    side.entry(part.ordinal)
+                        .and_modify(|entry| *entry = None)
+                        .or_insert_with(|| {
+                            build::opencode_part_units(
+                                session,
+                                message,
+                                title,
+                                kind,
+                                &self.db_rel_path,
+                                created,
+                                &part,
+                                &role,
+                                seq,
+                                agent.as_deref(),
+                                model.as_deref(),
+                            )
+                            .into_iter()
+                            .find(|unit| unit.kind == crate::recall::contract::UNIT_KIND_TEXT)
+                        });
+                    true
+                },
+            )
+            .map_err(map_sqlite_error)?;
+            return Ok(inline
+                .into_iter()
+                .chain(side.into_values().flatten())
+                .collect());
+        }
+        let Some(id) = locator.part_id.as_deref() else {
+            return Ok(inline);
+        };
+        let part_type = locator.part_type.as_deref().or_else(|| {
+            session_parts::type_from_pointer(locator.pointer.as_deref().unwrap_or_default())
+        });
+        let (Some(cols), Some(expected)) = (self.part_columns, part_type) else {
+            return Ok(Vec::new());
+        };
+        let Some((part, seq, _)) = session_parts::load_part(
+            &self.conn,
+            cols,
+            self.has_seq,
+            session,
+            message,
+            id,
+            expected,
+        )
+        .map_err(map_sqlite_error)?
+        else {
+            return Ok(Vec::new());
+        };
+        let mut projected = build::opencode_part_units(
+            session,
+            message,
+            title,
+            kind,
+            &self.db_rel_path,
+            created,
+            &part,
+            &role,
+            seq,
+            agent.as_deref(),
+            model.as_deref(),
+        );
+        // Tool refs read the entire block. If the inline input has taken
+        // precedence, even returning the sidecar output could reveal it.
+        if expected == "tool"
+            && inline.iter().any(|current| {
+                current.part_ordinal == part.ordinal
+                    && current.part_type == "tool"
+                    && current.kind == crate::recall::contract::UNIT_KIND_TOOL_INPUT
+            })
+        {
+            return Ok(Vec::new());
+        }
+        projected.retain(|unit| {
+            !inline.iter().any(|current| {
+                current.part_ordinal == unit.part_ordinal
+                    && current.part_type == unit.part_type
+                    && current.kind == unit.kind
+            })
+        });
+        Ok(projected)
+    }
+
+    pub(crate) fn live_title(&self, session: &str) -> Result<Option<String>, PortError> {
+        use rusqlite::OptionalExtension;
+        self.conn
+            .query_row(
+                "SELECT COALESCE(title,'') FROM session_v2 WHERE id=?1",
+                [session],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_sqlite_error)
+    }
+
     pub fn sessions(&self) -> Result<Vec<SessionMeta>, PortError> {
         let sql = if self.parent_id_available {
             "SELECT id, title, parent_id, time_created, time_updated FROM session_v2"
@@ -149,7 +406,7 @@ impl V2Reader {
             .conn
             .query_row(
                 "SELECT COUNT(*) FROM session_message WHERE session_id = ?1 \
-                 AND data IS NOT NULL AND length(data) > ?2",
+                 AND data IS NOT NULL AND length(CAST(data AS BLOB)) > ?2",
                 rusqlite::params![session_id, MAX_ROW_BYTES as i64],
                 |row| row.get(0),
             )
@@ -164,7 +421,7 @@ impl V2Reader {
             .conn
             .prepare(&format!(
                 "SELECT id, {seq}, time_created, data, type FROM session_message \
-                 WHERE session_id = ?1 AND (data IS NULL OR length(data) <= ?2) \
+                 WHERE session_id = ?1 AND (data IS NULL OR length(CAST(data AS BLOB)) <= ?2) \
                  ORDER BY {order}"
             ))
             .map_err(map_sqlite_error)?;
@@ -191,8 +448,17 @@ impl V2Reader {
                     continue;
                 }
             };
+            // The /text conversion discards message metadata. Check it
+            // before inline conversion or taking any side-table fallback.
+            if crate::recall::port::project::is_injected(&value) {
+                health.record(raw_len);
+                continue;
+            }
             if self.has_session_parts && session_parts::is_fallback(&message_type, &value) {
                 let cols = self.part_columns.unwrap_or_default();
+                let start = parts.len();
+                let mut seen = std::collections::BTreeSet::new();
+                let mut duplicates = std::collections::BTreeSet::new();
                 session_parts::visit_message(
                     &self.conn,
                     cols,
@@ -200,10 +466,21 @@ impl V2Reader {
                     &message_id,
                     session_parts::Policy::All,
                     |part| {
+                        let identity = (part.id(), part.part_type.clone());
+                        if !seen.insert(identity.clone()) {
+                            duplicates.insert(identity);
+                            return true;
+                        }
                         let Some(value) = part.value() else {
                             health.skip(part.bytes.len() as u64);
                             return true;
                         };
+                        if value.get("type").and_then(Value::as_str)
+                            != Some(part.part_type.as_str())
+                        {
+                            health.skip(part.bytes.len() as u64);
+                            return true;
+                        }
                         health.record(part.bytes.len() as u64);
                         let pointer = match part.part_type.as_str() {
                             "text" => "/text",
@@ -229,6 +506,15 @@ impl V2Reader {
                     },
                 )
                 .map_err(map_sqlite_error)?;
+                if !duplicates.is_empty() {
+                    let ambiguous = parts.split_off(start);
+                    parts.extend(ambiguous.into_iter().filter(|p| {
+                        !duplicates.contains(&(
+                            p.locator.part_id.clone().unwrap_or_default(),
+                            p.locator.part_type.clone().unwrap_or_default(),
+                        ))
+                    }));
+                }
                 health.record(raw_len);
                 continue;
             }
@@ -338,17 +624,20 @@ impl V2Reader {
             .conn
             .prepare(&format!(
                 "SELECT {seq}, time_created, data FROM session_message \
-                 WHERE id = ?1 AND session_id = ?2"
+                 WHERE id = ?1 AND session_id = ?2 AND length(CAST(data AS BLOB)) <= ?3"
             ))
             .map_err(map_sqlite_error)?;
         let mut rows = statement
-            .query_map([message_id, session_id], |row| {
-                Ok((
-                    row.get::<_, Option<i64>>(0)?.unwrap_or(0),
-                    row.get::<_, Option<i64>>(1)?.unwrap_or(0),
-                    raw_bytes(row.get_ref(2)?).to_vec(),
-                ))
-            })
+            .query_map(
+                rusqlite::params![message_id, session_id, MAX_ROW_BYTES as i64],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<i64>>(0)?.unwrap_or(0),
+                        row.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                        raw_bytes(row.get_ref(2)?).to_vec(),
+                    ))
+                },
+            )
             .map_err(map_sqlite_error)?;
         match rows.next() {
             None => Err(PortError::NotFound(format!(

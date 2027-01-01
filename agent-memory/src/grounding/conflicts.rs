@@ -236,6 +236,17 @@ pub fn scan_conflicts(
     since_ms: Option<i64>,
     limit: Option<usize>,
 ) -> ConflictScan {
+    if !config.still_current() {
+        return ConflictScan {
+            sources: config
+                .sources
+                .iter()
+                .filter(|s| s.enabled && is_session_source(s))
+                .map(|s| source_status(s, "source_unavailable"))
+                .collect(),
+            ..Default::default()
+        };
+    }
     let sources: Vec<&SourceConfig> = config
         .sources
         .iter()
@@ -271,6 +282,15 @@ pub fn scan_conflicts(
     }
     results.sort_by_key(|(position, _)| *position);
 
+    if !config.still_current() {
+        return ConflictScan {
+            sources: sources
+                .into_iter()
+                .map(|s| source_status(s, "source_unavailable"))
+                .collect(),
+            ..Default::default()
+        };
+    }
     let mut scan = ConflictScan::default();
     let mut occurrences: Vec<Occurrence> = Vec::new();
     for (_, source_scan) in results {
@@ -335,14 +355,16 @@ fn scan_one_source(
         excluded: BTreeMap::new(),
     };
     let opened = fulltext::open_for_query_handle(config, source);
-    let (conn, state) = match opened {
-        Ok(index) => (index.conn, index.state),
+    let handle = match opened {
+        Ok(index) => index,
         Err(state) => {
             scan.status.status = state.reason().unwrap_or("index_unavailable").to_string();
             return scan;
         }
     };
-    if state != IndexState::Ready {
+    let state = &handle.state;
+    let conn = &handle.conn;
+    if *state != IndexState::Ready {
         scan.status.status = state.reason().unwrap_or("index_unavailable").to_string();
         return scan;
     }
@@ -409,6 +431,9 @@ fn scan_one_source(
             MAX_UNITS_PER_SOURCE + 1
         )
     };
+    let opencode = source.kind == crate::recall::config::SourceKind::Opencode;
+    let mut live = None;
+    let mut filtered = false;
     let mut narrow_examined = 0usize;
     let mut fallback_examined = 0usize;
     let mut fallback_truncated = false;
@@ -469,6 +494,7 @@ fn scan_one_source(
             // Lazily built PER ROW (inside the row loop so rows never inherit a
             // previous row's `HitRef` or `hit_id`; `W1-F23`).
             let mut reference: Option<(crate::recall::refs::HitRef, String)> = None;
+            let mut verified = false;
             for (segment, anchors, exclusion) in classify_segments(text, &mut scan.excluded) {
                 if exclusion.is_some() {
                     continue;
@@ -489,6 +515,27 @@ fn scan_one_source(
                     );
                     if anchor.normalized.is_empty() {
                         continue;
+                    }
+                    // Pay for live projection only for an actual conflict anchor.
+                    // Keep archive authorization separate from the live database.
+                    if opencode && !verified {
+                        let view = live.get_or_insert_with(|| {
+                            Some((
+                                fulltext::live_opencode::LiveView::open(source)?,
+                                fulltext::redact::Redactor::from_config(config).ok()?,
+                            ))
+                        });
+                        if !view.as_ref().is_some_and(|(view, redactor)| {
+                            if row.origin == "archive" {
+                                view.missing(&row.session_id)
+                            } else {
+                                view.verify_row(&row, redactor).is_some()
+                            }
+                        }) {
+                            filtered = true;
+                            break;
+                        }
+                        verified = true;
                     }
                     let (reference, hit) = reference.get_or_insert_with(|| {
                         let reference = row.build_ref(source);
@@ -518,12 +565,21 @@ fn scan_one_source(
     };
     let _ = query_ok;
     drop(snapshot);
+    if !config.still_current()
+        || !handle.still_current(source)
+        || live
+            .as_ref()
+            .and_then(Option::as_ref)
+            .is_some_and(|(view, _)| !view.current())
+    {
+        return SourceScan::unreadable_for(source, "index_unavailable");
+    }
     if !has_conversation_units {
         rows_examined = fallback_examined.min(MAX_UNITS_PER_SOURCE);
     }
     scan.status = ConflictSource {
         source_id: source.source_id.clone(),
-        status: "scanned".to_string(),
+        status: if filtered { "partial" } else { "scanned" }.to_string(),
         rows_examined,
         truncated: if has_conversation_units {
             truncated

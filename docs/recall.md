@@ -1007,7 +1007,7 @@ superset of the scan for those rows.
 
 ### Index refresh
 
-For the Windows 0.3.9 candidate, a compatible store is reused only after
+Starting with Windows 0.3.9, a compatible store is reused only after
 checking the source and the selection evidence. A missing selection digest
 alone grants no access. Changed scope, content, index format or vector
 profile can require new work. Pending or quarantined embeddings leave a
@@ -1514,9 +1514,9 @@ trustworthy without reading a body (`src/recall/fulltext/stamp.rs`):
 | unchanged | changed | same / unknown | probes and committed digest match, `offset < size` | read `[offset, size)` — the uncommitted tail | `index.tail_completion` |
 | unchanged | changed | same / unknown | differ | whole-file rescan | `index.full_rescan.probe_mismatch` |
 | unchanged | changed | same / unknown | absent (pre-004a entry) | whole-file rescan | `index.full_rescan.same_size_mtime_changed` |
-| grew | forward | same / unknown | both match | append from the recorded offset | — |
+| grew | forward | same / unknown | both probes and committed digest match | append from the recorded offset | — |
 | grew | forward | same / unknown | differ | whole-file rescan | `index.full_rescan.probe_mismatch` |
-| grew | forward | same / unknown | absent (pre-004a entry) | append (the pre-004a rule) | — |
+| grew | forward | same / unknown | absent (pre-004a entry) | verify the committed prefix before append, rescan if missing or different | `index.full_rescan.full_digest_mismatch` on re-read |
 | grew | **backward** | any | not read | whole-file rescan | `index.full_rescan.mtime_regression` |
 | shrank, or offset > size | any | any | not read | whole-file rescan | `index.full_rescan.size_regression` |
 | no entry | — | — | — | whole-file rescan | `index.full_rescan.new_file` |
@@ -1537,9 +1537,9 @@ For the ordinary incremental path, three rules matter:
 - **the size+mtime-unchanged path reads no probe**, so an untouched file costs
   two `stat` fields per round (that is what makes the 30-minute refresh cheap);
 - **an absent probe is not a mismatch**: a watermark written before this batch
-  carries `size` / `mtime_ns` / `offset` / `lines` only, takes its historical
-  branch (no rescan) and the entry is completed from two windows, so the next
-  round can use the probes;
+  carries `size` / `mtime_ns` / `offset` / `lines` only. On an unchanged
+  file the reader can complete the two probe windows. An append still needs
+  proof of the entire committed prefix;
 - **an unreadable window is a mismatch**: the build never resumes on a prefix it
   could not verify.
 
@@ -1550,10 +1550,12 @@ check. The table summarizes the common cases. Additional checks apply.
 - **equal length**. A timestamp change requires the committed digest to
   match before reusing the prefix. Missing or mismatched digests cause
   a rescan, including when the two short probes agree.
-- **growth**. An ordinary growing, seekable JSONL file can still hide a
-  middle edit outside both probe windows. Known malformed or oversize
-  gaps require a verified prefix before appending. Growing compressed
-  Codex logs are rescanned. DSH uses the full prefix check above.
+- **growth**. For seekable Codex, Claude Code and WorkBuddy logs, the
+  reader verifies the committed prefix before append and checks the bytes
+  used for projection again. A middle edit plus append cannot pass on
+  short probes alone. Changed compressed files are rescanned. DSH uses
+  the full prefix check above. Pure appends beyond the verified cut can
+  be picked up on a later refresh.
 - **past the committed offset**: no probe covers those bytes. A trailing fragment
   that becomes a complete line *and* moves the mtime is read back
   (`index.tail_completion`, tail bytes only); one completed **without** moving the
@@ -1633,7 +1635,7 @@ nothing outside the renamed session.
 彻底停止补缺时先停采集，从配置和查询顺序中移除归档源，重新载入配置并重建索引。
 停止使用仍持有旧配置的进程。原文、备份及历史回答仍需按原权限保管。
 
-**0.3.9 候选。** 大型归档补缺按受限数据流处理。选中一代载体连同追加段的总上限为 4 GiB。
+**自 0.3.9 起。** 大型归档补缺按受限数据流处理。选中一代载体连同追加段的总上限为 4 GiB。
 完整对象读入内存的普通路径仍保留 64 MiB 限制。发现缺件、校验错误或超限时检查覆盖诊断，
 保留原件和已验证的恢复点。不能用一次命中推断此前缺失的会话已全部补齐。
 
@@ -1993,6 +1995,15 @@ them added cost and noise without recall). The cache sits next to the index:
 
 ### OpenCode 索引落后源库多久
 
+从 0.3.10 起，OpenCode V2 需要完整迁移时，读取器固定一个 SQLite 一致读事务，
+把源库复制到自动清理的私有临时库后释放读事务。复制期间检查耗时与 WAL 增量。
+构建可从核对过的顺序前缀继续。源身份、选择或归档条件变化会重新判断是否仍能沿用。
+只有通过完整性核对和切换后，`detail.opencode.snapshot_published` 才能表示这次已发布快照。
+`detail.opencode.published_ms` 是到首次发布后记录点的耗时。已处理条数、复用条数和已发布范围分别统计。
+后台可在初次发布后比较两个截点的会话、消息与分片，在事务内更新变化范围。
+`detail.catchup_pending` 指示发布时仍有后续变化。临时库空间不足或复制超限需要保留可用代并重试。
+单个源的词法提交、向量完成与所有来源更新成功分开核对。
+
 运行 `agent-memory index-health --config <recall.json> --source <id> --json`，
 查看 `kinds.<类型>`。健康检查会重新探测源库。`memory_search` 的
 `detail.coverage.kinds` 使用上次构建保存的时间戳，只额外检查文件变化。
@@ -2020,6 +2031,13 @@ them added cost and noise without recall). The cache sits next to the index:
 3. 仅有 `evidence=file_stamp`、`reason=source_changed` 时，
    类型可显示 `state=stale`，但 `confirmed=false`，整体仍为 `ok`，退出码 0。
    例如源库领先 707 秒时，`source_lag_seconds` 可为 707，`lag_seconds` 可为 0。
+
+从 0.3.10 起，OpenCode 的 `confirmed_stale_kinds` 与 `stale_kinds` 列出按上述规则确认的滞后。
+`clock_lag_kinds` 标示源端与索引的时间差超过阈值，不能据此计算缺失条数。
+`probe_budget_exceeded_kinds` 列出未在预算内查清的类型。源端或索引探测出错分别记录在
+`source_probe_errors` 和 `index_probe_errors`，并优先返回相应的不可用状态。
+`source_changed` 表示源物理标记已有变化。`rotation_open` 表示旧记录的轮查尚未结束。
+即使健康检查没有发现已证实的缺口，也应保留这两项提示。
 
 在 v2 或 v3 的 `recall.json` 顶层 `freshness` 中可调整探测预算。以下为默认值。
 

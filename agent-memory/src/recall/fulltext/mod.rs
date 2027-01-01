@@ -44,6 +44,7 @@ pub mod digest;
 pub mod fallback;
 pub mod freshness;
 pub mod hybrid;
+pub(crate) mod live_opencode;
 pub mod query;
 pub mod redact;
 pub(crate) mod row;
@@ -2371,7 +2372,7 @@ pub struct OpenedIndex {
 }
 
 impl OpenedIndex {
-    fn still_current(&self, source: &SourceConfig) -> bool {
+    pub(crate) fn still_current(&self, source: &SourceConfig) -> bool {
         // SQLite data_version covers commits to this database by another
         // connection, not a pointer switch or replacement of the file.
         if !resolve_active_index_typed(&self.cache_root, &source.source_id)
@@ -2618,7 +2619,7 @@ fn selection_matches(meta: &IndexMeta, source: &SourceConfig) -> bool {
 }
 
 /// Validate the stored identity, schema and generation of an opened index.
-fn resolve_index_state(
+pub(crate) fn resolve_index_state(
     conn: &Connection,
     source: &SourceConfig,
     config: &RecallConfig,

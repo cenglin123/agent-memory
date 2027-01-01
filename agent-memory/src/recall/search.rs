@@ -888,7 +888,7 @@ fn search_config_snapshot(
         });
     }
     let total = merged.len();
-    let page: Vec<(usize, usize)> = merged
+    let mut page: Vec<(usize, usize)> = merged
         .iter()
         .skip(request.offset)
         .take(request.limit)
@@ -914,6 +914,7 @@ fn search_config_snapshot(
         // one of them, for the index path and every scan/fallback path alike.
         let redactor = crate::recall::fulltext::redact::Redactor::from_config(config)
             .unwrap_or_else(|_| crate::recall::fulltext::redact::Redactor::builtin());
+        super::fulltext::live_opencode::validate_page(config, &mut outcomes, &mut page, &redactor);
         page.iter()
             .map(|(index, rank)| build_result(&outcomes[*index], *rank, &redactor))
             .collect()

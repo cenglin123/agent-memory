@@ -479,10 +479,22 @@ impl Job {
         db: &Connection,
         fingerprint: &str,
     ) -> Result<Option<serde_json::Value>, BuildError> {
+        self.restore_checked(db, fingerprint, |_| Ok(true))
+    }
+
+    pub(super) fn restore_checked(
+        &self,
+        db: &Connection,
+        fingerprint: &str,
+        verify: impl FnOnce(&serde_json::Value) -> Result<bool, BuildError>,
+    ) -> Result<Option<serde_json::Value>, BuildError> {
         self.require_flushed()?;
         self.manual.set(true);
         let restored = if self.resumed > 0 {
-            self.recover_cursor(db, fingerprint).ok()
+            match self.recover_cursor(db, fingerprint) {
+                Ok(entry) if verify(&entry.0)? => Some(entry),
+                _ => None,
+            }
         } else {
             None
         };

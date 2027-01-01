@@ -16,19 +16,11 @@
 //! timestamp stay the first signals; the probes are only consulted when those
 //! two disagree, so an unchanged file costs two `stat` fields and no read.
 //!
-//! # Blind spot (declared, bounded)
-//!
-//! Detection is bounded verification, the same discipline `capture_jsonl`
-//! documents: **the middle of a carrier is never probed — whatever the length**
-//! (probing it would cost the file size on every round). A rewrite that keeps
-//! the first `PROBE_WINDOW` bytes, the `PROBE_WINDOW` bytes ending at the
-//! committed offset and the file identity is indistinguishable from an unchanged
-//! file when it lands in the middle; at an equal length that is the whole blind
-//! spot, and with growth the middle below the committed offset is equally
-//! unprotected. The bytes **after** the committed offset are not covered by any
-//! window either: an uncommitted trailing fragment is re-read only once its
-//! mtime moves (see `fulltext::build::decide_jsonl`). The recovery path stays
-//! `agent-memory index --rebuild`.
+//! Probes are an early rejection signal. Before incremental JSONL append,
+//! the entire committed prefix must still match its saved digest. Equal-sized
+//! files with no observable identity, timestamp, or change-time difference
+//! remain outside the metadata-only fast path's detection capability. Use
+//! an explicit rebuild if the filesystem supplies no trustworthy signal.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};

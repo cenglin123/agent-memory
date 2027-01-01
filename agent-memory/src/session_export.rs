@@ -6,7 +6,12 @@
 //! it) is always refused.
 
 use crate::recall::config::{RecallConfig, SourceConfig, SourceKind};
-use crate::recall::fulltext::sanitize_source_id;
+use crate::recall::fulltext::{
+    self,
+    live_opencode::LiveView,
+    row::{Row as IndexRow, ROW_COLUMNS},
+    sanitize_source_id,
+};
 use crate::recall::hash::sha256_hex;
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Map, Value};
@@ -1062,6 +1067,14 @@ fn export_index(
         let _ = conn.execute_batch("ROLLBACK");
         return Err(error);
     }
+    let stale = || {
+        ExportError::new(
+            "INDEX_NOT_READY",
+            "the indexed session no longer matches the selected live database; refresh and retry",
+        )
+    };
+    let view = LiveView::open(source).ok_or_else(stale)?;
+    let redactor = fulltext::redact::Redactor::from_config(config).map_err(|_| stale())?;
     let title: Option<String> = conn
         .query_row(
             "SELECT title FROM sessions WHERE session_id = ?1",
@@ -1071,7 +1084,7 @@ fn export_index(
         .optional()
         .ok()
         .flatten();
-    if title.is_none() && !session_exists(conn, session_id)? {
+    if !session_exists(conn, session_id)? {
         let _ = conn.execute_batch("ROLLBACK");
         return Err(ExportError::new(
             "NOT_FOUND",
@@ -1094,11 +1107,14 @@ fn export_index(
         "tokens": Value::Null,
     });
 
+    let mut load_unit = conn
+        .prepare_cached(&format!("SELECT {ROW_COLUMNS} FROM units WHERE rowid=?1"))
+        .map_err(|_| stale())?;
     let mut statement = conn
         .prepare(
             "SELECT d.message_id, d.message_seq, d.part_ordinal, d.part_type, d.kind, d.ts, \
                     d.agent, d.model, d.call_id, d.index_sha256, u.range_sha256, \
-                    u.text, u.tool_input, u.tool_output, d.message_type, d.truncated \
+                    u.text, u.tool_input, u.tool_output, d.message_type, d.truncated, d.rowid \
              FROM doc_keys d JOIN units u ON u.rowid = d.rowid \
              WHERE d.session_id = ?1 AND d.origin = 'live' AND d.message_id IS NOT NULL \
              ORDER BY d.message_seq, d.message_id, d.part_ordinal, d.part_type, d.kind",
@@ -1295,6 +1311,32 @@ fn export_index(
         let Some(message_id) = row.get::<_, Option<String>>(0).ok().flatten() else {
             continue;
         };
+        let unit_row = load_unit
+            .query_row(
+                [row.get::<_, i64>(16).map_err(|_| stale())?],
+                IndexRow::from_query_row,
+            )
+            .map_err(|_| stale())?;
+        let unit = view.verify_row(&unit_row, &redactor).ok_or_else(stale)?;
+        let field = |i| {
+            row.get::<_, Option<String>>(i)
+                .ok()
+                .flatten()
+                .unwrap_or_default()
+        };
+        if unit.session_id != session_id
+            || unit.locator_message_id() != Some(&message_id)
+            || unit.message_seq != row.get::<_, i64>(1).map_err(|_| stale())?
+            || unit.part_ordinal != row.get::<_, i64>(2).map_err(|_| stale())?
+            || unit.part_type != field(3)
+            || unit.kind != field(4)
+            || unit.agent.as_deref().unwrap_or("") != field(6)
+            || unit.model.as_deref().unwrap_or("") != field(7)
+            || unit.call_id.as_deref().unwrap_or("") != field(8)
+            || unit.message_type != field(14)
+        {
+            return Err(stale());
+        }
         if pending.as_ref().map(|item| item.id.as_str()) != Some(message_id.as_str()) {
             if let Some(item) = pending.take() {
                 flush(
@@ -1395,6 +1437,16 @@ fn export_index(
     }
     drop(rows);
     drop(statement);
+    if !view.current()
+        || view.title(session_id, &redactor).is_none_or(|current| {
+            title
+                .as_deref()
+                .is_some_and(|cached| cached != current && cached != current.trim())
+        })
+    {
+        return Err(stale());
+    }
+    validate_index_identity(conn, source, config)?;
     conn.execute_batch("COMMIT")
         .map_err(|error| ExportError::new("INDEX_UNAVAILABLE", error.to_string()))?;
     Ok(json!({
@@ -1435,6 +1487,15 @@ fn validate_index_identity(
                 "index meta is missing; run agent-memory index first",
             )
         })?;
+    if !config.still_current()
+        || fulltext::resolve_index_state(conn, source, config, &meta, false)
+            != fulltext::IndexState::Ready
+    {
+        return Err(ExportError::new(
+            "INDEX_NOT_READY",
+            "the active source or index authorization has changed",
+        ));
+    }
     if meta.source_id != source.source_id
         || meta.source_kind != source.kind.as_str()
         || meta.source_root != source.root
@@ -2000,6 +2061,14 @@ fn write_output(
     // Pre-publish binding checks: the target must still be a plain entry (a
     // publish replaces it in place, never through a link) and the pinned
     // parent must still be the same physical directory.
+    if !config.still_current() {
+        let _ = fs::remove_file(&sidecar_tmp);
+        let _ = fs::remove_file(&tmp);
+        return Err(ExportError::new(
+            "SOURCE_UNAVAILABLE",
+            "configuration changed during export",
+        ));
+    }
     let pre_publish = reject_reparse_entry(&target, "the existing export target")
         .and_then(|()| parent_pin.verify());
     if let Err(error) = pre_publish {
@@ -2044,6 +2113,17 @@ pub fn export_session(
         return Err(ExportError::new(
             "UNSUPPORTED_OPTION",
             "--include-blobs is reserved but not implemented; the export omits binary payloads",
+        ));
+    }
+    if !config.still_current()
+        || !source.enabled
+        || config.source(&source.source_id) != Some(source)
+        || source.kind != SourceKind::Opencode
+        || crate::recall::host_instr::has_link_on_path(&source_db(source))
+    {
+        return Err(ExportError::new(
+            "SOURCE_UNAVAILABLE",
+            "the source is disabled, redirected or no longer configured",
         ));
     }
     let db_path = source_db(source);

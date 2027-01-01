@@ -1,6 +1,40 @@
 //! P1 session export / restore and source-confirmed freshness, on synthetic
 //! OpenCode V2 fixtures only.
 
+#[test]
+fn stale_live_index_cannot_republish_deleted_or_revoked_data() {
+    let env = TestEnv::new();
+    let fixture = Fixture::new(&env, true);
+    let config = load_config(&fixture.config).unwrap();
+    let source = resolve_source(&config, Some("oc")).unwrap();
+    agent_memory::recall::fulltext::build::index_all(&config, Some("oc"), false).unwrap();
+    let out = env.root("out-stale").join("session.json");
+    let export = || export_session(&config, source, "ses_x", &options(&out, false));
+    let conn = Connection::open(&fixture.db).unwrap();
+    conn.execute("UPDATE session_message SET data='{}' WHERE id='sm-u'", [])
+        .unwrap();
+    assert!(export().is_err());
+    assert!(!out.exists());
+    conn.execute(
+        "UPDATE session_message SET data=?1 WHERE id='sm-u'",
+        [json!({"text":"questionneedle"}).to_string()],
+    )
+    .unwrap();
+    assert!(export().is_ok());
+    std::fs::remove_file(&out).unwrap();
+    let original = std::fs::read(&fixture.config).unwrap();
+    let mut policy: Value = serde_json::from_slice(&original).unwrap();
+    policy["sources"][0]["enabled"] = json!(false);
+    std::fs::write(&fixture.config, policy.to_string()).unwrap();
+    assert!(export().is_err());
+    assert!(!out.exists());
+    std::fs::write(&fixture.config, original).unwrap();
+    conn.execute("DELETE FROM session_message WHERE id='sm-u'", [])
+        .unwrap();
+    assert!(export().is_err());
+    assert!(!out.exists());
+}
+
 mod support;
 
 use agent_memory::recall::config::load_config;

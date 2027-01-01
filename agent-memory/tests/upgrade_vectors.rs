@@ -672,3 +672,81 @@ fn a_linked_directory_never_receives_a_checkpoint() {
     assert_eq!(fixture.run().status, "degraded");
     assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
 }
+
+#[test]
+fn live_codex_append_keeps_the_verified_vectors_but_not_an_edited_prefix() {
+    for edit in [false, true] {
+        let mut fixture = Fixture::new();
+        let log = fixture.log.clone();
+        let mut once = false;
+        let (report, _) = simulated(&mut fixture, |_| {
+            if !once {
+                once = true;
+                if edit {
+                    let body = fs::read_to_string(&log).unwrap();
+                    fs::write(&log, body.replace("input #61", "input #71")).unwrap();
+                }
+                let mut out = fs::OpenOptions::new().append(true).open(&log).unwrap();
+                writeln!(out,"{}",json!({"timestamp":"2026-03-06T21:51:00Z","type":"response_item",
+                    "payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"next decision"}]}})).unwrap();
+            }
+            200
+        });
+        assert!(once);
+        assert_eq!(fixture.active.is_file(), !edit, "{report:?}");
+        if edit {
+            assert_eq!(report.reason.as_deref(), Some("current_source_unavailable"));
+        } else {
+            assert_eq!(report.units, COUNT);
+            fixture.index_text();
+            let (next, _) = simulated(&mut fixture, |_| 200);
+            assert_eq!(next.units, COUNT + 1, "{next:?}");
+        }
+    }
+}
+
+#[test]
+fn moving_wal_is_not_a_vector_revision_unless_an_input_changed() {
+    for edit in [false, true] {
+        let mut fixture = Fixture::new();
+        let root = fixture._env.root("opencode");
+        let db = rusqlite::Connection::open(root.join("opencode.db")).unwrap();
+        db.execute_batch(support::V2_SCHEMA).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL;
+          INSERT INTO session_v2 VALUES ('s','Head','D:/test',1,42,NULL);
+          INSERT INTO session_message VALUES ('m','s',1,'user',42,json_object('text','first'));",
+        )
+        .unwrap();
+        let conf=fixture._env.write_json("alternate.json",&json!({
+          "version":2,"source_order":["oc"],"domain":"default",
+          "sources":[fixture._env.opencode_source("oc",&root)],
+          "interpreter":{"kb":{"command":"C:/unused/python.exe"},"embedding":{"model_id":"fake-hash-v1","dimension":32,"normalization":"l2","backend":"fake"}},
+          "telemetry":{"enabled":false},"cache_root":fixture._env.root("oc-cache"),
+        }));
+        fixture.cfg = load_config(&conf).unwrap();
+        fixture.index_text();
+        let mut once = false;
+        let (report, _) = simulated(&mut fixture, move |_| {
+            if !once {
+                once = true;
+                db.execute_batch("INSERT INTO session_message VALUES ('m2','s',2,'user',43,json_object('text','second'));").unwrap();
+                if edit {
+                    db.execute_batch("DELETE FROM session_message WHERE id='m';")
+                        .unwrap();
+                }
+            }
+            200
+        });
+        if edit {
+            assert_eq!(
+                report.reason.as_deref(),
+                Some("current_source_unavailable"),
+                "{report:?}"
+            );
+        } else {
+            assert_eq!(report.status, "built", "{report:?}");
+            assert_eq!(report.units, 1);
+        }
+    }
+}

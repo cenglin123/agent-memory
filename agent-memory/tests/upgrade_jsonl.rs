@@ -559,3 +559,128 @@ fn workbuddy_repairs_the_committed_middle_before_appending() {
         }
     }
 }
+
+#[test]
+fn codex_publishes_a_proved_cut_while_the_rollout_grows() {
+    let env = support::TestEnv::new();
+    let root = env.root("moving");
+    let cache = env.root("local");
+    let path = root.join(format!(
+        "sessions/2026/01/01/rollout-2026-01-01T01-01-01-{SESSION}.jsonl"
+    ));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut output = BufWriter::new(fs::File::create(&path).unwrap());
+    writeln!(
+        output,
+        "{}",
+        json!({"timestamp":CLOCK,"type":"session_meta","payload":{"id":SESSION,"source":"cli"}})
+    )
+    .unwrap();
+    let line = |i: u64| {
+        json!({"timestamp":CLOCK,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":format!("entry {i}")}]}}).to_string()
+    };
+    for i in 0..COUNT {
+        writeln!(output, "{}", line(i)).unwrap();
+    }
+    drop(output);
+    let config=env.write_config(&json!({"version":2,"source_order":["cx"],"domain":"default",
+        "sources":[{"source_id":"cx","kind":"codex","root":root,"enabled":true}],
+        "interpreter":{"kb":{"command":"C:/unused/python.exe"}},"telemetry":{"enabled":false},"cache_root":cache}));
+    let cfg = load_config(&config).unwrap();
+    let signal = source_dir(&cache, "cx").join("migration-progress.json");
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = done.clone();
+    let writer = std::thread::spawn(move || {
+        let mut count = 0;
+        let started = Instant::now();
+        let extra = path.with_file_name(
+            "rollout-2026-01-01T01-01-02-22222222-2222-4222-8222-222222222222.jsonl",
+        );
+        let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+        while !flag.load(std::sync::atomic::Ordering::Acquire)
+            && started.elapsed() < Duration::from_secs(60)
+        {
+            if count > 0
+                || fs::read(&signal)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                    .is_some_and(|v| {
+                        v["phase"] == "projecting"
+                            && v["processed"].as_u64().unwrap_or_default() >= 4096
+                    })
+            {
+                if count == 0 {
+                    let staged = extra.with_extension("new");
+                    fs::write(
+                        &staged,
+                        format!(
+                            "{}\n{}\n",
+                            json!({"timestamp":CLOCK,"type":"session_meta",
+                       "payload":{"id":"22222222-2222-4222-8222-222222222222","source":"cli"}}),
+                            line(54321)
+                        ),
+                    )
+                    .unwrap();
+                    fs::rename(staged, &extra).unwrap();
+                }
+                file.write_all(format!("{}\n", line(COUNT + count)).as_bytes())
+                    .unwrap();
+                count += 1;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        count
+    });
+    let first = index_all(&cfg, None, false);
+    done.store(true, std::sync::atomic::Ordering::Release);
+    let writes = writer.join().unwrap();
+    let reports = first.unwrap();
+    let r = &reports[0];
+    assert!(writes > 0 && r.status == "built", "{writes} {r:?}");
+    assert_eq!(r.rows, COUNT);
+    assert_eq!(r.detail.as_ref().unwrap()["catchup_pending"], true);
+    let second = index_all(&cfg, None, false).unwrap();
+    assert_eq!(second[0].rows, COUNT + writes + 1, "{:?}", second[0]);
+    let before = source_digest(&cfg, &cfg.sources[0]);
+    let third = index_all(&cfg, None, true).unwrap();
+    assert_eq!(third[0].rows, COUNT + writes + 1);
+    assert_eq!(source_digest(&cfg, &cfg.sources[0]), before);
+}
+
+#[test]
+fn correct_an_ordinary_middle_and_append_in_one_poll() {
+    let env = support::TestEnv::new();
+    let root = env.root("rewrite");
+    let path = root.join(format!(
+        "sessions/2026/01/01/rollout-2026-01-01T00-00-01-{SESSION}.jsonl"
+    ));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let line = |body: &str| {
+        json!({"timestamp":CLOCK,"type":"response_item","payload":{"type":"message","role":"user",
+        "content":[{"type":"input_text","text":body}]}})
+        .to_string()
+    };
+    let contents = format!(
+        "{}\n{}\n{}\n{}\n",
+        json!({"timestamp":CLOCK,"type":"session_meta","payload":{"id":SESSION,"source":"cli"}}),
+        line(&"a".repeat(10000)),
+        line("oldmiddle"),
+        line(&"b".repeat(10000))
+    );
+    fs::write(&path, &contents).unwrap();
+    let cfg=load_config(&env.write_config(&json!({"version":2,"source_order":["cx"],"domain":"default",
+        "sources":[{"source_id":"cx","kind":"codex","root":root,"enabled":true}],
+        "interpreter":{"kb":{"command":"C:/unused/python.exe"}},"telemetry":{"enabled":false},"cache_root":env.root("rewrite-cache")}))).unwrap();
+    assert_eq!(index_all(&cfg, None, false).unwrap()[0].rows, 3);
+    fs::write(
+        &path,
+        contents.replace("oldmiddle", "newmiddle") + &line("appended") + "\n",
+    )
+    .unwrap();
+    for _ in 0..2 {
+        assert_eq!(index_all(&cfg, None, false).unwrap()[0].rows, 4);
+    }
+    let after = source_digest(&cfg, &cfg.sources[0]);
+    assert_eq!(index_all(&cfg, None, true).unwrap()[0].rows, 4);
+    assert_eq!(after, source_digest(&cfg, &cfg.sources[0]));
+}

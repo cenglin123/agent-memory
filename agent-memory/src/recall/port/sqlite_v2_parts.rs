@@ -146,7 +146,9 @@ fn select_columns(cols: Columns, prefix: &str) -> String {
     } else {
         "NULL".to_string()
     });
-    out.push(format!("CAST({prefix}data AS BLOB)"));
+    out.push(format!(
+        "CASE WHEN length(CAST({prefix}data AS BLOB)) <= {MAX_DATA_BYTES} THEN CAST({prefix}data AS BLOB) END"
+    ));
     out.join(", ")
 }
 
@@ -170,15 +172,8 @@ pub(crate) fn visit_message(
          ORDER BY ordinal, type",
         select_columns(cols, "")
     );
-    let sql = sql.replace(
-        "CAST(data AS BLOB)",
-        "CASE WHEN length(CAST(data AS BLOB)) <= ?3 THEN CAST(data AS BLOB) END",
-    );
     let mut statement = conn.prepare_cached(&sql)?;
-    let rows = statement.query_map(
-        params![message_id, session_id, MAX_DATA_BYTES as i64],
-        PartRow::from_row,
-    )?;
+    let rows = statement.query_map(params![message_id, session_id], PartRow::from_row)?;
     for row in rows {
         if !visit(row?) {
             break;

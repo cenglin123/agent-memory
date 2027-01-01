@@ -1266,6 +1266,12 @@ fn read_opencode(
     let read_root_str = read_root.to_string_lossy().to_string();
     let mapped_db = remap_configured(read_root, &source.root, source.db.as_deref());
     let mapped_storage = remap_configured(read_root, &source.root, source.storage.as_deref());
+    let db = mapped_db
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| read_root.join("opencode.db"));
+    let before = (reference.schema_gen == SCHEMA_SQLITE_V2)
+        .then(|| super::fulltext::live_opencode::identity(&db));
     let mut resolved = resolve(
         read_root,
         &read_root_str,
@@ -1280,7 +1286,19 @@ fn read_opencode(
         ));
     }
 
-    read_parts_after_resolve(&mut resolved.reader, request)
+    if let crate::recall::port::reader::Reader::V2(reader) = &resolved.reader {
+        reader.begin_live_read().map_err(map_read_error)?;
+    }
+    let outcome = read_parts_after_resolve(&mut resolved.reader, request)?;
+    if let Some(expected) = before {
+        if expected.is_none() || super::fulltext::live_opencode::identity(&db) != expected {
+            return Err(RecallError::new(
+                codes::REF_STALE,
+                "database replaced during read",
+            ));
+        }
+    }
+    Ok(outcome)
 }
 
 /// Everything [`read_opencode`] does after the carrier is resolved: load the
@@ -1315,6 +1333,23 @@ pub(crate) fn read_parts_after_resolve(
             codes::REF_STALE,
             "row_sha256 does not match the current session_part data",
         ));
+    }
+    if let (crate::recall::port::reader::Reader::V2(reader), None) =
+        (&*reader, &reference.locator.archive_fallback)
+    {
+        // Old refs resolve independently of the index. Even an intact row
+        // can have lost its session or its place in the message projection.
+        if !reader
+            .current_units(&reference.locator, true)
+            .map_err(map_read_error)?
+            .iter()
+            .any(|unit| unit.locator.same_coordinates(&reference.locator))
+        {
+            return Err(RecallError::new(
+                codes::REF_LOCATOR_MISSING,
+                "the current session no longer projects this part",
+            ));
+        }
     }
     let projection = match classify_part(&part.data) {
         PartOutcome::Text { projection, .. } | PartOutcome::Thinking { projection }
@@ -1384,18 +1419,27 @@ pub(crate) fn read_parts_after_resolve(
         if (request.context_before == 0 && request.context_after == 0) || non_text {
             vec![(part.locator.clone(), projection.clone())]
         } else {
-            let mut health = crate::recall::port::Health::default();
-            let ordered = reader
-                .parts_for_session(part.session_id(), 64 * 1024 * 1024, &mut health)
-                .map_err(map_read_error)?;
-            let mut eligible: Vec<(Locator, String)> = Vec::new();
-            for candidate in ordered {
-                if let PartOutcome::Text { projection, .. } = classify_part(&candidate.data) {
-                    if !projection.is_empty() {
-                        eligible.push((candidate.locator.clone(), projection));
+            let eligible = if let (crate::recall::port::reader::Reader::V2(reader), None) =
+                (&*reader, &reference.locator.archive_fallback)
+            {
+                reader
+                    .current_text_window(part.session_id())
+                    .map_err(map_read_error)?
+            } else {
+                let mut health = crate::recall::port::Health::default();
+                let ordered = reader
+                    .parts_for_session(part.session_id(), 64 * 1024 * 1024, &mut health)
+                    .map_err(map_read_error)?;
+                let mut eligible: Vec<(Locator, String)> = Vec::new();
+                for candidate in ordered {
+                    if let PartOutcome::Text { projection, .. } = classify_part(&candidate.data) {
+                        if !projection.is_empty() {
+                            eligible.push((candidate.locator.clone(), projection));
+                        }
                     }
                 }
-            }
+                eligible
+            };
             let position = eligible
                 .iter()
                 .position(|(locator, _)| locator.same_coordinates(&reference.locator))

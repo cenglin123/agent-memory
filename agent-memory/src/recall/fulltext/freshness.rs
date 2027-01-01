@@ -75,27 +75,24 @@ impl KindStat {
 
 /// Index-side per-kind rows/newest, from `doc_keys` only (the FTS body is never
 /// read).
-fn index_stats(conn: &Connection) -> BTreeMap<String, (u64, i64)> {
+fn index_stats(conn: &Connection) -> rusqlite::Result<BTreeMap<String, (u64, i64)>> {
     let mut out = BTreeMap::new();
-    let Ok(mut statement) = conn.prepare(
+    let mut statement = conn.prepare(
         "SELECT kind, COUNT(*), COALESCE(MAX(ts), 0) FROM doc_keys \
          WHERE origin = 'live' GROUP BY kind",
-    ) else {
-        return out;
-    };
-    let Ok(rows) = statement.query_map([], |row| {
+    )?;
+    let rows = statement.query_map([], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, i64>(1)?.max(0) as u64,
             row.get::<_, i64>(2)?,
         ))
-    }) else {
-        return out;
-    };
-    for row in rows.flatten() {
+    })?;
+    for row in rows {
+        let row = row?;
         out.insert(row.0, (row.1, row.2));
     }
-    out
+    Ok(out)
 }
 
 /// Whether the narrow metadata a freshness report depends on exists.
@@ -228,7 +225,16 @@ fn part_evidence_multi(
     // that `progress_handler` now takes (rusqlite 0.43). Running it in its own
     // scope ends the immutable borrow before the handler is cleared.
     let out = part_evidence_scan(db, kinds, source_type, config, now_ms);
-    let _ = db.progress_handler(0, None::<fn() -> bool>);
+    if db.progress_handler(0, None::<fn() -> bool>).is_err() {
+        return kinds.iter().map(|_| no_evidence("probe_error")).collect();
+    }
+    // The SQLite handler does not cover parsing a large individual cell.
+    if start.elapsed().as_millis() >= u128::from(limit_ms) {
+        return kinds
+            .iter()
+            .map(|_| no_evidence("budget_exceeded"))
+            .collect();
+    }
     out
 }
 
@@ -251,10 +257,10 @@ fn part_evidence_scan(
             identities: Vec::new(),
         })
         .collect();
-    let columns = table_columns(db, "session_part")
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+    let Ok(columns) = table_columns(db, "session_part") else {
+        return kinds.iter().map(|_| no_evidence("probe_error")).collect();
+    };
+    let columns = columns.unwrap_or_default();
     if columns.is_empty()
         || !["message_id", "session_id", "ordinal", "type", "data"]
             .iter()
@@ -286,14 +292,15 @@ fn part_evidence_scan(
                 .collect()
         }
     };
+    let max_bytes = crate::recall::port::sqlite_v2::session_parts::MAX_DATA_BYTES;
     let sql = format!(
-        "SELECT session_id, message_id, ordinal, {created}, data FROM session_part \
+        "SELECT session_id, message_id, ordinal, {created}, CASE WHEN length(CAST(data AS BLOB)) <= {max_bytes} THEN CAST(data AS BLOB) END FROM session_part \
          WHERE type = ?1 AND ({created} = 0 OR {created} >= ?2) LIMIT ?3"
     );
     let mut statement = match db.prepare(&sql) {
         Ok(statement) => statement,
         Err(_) => {
-            return kinds.iter().map(|_| no_evidence("none")).collect();
+            return kinds.iter().map(|_| no_evidence("probe_error")).collect();
         }
     };
     let mut rows = match statement.query(rusqlite::params![source_type, window_start, budget]) {
@@ -305,7 +312,7 @@ fn part_evidence_scan(
                     .map(|_| no_evidence("budget_exceeded"))
                     .collect()
             } else {
-                kinds.iter().map(|_| no_evidence("none")).collect()
+                kinds.iter().map(|_| no_evidence("probe_error")).collect()
             };
         }
     };
@@ -334,10 +341,11 @@ fn part_evidence_scan(
                 let message_id: String = row.get(1).unwrap_or_default();
                 let ordinal: i64 = row.get(2).unwrap_or(-1);
                 let created: i64 = row.get(3).unwrap_or(0);
-                let data: Option<String> = row.get(4).ok();
-                let Some(data) = data else { continue };
-                let Ok(value) = serde_json::from_str::<serde_json::Value>(&data) else {
-                    continue;
+                let Ok(rusqlite::types::ValueRef::Blob(data)) = row.get_ref(4) else {
+                    return kinds.iter().map(|_| no_evidence("probe_error")).collect();
+                };
+                let Ok(value) = serde_json::from_slice::<serde_json::Value>(data) else {
+                    return kinds.iter().map(|_| no_evidence("probe_error")).collect();
                 };
                 for (index, kind) in kinds.iter().enumerate() {
                     if !channel_present(kind, &value) {
@@ -365,7 +373,7 @@ fn part_evidence_scan(
                         .map(|_| no_evidence("budget_exceeded"))
                         .collect()
                 } else {
-                    kinds.iter().map(|_| no_evidence("none")).collect()
+                    kinds.iter().map(|_| no_evidence("probe_error")).collect()
                 };
             }
         }
@@ -396,70 +404,57 @@ fn affected_sessions(
     conn: &Connection,
     identities: &[SourceIdentity],
     limit: usize,
-) -> (u64, Vec<String>) {
+) -> rusqlite::Result<(u64, Vec<String>)> {
     if identities.is_empty() {
-        return (0, Vec::new());
+        return Ok((0, Vec::new()));
     }
-    let created = conn.execute_batch(
+    conn.execute_batch(
         "DROP TABLE IF EXISTS temp.kind_source_ids;
          CREATE TEMP TABLE kind_source_ids (
-             session_id TEXT NOT NULL,
-             message_id TEXT NOT NULL,
-             ordinal INTEGER NOT NULL,
-             part_type TEXT NOT NULL,
-             kind TEXT NOT NULL
+             session_id TEXT NOT NULL, message_id TEXT NOT NULL,
+             ordinal INTEGER NOT NULL, part_type TEXT NOT NULL, kind TEXT NOT NULL
          );",
-    );
-    if created.is_err() {
-        return (0, Vec::new());
-    }
-    if let Ok(mut insert) = conn.prepare(
-        "INSERT INTO kind_source_ids(session_id, message_id, ordinal, part_type, kind) \
+    )?;
+    let mut insert = conn.prepare(
+        "INSERT INTO temp.kind_source_ids(session_id, message_id, ordinal, part_type, kind) \
          VALUES (?1, ?2, ?3, ?4, ?5)",
-    ) {
-        for identity in identities {
-            let _ = insert.execute(rusqlite::params![
-                identity.session_id,
-                identity.message_id,
-                identity.ordinal,
-                identity.part_type,
-                identity.kind
-            ]);
-        }
+    )?;
+    for identity in identities {
+        insert.execute(rusqlite::params![
+            identity.session_id,
+            identity.message_id,
+            identity.ordinal,
+            identity.part_type,
+            identity.kind
+        ])?;
     }
-    let mut count = 0u64;
+    let mut count = 0;
     let mut samples = Vec::new();
-    if let Ok(mut statement) = conn.prepare(
-        "SELECT s.session_id, COUNT(*) FROM kind_source_ids s
+    let mut statement = conn.prepare(
+        "SELECT s.session_id FROM temp.kind_source_ids s
          LEFT JOIN doc_keys d
            ON d.session_id = s.session_id AND d.message_id = s.message_id
           AND d.part_ordinal = s.ordinal AND d.part_type = s.part_type
           AND d.kind = s.kind AND d.origin = 'live'
-         WHERE d.rowid IS NULL
-         GROUP BY s.session_id",
-    ) {
-        if let Ok(mut rows) = statement.query([]) {
-            while let Some(row) = rows.next().ok().flatten() {
-                count += 1;
-                if samples.len() < limit {
-                    if let Ok(session) = row.get::<_, String>(0) {
-                        samples.push(session);
-                    }
-                }
-            }
+         WHERE d.rowid IS NULL GROUP BY s.session_id",
+    )?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        count += 1;
+        if samples.len() < limit {
+            samples.push(row.get(0)?);
         }
     }
-    (count.max(0) as u64, samples)
+    Ok((count, samples))
 }
 
-fn active_days(conn: &Connection, kind: &str, since_ms: i64) -> i64 {
+fn active_days(conn: &Connection, kind: &str, since_ms: i64) -> rusqlite::Result<i64> {
     conn.query_row(
         "SELECT COUNT(DISTINCT date(ts / 1000, 'unixepoch')) FROM doc_keys \
          WHERE origin = 'live' AND kind = ?1 AND ts >= ?2",
         rusqlite::params![kind, since_ms],
         |row| row.get(0),
     )
-    .unwrap_or(0)
 }
 
 /// Canonical fingerprint of the freshness configuration.
@@ -505,7 +500,22 @@ pub fn compute_opencode(
     source_max_ts: i64,
     now_ms: i64,
 ) -> BTreeMap<String, KindStat> {
-    let stats = index_stats(index);
+    let Ok(stats) = index_stats(index) else {
+        return [
+            UNIT_KIND_TEXT,
+            crate::recall::contract::UNIT_KIND_TOOL_INPUT,
+            crate::recall::contract::UNIT_KIND_TOOL_OUTPUT,
+            crate::recall::contract::UNIT_KIND_REASONING,
+        ]
+        .into_iter()
+        .map(|kind| {
+            (
+                kind.into(),
+                unknown(KindStat::base(0, 0), "index_probe_error"),
+            )
+        })
+        .collect();
+    };
     let index_newest = stats.values().map(|(_, newest)| *newest).max().unwrap_or(0);
     let text_kind = UNIT_KIND_TEXT;
     let tool_input_kind = crate::recall::contract::UNIT_KIND_TOOL_INPUT;
@@ -568,6 +578,13 @@ fn part_evidence_pair(
     (input, output)
 }
 
+fn unknown(mut stat: KindStat, reason: &str) -> KindStat {
+    stat.state = STATE_UNKNOWN.into();
+    stat.reason = reason.into();
+    stat.confirmed = false;
+    stat
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute_one(
     index: &Connection,
@@ -598,6 +615,9 @@ fn compute_one(
     stat.source_rows = source_rows;
     stat.source_newest_ts = source_newest;
 
+    if probe == "probe_error" {
+        return unknown(stat, "source_probe_error");
+    }
     if probe == "budget_exceeded" {
         stat.state = STATE_UNKNOWN.to_string();
         stat.reason = "probe_budget_exceeded".to_string();
@@ -610,7 +630,10 @@ fn compute_one(
     let (affected, samples) = if kind == UNIT_KIND_TEXT || source_sessions.is_empty() {
         (0, Vec::new())
     } else {
-        affected_sessions(index, &source_ids, 5)
+        match affected_sessions(index, &source_ids, 5) {
+            Ok(found) => found,
+            Err(_) => return unknown(stat, "index_probe_error"),
+        }
     };
     stat.affected_sessions = (affected > 0).then_some(affected);
     stat.sample_sessions = samples;
@@ -651,7 +674,10 @@ fn compute_one(
         stat.reason = "min_kind_rows".to_string();
         return stat;
     }
-    if active_days(index, kind, index_newest - 14 * 86_400_000) < config.established_days as i64 {
+    let Ok(days) = active_days(index, kind, index_newest.saturating_sub(14 * 86_400_000)) else {
+        return unknown(stat, "index_probe_error");
+    };
+    if days < config.established_days as i64 {
         stat.state = STATE_UNESTABLISHED.to_string();
         stat.reason = "established_days".to_string();
         return stat;
@@ -681,7 +707,10 @@ pub fn apply_source_stale(stats: &mut BTreeMap<String, KindStat>, stale_since: O
     for stat in stats.values_mut() {
         // Never erase a stronger channel proof. A confirmed missing kind or a
         // budget status stays visible when the whole-chain stamp also moved.
-        if stat.confirmed || stat.reason == "probe_budget_exceeded" {
+        if stat.confirmed
+            || stat.reason == "probe_budget_exceeded"
+            || stat.reason.ends_with("_probe_error")
+        {
             continue;
         }
         stat.state = STATE_STALE.to_string();
@@ -1836,20 +1865,30 @@ pub fn health_report_options(
         out.insert("status".into(), json!("source_unavailable"));
         return ("source_unavailable".into(), 3, Value::Object(out));
     };
-    let source_max_ts: i64 = db
-        .query_row(
-            "SELECT COALESCE(MAX(time_created), 0) FROM session_message",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap_or(0);
+    if db.execute_batch("BEGIN DEFERRED").is_err() {
+        out.insert("status".into(), json!("source_unavailable"));
+        return ("source_unavailable".into(), 3, Value::Object(out));
+    }
+    // Bound the message clock as well as the part probes. MAX without a
+    // supporting index can visit the entire host. Missing proof is not zero.
+    let clock = if config.freshness.enabled {
+        probe_clock(&mut db, config.freshness.probe_max_ms)
+    } else {
+        Ok(0)
+    };
     let mut stats = compute_opencode(
         &index,
         &mut db,
         &config.freshness,
-        source_max_ts,
+        clock.unwrap_or_default(),
         super::now_ms(),
     );
+    if let Err(reason) = clock {
+        if let Some(text) = stats.get_mut(UNIT_KIND_TEXT) {
+            *text = unknown(text.clone(), reason);
+            text.evidence = "health_clock".into();
+        }
+    }
     let stale_since = super::coverage::source_stale_since_for(source, &meta);
     apply_source_stale(&mut stats, stale_since);
     let kinds = kinds_value(&stats);
@@ -1864,9 +1903,25 @@ pub fn health_report_options(
                 .collect()
         })
         .unwrap_or_default();
-    let budget = stats
-        .values()
-        .any(|stat| stat.reason == "probe_budget_exceeded");
+    let kinds_with = |reason: &str| {
+        stats
+            .iter()
+            .filter(|(_, stat)| stat.reason == reason)
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>()
+    };
+    let clipped = kinds_with("probe_budget_exceeded");
+    let budget = !clipped.is_empty();
+    let source_errors = kinds_with("source_probe_error");
+    let index_errors = kinds_with("index_probe_error");
+    let rotation_open = super::coverage::rotation_open(&meta);
+    out.insert("source_changed".into(), json!(stale_since.is_some()));
+    out.insert("rotation_open".into(), json!(rotation_open));
+    out.insert("probe_budget_exceeded_kinds".into(), json!(clipped));
+    out.insert("source_probe_errors".into(), json!(source_errors));
+    out.insert("index_probe_errors".into(), json!(index_errors));
+    out.insert("clock_lag_kinds".into(), json!(kinds_with("source_lag")));
+    out.insert("confirmed_stale_kinds".into(), json!(stale));
     out.insert(
         "kinds".into(),
         kinds.get("kinds").cloned().unwrap_or(Value::Null),
@@ -1876,6 +1931,14 @@ pub fn health_report_options(
     out.insert("rows".into(), json!(meta.rows));
     out.insert("redacted_units".into(), json!(meta.redacted_units));
     out.insert("redacted_fields".into(), json!(meta.redacted_fields));
+    if !index_errors.is_empty() {
+        out.insert("status".into(), json!("metadata_unavailable"));
+        return ("metadata_unavailable".into(), 8, Value::Object(out));
+    }
+    if !source_errors.is_empty() {
+        out.insert("status".into(), json!("source_unavailable"));
+        return ("source_unavailable".into(), 3, Value::Object(out));
+    }
     if !stale.is_empty() {
         out.insert("status".into(), json!("stale"));
         return ("stale".into(), 8, Value::Object(out));
@@ -1886,6 +1949,26 @@ pub fn health_report_options(
     }
     out.insert("status".into(), json!("ok"));
     ("ok".into(), 0, Value::Object(out))
+}
+
+fn probe_clock(db: &mut Connection, max_ms: u64) -> Result<i64, &'static str> {
+    let start = std::time::Instant::now();
+    let limit = std::time::Duration::from_millis(max_ms.max(1));
+    db.progress_handler(10_000, Some(move || start.elapsed() >= limit))
+        .map_err(|_| "probe_budget_exceeded")?;
+    let clock = db.query_row(
+        "SELECT COALESCE(MAX(time_created),0) FROM session_message",
+        [],
+        |row| row.get(0),
+    );
+    db.progress_handler(0, None::<fn() -> bool>)
+        .map_err(|_| "source_probe_error")?;
+    match clock {
+        Err(e) if interrupted(&e) => Err("probe_budget_exceeded"),
+        Err(_) => Err("source_probe_error"),
+        Ok(_) if start.elapsed() >= limit => Err("probe_budget_exceeded"),
+        Ok(t) => Ok(t),
+    }
 }
 
 fn insert_index_repair(

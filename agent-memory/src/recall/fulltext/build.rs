@@ -79,6 +79,8 @@ use std::time::Instant;
 
 #[path = "migration.rs"]
 mod migration;
+#[path = "opencode_snapshot.rs"]
+mod opencode_snapshot;
 
 /// JSONL line ceiling for indexing: a longer line is skipped and counted.
 pub const INDEX_LINE_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
@@ -151,6 +153,17 @@ struct Stats {
     detail: Option<Value>,
 }
 
+impl Stats {
+    fn absorb(&mut self, fresh: Self) {
+        self.rows = fresh.rows;
+        self.redacted_units = fresh.redacted_units;
+        self.redacted_fields = fresh.redacted_fields;
+        self.added = self.added.saturating_add(fresh.added);
+        self.removed = self.removed.saturating_add(fresh.removed);
+        self.detail = fresh.detail;
+    }
+}
+
 pub(crate) enum BuildError {
     Unsupported(String),
     Unavailable(String),
@@ -180,9 +193,7 @@ mod certify;
 #[path = "revision.rs"]
 mod revision;
 
-pub(super) fn vector_revision(config: &RecallConfig, source: &SourceConfig) -> Option<String> {
-    revision::physical(config, source)
-}
+pub(super) use revision::VectorGuard;
 
 /// The async worker cannot extend the authorization captured at launch.
 pub(super) fn current_vector_access(
@@ -586,6 +597,24 @@ fn index_source_inner(
     {
         reason = None;
     }
+    let mut live = if source.kind == SourceKind::Opencode {
+        match opencode_snapshot::Capture::new(source) {
+            Ok(capture) => Some(capture),
+            Err(error) => return BuildReport::skipped(source, error.status(), &error.message()),
+        }
+    } else {
+        None
+    };
+    if !effective_rebuild && !stale_layout && reason.is_none() {
+        if let (Some(capture), Some(meta)) = (&mut live, prev_meta.as_ref()) {
+            match capture.classify(meta) {
+                Ok(found) => reason = found,
+                Err(error) => {
+                    return BuildReport::skipped(source, error.status(), &error.message())
+                }
+            }
+        }
+    }
     let migrate =
         hosts && (effective_rebuild || prev_meta.is_none() || reason.is_some() || stale_layout);
     let mut staged = staged_generation(
@@ -648,12 +677,20 @@ fn index_source_inner(
         Some(stage) => stage.temporary.clone(),
         None => path.clone(),
     };
-    let mut seal = if staged.is_some() && hosts {
+    let jsonl_cut = staged
+        .as_ref()
+        .and_then(|_| revision::JsonlCut::take(config, source));
+    let mut sealed_meta = None;
+    let mut seal = if staged.is_some() && hosts && live.is_none() && jsonl_cut.is_none() {
         revision::physical(config, source)
     } else {
         None
     };
-    let project = |host_rebuild: bool, job: Option<&migration::Job>| match source.kind {
+    let project = |host_rebuild: bool,
+                   job: Option<&migration::Job>,
+                   capture: &mut Option<opencode_snapshot::Capture>| match source
+        .kind
+    {
         SourceKind::Opencode => build_opencode(
             config,
             source,
@@ -662,6 +699,9 @@ fn index_source_inner(
             fallback,
             redactor,
             job,
+            capture
+                .as_mut()
+                .ok_or_else(|| BuildError::Failed("missing source guard".into()))?,
         ),
         SourceKind::Codex | SourceKind::ClaudeCode | SourceKind::Workbuddy => build_jsonl(
             config,
@@ -671,6 +711,7 @@ fn index_source_inner(
             fallback,
             redactor,
             job,
+            jsonl_cut.as_ref(),
         ),
         SourceKind::Dsh => build_dsh(
             config,
@@ -696,51 +737,70 @@ fn index_source_inner(
             "source kind is not indexed".to_string(),
         )),
     };
-    let result = project(effective_rebuild || migrate, job.as_ref()).and_then(|mut stats| {
-        // A user can keep writing to the live source during a long upgrade.
-        // An append must not restart every already verified carrier. Reconcile
-        // the private snapshot, then require stability through publication.
-        if !hosts || staged.is_none() {
-            return Ok(stats);
-        }
-        for attempt in 0..=2 {
-            if !config.still_current() {
-                return Err(BuildError::Failed("configuration_changed".into()));
+    let verify_archive = || {
+        if let Some(held) = identity.as_ref() {
+            let current = super::fallback::FallbackContext::prepare(config)
+                .map_err(|_| BuildError::Failed("archive_access_changed".into()))?;
+            if &current.identity() != held {
+                return Err(BuildError::Failed("archive_access_changed".into()));
             }
-            let Some(now) = revision::physical(config, source) else {
-                return Err(BuildError::Failed("source_version_unavailable".into()));
-            };
-            if seal.as_ref() == Some(&now) {
+        }
+        Ok(())
+    };
+    let result =
+        project(effective_rebuild || migrate, job.as_ref(), &mut live).and_then(|mut stats| {
+            if !hosts || staged.is_none() {
                 return Ok(stats);
             }
-            if attempt == 2 || seal.is_none() {
-                return Err(BuildError::Failed("source_changed_during_build".into()));
+            if let Some(capture) = live.as_ref() {
+                // Keep C0 and its authenticated prefix untouched until the
+                // generation is published. Optimizing or checking a large FTS
+                // can take longer than applying the actual input changes.
+                capture.verify()?;
+                return Ok(stats);
             }
-            if let Some(held) = identity.as_ref() {
-                let current = super::fallback::FallbackContext::prepare(config)
-                    .map_err(|_| BuildError::Failed("archive_access_changed".into()))?;
-                if &current.identity() != held {
-                    return Err(BuildError::Failed("archive_access_changed".into()));
+            if let Some(cut) = &jsonl_cut {
+                let conn = Connection::open_with_flags(
+                    &build_path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .map_err(failed)?;
+                let meta = IndexMeta::load(&conn)
+                    .map_err(failed)?
+                    .ok_or_else(|| BuildError::Failed("missing staged metadata".into()))?;
+                let pending = cut
+                    .check(config, source, &meta)
+                    .ok_or_else(|| BuildError::Failed("source_changed_during_build".into()))?;
+                if let Some(detail) = stats.detail.as_mut() {
+                    detail["catchup_pending"] = json!(pending);
                 }
+                sealed_meta = Some(meta);
+                return Ok(stats);
             }
-            seal = Some(now);
-            cost::counter("index.catchup_passes", 1);
-            // The SQLite watermark reconciles a rotating subset in normal
-            // operation. A changed DB during *private* publication requires
-            // checking the whole live set, unlike independently stamped logs.
-            let fresh = project(source.kind == SourceKind::Opencode, None)?;
-            if let Some(job) = job.as_ref() {
-                job.reseal(&build_path)?;
+            for attempt in 0..=2 {
+                if !config.still_current() {
+                    return Err(BuildError::Failed("configuration_changed".into()));
+                }
+                let Some(now) = revision::physical(config, source) else {
+                    return Err(BuildError::Failed("source_version_unavailable".into()));
+                };
+                if seal.as_ref() == Some(&now) {
+                    return Ok(stats);
+                }
+                if attempt == 2 || seal.is_none() {
+                    return Err(BuildError::Failed("source_changed_during_build".into()));
+                }
+                verify_archive()?;
+                seal = Some(now);
+                cost::counter("index.catchup_passes", 1);
+                let fresh = project(false, None, &mut live)?;
+                if let Some(job) = job.as_ref() {
+                    job.reseal(&build_path)?;
+                }
+                stats.absorb(fresh);
             }
-            stats.rows = fresh.rows;
-            stats.redacted_units = fresh.redacted_units;
-            stats.redacted_fields = fresh.redacted_fields;
-            stats.added = stats.added.saturating_add(fresh.added);
-            stats.removed = stats.removed.saturating_add(fresh.removed);
-            stats.detail = fresh.detail;
-        }
-        Err(BuildError::Failed("source_changed_during_build".into()))
-    });
+            Err(BuildError::Failed("source_changed_during_build".into()))
+        });
     match result {
         Ok(mut stats) => {
             // Publish a staged generation before the vector stage: the vectors
@@ -773,7 +833,15 @@ fn index_source_inner(
                         if !config.still_current() {
                             return Err("configuration_changed".into());
                         }
-                        if hosts && (seal.is_none() || revision::physical(config, source) != seal) {
+                        if let Some(capture) = &live {
+                            capture.verify().map_err(|e| e.message())?;
+                            verify_archive().map_err(|e| e.message())?;
+                        } else if let (Some(cut), Some(meta)) = (&jsonl_cut, &sealed_meta) {
+                            cut.check(config, source, meta)
+                                .ok_or_else(|| "source_changed_during_validation".to_string())?;
+                        } else if hosts
+                            && (seal.is_none() || revision::physical(config, source) != seal)
+                        {
                             return Err("source_changed_during_validation".into());
                         }
                         Ok(())
@@ -871,6 +939,47 @@ fn index_source_inner(
                     return BuildReport::skipped(source, "failed", &error);
                 }
             }
+            if let (Some(capture), Some(migration)) = (&mut live, job.as_ref()) {
+                // At this point a crash always leaves a complete, queryable
+                // generation. Reconcile against one later cut in a normal
+                // SQLite transaction. Never overwrite the resume proof of a
+                // private image with a cursor for different input.
+                let published_ms = started.elapsed().as_millis() as u64;
+                cost::counter("index.opencode_published_ms", published_ms);
+                if capture.pending() {
+                    let _phase = cost::phase("index.opencode_catchup");
+                    cost::counter("index.catchup_passes", 1);
+                    let fresh = (|| {
+                        migration.progress("lexical").map_err(BuildError::Failed)?;
+                        if !config.still_current() {
+                            return Err(BuildError::Failed("configuration_changed".into()));
+                        }
+                        verify_archive()?;
+                        build_opencode(
+                            config, source, &path, false, fallback, redactor, None, capture,
+                        )
+                    })();
+                    match fresh {
+                        Ok(fresh) => stats.absorb(fresh),
+                        Err(err) => {
+                            let mut report = BuildReport::skipped(source, "failed", &err.message());
+                            report.path = Some(path.to_string_lossy().into_owned());
+                            report.rows = stats.rows;
+                            report.rebuilt = stats.rebuilt;
+                            report.duration_ms = started.elapsed().as_millis() as u64;
+                            report.detail = Some(json!({"opencode":{"snapshot_published":true},
+                                "migration":migration.report(),"catchup_pending":true}));
+                            report.cost = recorder.finish();
+                            return report;
+                        }
+                    }
+                }
+                capture.image = None;
+                if let Some(detail) = stats.detail.as_mut() {
+                    detail["migration"] = migration.report();
+                    detail["opencode"]["published_ms"] = json!(published_ms);
+                }
+            }
             let index_bytes = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
             // Extracted before the vector stage: the vectors unchanged skip is
             // allowed only when this round changed nothing in the index (no
@@ -895,6 +1004,18 @@ fn index_source_inner(
                 if let Err(error) = migration.progress("lexical") {
                     return BuildReport::skipped(source, "failed", &error);
                 }
+            }
+            if let (Some(capture), Some(detail)) = (&live, stats.detail.as_mut()) {
+                let pending = capture.pending();
+                detail["catchup_pending"] = json!(pending);
+                detail["opencode"]["snapshot_published"] = json!(staged.is_some());
+                cost::counter("index.opencode_catchup_pending", u64::from(pending));
+            }
+            if let (Some(cut), Some(meta), Some(detail)) =
+                (&jsonl_cut, &sealed_meta, stats.detail.as_mut())
+            {
+                detail["catchup_pending"] = json!(cut.check(config, source, meta).unwrap_or(true));
+                detail["snapshot_published"] = json!(true);
             }
             let vector_value = serde_json::to_value(&vector_report).unwrap_or(Value::Null);
             match stats.detail.as_mut() {
@@ -1069,6 +1190,7 @@ fn publish_staged_generation(
                 .map_err(|e| format!("cannot optimize staged FTS: {e}"))?;
         }
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let _check = cost::phase("index.quick_check");
         let check: String = conn
             .query_row("PRAGMA quick_check", [], |row| row.get(0))
             .map_err(|error| format!("staged index quick_check failed: {error}"))?;
@@ -1407,6 +1529,51 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
+    /// The legacy digest describes searchable bytes, not all of the
+    /// provenance carried alongside them (e.g. invocation IDs and sequence).
+    /// Keep the on-disk format, comparing these fields in the same lookup.
+    fn stored_match(
+        &self,
+        key: &str,
+        digest: &str,
+        unit: &Unit,
+        hits: i64,
+    ) -> rusqlite::Result<Option<bool>> {
+        use rusqlite::OptionalExtension;
+        self.conn
+            .prepare_cached(
+                "SELECT digest IS ?2 AND message_type IS ?3 AND part_type IS ?4
+             AND part_ordinal IS ?5 AND message_seq IS ?6 AND agent IS ?7 AND model IS ?8
+             AND tool_name IS ?9 AND call_id IS ?10 AND truncated IS ?11 AND redacted_fields IS ?12
+             AND origin IS ?13 AND session_id IS ?14 AND message_id IS ?15 AND ts IS ?16
+             AND kind IS ?17 AND rel_path IS ?18 FROM doc_keys WHERE doc_key = ?1",
+            )?
+            .query_row(
+                params![
+                    key,
+                    digest,
+                    unit.message_type,
+                    unit.part_type,
+                    unit.part_ordinal,
+                    unit.message_seq,
+                    unit.agent.as_deref().unwrap_or(""),
+                    unit.model.as_deref().unwrap_or(""),
+                    unit.tool_name.as_deref().unwrap_or(""),
+                    unit.call_id.as_deref().unwrap_or(""),
+                    unit.truncated,
+                    hits,
+                    unit.origin,
+                    unit.session_id,
+                    unit.locator_message_id(),
+                    unit.timestamp_ms,
+                    unit.kind,
+                    unit.rel_path
+                ],
+                |row| row.get(0),
+            )
+            .optional()
+    }
+
     pub(crate) fn insert(&mut self, unit: &Unit) -> rusqlite::Result<()> {
         // Mask before anything is hashed or written: the digest, the two sha
         // columns and every stored field must be computed from the masked text,
@@ -1461,15 +1628,13 @@ impl<'a> Writer<'a> {
                 self.inserted_rebuilt.insert(key);
                 return Ok(());
             }
-            let stored: Option<String> = self
-                .conn
-                .query_row(
-                    "SELECT digest FROM doc_keys WHERE doc_key = ?1",
-                    [&key],
-                    |row| row.get(0),
-                )
-                .ok();
-            if stored.as_deref() == Some(digest.as_str()) {
+            let stored = self.stored_match(
+                &key,
+                &digest,
+                unit,
+                i64::from(text_hits > 0) + i64::from(title_hits > 0),
+            )?;
+            if stored == Some(true) {
                 return Ok(());
             }
             self.remove_doc_key(&key)?;
@@ -1485,15 +1650,13 @@ impl<'a> Writer<'a> {
             )?;
             return Ok(());
         }
-        let stored: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT digest FROM doc_keys WHERE doc_key = ?1",
-                [&key],
-                |row| row.get(0),
-            )
-            .ok();
-        if stored.as_deref() == Some(digest.as_str()) {
+        let stored = self.stored_match(
+            &key,
+            &digest,
+            unit,
+            i64::from(text_hits > 0) + i64::from(title_hits > 0),
+        )?;
+        if stored == Some(true) {
             return Ok(());
         }
         if stored.is_some() {
@@ -2219,7 +2382,7 @@ fn static_part_type(value: &str) -> &'static str {
     }
 }
 
-fn message_agent_model(value: &Value) -> (Option<String>, Option<String>) {
+pub(crate) fn message_agent_model(value: &Value) -> (Option<String>, Option<String>) {
     let agent = value
         .get("agent")
         .and_then(Value::as_str)
@@ -2251,7 +2414,7 @@ fn tool_call_id(block: &Value) -> Option<String> {
 /// row, so the id-set reconcile ([`Writer::remove_stale_session_rows`]) cannot
 /// see it; without this prune an in-place emptying would leave units forever.
 ///
-/// Inline `content[]` wins per `(ordinal, part_type, channel)`; the side table
+/// Inline `content[]` wins per `(ordinal, part_type)`; the side table
 /// fills only the identities inline does not produce. This keeps the historic
 /// text projection stable while adding the tool/reasoning parts the sidecar
 /// holds for the same messages.
@@ -2275,13 +2438,12 @@ fn project_opencode_buffer(
                 continue;
             }
         };
-        let session = sessions.get(&session_id);
-        let title = session
-            .map(|session| session.title.clone())
-            .unwrap_or_else(|| session_id.clone());
-        let session_kind = session
-            .map(|session| session.session_kind)
-            .unwrap_or(SESSION_KIND_INTERACTIVE);
+        let Some(session) = sessions.get(&session_id) else {
+            drop_units(writer, &session_id, &message_id)?;
+            continue;
+        };
+        let title = session.title.clone();
+        let session_kind = session.session_kind;
         let row_sha256 = sha256_hex(&data);
         let (agent, model) = message_agent_model(&value);
         let mut units = opencode_units(
@@ -2333,6 +2495,18 @@ fn project_opencode_buffer(
                         agent.as_deref(),
                         model.as_deref(),
                     );
+                    // The input and output refs authenticate the *whole* tool
+                    // projection. Never retain just the obsolete output of a
+                    // sidecar if the inline block superseded its input.
+                    if part.part_type == "tool"
+                        && identities.contains(&(part.ordinal, "tool", "tool_input"))
+                    {
+                        cost::counter(
+                            "index.opencode_inline_side_conflicts",
+                            part_units.len() as u64,
+                        );
+                        return true;
+                    }
                     for unit in part_units {
                         // Inline text is authoritative only for the same
                         // identity. A sidecar text part at an ordinal the
@@ -2658,6 +2832,7 @@ fn opencode_unchanged_probe(
 /// still reads the whole table; nothing else does. The one upgrade round of a
 /// pre-004b index runs the old conservative rule once (clock watermark plus the
 /// full key-set reconcile) so no change is lost, then switches to the tail.
+#[allow(clippy::too_many_arguments)]
 fn build_opencode(
     config: &RecallConfig,
     source: &SourceConfig,
@@ -2666,6 +2841,7 @@ fn build_opencode(
     fallback: Option<&super::fallback::FallbackContext>,
     redactor: &Redactor,
     job: Option<&migration::Job>,
+    capture: &mut opencode_snapshot::Capture,
 ) -> Result<Stats, BuildError> {
     let live_scan = cost::phase("live_scan");
     let db_path = match source.db.as_deref() {
@@ -2684,14 +2860,14 @@ fn build_opencode(
     let rel_path = rel_from_root(&source.root, &db_path)
         .ok_or_else(|| BuildError::Failed("database is outside the configured root".into()))?;
 
-    // Bracket opening and acquiring the read snapshot. A replacement between
-    // the two samples must never attach a cursor to a different database.
-    let before_open = job.and_then(|_| opencode_scan_identity(&db_path));
-    let mut db =
-        open_readonly(&db_path).map_err(|error| BuildError::Unavailable(error.message()))?;
-    if before_open.is_some() {
-        db.execute_batch("BEGIN DEFERRED").map_err(failed)?;
-    }
+    let (mut db, known_tail) = match capture.prepared.take() {
+        Some((held, tail)) if job.is_none() => {
+            capture.verify()?;
+            (held, Some(tail))
+        }
+        _ => (capture.open(job.is_some())?, None),
+    };
+    let catchup = capture.image.as_ref();
     let probed = probe(&db).map_err(|error| BuildError::Unsupported(error.message()))?;
     if probed.generation != SCHEMA_SQLITE_V2 {
         return Err(BuildError::Unsupported(format!(
@@ -2720,22 +2896,12 @@ fn build_opencode(
         "time_created"
     };
 
-    // §B "skip": two `stat`s (plus the WAL's 24-byte header when a WAL exists)
-    // before any table is touched. The stamp is read *before* the scan, so a
-    // write that lands while the round runs is not covered by it, and the next
-    // round sees a different stamp and does the work then.
-    let stamp = HostStamp::read(&db_path);
-    let stable_scan = before_open
-        .as_ref()
-        .filter(|initial| opencode_scan_identity(&db_path).as_ref() == Some(*initial));
+    let stamp = capture.stamp.clone();
     // The rightmost rowid: an index dive into the rowid btree, never a scan.
-    let host_max_rowid: i64 = db
-        .query_row(
-            "SELECT COALESCE(MAX(rowid), 0) FROM session_message",
-            [],
-            |row| row.get::<_, i64>(0),
-        )
-        .map_err(|error| BuildError::Failed(error.to_string()))?;
+    let host_max_rowid = match known_tail {
+        Some(t) => t,
+        None => opencode_snapshot::tail(&db)?,
+    };
     cost::counter("index.opencode_max_rowid_queries", 1);
 
     // §B "skip" fast path: when nothing the watermark describes moved, the whole
@@ -2756,7 +2922,7 @@ fn build_opencode(
     } else {
         None
     };
-    if !rebuild {
+    if !rebuild && catchup.is_none() {
         if let Some(stats) = opencode_unchanged_probe(
             config,
             source,
@@ -2802,6 +2968,7 @@ fn build_opencode(
     // replaced: the tail pointer no longer names a position, so the round falls
     // back to a full rebuild instead of resuming in the middle.
     let rowid_regression = !rebuild
+        && catchup.is_none()
         && previous_watermark
             .as_ref()
             .and_then(|watermark| watermark.max_rowid)
@@ -2852,6 +3019,7 @@ fn build_opencode(
         .map(|watermark| watermark.part_max_updated)
         .unwrap_or(0);
     let unchanged = !full
+        && catchup.is_none()
         && !legacy
         && relabel.is_empty()
         && previous_watermark
@@ -2982,15 +3150,19 @@ fn build_opencode(
         if full {
             // Job scope already binds source selection, redaction, fallback
             // and projector version. Also bind the local schema and locator.
-            let checkpoint = job.zip(stable_scan).map(|(job, identity)| {
+            let mut witness = opencode_snapshot::Prefix::new(&sessions, parts_db);
+            let checkpoint = job.map(|job| {
+                let identity = capture.id();
                 let key = sha256_hex(
-                    format!("oc-v1|{identity}|{ts_column}|{has_parts}|{rel_path}").as_bytes(),
+                    format!("oc-v2|{identity}|{ts_column}|{has_parts}|{rel_path}").as_bytes(),
                 );
                 (job, key)
             });
             let mut progress = OpencodeProgress::default();
             if let Some((job, key)) = &checkpoint {
-                if let Some(saved) = job.restore(&tx, key)? {
+                if let Some(saved) =
+                    job.restore_checked(&tx, key, |saved| witness.verify(&db, ts_column, saved))?
+                {
                     progress = serde_json::from_value(saved).map_err(|error| {
                         BuildError::Failed(format!("invalid OpenCode checkpoint: {error}"))
                     })?;
@@ -3002,6 +3174,7 @@ fn build_opencode(
                 &db,
                 ts_column,
                 &mut progress,
+                job.map(|_| &mut witness),
                 Some(&mut |batch, prefix| {
                     project_opencode_buffer(
                         parts_db,
@@ -3043,6 +3216,25 @@ fn build_opencode(
             slice_len = reconcile_slice_len(sessions.len());
             window_rounds = reconcile_window(sessions.len());
             quiet_rounds = window_rounds;
+        } else if let Some(image) = catchup {
+            mode = "snapshot_delta";
+            (reconcile_sessions, reconcile_rows, stale_removed, max_ts) =
+                opencode_snapshot::apply_delta(
+                    image,
+                    &db,
+                    parts_db,
+                    &sessions,
+                    source,
+                    &rel_path,
+                    ts_column,
+                    &mut writer,
+                    &mut oversize,
+                    &renamed,
+                    &removed_sessions,
+                )?;
+            slice_len = reconcile_slice_len(sessions.len());
+            window_rounds = reconcile_window(sessions.len());
+            quiet_rounds = window_rounds;
         } else if legacy {
             // The pre-004b round, running once. It is the only place that still
             // counts the table: after it, `max_rowid` exists and the tail takes
@@ -3065,6 +3257,7 @@ fn build_opencode(
                     ts: changed_since,
                     ..Default::default()
                 },
+                None,
                 None,
             )?;
             // Only the rows at or above the clock watermark are in hand, so the
@@ -3366,7 +3559,7 @@ fn build_opencode(
     // its entries, so this number describes the table now (up to the window).
     let skipped_oversize = oversize.len() as u64;
 
-    if before_open.is_some() {
+    if !db.is_autocommit() {
         db.execute_batch("ROLLBACK").map_err(failed)?;
     }
     drop(live_scan);
@@ -3488,10 +3681,22 @@ fn build_opencode(
     if !config.still_current() {
         return Err(BuildError::Failed("configuration_changed".into()));
     }
+    capture.verify()?;
+    if let Some(held) = identity {
+        let current = super::fallback::FallbackContext::prepare(config)
+            .map_err(|_| BuildError::Failed("archive_access_changed".into()))?;
+        if current.identity() != held {
+            return Err(BuildError::Failed("archive_access_changed".into()));
+        }
+    }
     tx.commit()
         .map_err(|error| BuildError::Failed(format!("index commit failed: {error}")))?;
+    if job.is_some() {
+        capture.image = Some(db);
+    }
 
     let mut detail = json!({
+        "committed":true,
         "ts_column": ts_column,
         "max_rowid": host_max_rowid,
         "max_ts": max_ts,
@@ -3548,6 +3753,7 @@ fn build_opencode(
 // ---------------------------------------------------------------------------
 
 /// `opencode.db` + `opencode.db-wal` + `-shm` stamps and committed-frame signal.
+#[derive(Clone, PartialEq, Eq)]
 struct HostStamp {
     db: SqliteStamp,
     wal: Option<SqliteStamp>,
@@ -3617,7 +3823,11 @@ impl HostStamp {
 
 fn sqlite_stamp(path: &Path) -> Option<SqliteStamp> {
     // One metadata-only handle answers size, mtime, change time and identity.
-    let meta = super::stamp::file_stamp_full(path)?;
+    let physical = super::stamp::platform_file_stamp_full(path)?;
+    let mut meta = physical.meta;
+    if let Some((dev, ino)) = physical.unix_identity {
+        meta.identity = Some(format!("{dev}:{ino}"));
+    }
     Some(SqliteStamp {
         size: meta.size,
         mtime_ns: meta.mtime_ns,
@@ -3795,60 +4005,12 @@ fn seq_expr(db: &Connection) -> String {
     }
 }
 
-// A scratch cursor is stricter than a refresh hint. In particular, failure
-// to stat a WAL must not silently mean "absent". HostStamp also checks the
-// committed frame signal, which changes when a live WAL reuses old space.
-fn opencode_scan_identity(path: &Path) -> Option<String> {
-    fn verified<'a>(path: &Path, stamp: &'a SqliteStamp) -> Option<(String, &'a SqliteStamp)> {
-        let actual = super::stamp::platform_file_stamp_full(path)?;
-        let meta = actual.meta;
-        if meta.size != stamp.size
-            || meta.mtime_ns == 0
-            || meta.mtime_ns != stamp.mtime_ns
-            || meta.change_time_ns == 0
-            || meta.change_time_ns != stamp.change_time_ns
-            || meta.identity.as_deref().unwrap_or_default() != stamp.identity
-        {
-            return None;
-        }
-        let identity = meta.identity.filter(|s| !s.is_empty()).or_else(|| {
-            actual
-                .unix_identity
-                .map(|(dev, ino)| format!("{dev}:{ino}"))
-        })?;
-        Some((identity, stamp))
-    }
-    let absent = |p: &Path| matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
-    if !absent(&sqlite_sidecar_path(path, "-journal")) {
-        return None;
-    }
-    let wal_path = sqlite_wal_path(path);
-    if crate::recall::host_instr::has_link_on_path(&wal_path)
-        || crate::recall::host_instr::has_link_on_path(&sqlite_sidecar_path(path, "-shm"))
-    {
-        return None;
-    }
-    let stamp = HostStamp::read(path)?;
-    if stamp.db_header.is_empty() {
-        return None;
-    }
-    let db = verified(path, &stamp.db)?;
-    let wal = match &stamp.wal {
-        Some(wal) => Some(verified(&wal_path, wal)?),
-        None if absent(&wal_path) => None,
-        None => return None,
-    };
-    let bytes =
-        serde_json::to_vec(&(db, wal, stamp.db_header, stamp.salt, stamp.shm_header)).ok()?;
-    Some(sha256_hex(&bytes))
-}
-
 /// Last entirely projected input batch, including NULL bodies and oversized
-/// witnesses. Preserve clock ties with the message id and a final rowid key.
+/// witnesses. The full scan uses the rowid b-tree, including clock ties.
 #[derive(Default, serde::Deserialize, Serialize)]
 struct OpencodeProgress {
     ts: i64,
-    id: String,
+    input: String,
     rowid: i64,
     rows: u64,
     skipped: u64,
@@ -3864,23 +4026,25 @@ fn scan_opencode_rows(
     db: &Connection,
     ts_column: &str,
     progress: &mut OpencodeProgress,
+    mut witness: Option<&mut opencode_snapshot::Prefix<'_>>,
     mut flush: Option<OpencodeBatch<'_>>,
 ) -> Result<(Vec<OpencodeRow>, Vec<SkippedRow>, i64), BuildError> {
-    let seq = seq_expr(db);
-    let predicate = if progress.rows == 0 {
-        format!("{ts_column} >= ?1")
+    // Sorting large JSON bodies by clock creates a multi-gigabyte temporary
+    // sorter. A private full scan needs only an exact, resumable input order.
+    let query = if flush.is_none() {
+        opencode_snapshot::scan_sql(db, ts_column, &format!("WHERE {ts_column} >= ?1"))
+    } else if progress.rows == 0 {
+        opencode_snapshot::scan_sql(db, ts_column, "")
     } else {
-        format!("({ts_column}, id COLLATE BINARY, rowid) > (?1, ?2, ?3)")
+        opencode_snapshot::scan_sql(db, ts_column, "WHERE rowid > ?1")
     };
-    let query = format!(
-        "SELECT id, session_id, time_created, length(data), data, type, {ts_column}, {seq}, rowid \
-         FROM session_message WHERE {predicate} ORDER BY {ts_column}, id COLLATE BINARY, rowid"
-    );
     let mut statement = db.prepare(&query).map_err(failed)?;
-    let mut rows = if progress.rows == 0 {
+    let mut rows = if flush.is_none() {
         statement.query([progress.ts])
+    } else if progress.rows == 0 {
+        statement.query([])
     } else {
-        statement.query(params![progress.ts, progress.id, progress.rowid])
+        statement.query([progress.rowid])
     }
     .map_err(failed)?;
     let mut buffered: Vec<OpencodeRow> = Vec::new();
@@ -3910,11 +4074,16 @@ fn scan_opencode_rows(
                     || batch_bytes.saturating_add(data.as_ref().map_or(0, String::len))
                         > 4 * 1024 * 1024)
             {
+                if let Some(w) = &witness {
+                    progress.input = w.hex();
+                }
                 emit(std::mem::take(&mut buffered), progress)?;
                 batch_bytes = 0;
             }
-            progress.ts = ts;
-            progress.id.clone_from(&message_id);
+            if let Some(w) = witness.as_mut() {
+                w.observe(row).map_err(failed)?;
+            }
+            progress.ts = max_ts;
             progress.rowid = row.get(8).map_err(failed)?;
             progress.rows += 1;
         }
@@ -3949,6 +4118,9 @@ fn scan_opencode_rows(
             seq,
         ));
     }
+    if let Some(w) = &witness {
+        progress.input = w.hex();
+    }
     Ok((buffered, skipped, max_ts))
 }
 
@@ -3969,8 +4141,9 @@ fn read_opencode_tail(
 ) -> Result<TailRead, BuildError> {
     let seq = seq_expr(db);
     let query = format!(
-        "SELECT id, session_id, time_created, length(data), data, type, {ts_column}, {seq} \
-         FROM session_message WHERE rowid > ?1 ORDER BY rowid"
+        "SELECT id, session_id, time_created, {}, type, {ts_column}, {seq} \
+         FROM session_message WHERE rowid > ?1 ORDER BY rowid",
+        opencode_snapshot::payload()
     );
     let mut statement = db
         .prepare(&query)
@@ -4001,7 +4174,7 @@ fn read_opencode_tail(
             skipped.push(SkippedRow {
                 session_id,
                 message_id,
-                oversize: false,
+                oversize: data_len as u64 > crate::recall::port::sqlite_v2::MAX_ROW_BYTES,
             });
             continue;
         };
@@ -4038,8 +4211,9 @@ fn read_opencode_session(
     let query = if with_data {
         let seq = seq_expr(db);
         format!(
-            "SELECT id, session_id, time_created, length(data), data, type, {seq} \
-             FROM session_message WHERE session_id = ?1 ORDER BY {ts_column}, id"
+            "SELECT id, session_id, time_created, {}, type, {seq} \
+             FROM session_message WHERE session_id = ?1 ORDER BY {ts_column}, id",
+            opencode_snapshot::payload()
         )
     } else {
         "SELECT id, session_id, 0, 0, NULL, type, 0 FROM session_message WHERE session_id = ?1"
@@ -4076,7 +4250,7 @@ fn read_opencode_session(
             skipped.push(SkippedRow {
                 session_id: row_session,
                 message_id,
-                oversize: false,
+                oversize: data_len as u64 > crate::recall::port::sqlite_v2::MAX_ROW_BYTES,
             });
             continue;
         };
@@ -4218,8 +4392,9 @@ fn reproject_opencode_session(
 ) -> Result<Vec<SkippedRow>, BuildError> {
     let seq = seq_expr(db);
     let query = format!(
-        "SELECT id, session_id, time_created, length(data), data, type, {seq} \
-         FROM session_message WHERE session_id = ?1 ORDER BY {ts_column}, id"
+        "SELECT id, session_id, time_created, {}, type, {seq} \
+         FROM session_message WHERE session_id = ?1 ORDER BY {ts_column}, id",
+        opencode_snapshot::payload()
     );
     let mut statement = db
         .prepare(&query)
@@ -4246,7 +4421,7 @@ fn reproject_opencode_session(
             skipped.push(SkippedRow {
                 session_id,
                 message_id,
-                oversize: false,
+                oversize: data_len as u64 > crate::recall::port::sqlite_v2::MAX_ROW_BYTES,
             });
             continue;
         };
@@ -5426,33 +5601,8 @@ fn decide_jsonl(
         opened.as_mut().map(|file| &mut **file),
     ) {
         Probes::Mismatch => CarrierPlan::Rescan("probe_mismatch"),
-        // A repair in the middle and an append may arrive in one poll.
-        // A known damaged prefix needs a full match before carrying its
-        // gaps forward. WorkBuddy must stay on the authorized open handle.
-        _ if entry.gaps.malformed || entry.gaps.oversize > 0 => {
-            if !matches!(
-                prefix_digest_matches(&entry.full_sha256, path, entry.offset, opened),
-                FullDigestState::Verified
-            ) {
-                CarrierPlan::Rescan("full_digest_mismatch")
-            } else {
-                CarrierPlan::Append {
-                    offset: entry.offset,
-                    lines: entry.lines,
-                }
-            }
-        }
-        // `Match` resumes after a verified prefix; `Absent` is the pre-004a rule.
-        //
-        // Declared blind spot (`W1-F2`): the probes cover the head and the window
-        // ending at the committed offset, never the middle, so an in-place rewrite
-        // of the committed middle that keeps its length and does not move the
-        // timestamp backwards is indistinguishable from a plain append here.
-        // Closing it would cost a streamed SHA-256 of the whole committed prefix
-        // on every growing round — exactly the incremental fast path this index
-        // is built around — so the recovery stays `agent-memory index --rebuild`
-        // (see the `stamp` module doc, which declares the same bound for the
-        // equal-length case).
+        // Provisional. Before using the old cursor the scanner proves
+        // the committed prefix and whole cut in the same sequential pass.
         Probes::Match | Probes::Absent => CarrierPlan::Append {
             offset: entry.offset,
             lines: entry.lines,
@@ -5570,6 +5720,43 @@ enum FullDigestState {
     Verified,
     Mismatch,
     Missing,
+}
+
+/// Hash both boundaries in one read. Using a second, independent read
+/// for the outer digest could bless an intervening rewrite of the middle.
+/// A writer may continue beyond 'cut' without changing either proof.
+fn carrier_proof(
+    path: &Path,
+    opened: Option<&mut File>,
+    prefix: u64,
+    cut: u64,
+) -> Result<(String, String), BuildError> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let unavailable = || BuildError::Failed("carrier prefix unavailable".into());
+    let mut owned;
+    let input = match opened {
+        Some(file) => file,
+        None => {
+            owned = File::open(path).map_err(|_| unavailable())?;
+            &mut owned
+        }
+    };
+    input.seek(SeekFrom::Start(0)).map_err(|_| unavailable())?;
+    let mut h = Sha256::new();
+    if prefix > cut
+        || std::io::copy(&mut std::io::Read::by_ref(input).take(prefix), &mut h).ok()
+            != Some(prefix)
+    {
+        return Err(unavailable());
+    }
+    let before = crate::recall::hash::hex_lookup(&h.clone().finalize());
+    let remain = cut - prefix;
+    if std::io::copy(&mut std::io::Read::by_ref(input).take(remain), &mut h).ok() != Some(remain) {
+        return Err(unavailable());
+    }
+    cost::counter("index.jsonl_proof_bytes", cut);
+    Ok((before, crate::recall::hash::hex_lookup(&h.finalize())))
 }
 
 fn prefix_file_sha256(path: &Path, limit: u64) -> Option<String> {
@@ -5727,6 +5914,7 @@ fn refresh_session_labels(
     Ok(changed)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_jsonl(
     config: &RecallConfig,
     source: &SourceConfig,
@@ -5735,16 +5923,20 @@ fn build_jsonl(
     fallback: Option<&super::fallback::FallbackContext>,
     redactor: &Redactor,
     job: Option<&migration::Job>,
+    cut: Option<&revision::JsonlCut>,
 ) -> Result<Stats, BuildError> {
     let live_scan = cost::phase("live_scan");
-    let files = match source.kind {
-        SourceKind::Codex => codex_files(source)?,
-        SourceKind::ClaudeCode => claude_code::transcript_files(Path::new(&source.root))
-            .map_err(BuildError::Unavailable)?,
-        SourceKind::Workbuddy => {
-            workbuddy::transcript_files(Path::new(&source.root)).map_err(BuildError::Unavailable)?
+    let files = if let Some(cut) = cut {
+        cut.selection()
+    } else {
+        match source.kind {
+            SourceKind::Codex => codex_files(source)?,
+            SourceKind::ClaudeCode => claude_code::transcript_files(Path::new(&source.root))
+                .map_err(BuildError::Unavailable)?,
+            SourceKind::Workbuddy => workbuddy::transcript_files(Path::new(&source.root))
+                .map_err(BuildError::Unavailable)?,
+            _ => return Err(BuildError::Unsupported("not a JSONL source".to_string())),
         }
-        _ => return Err(BuildError::Unsupported("not a JSONL source".to_string())),
     };
     // Unchanged fast path: every carrier is byte-identical to what the last
     // round indexed (stamp-verified, no probe reads), the archive registry has
@@ -5934,7 +6126,7 @@ fn build_jsonl(
         } else {
             watermark.files.get(rel_path).cloned()
         };
-        let (start_offset, start_line, must_rebuild) = match decide_jsonl(
+        let (mut start_offset, mut start_line, mut must_rebuild) = match decide_jsonl(
             recorded.as_ref(),
             size,
             mtime_ns,
@@ -5990,6 +6182,19 @@ fn build_jsonl(
                 (0, 0, true)
             }
         };
+        let initial_bytes = if !compressed {
+            let (prior, end) = carrier_proof(path, opened.as_mut(), start_offset, size)?;
+            if !must_rebuild {
+                cost::counter("index.jsonl_prefix_checked_bytes", start_offset);
+                if recorded.as_ref().is_none_or(|e| e.full_sha256 != prior) {
+                    note_rescan_reason("full_digest_mismatch");
+                    (start_offset, start_line, must_rebuild) = (0, 0, true);
+                }
+            }
+            Some(end)
+        } else {
+            None
+        };
         if must_rebuild && job.is_none() {
             writer
                 .remove_rel_path(rel_path)
@@ -6003,7 +6208,10 @@ fn build_jsonl(
             .as_ref()
             .map(|cursor| cursor.position())
             .unwrap_or((start_offset, start_line));
+        // An actively written rollout is a series of newline-delimited
+        // commits. Use a bounded cut rather than following a writer to EOF.
         let scanned = scan_jsonl_file(
+            size,
             source,
             rel_path,
             path,
@@ -6035,6 +6243,18 @@ fn build_jsonl(
                 continue;
             }
             Err(error) => return Err(error),
+        };
+        let full_digest = if let Some(expected) = initial_bytes {
+            let (committed, end) = carrier_proof(path, opened.as_mut(), offset, size)?;
+            if end != expected {
+                return Err(BuildError::Failed(
+                    "source_prefix_changed_during_build".into(),
+                ));
+            }
+            committed
+        } else {
+            prefix_file_sha256(path, offset)
+                .ok_or_else(|| BuildError::Failed("archive prefix unavailable".into()))?
         };
         if !must_rebuild {
             if let Some(old) = &recorded {
@@ -6070,13 +6290,7 @@ fn build_jsonl(
                         .map(|entry| entry.change_time_ns)
                         .unwrap_or(0),
                 ),
-                full_sha256: match opened.as_mut() {
-                    Some(file) => migration::jsonl::opened_digest(file, offset),
-                    None => prefix_file_sha256(path, offset),
-                }
-                .ok_or_else(|| {
-                    BuildError::Failed(format!("{rel_path}: carrier prefix unreadable"))
-                })?,
+                full_sha256: full_digest,
             },
         );
         if let Some(cursor) = &mut cursor {
@@ -6173,7 +6387,7 @@ fn build_jsonl(
     tx.commit()
         .map_err(|error| BuildError::Failed(format!("index commit failed: {error}")))?;
 
-    let mut detail = json!({ "files": watermark.files.len() });
+    let mut detail = json!({"committed":true, "files": watermark.files.len() });
     if labels_changed > 0 {
         detail["labels_changed"] = json!(labels_changed);
     }
@@ -6262,6 +6476,7 @@ pub(crate) fn codex_marker_from_value(value: &Value) -> Option<CodexMarker> {
 
 #[allow(clippy::too_many_arguments)]
 fn scan_jsonl_file(
+    cut_size: u64,
     source: &SourceConfig,
     rel_path: &str,
     path: &Path,
@@ -6334,7 +6549,10 @@ fn scan_jsonl_file(
     // Position even a full rescan explicitly, including offset zero.
     file.seek(SeekFrom::Start(start_offset))
         .map_err(|error| BuildError::Failed(format!("{rel_path}: {error}")))?;
-    let reader = BufReader::with_capacity(256 * 1024, file);
+    let reader = BufReader::with_capacity(
+        256 * 1024,
+        std::io::Read::take(file, cut_size.saturating_sub(start_offset)),
+    );
     let scanned = scan_jsonl_stream(
         source,
         rel_path,

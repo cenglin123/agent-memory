@@ -1253,7 +1253,9 @@ fn opencode_return_to_live_with_old_timestamps() {
         "archive"
     );
 
-    // Restore the original rows (time_created = 3, at/below the watermark).
+    let old_ref = first_ref(hit_by_needle(&response, "needleopencodearchive")).clone();
+    // Restore the same identity but change the live body. Before another
+    // capture/index cycle fallback must no longer answer for that session.
     {
         let conn = rusqlite::Connection::open(&world.opencode_db).expect("reopen db");
         conn.execute(
@@ -1265,10 +1267,35 @@ fn opencode_return_to_live_with_old_timestamps() {
         conn.execute(
             "INSERT INTO session_message (id, session_id, seq, type, time_created, data) \
              VALUES ('sm-b1', 'oc-ses-b', 1, 'user', 3, ?1)",
-            rusqlite::params![json!({"text": OPENCODE_TEXT_B}).to_string()],
+            rusqlite::params![json!({"text": "restoredlivebody"}).to_string()],
         )
         .expect("restore message");
     }
+    let parsed = load_config(&config).unwrap();
+    for mode in ["exact", "hybrid"] {
+        let request = SearchRequest::parse(
+            &json!({"query":"needleopencodearchive","mode":mode,"sources":["opencode"],"limit":10}),
+        )
+        .unwrap();
+        let reply = memory_search(&parsed, &request);
+        assert!(reply.results.is_empty(), "{reply:?}");
+        assert_eq!(reply.exit_code, 4, "{reply:?}");
+        assert_eq!(
+            serde_json::to_value(&reply).unwrap()["source_status"][0]["status"],
+            "partial"
+        );
+    }
+    assert_eq!(
+        world.read(&config, &old_ref)["text"],
+        json!(OPENCODE_TEXT_B)
+    );
+    rusqlite::Connection::open(&world.opencode_db)
+        .unwrap()
+        .execute(
+            "UPDATE session_message SET data=?1 WHERE id='sm-b1'",
+            [json!({"text":OPENCODE_TEXT_B}).to_string()],
+        )
+        .unwrap();
     world.capture_all(&config);
     world.index(&config);
 

@@ -141,6 +141,12 @@ fn coverage_block(
     } else {
         stale_since(source, meta)
     };
+    if source.kind == SourceKind::Opencode {
+        block.insert("rotation_open".into(), json!(rotation_open(meta)));
+        if !super::freshness::opencode_db_path(source).is_file() {
+            block.insert("source_unavailable".into(), json!(true));
+        }
+    }
     if let Some(stale) = stale_since {
         if let Some(label) = rfc3339(stale) {
             block.insert("stale_since".into(), Value::String(label));
@@ -193,15 +199,24 @@ fn stale_since(source: &SourceConfig, meta: &IndexMeta) -> Option<i64> {
 /// every query; two `stat`s answer the same question — "did the source move
 /// since the index?" — and can only ever be wrong in the safe direction (a
 /// write that does not move the file stamps is invisible to both sides).
+pub(crate) fn rotation_open(meta: &IndexMeta) -> Option<bool> {
+    Some(meta.watermark["quiet_rounds"].as_u64()? < meta.watermark["reconcile_window"].as_u64()?)
+}
+
 fn opencode_stale_since(source: &SourceConfig, meta: &IndexMeta) -> Option<i64> {
-    let watermark =
-        serde_json::from_value::<super::watermark::SqliteWatermark>(meta.watermark.clone()).ok()?;
+    let Ok(watermark) =
+        serde_json::from_value::<super::watermark::SqliteWatermark>(meta.watermark.clone())
+    else {
+        return Some(meta.built_at_ms);
+    };
     let db_path = match source.db.as_deref() {
         Some(value) => PathBuf::from(value),
         None => Path::new(&source.root).join("opencode.db"),
     };
     if !db_path.is_file() {
-        return None;
+        // No live view to validate. Never allow a missing DB to enable an
+        // automatic evidence path that requires a fresh snapshot.
+        return Some(meta.built_at_ms);
     }
     super::build::opencode_source_changed_at(&db_path, &watermark)
 }

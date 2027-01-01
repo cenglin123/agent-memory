@@ -706,6 +706,44 @@ pub fn digest_file(path: &Path) -> VectorDigest {
 // Build
 // ---------------------------------------------------------------------------
 
+/// After a concurrent commit, prove the actual rows of every recomputed
+/// session, including preceding user turns. The cache is keyed to one FTS
+/// generation, not to an unrelated writer's WAL length. Unchanged sessions
+/// reuse that generation's hashes and every delivered hit is checked live.
+fn changed_inputs_still_live(
+    config: &RecallConfig,
+    source: &SourceConfig,
+    conn: &Connection,
+    groups: &[SessionGroup],
+) -> bool {
+    use super::row::{Row, ROW_COLUMNS};
+    let Ok(redact) = super::redact::Redactor::from_config(config) else {
+        return false;
+    };
+    let Some(live) = super::live_opencode::LiveView::open(source) else {
+        return false;
+    };
+    let Ok(mut query)=conn.prepare(&format!("SELECT {ROW_COLUMNS} FROM units WHERE rowid IN (SELECT rowid FROM conversation_units WHERE session_id=?1)")) else{return false};
+    for group in groups.iter().filter(|g| !g.reusable) {
+        let Ok(rows) = query.query_map([&group.session_id], Row::from_query_row) else {
+            return false;
+        };
+        let mut count = 0;
+        for row in rows {
+            let Ok(row) = row else { return false };
+            if row.origin == super::ORIGIN_LIVE && live.verify_row(&row, &redact).is_none() {
+                return false;
+            }
+            count += 1;
+        }
+        if count != group.end - group.start {
+            return false;
+        }
+        crate::cost::counter("vectors.opencode_verified_inputs", count as u64);
+    }
+    live.current()
+}
+
 /// One conversation unit's metadata: everything the embedding input depends on
 /// **except the body**. Selecting these columns never materialises `units.text`.
 struct UnitMeta {
@@ -731,15 +769,17 @@ impl UnitMeta {
 
 /// The per-round metadata query backing the vector increment.
 ///
-/// It reads the **narrow** `conversation_units` table only. The same information
+/// It reads the narrow conversation and key tables. The native sequence
+/// keeps equal-clock turns in order after a delete and reinsert. The same information
 /// lives in the FTS5 row, but reading any column of an FTS5 row reads its text
 /// too, so a join into `units` costs the whole index in I/O every round. The
 /// `title` column is a denormalised copy the writer maintains (see
 /// `fulltext::migrate_narrow_columns`). The regression suite asserts this
 /// statement's plan never touches `units`.
 pub const CONVERSATION_METADATA_SQL: &str =
-    "SELECT doc_key, text_sha256, session_id, role, title, ts FROM conversation_units \
-     ORDER BY session_id, ts, rowid";
+    "SELECT c.doc_key, c.text_sha256, c.session_id, c.role, c.title, c.ts FROM conversation_units c \
+     JOIN doc_keys d ON d.doc_key=c.doc_key AND d.rowid=c.rowid \
+     ORDER BY c.session_id,c.ts,d.message_seq,CASE WHEN d.message_type='' THEN c.rowid END,d.message_id,d.part_ordinal,c.doc_key";
 
 /// `doc_key → (session_id, text_sha256, role, title)` for every conversation
 /// unit, in the order the embedding input needs (`session_id`, `ts`, `rowid`).
@@ -945,7 +985,8 @@ fn vectors_unchanged_report(
 fn session_bodies(conn: &Connection, session_id: &str) -> rusqlite::Result<Vec<(String, String)>> {
     let mut statement = conn.prepare(
         "SELECT c.doc_key, u.text FROM conversation_units c JOIN units u ON u.rowid = c.rowid \
-         WHERE c.session_id = ?1 ORDER BY c.ts, c.rowid",
+         JOIN doc_keys d ON d.doc_key=c.doc_key AND d.rowid=c.rowid \
+         WHERE c.session_id = ?1 ORDER BY c.ts,d.message_seq,CASE WHEN d.message_type='' THEN c.rowid END,d.message_id,d.part_ordinal,c.doc_key",
     )?;
     let rows = statement.query_map(params![session_id], |row| {
         Ok((
@@ -1282,10 +1323,9 @@ pub fn build(
     // One read snapshot for both passes: the metadata pass and the body pass
     // must describe the same index even if a concurrent `index` run commits in
     // between (it waits for this read transaction).
-    let revision = super::build::vector_revision(config, source);
-    if revision.is_none() {
+    let Some(revision) = super::build::VectorGuard::take(config, source) else {
         return VectorReport::degraded("current_source_unavailable".into(), plan);
-    }
+    };
     let Ok(snapshot) = conn.unchecked_transaction() else {
         return VectorReport::degraded("index_snapshot_missing".into(), plan);
     };
@@ -1543,7 +1583,12 @@ pub fn build(
             && fresh.meta == opened.meta
             && stream_inputs_digest(&fresh.conn).is_ok_and(|(_, _, hash)| hash == digest)
     });
-    if !verified || super::build::vector_revision(config, source) != revision || !current() {
+    if !verified
+        || !revision.check(config, source, &opened.meta, || {
+            changed_inputs_still_live(config, source, &conn, &groups)
+        })
+        || !current()
+    {
         let _ = stage.progress("invalidated");
         return VectorReport::degraded("current_source_unavailable".into(), plan);
     }

@@ -1665,7 +1665,7 @@ fn window_probe(index: &Path, expression: &str) -> (Vec<String>, usize, usize) {
 
 /// The lexical branch's candidate window must not depend on how the index was
 /// built. An incremental append assigns `rowid`s at the end while a full rebuild
-/// traverses the host in clock order; when more than `HYBRID_BRANCH_WINDOW`
+/// reads the fixture in reversed physical order. When more than `HYBRID_BRANCH_WINDOW`
 /// units tie on bm25, `ORDER BY rank` alone picks the boundary rows by `rowid`
 /// and the two builds answer different pages.
 #[test]
@@ -1678,8 +1678,7 @@ fn the_lexical_window_selects_the_same_rows_after_an_append_and_a_rebuild() {
         "the corpus must exceed the lexical window"
     );
     // The second half is appended after the first index round and carries the
-    // *older* clocks, so an append and a rebuild traverse the same corpus in
-    // opposite orders.
+    // *older* clocks. Set the on-disk order independently below.
     let newer = 2_000_000_000_000i64;
     let older = 1_000_000_000_000i64;
     // Identical token shape and document length for every unit, so every match
@@ -1752,6 +1751,13 @@ fn the_lexical_window_selects_the_same_rows_after_an_append_and_a_rebuild() {
     );
 
     // (b) from scratch over the full corpus.
+    // The checkpoint scanner traverses native rowids. Deliberately store
+    // identical host records in reverse order so this remains a real test
+    // of tie-breaking across two different sets of FTS rowids.
+    rusqlite::Connection::open(&oc.db)
+        .unwrap()
+        .execute("UPDATE session_message SET rowid = 1000000-rowid", [])
+        .unwrap();
     let rebuilt = load_config(&config_rebuilt).unwrap();
     let full = index_all(&rebuilt, None, false).unwrap();
     assert_eq!(full[0].status, "built", "{:?}", full[0]);
@@ -1903,6 +1909,13 @@ fn the_fusion_tie_break_orders_an_equal_rank_pair_by_source_not_rowid() {
     );
 
     // (c) From scratch over the full corpus.
+    // The checkpoint scanner traverses native rowids. Deliberately store
+    // identical host records in reverse order so this remains a real test
+    // of tie-breaking across two different sets of FTS rowids.
+    rusqlite::Connection::open(&oc.db)
+        .unwrap()
+        .execute("UPDATE session_message SET rowid = 1000000-rowid", [])
+        .unwrap();
     let rebuilt = load_config(&config_rebuilt).unwrap();
     let full = index_all(&rebuilt, None, false).unwrap();
     assert_eq!(full[0].status, "built", "{:?}", full[0]);

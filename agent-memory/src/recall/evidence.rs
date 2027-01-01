@@ -218,8 +218,10 @@ fn collect(config: &RecallConfig, request: &Value) -> Option<Vec<Value>> {
                 let index = super::fulltext::open_for_query_handle(&view, source).ok()?;
                 if source.kind == super::config::SourceKind::Dsh {
                     dsh_current(&view, source, &index.meta.watermark)?;
-                } else if super::fulltext::coverage::source_stale_since_for(source, &index.meta)
-                    .is_some()
+                } else if (source.kind == super::config::SourceKind::Opencode
+                    && super::fulltext::coverage::rotation_open(&index.meta) != Some(false))
+                    || super::fulltext::coverage::source_stale_since_for(source, &index.meta)
+                        .is_some()
                 {
                     return None;
                 }
